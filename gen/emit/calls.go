@@ -60,7 +60,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 		if ast.IsIdentifier(object) {
 			if cls := e.plan.className(e.c.GetSymbolAtLocation(object)); cls != "" {
 				sig := e.c.GetResolvedSignature(n)
-				return expr{c: cls + "_" + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
+				return expr{c: cls + "_" + e.plan.memberGoName(method) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
 			}
 		}
 		if object.Kind == ast.KindSuperKeyword {
@@ -70,7 +70,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 				e.fail(n, "super call outside a derived class")
 			}
 			sig := e.c.GetResolvedSignature(n)
-			return expr{c: "this." + e.plan.nameOf(base) + "." + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
+			return expr{c: "this." + e.plan.nameOf(base) + "." + e.plan.memberGoName(method) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
 		}
 		if e.m.className(e.objectType(object)) != "" {
 			obj := e.expr(object)
@@ -79,7 +79,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 			if object.Kind == ast.KindThisKeyword {
 				target = e.virtualThis(callee.Name())
 			}
-			return expr{c: target + "." + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
+			return expr{c: target + "." + e.plan.memberGoName(method) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
 		}
 		e.fail(n, "method call "+method+" on "+e.goTypeOf(object))
 	}
@@ -623,6 +623,20 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				return expr{c: "rt.AbortSignalTimeout(" + numArg(0) + ")", t: "*rt.AbortSignal"}, true
 			}
 			e.fail(n, "AbortSignal."+method)
+		case "JSON":
+			switch method {
+			case "parse":
+				return expr{c: "rt.JSONParse(" + strArg(0) + ")", t: Dyn}, true
+			case "stringify":
+				var parts []string
+				for _, a := range args {
+					parts = append(parts, e.coerce(e.expr(a), Dyn, a))
+				}
+				return expr{c: "rt.ToString(rt.JSONStringify(" + strings.Join(parts, ", ") + "))", t: "string"}, true
+			}
+			e.fail(n, "JSON."+method)
+		case "Buffer":
+			return e.bufferStaticCall(method, args, n)
 		case "Object":
 			switch method {
 			case "keys":
@@ -793,6 +807,36 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: e.expr(object).c + ".Next()", t: "*rt.Promise[*rt.GenResult[" + inner + "]]"}, true
 		}
 		return expr{c: e.expr(object).c + ".Next()", t: "*rt.GenResult[" + inner + "]"}, true
+	}
+	if e.m.goType(objType) == "*rt.Bytes" {
+		b := e.expr(object).c
+		switch method {
+		case "toString":
+			if len(args) > 0 {
+				return expr{c: b + ".ToString(" + strArg(0) + ")", t: "string"}, true
+			}
+			return expr{c: b + ".ToString()", t: "string"}, true
+		case "subarray":
+			return expr{c: b + ".Subarray(" + strings.Join(numArgs(0), ", ") + ")", t: "*rt.Bytes"}, true
+		case "slice":
+			return expr{c: b + ".Slice(" + strings.Join(numArgs(0), ", ") + ")", t: "*rt.Bytes"}, true
+		case "equals":
+			return expr{c: b + ".Equals(" + e.coerce(e.expr(args[0]), "*rt.Bytes", args[0]) + ")", t: "bool"}, true
+		}
+		e.fail(n, "Bytes method "+method)
+	}
+	if e.m.goType(objType) == "*rt.TextEncoder" && method == "encode" {
+		s := `""`
+		if len(args) > 0 {
+			s = strArg(0)
+		}
+		return expr{c: e.expr(object).c + ".Encode(" + s + ")", t: "*rt.Bytes"}, true
+	}
+	if e.m.goType(objType) == "*rt.TextDecoder" && method == "decode" {
+		if len(args) == 0 {
+			return expr{c: `""`, t: "string"}, true
+		}
+		return expr{c: e.expr(object).c + ".Decode(" + e.coerce(e.expr(args[0]), "*rt.Bytes", args[0]) + ")", t: "string"}, true
 	}
 	if e.m.goType(objType) == "*rt.AbortController" && method == "abort" {
 		if len(args) > 0 {
@@ -1018,6 +1062,38 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 	return expr{}, false
 }
 
+func (e *Emitter) bufferStaticCall(method string, args []*ast.Node, n *ast.Node) (expr, bool) {
+	strArg := func(i int) string { return e.coerce(e.expr(args[i]), "string", args[i]) }
+	numArg := func(i int) string { return e.coerce(e.expr(args[i]), "float64", args[i]) }
+	switch method {
+	case "from":
+		if len(args) > 1 {
+			return expr{c: "rt.BufferFrom(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ", " + strArg(1) + ")", t: "*rt.Bytes"}, true
+		}
+		return expr{c: "rt.BufferFrom(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "*rt.Bytes"}, true
+	case "alloc", "allocUnsafe":
+		if len(args) > 1 {
+			return expr{c: "rt.BufferAlloc(" + numArg(0) + ", " + e.coerce(e.expr(args[1]), Dyn, args[1]) + ")", t: "*rt.Bytes"}, true
+		}
+		return expr{c: "rt.BufferAlloc(" + numArg(0) + ")", t: "*rt.Bytes"}, true
+	case "concat":
+		list := e.coerce(e.expr(args[0]), "*rt.Array[*rt.Bytes]", args[0])
+		if len(args) > 1 {
+			return expr{c: "rt.BufferConcat(" + list + ", " + numArg(1) + ")", t: "*rt.Bytes"}, true
+		}
+		return expr{c: "rt.BufferConcat(" + list + ")", t: "*rt.Bytes"}, true
+	case "byteLength":
+		if len(args) > 1 {
+			return expr{c: "rt.BufferByteLength(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ", " + strArg(1) + ")", t: "float64"}, true
+		}
+		return expr{c: "rt.BufferByteLength(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "float64"}, true
+	case "isBuffer":
+		return expr{c: "rt.BufferIsBuffer(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "bool"}, true
+	}
+	e.fail(n, "Buffer."+method)
+	return expr{}, false
+}
+
 func (e *Emitter) newExpression(n *ast.Node) expr {
 	ne := n.AsNewExpression()
 	var args []*ast.Node
@@ -1084,6 +1160,18 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 		switch name {
 		case "AbortController":
 			return expr{c: "rt.NewAbortController()", t: "*rt.AbortController"}
+		case "Uint8Array":
+			if len(args) == 0 {
+				return expr{c: "rt.NewUint8Array()", t: "*rt.Bytes"}
+			}
+			return expr{c: "rt.NewUint8Array(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "*rt.Bytes"}
+		case "TextEncoder":
+			return expr{c: "rt.NewTextEncoder()", t: "*rt.TextEncoder"}
+		case "TextDecoder":
+			if len(args) > 0 {
+				return expr{c: "rt.NewTextDecoder(" + e.coerce(e.expr(args[0]), "string", args[0]) + ")", t: "*rt.TextDecoder"}
+			}
+			return expr{c: "rt.NewTextDecoder()", t: "*rt.TextDecoder"}
 		case "Promise":
 			t := e.goTypeOf(n)
 			if strings.Contains(t, Dyn) {
@@ -1253,6 +1341,8 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	switch {
 	case name == "length" && (e.m.isString(objType) || obj.t == "string"):
 		return expr{c: "rt.StrLen(" + e.coerce(obj, "string", object) + ")", t: "float64"}
+	case (name == "length" || name == "byteLength") && obj.t == "*rt.Bytes":
+		return expr{c: obj.c + ".Length()", t: "float64"}
 	case name == "length" && hasPrefix(obj.t, "*rt.Array["):
 		return expr{c: obj.c + ".Length()", t: "float64"}
 	case name == "size" && (hasPrefix(obj.t, "*rt.OrderedMap[") || hasPrefix(obj.t, "*rt.OrderedSet[")):
@@ -1316,9 +1406,9 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		}
 		if isClassInterface(obj.t) {
 			// A field is read through the declaring class's struct.
-			return expr{c: obj.c + ".as" + e.plan.nameOf(e.declaringClass(s)) + "()." + GoName(name), t: t}
+			return expr{c: obj.c + ".as" + e.plan.nameOf(e.declaringClass(s)) + "()." + e.plan.memberGoName(name), t: t}
 		}
-		return expr{c: obj.c + "." + GoName(name), t: t}
+		return expr{c: obj.c + "." + e.plan.memberGoName(name), t: t}
 	case hasPrefix(obj.t, "*rt.Record["):
 		return expr{c: obj.c + ".Get(" + strconv.Quote(name) + ")", t: obj.t[len("*rt.Record[") : len(obj.t)-1]}
 	case obj.t == Dyn:
@@ -1336,6 +1426,8 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 	obj := e.expr(ea.Expression)
 	arg := ea.ArgumentExpression
 	switch {
+	case obj.t == "*rt.Bytes":
+		return expr{c: obj.c + ".At(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: "float64"}
 	case hasPrefix(obj.t, "*rt.Array[") && e.inChain[n]:
 		// The end of an optional chain yields undefined past the array's end.
 		return expr{c: "rt.ArrayElem(" + obj.c + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: Dyn}

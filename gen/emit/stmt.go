@@ -301,6 +301,13 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 			e.destructure(target, expr{c: items + ".Items[" + i + "]", t: "*rt.SegmentData"}, true)
 			e.indent--
 		}
+	case src.t == "*rt.Bytes":
+		if !ast.IsIdentifier(target) {
+			e.fail(target, "destructured for-of over Uint8Array")
+		}
+		b := e.fresh("b")
+		e.line("for _, %s := range %s.Data {", b, src.c)
+		e.line("\t%s := float64(%s)", GoName(target.Text()), b)
 	case isMapType(e, iterable):
 		if !ast.IsArrayBindingPattern(target) || len(target.AsBindingPattern().Elements.Nodes) != 2 {
 			e.fail(target, "for-of over Map")
@@ -687,9 +694,9 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 				}
 				return recv + ".set_" + prop + "(" + value(recv+".get_"+prop+"()") + ")"
 			}
-			f := obj.c + "." + GoName(prop)
+			f := obj.c + "." + e.plan.memberGoName(prop)
 			if isClassInterface(obj.t) {
-				f = obj.c + ".as" + e.plan.nameOf(e.declaringClass(s)) + "()." + GoName(prop)
+				f = obj.c + ".as" + e.plan.nameOf(e.declaringClass(s)) + "()." + e.plan.memberGoName(prop)
 			}
 			return f + " = " + value(f)
 		}
@@ -710,6 +717,11 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 			arg := target.AsElementAccessExpression().ArgumentExpression
 			key := e.coerce(e.expr(arg), "string", arg)
 			return obj.c + ".Set(" + key + ", " + value(obj.c+".Get("+key+")") + ")"
+		}
+		if obj.t == "*rt.Bytes" {
+			arg := target.AsElementAccessExpression().ArgumentExpression
+			index := e.coerce(e.expr(arg), "float64", arg)
+			return obj.c + ".Set(" + index + ", " + value(obj.c+".At("+index+")") + ")"
 		}
 		if strings.HasPrefix(obj.t, "*rt.Array[") {
 			arg := target.AsElementAccessExpression().ArgumentExpression

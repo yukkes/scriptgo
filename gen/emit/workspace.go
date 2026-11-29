@@ -1,0 +1,183 @@
+package emit
+
+import (
+	"path/filepath"
+	"strings"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/checker"
+	"github.com/microsoft/typescript-go/internal/compiler"
+)
+
+// NewPackagePlan creates an emission Plan scoped to one workspace package
+// (cfg.Workspace[idx]). Other workspace packages are automatically bound as
+// external Go package imports so cross-package imports compile to separate Go
+// packages with Go's build cache.
+func NewPackagePlan(program *compiler.Program, c *checker.Checker, cfg *Config, idx int) *Plan {
+	w := cfg.Workspace[idx]
+	pkgDir := w.Dir
+	if !filepath.IsAbs(pkgDir) && cfg.BaseDir != "" {
+		pkgDir = filepath.Join(cfg.BaseDir, pkgDir)
+	}
+	pkgDir = filepath.Clean(pkgDir) + string(filepath.Separator)
+
+	goPkgName := "main"
+	if w.Entry == "" {
+		goPkgName = sanitizeIdent(filepath.Base(w.OutDir))
+	}
+
+	p := newEmptyPlan(program, c)
+	p.PackageName = goPkgName
+	p.Exported = goPkgName != "main"
+
+	stems := map[string]int{}
+	for _, sf := range program.GetSourceFiles() {
+		if sf.IsDeclarationFile || program.IsSourceFileDefaultLibrary(sf.Path()) || strings.Contains(sf.FileName(), "/node_modules/") {
+			continue
+		}
+		if !strings.HasPrefix(filepath.Clean(sf.FileName()), pkgDir) {
+			continue
+		}
+		stem := stemOf(sf.FileName())
+		if stems[stem] > 0 {
+			stem = stemOf(filepath.Dir(sf.FileName())) + "_" + stem
+		}
+		for stems[stem] > 0 {
+			stem += "_"
+		}
+		stems[stem]++
+		m := &Module{File: sf, Stem: stem, InitFunc: "init_" + stem}
+		p.Modules = append(p.Modules, m)
+		p.byFile[sf] = m
+	}
+
+	// Build a merged config that includes synthetic bindings for all other
+	// workspace packages (matched both by npm name and by resolved source dir).
+	merged := &Config{
+		Bindings: map[string]*BindingSpec{},
+		BaseDir:  cfg.BaseDir,
+	}
+	for k, v := range cfg.Bindings {
+		merged.Bindings[k] = v
+	}
+	for j, other := range cfg.Workspace {
+		if j == idx {
+			continue
+		}
+		otherDir := other.Dir
+		if !filepath.IsAbs(otherDir) && cfg.BaseDir != "" {
+			otherDir = filepath.Join(cfg.BaseDir, otherDir)
+		}
+		otherDir = filepath.Clean(otherDir) + string(filepath.Separator)
+		spec := &BindingSpec{
+			Package: other.GoPackage,
+			Alias:   "ws_" + sanitizeIdent(other.Name),
+			dynSet:  map[string]bool{},
+		}
+		if other.Name != "" {
+			merged.Bindings[other.Name] = spec
+		}
+		p.wsDirBindings[otherDir] = spec
+	}
+	merged.normalize()
+
+	p.assignNames()
+	p.linkClasses()
+	p.collectImplementedInterfaces()
+	p.SetConfig(merged)
+	p.collectWorkspaceImports()
+	return p
+}
+
+// collectWorkspaceImports binds relative imports that cross into another
+// workspace package (in addition to bare npm-name imports handled by bindings).
+func (p *Plan) collectWorkspaceImports() {
+	if len(p.wsDirBindings) == 0 {
+		return
+	}
+	for _, m := range p.Modules {
+		for _, s := range m.File.Statements.Nodes {
+			if !ast.IsImportDeclaration(s) || ast.IsTypeOnlyImportOrExportDeclaration(s) {
+				continue
+			}
+			id := s.AsImportDeclaration()
+			if id.ModuleSpecifier == nil || !ast.IsStringLiteral(id.ModuleSpecifier) {
+				continue
+			}
+			spec := p.workspaceSpecForSpecifier(id.ModuleSpecifier)
+			if spec == nil {
+				continue
+			}
+			p.wsDepInits[m] = append(p.wsDepInits[m], spec)
+			clause := id.ImportClause
+			if clause == nil {
+				continue
+			}
+			ic := clause.AsImportClause()
+			if ic.Name() != nil {
+				if sym := p.c.GetSymbolAtLocation(ic.Name()); sym != nil {
+					p.boundSyms[sym] = &boundImportRef{spec: spec, pkgName: id.ModuleSpecifier.Text(), exportName: "default", isDefault: true}
+				}
+			}
+			if ic.NamedBindings != nil {
+				switch {
+				case ast.IsNamespaceImport(ic.NamedBindings):
+					if sym := p.c.GetSymbolAtLocation(ic.NamedBindings.AsNamespaceImport().Name()); sym != nil {
+						p.boundSyms[sym] = &boundImportRef{spec: spec, pkgName: id.ModuleSpecifier.Text(), exportName: "*", isNamespace: true}
+					}
+				case ast.IsNamedImports(ic.NamedBindings):
+					for _, el := range ic.NamedBindings.AsNamedImports().Elements.Nodes {
+						is := el.AsImportSpecifier()
+						if is.IsTypeOnly {
+							continue
+						}
+						orig := is.Name().Text()
+						if is.PropertyName != nil {
+							orig = is.PropertyName.Text()
+						}
+						if sym := p.c.GetSymbolAtLocation(is.Name()); sym != nil {
+							p.boundSyms[sym] = &boundImportRef{spec: spec, pkgName: id.ModuleSpecifier.Text(), exportName: orig}
+							if target := p.c.GetAliasedSymbol(sym); target != nil {
+								p.registerBoundType(target, spec, orig)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func (p *Plan) workspaceSpecForSpecifier(specifier *ast.Node) *BindingSpec {
+	if p.config != nil && ast.IsStringLiteral(specifier) {
+		if b := p.config.Bindings[specifier.Text()]; b != nil {
+			for _, ws := range p.wsDirBindings {
+				if ws.Package == b.Package {
+					return b
+				}
+			}
+		}
+	}
+	sym := p.c.ResolveExternalModuleName(specifier)
+	if sym == nil || sym.ValueDeclaration == nil || !ast.IsSourceFile(sym.ValueDeclaration) {
+		return nil
+	}
+	sf := sym.ValueDeclaration.AsSourceFile()
+	if p.byFile[sf] != nil {
+		return nil
+	}
+	cleaned := filepath.Clean(sf.FileName())
+	for dir, spec := range p.wsDirBindings {
+		if strings.HasPrefix(cleaned, dir) {
+			return spec
+		}
+	}
+	return nil
+}
+
+func (p *Plan) memberGoName(name string) string {
+	if p.Exported {
+		return GoExportName(name)
+	}
+	return GoName(name)
+}

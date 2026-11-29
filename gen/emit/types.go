@@ -287,6 +287,12 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			return "*rt.AbortController"
 		case "AbortSignal":
 			return "*rt.AbortSignal"
+		case "Uint8Array", "Buffer":
+			return "*rt.Bytes"
+		case "TextEncoder":
+			return "*rt.TextEncoder"
+		case "TextDecoder":
+			return "*rt.TextDecoder"
 		}
 	}
 	if t.Flags()&checker.TypeFlagsTypeParameter != 0 && t.Symbol() != nil {

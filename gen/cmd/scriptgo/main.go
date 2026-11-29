@@ -92,13 +92,20 @@ func build(args []string) int {
 			entry = args[i]
 		}
 	}
-	if entry == "" || out == "" {
-		fmt.Fprintln(os.Stderr, "usage: scriptgo build [-c scriptgo.json] <entry.ts> -o <dir>")
+	if entry == "" && cfgPath == "" || out == "" {
+		fmt.Fprintln(os.Stderr, "usage: scriptgo build [-c scriptgo.json] [<entry.ts>] -o <dir>")
 		return 1
 	}
 	cfg, err := loadConfig(cfgPath, entry)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "scriptgo:", err)
+		return 1
+	}
+	if cfg != nil && len(cfg.Workspace) > 0 {
+		return buildWorkspace(cfg, out)
+	}
+	if entry == "" {
+		fmt.Fprintln(os.Stderr, "usage: scriptgo build [-c scriptgo.json] <entry.ts> -o <dir>")
 		return 1
 	}
 	files := absAll([]string{entry})
@@ -161,6 +168,107 @@ func build(args []string) int {
 		if err := os.WriteFile(filepath.Join(out, "scriptgo_types.go"), src, 0o644); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
+		}
+	}
+	if failed > 0 {
+		return 3
+	}
+	return 0
+}
+
+func buildWorkspace(cfg *emit.Config, outRoot string) int {
+	var allFiles []string
+	for _, w := range cfg.Workspace {
+		dir := w.Dir
+		if !filepath.IsAbs(dir) && cfg.BaseDir != "" {
+			dir = filepath.Join(cfg.BaseDir, dir)
+		}
+		filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if d.Name() == "node_modules" || strings.HasPrefix(d.Name(), ".") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if strings.HasSuffix(path, ".ts") && !strings.HasSuffix(path, ".d.ts") {
+				abs, _ := filepath.Abs(path)
+				allFiles = append(allFiles, abs)
+			}
+			return nil
+		})
+	}
+	if len(allFiles) == 0 {
+		fmt.Fprintln(os.Stderr, "scriptgo: no TypeScript files found in workspace")
+		return 1
+	}
+	program := newProgram(allFiles)
+	ctx := context.Background()
+	c, release := program.GetTypeChecker(ctx)
+	defer release()
+
+	failed := 0
+	for i, w := range cfg.Workspace {
+		plan := emit.NewPackagePlan(program, c, cfg, i)
+		var diags []*ast.Diagnostic
+		for _, m := range plan.Modules {
+			diags = append(diags, program.GetSyntacticDiagnostics(ctx, m.File)...)
+			diags = append(diags, program.GetSemanticDiagnostics(ctx, m.File)...)
+		}
+		if len(diags) > 0 {
+			cwd, _ := os.Getwd()
+			diagnosticwriter.FormatDiagnosticsWithColorAndContext(os.Stderr, diagnosticwriter.FromASTDiagnostics(diags),
+				&diagnosticwriter.FormattingOptions{NewLine: "\n", ComparePathsOptions: tspath.ComparePathsOptions{CurrentDirectory: cwd}})
+			return 2
+		}
+		pkgOut := filepath.Join(outRoot, w.OutDir)
+		if err := os.MkdirAll(pkgOut, 0o755); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		old, _ := filepath.Glob(filepath.Join(pkgOut, "*.go"))
+		for _, f := range old {
+			os.Remove(f)
+		}
+		entryAbs := ""
+		if w.Entry != "" {
+			if filepath.IsAbs(w.Entry) {
+				entryAbs = filepath.Clean(w.Entry)
+			} else {
+				entryAbs = filepath.Clean(filepath.Join(cfg.BaseDir, w.Entry))
+			}
+		}
+		for _, m := range plan.Modules {
+			e := emit.New(plan, m)
+			isEntry := entryAbs != "" && filepath.Clean(m.File.FileName()) == entryAbs
+			src := []byte(e.EmitFile(isEntry))
+			if formatted, err := format.Source(src); err == nil {
+				src = formatted
+			} else {
+				fmt.Fprintln(os.Stderr, "scriptgo: generated code does not parse:", m.Stem, err)
+			}
+			if err := os.WriteFile(filepath.Join(pkgOut, m.Stem+".go"), src, 0o644); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			for _, u := range e.Unsupported {
+				fmt.Fprintf(os.Stderr, "%s:%d: unsupported %s: %s\n", u.File, u.Line, u.Kind, u.Text)
+			}
+			failed += len(e.Unsupported)
+		}
+		if typesSrc := plan.EmitTypesFile(); typesSrc != "" {
+			src := []byte(typesSrc)
+			if formatted, err := format.Source(src); err == nil {
+				src = formatted
+			} else {
+				fmt.Fprintln(os.Stderr, "scriptgo: generated types file does not parse:", w.OutDir, err)
+			}
+			if err := os.WriteFile(filepath.Join(pkgOut, "scriptgo_types.go"), src, 0o644); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
 		}
 	}
 	if failed > 0 {

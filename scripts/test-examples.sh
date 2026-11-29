@@ -28,5 +28,23 @@ for src in "$root"/examples/*.ts "$root"/examples/*/main.ts; do
     echo "FAIL $name (output)"; diff "$out/node.stdout" "$out/go.stdout" | head -20 | sed 's/^/    /'; fail=$((fail + 1))
   fi
 done
+# Also verify multi-package workspace example against Node.
+if [ -f "$root/examples/workspace/scriptgo.json" ]; then
+  out=$work/workspace
+  rm -rf "$out" && mkdir -p "$out"
+  "$node" --experimental-transform-types --no-warnings "$root/examples/workspace/packages/app/main.ts" >"$out/node.stdout" 2>"$out/node.stderr"; echo $? >"$out/node.code"
+  if ! "$root/.work/bin/scriptgo" build -c "$root/examples/workspace/scriptgo.json" -o "$root/.work/out/workspace" 2>"$out/gen.log"; then
+    echo "FAIL workspace (generate)"; sed 's/^/    /' "$out/gen.log" | head -20; fail=$((fail + 1))
+  elif ! (cd "$root" && go build -o "$out/bin" "./.work/out/workspace/app") 2>"$out/build.log"; then
+    echo "FAIL workspace (go build)"; sed 's/^/    /' "$out/build.log" | head -20; fail=$((fail + 1))
+  else
+    "$out/bin" >"$out/go.stdout" 2>"$out/go.stderr"; echo $? >"$out/go.code"
+    if cmp -s "$out/node.stdout" "$out/go.stdout" && cmp -s "$out/node.code" "$out/go.code"; then
+      echo "ok   workspace"; pass=$((pass + 1))
+    else
+      echo "FAIL workspace (output)"; diff "$out/node.stdout" "$out/go.stdout" | head -20 | sed 's/^/    /'; fail=$((fail + 1))
+    fi
+  fi
+fi
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

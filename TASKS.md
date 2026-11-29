@@ -122,11 +122,10 @@ PiG と同じ Go ライブラリを薄いアダプタ経由でつなぐ仕組み
 
 モノレポ構成の Pi 全体を高速に分割ビルドし、システム操作・通信を動かせるようにする（[PLAN.md §2.1, §2.7](PLAN.md)）。
 
-- [ ] **マルチパッケージ（npm ワークスペース）出力対応**（`gen/cmd/scriptgo/`, `gen/emit/program.go`）
-  - ワークスペース内のパッケージ（`tui`, `ai`, `agent`, `coding-agent`）ごとに独立した Go パッケージを生成し、パッケージ外へ export される関数・型・変数を先頭大文字の識別子にする。パッケージ間の初期化順を保証する。
-  - 完了条件: 複数パッケージ構成のワークスペース例で、`go build` のパッケージ単位キャッシュが効き Node と出力が一致する。
-- [ ] **`Uint8Array` / `Buffer` の実装**（`rt/buffer.go`, `gen/emit/`）
-  - `[]byte` を裏に持つゼロコピー表現、`Buffer.from` / `alloc` / `concat` / `byteLength`、UTF-8 / Base64 / Hex エンコード・デコード、`TextEncoder` / `TextDecoder` を実装する。
+- [x] **マルチパッケージ（npm ワークスペース）出力対応**（`gen/emit/workspace.go`, `gen/cmd/scriptgo/main.go`, `examples/workspace/`）
+  - `scriptgo.json` の `workspace` 設定からパッケージごとに独立した Go パッケージを出力し、公開シンボル・クラス・構造体メンバの大文字化と `Init()` によるパッケージ間初期化順を実装（`examples/workspace/` が Node 24 と一致）。
+- [x] **`Uint8Array` / `Buffer` と `JSON` の実装**（`rt/buffer.go`, `rt/json.go`, `gen/emit/`, `examples/buffers.ts`）
+  - `[]byte` を裏に持つゼロコピー表現 `*rt.Bytes`、`Buffer.from` / `alloc` / `concat` / `byteLength` / `isBuffer`、UTF-8 / Base64 / Base64URL / Hex エンコード・デコード、`TextEncoder` / `TextDecoder`、`JSON.parse` / `JSON.stringify` を実装（`examples/buffers.ts` が Node 24 と一致）。
 - [ ] **Node 組み込みモジュール: ファイル・パス・OS・ユーティリティ**（`rt/node/`）
   - `node:path`、`node:os`、`node:url`（`fileURLToPath` 等）、`node:events`（`EventEmitter`）、`node:util`、`node:fs` および `node:fs/promises`（Pi 本体が使用する API 断面を優先実装）。
 - [ ] **Node 組み込みモジュール: プロセス・ストリーム・端末**（`rt/node/`）

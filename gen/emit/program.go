@@ -23,12 +23,14 @@ type Module struct {
 // Plan holds what every file's emitter needs to know about the others: the
 // modules, and the Go name of each top-level declaration.
 type Plan struct {
-	Modules []*Module
-	program *compiler.Program
-	c       *checker.Checker
-	byFile  map[*ast.SourceFile]*Module
-	names   map[*ast.Node]string
-	classes map[*ast.Node]string
+	Modules     []*Module
+	PackageName string
+	Exported    bool
+	program     *compiler.Program
+	c           *checker.Checker
+	byFile      map[*ast.SourceFile]*Module
+	names       map[*ast.Node]string
+	classes     map[*ast.Node]string
 	// base maps a class declaration to the program class it extends;
 	// derived marks the classes something extends.
 	base    map[*ast.Node]*ast.Node
@@ -56,6 +58,8 @@ type Plan struct {
 	boundSyms     map[*ast.Symbol]*boundImportRef
 	boundTypes    map[*ast.Symbol]*boundClassInfo
 	typesImports  map[string]string // alias -> goPkgPath used in scriptgo_types.go
+	wsDirBindings map[string]*BindingSpec
+	wsDepInits    map[*Module][]*BindingSpec
 }
 
 // SetConfig attaches a scriptgo.json configuration to the plan and indexes
@@ -65,10 +69,9 @@ func (p *Plan) SetConfig(cfg *Config) {
 	p.collectBoundImports()
 }
 
-// NewPlan collects the program's own source files: every file that is not a
-// default library, a declaration file, or a file under node_modules.
-func NewPlan(program *compiler.Program, c *checker.Checker) *Plan {
-	p := &Plan{
+func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
+	return &Plan{
+		PackageName:   "main",
 		program:       program,
 		c:             c,
 		byFile:        map[*ast.SourceFile]*Module{},
@@ -92,7 +95,15 @@ func NewPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		boundSyms:     map[*ast.Symbol]*boundImportRef{},
 		boundTypes:    map[*ast.Symbol]*boundClassInfo{},
 		typesImports:  map[string]string{},
+		wsDirBindings: map[string]*BindingSpec{},
+		wsDepInits:    map[*Module][]*BindingSpec{},
 	}
+}
+
+// NewPlan collects the program's own source files: every file that is not a
+// default library, a declaration file, or a file under node_modules.
+func NewPlan(program *compiler.Program, c *checker.Checker) *Plan {
+	p := newEmptyPlan(program, c)
 	stems := map[string]int{}
 	for _, sf := range program.GetSourceFiles() {
 		if sf.IsDeclarationFile || program.IsSourceFileDefaultLibrary(sf.Path()) || strings.Contains(sf.FileName(), "/node_modules/") {
@@ -192,51 +203,60 @@ func stemOf(path string) string {
 // when two modules declare the same name.
 func (p *Plan) assignNames() {
 	type decl struct {
-		node *ast.Node
-		name string
-		m    *Module
+		node     *ast.Node
+		name     string
+		m        *Module
+		exported bool
 	}
 	var decls []decl
 	count := map[string]int{}
-	add := func(n *ast.Node, name string, m *Module) {
-		decls = append(decls, decl{n, name, m})
-		count[GoName(name)]++
+	add := func(n *ast.Node, name string, m *Module, exported bool) {
+		decls = append(decls, decl{n, name, m, exported})
+		gn := GoName(name)
+		if p.Exported && exported {
+			gn = GoExportName(name)
+		}
+		count[gn]++
 	}
 	for _, m := range p.Modules {
 		for _, s := range m.File.Statements.Nodes {
+			exp := ast.HasSyntacticModifier(s, ast.ModifierFlagsExport)
 			switch {
 			case ast.IsFunctionDeclaration(s):
 				if s.Body() == nil {
 					continue
 				}
 				if s.Name() != nil {
-					add(s, s.Name().Text(), m)
+					add(s, s.Name().Text(), m, exp)
 				} else if ast.HasSyntacticModifier(s, ast.ModifierFlagsDefault) {
-					add(s, "default", m)
+					add(s, "default", m, exp)
 				}
 			case ast.IsClassDeclaration(s):
 				if s.Name() != nil {
-					add(s, s.Name().Text(), m)
+					add(s, s.Name().Text(), m, exp)
 				} else if ast.HasSyntacticModifier(s, ast.ModifierFlagsDefault) {
-					add(s, "default", m)
+					add(s, "default", m, exp)
 				}
 			case ast.IsVariableStatement(s):
 				for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
 					if ast.IsIdentifier(d.Name()) {
-						add(d, d.Name().Text(), m)
+						add(d, d.Name().Text(), m, exp)
 						continue
 					}
-					forEachBinding(d.Name(), func(el *ast.Node) { add(el, el.Name().Text(), m) })
+					forEachBinding(d.Name(), func(el *ast.Node) { add(el, el.Name().Text(), m, exp) })
 				}
 			case ast.IsExportAssignment(s) && !s.AsExportAssignment().IsExportEquals:
-				add(s, "default", m)
+				add(s, "default", m, true)
 			}
 		}
 	}
 	for _, d := range decls {
 		name := GoName(d.name)
+		if p.Exported && d.exported {
+			name = GoExportName(d.name)
+		}
 		// A class takes two names, the struct and its constructor New<Name>.
-		if count[name] > 1 || d.name == "default" {
+		if count[name] > 1 || (d.name == "default" && !p.Exported) {
 			name = d.m.Stem + "_" + d.name
 		}
 		p.names[d.node] = name

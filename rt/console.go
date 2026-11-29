@@ -139,6 +139,8 @@ func inspect(v Value, depth int) string {
 		return x.JSString()
 	case *Symbol:
 		return x.JSString()
+	case *Bytes:
+		return x.InspectBytes()
 	case arrayLike:
 		items := x.inspectValues()
 		if len(items) == 0 {

@@ -1,0 +1,17 @@
+{
+  "workspace": [
+    {
+      "name": "@demo/core",
+      "dir": "packages/core",
+      "goPackage": "scriptgo/.work/out/workspace/core",
+      "outDir": "core"
+    },
+    {
+      "name": "@demo/app",
+      "dir": "packages/app",
+      "goPackage": "scriptgo/.work/out/workspace/app",
+      "outDir": "app",
+      "entry": "packages/app/main.ts"
+    }
+  ]
+}

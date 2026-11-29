@@ -7,9 +7,9 @@ import (
 )
 
 type field struct {
-	name, typ string
-	init      *ast.Node
-	param     bool
+	name, tsName, tsParamName, typ string
+	init                           *ast.Node
+	param                          bool
 }
 
 // fields lists a class's own fields in the order JavaScript defines them:
@@ -26,7 +26,7 @@ func (e *Emitter) fields(n *ast.Node) (fields []field, ctor *ast.Node) {
 			if !ast.IsIdentifier(member.Name()) {
 				e.fail(member, "computed or private field name")
 			}
-			fields = append(fields, field{name: GoName(member.Name().Text()), typ: e.paramType(member), init: member.Initializer()})
+			fields = append(fields, field{name: e.plan.memberGoName(member.Name().Text()), tsName: member.Name().Text(), typ: e.paramType(member), init: member.Initializer()})
 		case ast.IsConstructorDeclaration(member):
 			if member.Body() == nil {
 				continue
@@ -34,7 +34,7 @@ func (e *Emitter) fields(n *ast.Node) (fields []field, ctor *ast.Node) {
 			ctor = member
 			for _, p := range member.Parameters() {
 				if ast.IsParameterPropertyDeclaration(p, member) && ast.IsIdentifier(p.Name()) {
-					params = append(params, field{name: GoName(p.Name().Text()), typ: e.paramType(p), param: true})
+					params = append(params, field{name: e.plan.memberGoName(p.Name().Text()), tsName: p.Name().Text(), tsParamName: p.Name().Text(), typ: e.paramType(p), param: true})
 				}
 			}
 		}
@@ -142,7 +142,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 			if f.init != nil {
 				e.line("this.%s = %s", f.name, e.coerce(e.expr(f.init), f.typ, f.init))
 			} else if f.param {
-				e.line("this.%s = %s", f.name, f.name)
+				e.line("this.%s = %s", f.name, GoName(f.tsParamName))
 			}
 		}
 	}
@@ -189,7 +189,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 			continue
 		}
 		msig := e.signature(member)
-		method := methodName(member)
+		method := e.methodName(member)
 		if ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
 			e.line("func %s_%s%s(%s)%s {", name, method, tp, msig.params, retSuffix(msig.ret))
 		} else {
@@ -206,9 +206,9 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	var names, values []string
 	var cfields []structField
 	for _, f := range e.allFields(n) {
-		names = append(names, `"`+f.name+`"`)
+		names = append(names, `"`+f.tsName+`"`)
 		values = append(values, "this."+f.name)
-		cfields = append(cfields, structField{tsName: f.name, goName: f.name, typ: f.typ})
+		cfields = append(cfields, structField{tsName: f.tsName, goName: f.name, typ: f.typ})
 	}
 	if tp == "" {
 		e.plan.classFields[name] = cfields
@@ -233,17 +233,17 @@ func (e *Emitter) instanceMethod(m *ast.Node) (string, signature, bool) {
 	if !ast.IsIdentifier(m.Name()) {
 		e.fail(m, "computed method name")
 	}
-	return methodName(m), e.signature(m), true
+	return e.methodName(m), e.signature(m), true
 }
 
-func methodName(m *ast.Node) string {
+func (e *Emitter) methodName(m *ast.Node) string {
 	switch {
 	case ast.IsGetAccessorDeclaration(m):
 		return "get_" + m.Name().Text()
 	case ast.IsSetAccessorDeclaration(m):
 		return "set_" + m.Name().Text()
 	}
-	return GoName(m.Name().Text())
+	return e.plan.memberGoName(m.Name().Text())
 }
 
 func callArgs(sig signature) string {
