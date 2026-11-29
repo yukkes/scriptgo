@@ -177,6 +177,11 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		if allBool {
 			return "bool"
 		}
+		if m.plan != nil {
+			if u := m.plan.resolveDiscriminatedUnion(t, m); u != "" {
+				return u
+			}
+		}
 	}
 	if el := m.arrayElement(t); el != nil {
 		return "*rt.Array[" + m.goType(el) + "]"

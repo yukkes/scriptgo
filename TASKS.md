@@ -73,13 +73,12 @@ Pi 本体で多用されるオブジェクト型・spread・判別共用体を G
   - 既知の `struct` 同士は浅いコピー＋フィールド上書きに展開し、Record・動的オブジェクト・配列残余も対応。
 - [x] **プリミティブの nullish ユニオン（`number | undefined`, `string | undefined`, `boolean | undefined`）の静的表現**（`rt/opt.go`, `gen/emit/types.go`, `gen/emit/expr.go`）
   - ヒープ割り当てのない値型 `rt.Opt[T]` を採用し、`=== undefined`・`??`・オプショナルチェーン・省略可能フィールドを静的に処理。
-- [ ] **判別可能なユニオン型（Discriminated Unions）と型の絞り込み**（`gen/emit/types.go`, `gen/emit/stmt.go`, `gen/emit/expr.go`）
-  - `{ type: "a", ... } | { type: "b", ... }` を Go の封じ込めインターフェース＋分岐ごとの `struct` に写し、`switch (x.type)` と `if (x.type === "a")` を Go の型 switch / 型アサーションに変換する。
-  - 完了条件: LLM メッセージ／イベントを模したタグ付きユニオンの例が静的な型 switch に変換され、Node と一致する。
-- [ ] **`rt.Value` 境界検査と動的クラスのプロパティ表生成**（`gen/emit/classes.go`, `rt/dynamic.go`）
-  - `rt.Value` に格納されうるクラスだけを静的に特定してプロパティ表を出力し（`reflect.MethodByName` は不使用）、`rt.Value` から型付き値への境界変換を整備する。
-- [ ] **`scan` に静的型率メトリクスを追加**（`gen/cmd/scriptgo/main.go`）
-  - 式・変数のうち静的な Go の型になった割合と `rt.Value` になった割合を JSON レポートに出力し、Pi 本体での型付け率を計測できるようにする。
+- [x] **判別可能なユニオン型（Discriminated Unions）と型の絞り込み**（`gen/emit/structs.go`, `gen/emit/types.go`, `gen/emit/expr.go`, `gen/emit/calls.go`, `examples/unions.ts`）
+  - `{ type: "a", ... } | { type: "b", ... }` を Go の封じ込めインターフェース＋分岐ごとの `struct` に写し、`switch (x.type)` と `if (x.type === "a")` の型絞り込みを Go の型アサーションに変換、`examples/unions.ts` が Node と一致。
+- [x] **`rt.Value` 境界検査と動的クラスのプロパティ表生成**（`gen/emit/structs.go`, `gen/emit/classes.go`, `gen/emit/expr.go`）
+  - `rt.Value` に格納されうるクラスだけを静的に特定して `GetField` / `SetField` を出力（`reflect.MethodByName` 不使用）、`as_<Struct>` / `as_<Union>` の境界変換を整備。
+- [x] **`scan` に静的型率メトリクスを追加**（`gen/cmd/scriptgo/main.go`, `gen/emit/emit.go`, `gen/emit/expr.go`）
+  - 式のうち静的な Go の型になった数（`typedExprs`）・`rt.Value` 数（`dynamicExprs`）・割合（`typedPercent`）を JSON レポートに出力。
 
 ---
 

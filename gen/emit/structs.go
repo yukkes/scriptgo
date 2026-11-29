@@ -329,7 +329,7 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 // EmitTypesFile returns the generated Go source for shared data structs,
 // discriminated unions, and structural conversion helpers, or "" if none exist.
 func (p *Plan) EmitTypesFile() string {
-	if len(p.structOrder) == 0 && len(p.unionOrder) == 0 && len(p.convOrder) == 0 {
+	if len(p.structOrder) == 0 && len(p.unionOrder) == 0 && len(p.convOrder) == 0 && len(p.dynClassOrder) == 0 {
 		return ""
 	}
 	var b strings.Builder
@@ -350,10 +350,17 @@ func (p *Plan) EmitTypesFile() string {
 		b.WriteString("}\n\n")
 
 		// Union interface markers if this struct is a variant of any union.
+		emittedTags := map[string]bool{}
 		for _, u := range p.structUnions[st.name] {
 			b.WriteString(fmt.Sprintf("func (s *%s) is%s() {}\n", st.name, u.name))
-			tf := st.fieldMap[u.tagProp]
-			b.WriteString(fmt.Sprintf("func (s *%s) %s() string { return s.%s }\n\n", st.name, u.tagMethod, tf.goName))
+			if !emittedTags[u.tagMethod] {
+				emittedTags[u.tagMethod] = true
+				tf := st.fieldMap[u.tagProp]
+				b.WriteString(fmt.Sprintf("func (s *%s) %s() string { return s.%s }\n", st.name, u.tagMethod, tf.goName))
+			}
+		}
+		if len(p.structUnions[st.name]) > 0 {
+			b.WriteString("\n")
 		}
 
 		// InspectFields for console.log.
@@ -401,6 +408,30 @@ func (p *Plan) EmitTypesFile() string {
 		b.WriteString("\t}\n\treturn false\n}\n\n")
 	}
 
+	// Emit GetField/SetField ONLY for program classes that can enter rt.Value.
+	for _, clsName := range p.dynClassOrder {
+		fields, ok := p.classFields[clsName]
+		if !ok {
+			continue
+		}
+		b.WriteString(fmt.Sprintf("func (s *%s) GetField(name string) (rt.Value, bool) {\n\tswitch name {\n", clsName))
+		for _, f := range fields {
+			val := "s." + f.goName
+			if _, ok := isOptType(f.typ); ok {
+				val += ".OptValue()"
+			}
+			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\treturn %s, true\n", f.tsName, val))
+		}
+		b.WriteString("\t}\n\treturn nil, false\n}\n\n")
+
+		b.WriteString(fmt.Sprintf("func (s *%s) SetField(name string, v rt.Value) bool {\n\tswitch name {\n", clsName))
+		for _, f := range fields {
+			conv := p.convertFieldExpr("v", Dyn, f.typ)
+			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\ts.%s = %s\n\t\treturn true\n", f.tsName, f.goName, conv))
+		}
+		b.WriteString("\t}\n\treturn false\n}\n\n")
+	}
+
 	for i := 0; i < len(p.convOrder); i++ {
 		key := p.convOrder[i]
 		b.WriteString(p.convBodies[key])
@@ -414,4 +445,178 @@ type unionInfo struct {
 	tagProp   string
 	tagMethod string
 	variants  map[string]*structInfo // literal tag value -> variant struct
+}
+
+// markDynClass records that a program class may be boxed into rt.Value, so
+// GetField/SetField should be emitted for it (and any derived subclasses).
+func (p *Plan) markDynClass(goType string) {
+	cls := ""
+	switch {
+	case isClassPointer(goType):
+		cls = goType[1:]
+	case isClassInterface(goType):
+		cls = strings.TrimSuffix(goType, "Like")
+	default:
+		return
+	}
+	if p.structs[cls] != nil {
+		return
+	}
+	add := func(name string) {
+		if name != "" && !p.dynClasses[name] {
+			p.dynClasses[name] = true
+			p.dynClassOrder = append(p.dynClassOrder, name)
+		}
+	}
+	add(cls)
+	// Also mark subclasses if cls is a base class.
+	for decl, name := range p.classes {
+		for b := p.base[decl]; b != nil; b = p.base[b] {
+			if p.classes[b] == cls {
+				add(name)
+				break
+			}
+		}
+	}
+}
+
+// resolveDiscriminatedUnion maps a union of object types that share a common
+// string-literal discriminant property (e.g. `type: "text" | "tool"`) to a Go
+// sealed interface implemented by each variant struct.
+func (p *Plan) resolveDiscriminatedUnion(t *checker.Type, m *typeMapper) string {
+	if !t.IsUnion() {
+		return ""
+	}
+	members := t.Types()
+	if len(members) < 2 {
+		return ""
+	}
+	// Resolve every branch to a struct first.
+	branchStructs := make([]*structInfo, len(members))
+	for i, b := range members {
+		stName := p.resolveStruct(b, m)
+		if stName == "" {
+			return ""
+		}
+		branchStructs[i] = p.structs[stName]
+	}
+	// Find a candidate tag property present with distinct string literals across all branches.
+	candidates := []string{"type", "kind", "role", "tag"}
+	for _, f := range branchStructs[0].fields {
+		candidates = append(candidates, f.tsName)
+	}
+	seenCand := map[string]bool{}
+	tagProp := ""
+	tagVals := make([]string, len(members))
+	for _, cand := range candidates {
+		if seenCand[cand] {
+			continue
+		}
+		seenCand[cand] = true
+		vals := map[string]bool{}
+		ok := true
+		for i, b := range members {
+			prop := p.c.GetPropertyOfType(b, cand)
+			if prop == nil {
+				ok = false
+				break
+			}
+			pt := p.c.GetTypeOfSymbol(prop)
+			if pt == nil || !pt.IsStringLiteral() {
+				ok = false
+				break
+			}
+			s, isStr := pt.AsLiteralType().Value().(string)
+			if !isStr || vals[s] {
+				ok = false
+				break
+			}
+			vals[s] = true
+			tagVals[i] = s
+		}
+		if ok {
+			tagProp = cand
+			break
+		}
+	}
+	if tagProp == "" {
+		return ""
+	}
+
+	// Canonical key for deduplicating identical unions.
+	var vNames []string
+	for _, st := range branchStructs {
+		vNames = append(vNames, st.name)
+	}
+	sort.Strings(vNames)
+	key := tagProp + "|" + strings.Join(vNames, ",")
+	if name, ok := p.unionByKey[key]; ok {
+		return name
+	}
+
+	var name string
+	if al := t.Alias(); al != nil && al.Symbol() != nil && len(al.TypeArguments()) == 0 && !m.isLib(al.Symbol()) {
+		name = p.allocStructName(al.Symbol())
+	} else {
+		p.anonSeq++
+		name = fmt.Sprintf("Union%d", p.anonSeq)
+		for p.usedNames[name] {
+			p.anonSeq++
+			name = fmt.Sprintf("Union%d", p.anonSeq)
+		}
+		p.usedNames[name] = true
+	}
+
+	u := &unionInfo{
+		name:      name,
+		tagProp:   tagProp,
+		tagMethod: "tag_" + fieldGoName(tagProp),
+		variants:  map[string]*structInfo{},
+	}
+	for i, st := range branchStructs {
+		u.variants[tagVals[i]] = st
+		// Attach union to variant struct (avoid duplicates).
+		dup := false
+		for _, existing := range p.structUnions[st.name] {
+			if existing.name == u.name {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			p.structUnions[st.name] = append(p.structUnions[st.name], u)
+		}
+	}
+	p.unionByKey[key] = name
+	p.unions[name] = u
+	p.unionOrder = append(p.unionOrder, name)
+	return name
+}
+
+// unionFromDyn registers a converter from rt.Value to a discriminated union interface.
+func (p *Plan) unionFromDyn(u *unionInfo) string {
+	key := "dyn->" + u.name
+	if fn, ok := p.convNames[key]; ok {
+		return fn
+	}
+	fn := "as_" + u.name
+	p.convNames[key] = fn
+	var tags []string
+	for tag := range u.variants {
+		tags = append(tags, tag)
+	}
+	sort.Strings(tags)
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("func %s(v rt.Value) %s {\n", fn, u.name))
+	b.WriteString("\tif rt.IsNullish(v) {\n\t\treturn nil\n\t}\n")
+	b.WriteString(fmt.Sprintf("\tif x, ok := v.(%s); ok {\n\t\treturn x\n\t}\n", u.name))
+	b.WriteString(fmt.Sprintf("\tswitch rt.ToString(rt.GetProp(v, %q)) {\n", u.tagProp))
+	for _, tag := range tags {
+		st := u.variants[tag]
+		b.WriteString(fmt.Sprintf("\tcase %q:\n\t\treturn %s(v)\n", tag, p.structFromDyn(st)))
+	}
+	b.WriteString("\t}\n\treturn nil\n}\n")
+	p.convOrder = append(p.convOrder, key)
+	p.convBodies[key] = b.String()
+	return fn
 }

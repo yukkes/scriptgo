@@ -51,6 +51,8 @@ type tryCtx struct {
 // Emitter translates one source file.
 type Emitter struct {
 	Unsupported []Unsupported
+	TypedExprs  int
+	DynExprs    int
 
 	program    *compiler.Program
 	plan       *Plan

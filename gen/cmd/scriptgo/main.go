@@ -136,7 +136,7 @@ func scan(files []string) int {
 		wanted[f] = true
 	}
 	byKind := map[string]int{}
-	total, statements, modules := 0, 0, 0
+	total, statements, modules, typedExprs, dynExprs := 0, 0, 0, 0, 0
 	for _, m := range plan.Modules {
 		if !wanted[m.File.FileName()] {
 			continue
@@ -145,6 +145,8 @@ func scan(files []string) int {
 		statements += len(m.File.Statements.Nodes)
 		e := emit.New(plan, m)
 		e.EmitFile(false)
+		typedExprs += e.TypedExprs
+		dynExprs += e.DynExprs
 		for _, u := range e.Unsupported {
 			byKind[u.Kind]++
 			total++
@@ -167,7 +169,19 @@ func scan(files []string) int {
 		}
 		return kinds[i].Kind < kinds[j].Kind
 	})
-	report := map[string]any{"files": modules, "topLevelStatements": statements, "blockedUnits": total, "byKind": kinds}
+	typedPct := 100.0
+	if typedExprs+dynExprs > 0 {
+		typedPct = float64(int(float64(typedExprs)*1000.0/float64(typedExprs+dynExprs)+0.5)) / 10.0
+	}
+	report := map[string]any{
+		"files":              modules,
+		"topLevelStatements": statements,
+		"blockedUnits":       total,
+		"typedExprs":         typedExprs,
+		"dynamicExprs":       dynExprs,
+		"typedPercent":       typedPct,
+		"byKind":             kinds,
+	}
 	out, _ := json.MarshalIndent(report, "", "  ")
 	fmt.Println(string(out))
 	return 0

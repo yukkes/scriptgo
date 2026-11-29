@@ -207,11 +207,17 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	}
 
 	// console.log prints an instance as `Name { field: value }`, base fields
-	// first.
+	// first. Also record the class's fields so GetField/SetField can be emitted
+	// if the class ever enters rt.Value.
 	var names, values []string
+	var cfields []structField
 	for _, f := range e.allFields(n) {
 		names = append(names, `"`+f.name+`"`)
 		values = append(values, "this."+f.name)
+		cfields = append(cfields, structField{tsName: f.name, goName: f.name, typ: f.typ})
+	}
+	if tp == "" {
+		e.plan.classFields[name] = cfields
 	}
 	displayName := "default"
 	if n.Name() != nil {

@@ -1018,6 +1018,12 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		f := map[string]string{"segment": "Segment", "index": "Index", "input": "Input", "isWordLike": "IsWordLike"}[name]
 		t := map[string]string{"segment": "string", "index": "float64", "input": "string", "isWordLike": Dyn}[name]
 		return expr{c: obj.c + "." + f, t: t}
+	case e.plan.unions[obj.t] != nil:
+		u := e.plan.unions[obj.t]
+		if name == u.tagProp {
+			return expr{c: obj.c + "." + u.tagMethod + "()", t: "string"}
+		}
+		return expr{c: "rt.GetProp(" + obj.c + ", " + strconv.Quote(name) + ")", t: Dyn}
 	case e.plan.structOf(obj.t) != nil:
 		st := e.plan.structOf(obj.t)
 		if f, ok := st.fieldMap[name]; ok {

@@ -32,6 +32,9 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		if x.t == "" {
 			e.fail(n, "void value used")
 		}
+		if isClassPointer(x.t) || isClassInterface(x.t) {
+			e.plan.markDynClass(x.t)
+		}
 		if _, ok := isOptType(x.t); ok {
 			return x.c + ".OptValue()"
 		}
@@ -70,6 +73,9 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 	if x.t == Dyn {
 		if toSt := e.plan.structOf(want); toSt != nil {
 			return e.plan.structFromDyn(toSt) + "(" + x.c + ")"
+		}
+		if u := e.plan.unions[want]; u != nil {
+			return e.plan.unionFromDyn(u) + "(" + x.c + ")"
 		}
 		switch want {
 		case "float64":
@@ -152,6 +158,18 @@ func (e *Emitter) numberCode(k float64) string {
 func num(k float64) expr { return expr{t: "float64", k: &k} }
 
 func (e *Emitter) expr(n *ast.Node) expr {
+	res := e.exprInner(n)
+	if res.t != "" {
+		if res.t == Dyn {
+			e.DynExprs++
+		} else {
+			e.TypedExprs++
+		}
+	}
+	return res
+}
+
+func (e *Emitter) exprInner(n *ast.Node) expr {
 	if x, ok := e.preset[n]; ok {
 		return x
 	}
@@ -290,13 +308,17 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	if d := e.plan.declarationOf(s); d != nil {
 		if (ast.IsVariableDeclaration(d) || ast.IsParameterDeclaration(d)) && ast.IsIdentifier(d.Name()) {
 			// The Go variable keeps its declared type; narrowing does not change it.
-			t = e.m.goType(e.c.GetTypeAtLocation(d.Name()))
-			if t == "" {
-				t = Dyn
+			declT := e.m.goType(e.c.GetTypeAtLocation(d.Name()))
+			if declT == "" {
+				declT = Dyn
 			}
 			if d.Parent != nil && ast.IsCatchClause(d.Parent) {
-				t = Dyn
+				declT = Dyn
 			}
+			if e.plan.unions[declT] != nil && t != declT && e.plan.structOf(t) != nil {
+				return expr{c: name + ".(" + t + ")", t: t}
+			}
+			t = declT
 		}
 		if ast.IsFunctionDeclaration(d) {
 			t = e.m.goType(e.c.GetTypeOfSymbolAtLocation(s, n))
@@ -315,10 +337,8 @@ func (e *Emitter) contextualGoType(n *ast.Node) string {
 func (e *Emitter) arrayLiteral(n *ast.Node) expr {
 	elements := n.AsArrayLiteralExpression().Elements.Nodes
 	t := e.goTypeOf(n)
-	if len(elements) == 0 || t == "*rt.Array["+Dyn+"]" {
-		if ctx := e.contextualGoType(n); hasPrefix(ctx, "*rt.Array[") {
-			t = ctx
-		}
+	if ctx := e.contextualGoType(n); hasPrefix(ctx, "*rt.Array[") && (len(elements) == 0 || ctx != "*rt.Array["+Dyn+"]" || !hasPrefix(t, "*rt.Array[")) {
+		t = ctx
 	}
 	if !hasPrefix(t, "*rt.Array[") {
 		e.fail(n, "array literal of type "+t)
@@ -367,6 +387,11 @@ func (e *Emitter) objectLiteral(n *ast.Node) expr {
 	}
 	t := e.goTypeOf(n)
 	ctx := e.contextualGoType(n)
+	if u := e.plan.unions[ctx]; u != nil {
+		if st := e.matchUnionVariant(n, u); st != nil {
+			return e.structLiteral(n, st)
+		}
+	}
 	if hasPrefix(ctx, "*rt.Record[") {
 		t = ctx
 	} else if e.plan.structOf(ctx) != nil {
@@ -379,6 +404,18 @@ func (e *Emitter) objectLiteral(n *ast.Node) expr {
 		return e.structLiteral(n, st)
 	}
 	return e.dynamicObjectLiteral(n)
+}
+
+func (e *Emitter) matchUnionVariant(n *ast.Node, u *unionInfo) *structInfo {
+	for _, p := range n.AsObjectLiteralExpression().Properties.Nodes {
+		if ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())) && p.Name().Text() == u.tagProp {
+			init := p.Initializer()
+			if ast.IsStringLiteral(init) || init.Kind == ast.KindNoSubstitutionTemplateLiteral {
+				return u.variants[init.Text()]
+			}
+		}
+	}
+	return nil
 }
 
 func (e *Emitter) dynamicObjectLiteral(n *ast.Node) expr {

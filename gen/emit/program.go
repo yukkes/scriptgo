@@ -49,6 +49,9 @@ type Plan struct {
 	convNames     map[string]string
 	convBodies    map[string]string
 	convOrder     []string
+	classFields   map[string][]structField
+	dynClasses    map[string]bool
+	dynClassOrder []string
 }
 
 // NewPlan collects the program's own source files: every file that is not a
@@ -73,6 +76,8 @@ func NewPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		structUnions:  map[string][]*unionInfo{},
 		convNames:     map[string]string{},
 		convBodies:    map[string]string{},
+		classFields:   map[string][]structField{},
+		dynClasses:    map[string]bool{},
 	}
 	stems := map[string]int{}
 	for _, sf := range program.GetSourceFiles() {
