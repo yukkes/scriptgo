@@ -85,6 +85,16 @@ func (r *Record[V]) Values() *Array[V] {
 	return &Array[V]{Items: out}
 }
 
+// Entries is Object.entries.
+func (r *Record[V]) Entries() *Array[*Array[Value]] {
+	keys := r.keys()
+	out := make([]*Array[Value], len(keys))
+	for i, k := range keys {
+		out[i] = NewArray[Value](k, r.m.Get(k))
+	}
+	return &Array[*Array[Value]]{Items: out}
+}
+
 func (r *Record[V]) inspectRecord() ([]string, []Value) {
 	keys := r.keys()
 	values := make([]Value, len(keys))

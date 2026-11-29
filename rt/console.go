@@ -39,6 +39,27 @@ func (o *Object) Put(k string, v Value) {
 	o.props[k] = v
 }
 
+// Has reports whether k is an own property.
+func (o *Object) Has(k string) bool {
+	_, ok := o.props[k]
+	return ok
+}
+
+// Delete removes a property.
+func (o *Object) Delete(k string) bool {
+	if _, ok := o.props[k]; !ok {
+		return true
+	}
+	delete(o.props, k)
+	for i, key := range o.keys {
+		if key == k {
+			o.keys = append(o.keys[:i], o.keys[i+1:]...)
+			break
+		}
+	}
+	return true
+}
+
 // Keys is Object.keys.
 func (o *Object) Keys() *Array[string] { return NewArray(append([]string(nil), o.keys...)...) }
 
@@ -114,6 +135,8 @@ func inspect(v Value, depth int) string {
 	case Func:
 		return "[Function (anonymous)]"
 	case *Error:
+		return x.JSString()
+	case *Symbol:
 		return x.JSString()
 	case arrayLike:
 		items := x.inspectValues()

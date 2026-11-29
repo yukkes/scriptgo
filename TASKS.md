@@ -38,23 +38,24 @@
 - [x] **`try` / `catch` / `finally` 内の `return` / `break` / `continue` 対応**（`gen/emit/stmt.go`, `rt/errors.go`）
   - 名前付き戻り値と脱出種別タグを用い、補助関数を増やさずに `finally` 実行後の関数リターン・ループ脱出を再現する。
   - 完了条件: `examples/errors.ts`（または新規例）に `try` 内 `return` / `break` / `continue` + `finally` のケースを追加して Node と一致する。
-- [ ] **残りの `export` 構文の対応**（`gen/emit/program.go`, `gen/emit/stmt.go`）
-  - `export { a, b as c }`、`export * from "./mod"`、`export * as ns from "./mod"`、`export type` などを漏れなく処理する。
-  - 完了条件: `tui` 走査の `export statement` 未対応（40 件）が 0 件になる。
-- [ ] **関数呼び出し・生成式の一般化**（`gen/emit/calls.go`, `gen/emit/expr.go`）
-  - 関数リテラル以外のコールバック変数渡し（`arr.map(fn)`）、スプレッド引数（`fn(...args)`）、括弧付き式の呼び出し（`(a || b)()`）、オプショナル呼び出しの残りケース、動的なコンストラクタ式の `new`、タグ付きテンプレートリテラルに対応する。
-  - 完了条件: 対応する例が Node と一致し、`tui` 走査から該当項目が消える。
-- [ ] **`in` 演算子と `delete` 演算子の対象拡大**（`gen/emit/expr.go`, `gen/emit/stmt.go`, `rt/dynamic.go`）
-  - `*rt.Record[V]` に加え、`rt.Value` や構造体に対する `"key" in obj` および `delete obj[k]` / `delete obj.k` に対応する。
+- [x] **残りの `export` 構文の対応**（`gen/emit/program.go`, `gen/emit/emit.go`, `gen/emit/classes.go`, `gen/emit/calls.go`）
+  - `export { a, b as c }`、`export * from "./mod"`、`export * as ns from "./mod"`、`export type`、無名 `export default function` / `class`、`new ns.Class()`、関数オーバーロードシグネチャを漏れなく処理する。
+  - 完了条件: `examples/modules/` で全再公開・名前空間パターンが Node と一致し、`tui` 走査の `export statement` 未対応が 0 件になる。
+- [x] **関数呼び出し・生成式の一般化**（`gen/emit/calls.go`, `gen/emit/expr.go`, `examples/calls.ts`）
+  - 関数リテラル以外のコールバック変数渡し（`arr.map(fn)`、`filter(Boolean)`、`map(String)`、`replace(re, fn)`）、スプレッド引数（`fn(...args)`、`push(...arr)`、`Math.max(...nums)`、`console.log(...vals)`）、括弧付き式・関数値式の呼び出し、タグ付きテンプレートリテラルに対応。
+  - 完了条件: `examples/calls.ts` が Node と一致する。
+- [x] **`in` 演算子と `delete` 演算子の対象拡大**（`gen/emit/expr.go`, `gen/emit/stmt.go`, `rt/dynamic.go`, `rt/console.go`）
+  - `*rt.Record[V]` に加え、`rt.Value` に対する `"key" in obj` および `delete obj[k]` / `delete obj.k`（文・式とも）に対応。
 
 ### 1.3 標準組み込みオブジェクト・メソッドの拡充
-- [ ] **文字列・正規表現メソッドの残り対応**（`gen/emit/calls.go`, `rt/strings.go`, `rt/regexp.go`）
-  - `String.prototype.match` / `matchAll`、正規表現またはコールバック関数を受け取る `replace` / `replaceAll`、正規表現区切りの `split`、`trimStart` / `trimEnd`、`codePointAt`、`isWellFormed`、`String.fromCharCode` / `fromCodePoint`。
-  - 完了条件: 正規表現・文字列操作の例が Node と一致し、`tui` の `replace` / `match` / `split` 未対応が 0 件になる。
-- [ ] **配列・Map・Set の残りメソッド対応**（`gen/emit/calls.go`, `rt/collections.go`）
-  - `Array.from`、`Array.isArray`、`Array.prototype.sort`（JS 互換の安定ソートと既定の文字列比較）、`splice`、`unshift`、`findIndex`、`flat` / `flatMap`、初期エントリ付き `new Map([...])`、プリミティブ値を返す `Map.get` の `undefined` 判定、`for-of` の対象イテラブル拡充。
-- [ ] **グローバル・`Number`・`Object`・`Symbol`・`Intl` 組み込み**（`rt/`）
-  - `Number.isFinite` / `isNaN` / `parseInt` / `parseFloat`、`Math.random`、`Object.keys` / `values` / `entries` / `assign` / `freeze`、`Symbol` / `Symbol.for`、`structuredClone`、`Intl.Segmenter`（PiG と同じ文字・単語境界分割ロジックを `rt` または束縛として用意）。
+- [x] **文字列・正規表現メソッドの残り対応**（`gen/emit/calls.go`, `rt/strings.go`, `rt/regexp.go`, `examples/builtins.ts`）
+  - `matchAll`、文字列パターン＋コールバック関数の `replace` / `replaceAll`、件数制限付き `split`、`trimStart` / `trimEnd`、`indexOf` / `lastIndexOf` / `includes` / `startsWith` / `endsWith` の位置指定、`codePointAt`、`isWellFormed`、`String.fromCharCode` / `fromCodePoint`（あわせて対象ライブラリを ES2024 に更新）。
+- [x] **配列・Map・Set の残りメソッド対応**（`gen/emit/calls.go`, `gen/emit/stmt.go`, `rt/collections.go`, `examples/builtins.ts`）
+  - `Array.from`、`Array.isArray`、`sort`（安定ソート・既定の文字列比較）、`splice`、`unshift`、`shift`、`reverse`、`concat`、`fill`、`find` / `findIndex` / `findLastIndex`、`flatMap`、初期エントリ付き `new Map([...])`、プリミティブ値の `Map.get`（`GetValue`）、`Map.keys()` / `values()`、`Set.values()`、分割代入付き `for-of` に対応。
+- [x] **グローバル・`Number`・`Math`・`Object`・`Symbol` 組み込み**（`gen/emit/calls.go`, `rt/number.go`, `rt/dynamic.go`, `examples/builtins.ts`）
+  - `Number.isFinite` / `isNaN` / `isSafeInteger` / `parseInt` / `parseFloat`、`toFixed`、`toString(radix)`、グローバル `isFinite` / `parseFloat`、`Math.random` / `sign`、`Object.keys` / `values` / `entries` / `assign` / `freeze`、`Symbol` / `Symbol.for`、`structuredClone` に対応。
+- [ ] **`Intl.Segmenter` 組み込み**（`rt/`）
+  - PiG と同じグラフェム・単語境界分割ロジックを `rt` または束縛として用意する。
 - [ ] **`tui` パッケージの構文ブロッカー 0 件の確認**
   - 完了条件: `scriptgo scan` を Pi の `tui` 全 47 ファイルに実行し、未束縛の外部 `import` 以外の `blockedUnits` が **0** になる。
 

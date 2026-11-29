@@ -199,15 +199,19 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 	iterable := e.typeOf(fo.Expression)
 	src := e.expr(fo.Expression)
 	switch {
-	case e.m.arrayElement(iterable) != nil:
-		if !ast.IsIdentifier(target) {
-			e.fail(target, "destructured for-of over array")
-		}
+	case hasPrefix(src.t, "*rt.Array["):
+		elem := src.t[len("*rt.Array[") : len(src.t)-1]
 		items, i := e.fresh("items"), e.fresh("i")
 		e.line("for %s, %s := %s, 0; %s < len(%s.Items); %s++ {", items, i, src.c, i, items, i)
-		e.line("\t%s := %s.Items[%s]", GoName(target.Text()), items, i)
-		if e.unused(target) {
-			e.line("\t_ = %s", GoName(target.Text()))
+		if ast.IsIdentifier(target) {
+			e.line("\t%s := %s.Items[%s]", GoName(target.Text()), items, i)
+			if e.unused(target) {
+				e.line("\t_ = %s", GoName(target.Text()))
+			}
+		} else {
+			e.indent++
+			e.destructure(target, expr{c: items + ".Items[" + i + "]", t: elem}, true)
+			e.indent--
 		}
 	case isMapType(e, iterable):
 		if !ast.IsArrayBindingPattern(target) || len(target.AsBindingPattern().Elements.Nodes) != 2 {
@@ -523,14 +527,7 @@ func (e *Emitter) simpleStatement(x *ast.Node) string {
 		}
 	}
 	if x.Kind == ast.KindDeleteExpression {
-		target := x.Expression()
-		if ast.IsElementAccessExpression(target) {
-			if obj := e.expr(target.Expression()); strings.HasPrefix(obj.t, "*rt.Record[") {
-				arg := target.AsElementAccessExpression().ArgumentExpression
-				return obj.c + ".Delete(" + e.coerce(e.expr(arg), "string", arg) + ")"
-			}
-		}
-		e.fail(x, "delete of this target")
+		return e.deleteExpr(x).c
 	}
 	v := e.expr(x)
 	if (ast.IsCallExpression(x) || ast.IsNewExpression(x)) && !strings.HasPrefix(v.c, "func() ") {

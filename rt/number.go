@@ -1,7 +1,9 @@
 package rt
 
 import (
+	"fmt"
 	"math"
+	"math/rand/v2"
 	"reflect"
 	"strconv"
 	"strings"
@@ -119,6 +121,69 @@ func IsInteger(x float64) bool {
 	return !math.IsInf(x, 0) && !math.IsNaN(x) && math.Trunc(x) == x
 }
 
+// IsFinite reports Number.isFinite / global isFinite.
+func IsFinite(x float64) bool {
+	return !math.IsInf(x, 0) && !math.IsNaN(x)
+}
+
+// IsSafeInteger reports Number.isSafeInteger.
+func IsSafeInteger(x float64) bool {
+	return IsInteger(x) && math.Abs(x) <= 9007199254740991
+}
+
+// NumberToFixed is Number.prototype.toFixed.
+func NumberToFixed(x float64, digits ...float64) string {
+	d := 0
+	if len(digits) > 0 {
+		d = int(digits[0])
+	}
+	if d < 0 || d > 100 {
+		Throw(&Error{Name: "RangeError", Message: "toFixed() digits argument must be between 0 and 100"})
+	}
+	if math.IsNaN(x) || math.IsInf(x, 0) || math.Abs(x) >= 1e21 {
+		return NumberToString(x)
+	}
+	if x == 0 {
+		x = 0
+	}
+	return fmt.Sprintf("%.*f", d, x)
+}
+
+// NumberToStringRadix is Number.prototype.toString(radix).
+func NumberToStringRadix(x float64, radix float64) string {
+	r := int(radix)
+	if r == 10 {
+		return NumberToString(x)
+	}
+	if r < 2 || r > 36 {
+		Throw(&Error{Name: "RangeError", Message: "toString() radix must be between 2 and 36"})
+	}
+	if math.IsNaN(x) || math.IsInf(x, 0) {
+		return NumberToString(x)
+	}
+	if x == 0 {
+		return "0"
+	}
+	if math.Trunc(x) == x && math.Abs(x) <= 9007199254740991 {
+		return strconv.FormatInt(int64(x), r)
+	}
+	return NumberToString(x)
+}
+
+// MathSign is Math.sign.
+func MathSign(x float64) float64 {
+	if math.IsNaN(x) || x == 0 {
+		return x
+	}
+	if x > 0 {
+		return 1
+	}
+	return -1
+}
+
+// MathRandom is Math.random.
+func MathRandom() float64 { return rand.Float64() }
+
 // ParseInt is the global parseInt for radix 10 or 16.
 func ParseInt(s string, radix float64) float64 {
 	t := strings.TrimSpace(s)
@@ -163,6 +228,63 @@ func ParseInt(s string, radix float64) float64 {
 		v = v*float64(r) + float64(d)
 	}
 	return sign * v
+}
+
+// ParseFloat is the global parseFloat / Number.parseFloat: parses the longest
+// valid decimal floating-point prefix after leading whitespace.
+func ParseFloat(s string) float64 {
+	t := strings.TrimLeft(s, " \t\n\r\v\f\u00a0\ufeff")
+	if t == "" {
+		return math.NaN()
+	}
+	i := 0
+	if t[i] == '+' || t[i] == '-' {
+		i++
+	}
+	if strings.HasPrefix(t[i:], "Infinity") {
+		if t[0] == '-' {
+			return math.Inf(-1)
+		}
+		return math.Inf(1)
+	}
+	digits := 0
+	for i < len(t) && t[i] >= '0' && t[i] <= '9' {
+		i++
+		digits++
+	}
+	if i < len(t) && t[i] == '.' {
+		i++
+		for i < len(t) && t[i] >= '0' && t[i] <= '9' {
+			i++
+			digits++
+		}
+	}
+	if digits == 0 {
+		return math.NaN()
+	}
+	end := i
+	if i < len(t) && (t[i] == 'e' || t[i] == 'E') {
+		j := i + 1
+		if j < len(t) && (t[j] == '+' || t[j] == '-') {
+			j++
+		}
+		expDigits := 0
+		for j < len(t) && t[j] >= '0' && t[j] <= '9' {
+			j++
+			expDigits++
+		}
+		if expDigits > 0 {
+			end = j
+		}
+	}
+	f, err := strconv.ParseFloat(t[:end], 64)
+	if err != nil {
+		if ne, ok := err.(*strconv.NumError); ok && ne.Err == strconv.ErrRange {
+			return f
+		}
+		return math.NaN()
+	}
+	return f
 }
 
 func toLower(c rune) rune {

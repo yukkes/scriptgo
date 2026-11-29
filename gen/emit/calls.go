@@ -22,11 +22,6 @@ func (e *Emitter) call(n *ast.Node) expr {
 		e.fail(n, "optional call")
 	}
 	args := ce.Arguments.Nodes
-	for _, a := range args {
-		if ast.IsSpreadElement(a) {
-			e.fail(n, "spread argument")
-		}
-	}
 	callee := ce.Expression
 	for ast.IsParenthesizedExpression(callee) {
 		callee = callee.Expression()
@@ -103,6 +98,11 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 		decl := param.ValueDeclaration
 		if decl == nil || !ast.IsParameterDeclaration(decl) {
 			// A function value's type has no declarations to read defaults from.
+			for _, a := range args {
+				if ast.IsSpreadElement(a) {
+					e.fail(a, "spread argument")
+				}
+			}
 			if len(args) != len(params) {
 				e.fail(n, "call of a function value with omitted or extra arguments")
 			}
@@ -117,10 +117,14 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 		t := e.paramType(decl)
 		if pd.DotDotDotToken != nil {
 			el := t[len("*rt.Array[") : len(t)-1]
-			for _, a := range args[min(i, len(args)):] {
-				out = append(out, e.coerce(e.expr(a), el, a))
+			rest := e.variadicArgs(args[min(i, len(args)):], el, n)
+			if rest != "" {
+				out = append(out, rest)
 			}
 			return strings.Join(out, ", ")
+		}
+		if i < len(args) && ast.IsSpreadElement(args[i]) {
+			e.fail(args[i], "spread argument")
 		}
 		if i < len(args) && !(pd.Initializer != nil && isUndefinedLiteral(args[i])) {
 			out = append(out, e.coerce(e.expr(args[i]), t, args[i]))
@@ -142,6 +146,60 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 		e.fail(n, "call with extra arguments")
 	}
 	return strings.Join(out, ", ")
+}
+
+// variadicArgs formats a slice of arguments (possibly containing spread
+// elements) for a Go variadic parameter of element type el.
+func (e *Emitter) variadicArgs(args []*ast.Node, el string, n *ast.Node) string {
+	hasSpread := false
+	for _, a := range args {
+		if ast.IsSpreadElement(a) {
+			hasSpread = true
+			break
+		}
+	}
+	if !hasSpread {
+		var out []string
+		for _, a := range args {
+			out = append(out, e.coerce(e.expr(a), el, a))
+		}
+		return strings.Join(out, ", ")
+	}
+	spreadSlice := func(a *ast.Node) string {
+		src := e.expr(a.Expression())
+		switch {
+		case src.t == "*rt.Array["+el+"]":
+			return src.c + ".Items"
+		case el == Dyn && hasPrefix(src.t, "*rt.Array["):
+			return "rt.ToValues(" + src.c + ".Items)"
+		case src.t == "*rt.OrderedSet["+el+"]":
+			return src.c + ".Values()"
+		case el == Dyn && hasPrefix(src.t, "*rt.OrderedSet["):
+			return "rt.ToValues(" + src.c + ".Values())"
+		}
+		e.fail(a, "spread of "+src.t+" into ..."+el)
+		return ""
+	}
+	if len(args) == 1 && ast.IsSpreadElement(args[0]) {
+		return spreadSlice(args[0]) + "..."
+	}
+	var items, parts []string
+	flush := func() {
+		if len(items) > 0 {
+			parts = append(parts, "[]"+el+"{"+strings.Join(items, ", ")+"}")
+			items = nil
+		}
+	}
+	for _, a := range args {
+		if !ast.IsSpreadElement(a) {
+			items = append(items, e.coerce(e.expr(a), el, a))
+			continue
+		}
+		flush()
+		parts = append(parts, spreadSlice(a))
+	}
+	flush()
+	return "rt.Concat[" + el + "](" + strings.Join(parts, ", ") + ").Items..."
 }
 
 func isUndefinedLiteral(n *ast.Node) bool {
@@ -192,34 +250,112 @@ func (e *Emitter) callerSafe(n *ast.Node) bool {
 	return safe
 }
 
-func (e *Emitter) callback(arg *ast.Node, arity int) string {
-	if ast.IsArrowFunction(arg) || ast.IsFunctionExpression(arg) {
-		return e.functionLiteral(arg, arity).c
+func (e *Emitter) callback(arg *ast.Node, paramTypes []string, retType string) string {
+	for ast.IsParenthesizedExpression(arg) {
+		arg = arg.Expression()
 	}
-	e.fail(arg, "callback that is not a function literal")
-	return ""
+	if ast.IsArrowFunction(arg) || ast.IsFunctionExpression(arg) {
+		return e.functionLiteral(arg, len(paramTypes)).c
+	}
+	if name, lib := e.libIdentifier(arg); lib {
+		v := e.fresh("v")
+		var params []string
+		for i, pt := range paramTypes {
+			if i == 0 {
+				params = append(params, v+" "+pt)
+			} else {
+				params = append(params, "_ "+pt)
+			}
+		}
+		vx := expr{c: v, t: paramTypes[0]}
+		switch name {
+		case "Boolean":
+			return "func(" + strings.Join(params, ", ") + ")" + retSuffix(retType) + " { return " + e.coerce(expr{c: e.truthy(vx, arg), t: "bool"}, retType, arg) + " }"
+		case "String":
+			return "func(" + strings.Join(params, ", ") + ")" + retSuffix(retType) + " { return " + e.coerce(expr{c: e.toStringCode(vx), t: "string"}, retType, arg) + " }"
+		case "Number":
+			return "func(" + strings.Join(params, ", ") + ")" + retSuffix(retType) + " { return " + e.coerce(expr{c: e.coerce(vx, "float64", arg), t: "float64"}, retType, arg) + " }"
+		}
+	}
+	fn := e.expr(arg)
+	if !hasPrefix(fn.t, "func(") {
+		e.fail(arg, "callback that is not a function")
+	}
+	want := "func(" + strings.Join(paramTypes, ", ") + ")" + retSuffix(retType)
+	if fn.t == want {
+		return fn.c
+	}
+	sigs := e.c.GetSignaturesOfType(e.typeOf(arg), checker.SignatureKindCall)
+	if len(sigs) == 0 {
+		e.fail(arg, "callback signature")
+	}
+	sig := sigs[0]
+	fnParams := sig.Parameters()
+	var decls, callArgs []string
+	for i, pt := range paramTypes {
+		if i < len(fnParams) {
+			p := e.fresh("p")
+			decls = append(decls, p+" "+pt)
+			ft := e.m.goType(e.c.GetTypeOfSymbol(fnParams[i]))
+			if ft == "" {
+				ft = Dyn
+			}
+			callArgs = append(callArgs, e.coerce(expr{c: p, t: pt}, ft, arg))
+		} else {
+			decls = append(decls, "_ "+pt)
+		}
+	}
+	fnRet := e.m.goType(e.c.GetReturnTypeOfSignature(sig))
+	call := fn.c + "(" + strings.Join(callArgs, ", ") + ")"
+	if retType == "" {
+		return "func(" + strings.Join(decls, ", ") + ") { " + call + " }"
+	}
+	res := e.coerce(expr{c: call, t: fnRet}, retType, arg)
+	if retType == "bool" && fnRet != "bool" {
+		res = e.truthy(expr{c: call, t: fnRet}, arg)
+	}
+	return "func(" + strings.Join(decls, ", ") + ") " + retType + " { return " + res + " }"
 }
 
 func (e *Emitter) globalFunction(name string, args []*ast.Node, n *ast.Node) expr {
 	a := func(i int) expr { return e.expr(args[i]) }
 	switch name {
 	case "String":
+		if len(args) == 0 {
+			return expr{c: `""`, t: "string"}
+		}
 		return expr{c: e.toStringCode(a(0)), t: "string"}
 	case "Number":
+		if len(args) == 0 {
+			return expr{c: "0.0", t: "float64"}
+		}
 		return expr{c: e.coerce(a(0), "float64", args[0]), t: "float64"}
 	case "Boolean":
+		if len(args) == 0 {
+			return expr{c: "false", t: "bool"}
+		}
 		return expr{c: e.truthy(a(0), args[0]), t: "bool"}
 	case "parseInt":
-		radix := "10"
+		radix := "0"
 		if len(args) > 1 {
 			radix = e.coerce(a(1), "float64", args[1])
 		}
 		return expr{c: "rt.ParseInt(" + e.coerce(a(0), "string", args[0]) + ", " + radix + ")", t: "float64"}
 	case "parseFloat":
-		return expr{c: "rt.StringToNumber(" + e.coerce(a(0), "string", args[0]) + ")", t: "float64"}
+		return expr{c: "rt.ParseFloat(" + e.coerce(a(0), "string", args[0]) + ")", t: "float64"}
 	case "isNaN":
 		e.use("math")
 		return expr{c: "math.IsNaN(" + e.coerce(a(0), "float64", args[0]) + ")", t: "bool"}
+	case "isFinite":
+		return expr{c: "rt.IsFinite(" + e.coerce(a(0), "float64", args[0]) + ")", t: "bool"}
+	case "Symbol":
+		if len(args) == 0 {
+			return expr{c: "rt.NewSymbol()", t: Dyn}
+		}
+		return expr{c: "rt.NewSymbol(" + e.toStringCode(a(0)) + ")", t: Dyn}
+	case "structuredClone":
+		v := a(0)
+		return expr{c: "rt.StructuredClone(" + v.c + ")", t: v.t}
 	}
 	e.fail(n, "global function "+name)
 	return expr{}
@@ -244,11 +380,7 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			if f == "" {
 				e.fail(n, "console."+method)
 			}
-			var parts []string
-			for _, a := range args {
-				parts = append(parts, e.expr(a).c)
-			}
-			return expr{c: f + "(" + strings.Join(parts, ", ") + ")"}, true
+			return expr{c: f + "(" + e.variadicArgs(args, Dyn, n) + ")"}, true
 		case "Math":
 			unary := map[string]string{"floor": "math.Floor", "ceil": "math.Ceil", "abs": "math.Abs", "sqrt": "math.Sqrt",
 				"trunc": "math.Trunc", "log": "math.Log", "exp": "math.Exp", "sin": "math.Sin", "cos": "math.Cos",
@@ -259,25 +391,117 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				return expr{c: unary[method] + "(" + numArg(0) + ")", t: "float64"}, true
 			case method == "round":
 				return expr{c: "rt.MathRound(" + numArg(0) + ")", t: "float64"}, true
+			case method == "sign":
+				return expr{c: "rt.MathSign(" + numArg(0) + ")", t: "float64"}, true
+			case method == "random":
+				return expr{c: "rt.MathRandom()", t: "float64"}, true
 			case method == "pow":
 				e.use("math")
 				return expr{c: "math.Pow(" + numArg(0) + ", " + numArg(1) + ")", t: "float64"}, true
 			case method == "max" || method == "min":
 				f := map[string]string{"max": "rt.MathMax", "min": "rt.MathMin"}[method]
-				return expr{c: f + "(" + strings.Join(numArgs(0), ", ") + ")", t: "float64"}, true
+				return expr{c: f + "(" + e.variadicArgs(args, "float64", n) + ")", t: "float64"}, true
 			}
 			e.fail(n, "Math."+method)
 		case "Number":
-			if method == "isInteger" {
+			switch method {
+			case "isInteger":
 				return expr{c: "rt.IsInteger(" + numArg(0) + ")", t: "bool"}, true
+			case "isFinite":
+				return expr{c: "rt.IsFinite(" + numArg(0) + ")", t: "bool"}, true
+			case "isNaN":
+				e.use("math")
+				return expr{c: "math.IsNaN(" + numArg(0) + ")", t: "bool"}, true
+			case "isSafeInteger":
+				return expr{c: "rt.IsSafeInteger(" + numArg(0) + ")", t: "bool"}, true
+			case "parseInt":
+				radix := "0"
+				if len(args) > 1 {
+					radix = numArg(1)
+				}
+				return expr{c: "rt.ParseInt(" + strArg(0) + ", " + radix + ")", t: "float64"}, true
+			case "parseFloat":
+				return expr{c: "rt.ParseFloat(" + strArg(0) + ")", t: "float64"}, true
 			}
+			e.fail(n, "Number."+method)
+		case "String":
+			switch method {
+			case "fromCharCode":
+				return expr{c: "rt.StrFromCharCode(" + e.variadicArgs(args, "float64", n) + ")", t: "string"}, true
+			case "fromCodePoint":
+				return expr{c: "rt.StrFromCodePoint(" + e.variadicArgs(args, "float64", n) + ")", t: "string"}, true
+			}
+			e.fail(n, "String."+method)
+		case "Array":
+			switch method {
+			case "isArray":
+				return expr{c: "rt.IsArray(" + e.expr(args[0]).c + ")", t: "bool"}, true
+			case "from":
+				src := e.expr(args[0])
+				res := e.goTypeOf(n)
+				var base expr
+				switch {
+				case hasPrefix(src.t, "*rt.Array["):
+					base = expr{c: src.c + ".Slice()", t: src.t}
+				case hasPrefix(src.t, "*rt.OrderedSet["):
+					el := src.t[len("*rt.OrderedSet[") : len(src.t)-1]
+					base = expr{c: "rt.NewArray[" + el + "](" + src.c + ".Values()...)", t: "*rt.Array[" + el + "]"}
+				case src.t == "string":
+					base = expr{c: "rt.ArrayFromString(" + src.c + ")", t: "*rt.Array[string]"}
+				default:
+					e.fail(n, "Array.from of "+src.t)
+				}
+				if len(args) > 1 {
+					inEl := base.t[len("*rt.Array[") : len(base.t)-1]
+					outEl := res[len("*rt.Array[") : len(res)-1]
+					return expr{c: "rt.Map[" + inEl + ", " + outEl + "](" + base.c + ", " + e.callback(args[1], []string{inEl, "float64"}, outEl) + ")", t: res}, true
+				}
+				return base, true
+			}
+			e.fail(n, "Array."+method)
+		case "Symbol":
+			if method == "for" && len(args) == 1 {
+				return expr{c: "rt.SymbolFor(" + strArg(0) + ")", t: Dyn}, true
+			}
+			e.fail(n, "Symbol."+method)
 		case "Object":
-			if (method == "keys" || method == "values") && len(args) == 1 {
-				if r := e.expr(args[0]); hasPrefix(r.t, "*rt.Record[") {
-					if method == "keys" {
+			switch method {
+			case "keys":
+				if len(args) == 1 {
+					r := e.expr(args[0])
+					if hasPrefix(r.t, "*rt.Record[") {
 						return expr{c: r.c + ".Keys()", t: "*rt.Array[string]"}, true
 					}
-					return expr{c: r.c + ".Values()", t: "*rt.Array[" + r.t[len("*rt.Record["):len(r.t)-1] + "]"}, true
+					return expr{c: "rt.ObjectKeys(" + r.c + ")", t: "*rt.Array[string]"}, true
+				}
+			case "values":
+				if len(args) == 1 {
+					r := e.expr(args[0])
+					if hasPrefix(r.t, "*rt.Record[") {
+						return expr{c: r.c + ".Values()", t: "*rt.Array[" + r.t[len("*rt.Record["):len(r.t)-1] + "]"}, true
+					}
+					return expr{c: "rt.ObjectValues(" + r.c + ")", t: "*rt.Array[rt.Value]"}, true
+				}
+			case "entries":
+				if len(args) == 1 {
+					r := e.expr(args[0])
+					if hasPrefix(r.t, "*rt.Record[") {
+						return expr{c: r.c + ".Entries()", t: "*rt.Array[*rt.Array[rt.Value]]"}, true
+					}
+					return expr{c: "rt.ObjectEntries(" + r.c + ")", t: "*rt.Array[*rt.Array[rt.Value]]"}, true
+				}
+			case "freeze":
+				if len(args) == 1 {
+					v := e.expr(args[0])
+					return v, true
+				}
+			case "assign":
+				if len(args) >= 1 {
+					var parts []string
+					for _, a := range args {
+						parts = append(parts, e.expr(a).c)
+					}
+					return expr{c: "rt.ObjectAssign(" + strings.Join(parts, ", ") + ")", t: Dyn}, true
 				}
 			}
 			e.fail(n, "Object."+method)
@@ -298,17 +522,34 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return call("strings.ToLower", "string")
 		case "trim":
 			return call("rt.StrTrim", "string")
+		case "trimStart", "trimLeft":
+			return call("rt.StrTrimStart", "string")
+		case "trimEnd", "trimRight":
+			return call("rt.StrTrimEnd", "string")
 		case "includes":
+			if len(args) > 1 {
+				return expr{c: "rt.StrIndexOf(" + s + ", " + strArg(0) + ", " + numArg(1) + ") >= 0", t: "bool"}, true
+			}
 			e.use("strings")
 			return call("strings.Contains", "bool", strArg(0))
 		case "startsWith":
+			if len(args) > 1 {
+				e.use("strings")
+				return expr{c: "strings.HasPrefix(rt.StrSlice(" + s + ", " + numArg(1) + "), " + strArg(0) + ")", t: "bool"}, true
+			}
 			e.use("strings")
 			return call("strings.HasPrefix", "bool", strArg(0))
 		case "endsWith":
+			if len(args) > 1 {
+				e.use("strings")
+				return expr{c: "strings.HasSuffix(rt.StrSlice(" + s + ", 0, " + numArg(1) + "), " + strArg(0) + ")", t: "bool"}, true
+			}
 			e.use("strings")
 			return call("strings.HasSuffix", "bool", strArg(0))
 		case "indexOf":
-			return call("rt.StrIndexOf", "float64", strArg(0))
+			return call("rt.StrIndexOf", "float64", append([]string{strArg(0)}, numArgs(1)...)...)
+		case "lastIndexOf":
+			return call("rt.StrLastIndexOf", "float64", append([]string{strArg(0)}, numArgs(1)...)...)
 		case "slice":
 			return call("rt.StrSlice", "string", numArgs(0)...)
 		case "substring":
@@ -317,6 +558,10 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return call("rt.StrCharAt", "string", numArg(0))
 		case "charCodeAt":
 			return call("rt.StrCharCodeAt", "float64", numArg(0))
+		case "codePointAt":
+			return call("rt.StrCodePointAt", Dyn, numArg(0))
+		case "isWellFormed":
+			return call("rt.StrIsWellFormed", "bool")
 		case "repeat":
 			return call("rt.StrRepeat", "string", numArg(0))
 		case "padStart", "padEnd":
@@ -332,12 +577,17 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			if len(args) == 0 || !e.m.isString(e.typeOf(args[0])) {
 				e.fail(n, "split without a string separator")
 			}
-			return call("rt.StrSplit", "*rt.Array[string]", strArg(0))
+			return call("rt.StrSplit", "*rt.Array[string]", append([]string{strArg(0)}, numArgs(1)...)...)
 		case "match":
 			if len(args) != 1 || !e.isRegExp(args[0]) {
 				e.fail(n, "match without a RegExp")
 			}
 			return call("rt.StrMatch", Dyn, e.expr(args[0]).c)
+		case "matchAll":
+			if len(args) != 1 || !e.isRegExp(args[0]) {
+				e.fail(n, "matchAll without a RegExp")
+			}
+			return call("rt.StrMatchAll", "*rt.Array[rt.Value]", e.expr(args[0]).c)
 		case "search":
 			if len(args) != 1 || !e.isRegExp(args[0]) {
 				e.fail(n, "search without a RegExp")
@@ -350,6 +600,13 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 					return call("rt.StrReplaceRe", "string", re, strArg(1))
 				}
 				return call("rt.StrReplaceReFunc", "string", re, e.replacer(args[1]))
+			}
+			if len(args) == 2 && e.m.isString(e.typeOf(args[0])) && !e.m.isString(e.typeOf(args[1])) {
+				all := "false"
+				if method == "replaceAll" {
+					all = "true"
+				}
+				return call("rt.StrReplaceFunc", "string", strArg(0), e.replacer(args[1]), all)
 			}
 			if len(args) != 2 || !e.m.isString(e.typeOf(args[0])) || !e.m.isString(e.typeOf(args[1])) {
 				e.fail(n, "replace with a string pattern and a function")
@@ -374,8 +631,17 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		}
 		e.fail(n, "RegExp method "+method)
 	}
-	if e.m.isNumber(objType) && method == "toString" && len(args) == 0 {
-		return expr{c: "rt.NumberToString(" + e.coerce(e.expr(object), "float64", object) + ")", t: "string"}, true
+	if e.m.isNumber(objType) {
+		num := e.coerce(e.expr(object), "float64", object)
+		switch method {
+		case "toString":
+			if len(args) == 0 {
+				return expr{c: "rt.NumberToString(" + num + ")", t: "string"}, true
+			}
+			return expr{c: "rt.NumberToStringRadix(" + num + ", " + numArg(0) + ")", t: "string"}, true
+		case "toFixed":
+			return expr{c: "rt.NumberToFixed(" + strings.Join(append([]string{num}, numArgs(0)...), ", ") + ")", t: "string"}, true
+		}
 	}
 	if el := e.m.arrayElement(objType); el != nil {
 		arr := e.expr(object).c
@@ -383,13 +649,47 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		result := e.goTypeOf(n)
 		switch method {
 		case "push":
-			var vs []string
-			for _, a := range args {
-				vs = append(vs, e.coerce(e.expr(a), elem, a))
-			}
-			return expr{c: arr + ".Push(" + strings.Join(vs, ", ") + ")", t: "float64"}, true
+			return expr{c: arr + ".Push(" + e.variadicArgs(args, elem, n) + ")", t: "float64"}, true
 		case "pop":
 			return expr{c: arr + ".Pop()", t: elem}, true
+		case "shift":
+			return expr{c: arr + ".Shift()", t: elem}, true
+		case "unshift":
+			return expr{c: arr + ".Unshift(" + e.variadicArgs(args, elem, n) + ")", t: "float64"}, true
+		case "reverse":
+			return expr{c: arr + ".Reverse()", t: result}, true
+		case "sort":
+			if len(args) == 0 {
+				return expr{c: arr + ".Sort()", t: result}, true
+			}
+			return expr{c: arr + ".Sort(" + e.callback(args[0], []string{elem, elem}, "float64") + ")", t: result}, true
+		case "splice":
+			if len(args) == 0 {
+				return expr{c: "rt.NewArray[" + elem + "]()", t: result}, true
+			}
+			if len(args) == 1 {
+				return expr{c: arr + ".Splice(" + numArg(0) + ", false, 0)", t: result}, true
+			}
+			rest := ""
+			if len(args) > 2 {
+				rest = ", " + e.variadicArgs(args[2:], elem, n)
+			}
+			return expr{c: arr + ".Splice(" + numArg(0) + ", true, " + numArg(1) + rest + ")", t: result}, true
+		case "concat":
+			parts := []string{arr + ".Items"}
+			for _, a := range args {
+				ax := e.expr(a)
+				if ax.t == "*rt.Array["+elem+"]" {
+					parts = append(parts, ax.c+".Items")
+				} else {
+					parts = append(parts, "[]"+elem+"{"+e.coerce(ax, elem, a)+"}")
+				}
+			}
+			return expr{c: "rt.Concat[" + elem + "](" + strings.Join(parts, ", ") + ")", t: result}, true
+		case "fill":
+			extra := []string{e.coerce(e.expr(args[0]), elem, args[0])}
+			extra = append(extra, numArgs(1)...)
+			return expr{c: arr + ".Fill(" + strings.Join(extra, ", ") + ")", t: result}, true
 		case "join":
 			sep := ""
 			if len(args) > 0 {
@@ -404,21 +704,30 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: arr + ".Slice(" + strings.Join(numArgs(0), ", ") + ")", t: result}, true
 		case "map":
 			out := result[len("*rt.Array[") : len(result)-1]
-			return expr{c: "rt.Map[" + elem + ", " + out + "](" + arr + ", " + e.callback(args[0], 2) + ")", t: result}, true
+			return expr{c: "rt.Map[" + elem + ", " + out + "](" + arr + ", " + e.callback(args[0], []string{elem, "float64"}, out) + ")", t: result}, true
+		case "flatMap":
+			out := result[len("*rt.Array[") : len(result)-1]
+			return expr{c: "rt.FlatMap[" + elem + ", " + out + "](" + arr + ", " + e.callback(args[0], []string{elem, "float64"}, result) + ")", t: result}, true
 		case "filter":
-			return expr{c: arr + ".Filter(" + e.callback(args[0], 2) + ")", t: result}, true
+			return expr{c: arr + ".Filter(" + e.callback(args[0], []string{elem, "float64"}, "bool") + ")", t: result}, true
 		case "forEach":
-			return expr{c: arr + ".ForEach(" + e.callback(args[0], 2) + ")"}, true
+			return expr{c: arr + ".ForEach(" + e.callback(args[0], []string{elem, "float64"}, "") + ")"}, true
 		case "some":
-			return expr{c: arr + ".Some(" + e.callback(args[0], 2) + ")", t: "bool"}, true
+			return expr{c: arr + ".Some(" + e.callback(args[0], []string{elem, "float64"}, "bool") + ")", t: "bool"}, true
 		case "every":
-			return expr{c: arr + ".Every(" + e.callback(args[0], 2) + ")", t: "bool"}, true
+			return expr{c: arr + ".Every(" + e.callback(args[0], []string{elem, "float64"}, "bool") + ")", t: "bool"}, true
+		case "find":
+			return expr{c: e.coerce(expr{c: arr + ".Find(" + e.callback(args[0], []string{elem, "float64"}, "bool") + ")", t: Dyn}, result, n), t: result}, true
+		case "findIndex":
+			return expr{c: arr + ".FindIndex(" + e.callback(args[0], []string{elem, "float64"}, "bool") + ")", t: "float64"}, true
+		case "findLastIndex":
+			return expr{c: arr + ".FindLastIndex(" + e.callback(args[0], []string{elem, "float64"}, "bool") + ")", t: "float64"}, true
 		case "reduce":
 			if len(args) < 2 {
 				e.fail(n, "reduce without an initial value")
 			}
 			acc := e.goTypeOf(n)
-			return expr{c: "rt.Reduce[" + elem + ", " + acc + "](" + arr + ", " + e.callback(args[0], 3) + ", " + e.coerce(e.expr(args[1]), acc, args[1]) + ")", t: acc}, true
+			return expr{c: "rt.Reduce[" + elem + ", " + acc + "](" + arr + ", " + e.callback(args[0], []string{acc, elem, "float64"}, acc) + ", " + e.coerce(e.expr(args[1]), acc, args[1]) + ")", t: acc}, true
 		}
 		e.fail(n, "array method "+method)
 	}
@@ -435,6 +744,8 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: set + ".Delete(" + value() + ")", t: "bool"}, true
 		case "clear":
 			return expr{c: set + ".Clear()"}, true
+		case "values", "keys":
+			return expr{c: "rt.NewArray[" + el + "](" + set + ".Values()...)", t: "*rt.Array[" + el + "]"}, true
 		}
 		e.fail(n, "Set method "+method)
 	}
@@ -444,10 +755,10 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		key := func() string { return e.coerce(e.expr(args[0]), k, args[0]) }
 		switch method {
 		case "get":
-			if !nilable(v) && v != Dyn {
-				e.fail(n, "Map.get of a primitive value")
+			if nilable(v) || v == Dyn {
+				return expr{c: m + ".Get(" + key() + ")", t: v}, true
 			}
-			return expr{c: m + ".Get(" + key() + ")", t: v}, true
+			return expr{c: m + ".GetValue(" + key() + ")", t: Dyn}, true
 		case "set":
 			return expr{c: m + ".Set(" + key() + ", " + e.coerce(e.expr(args[1]), v, args[1]) + ")", t: e.goTypeOf(n)}, true
 		case "has":
@@ -456,6 +767,10 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: m + ".Delete(" + key() + ")", t: "bool"}, true
 		case "clear":
 			return expr{c: m + ".Clear()"}, true
+		case "keys":
+			return expr{c: m + ".KeysArray()", t: "*rt.Array[" + k + "]"}, true
+		case "values":
+			return expr{c: m + ".ValuesArray()", t: "*rt.Array[" + v + "]"}, true
 		}
 		e.fail(n, "Map method "+method)
 	}
@@ -467,6 +782,17 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 	var args []*ast.Node
 	if ne.Arguments != nil {
 		args = ne.Arguments.Nodes
+	}
+	if ast.IsPropertyAccessExpression(ne.Expression) {
+		if cls := e.plan.className(e.c.GetSymbolAtLocation(ne.Expression.Name())); cls != "" {
+			sig := e.c.GetResolvedSignature(n)
+			t := e.goTypeOf(n)
+			typeArgs := ""
+			if i := strings.Index(t, "["); i >= 0 {
+				typeArgs = t[i:]
+			}
+			return expr{c: "New" + cls + typeArgs + "(" + e.arguments(args, sig, n) + ")", t: t}
+		}
 	}
 	if !ast.IsIdentifier(ne.Expression) {
 		e.fail(n, "new of an expression")
@@ -509,17 +835,39 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 			}
 			return expr{c: "rt.NewSet[" + el + "](" + src.c + ".Items...)", t: t}
 		case "Map":
-			if len(args) > 0 {
-				e.fail(n, "new Map with entries")
-			}
 			t := e.goTypeOf(n)
 			if strings.Contains(t, Dyn) {
-				t = e.contextualGoType(n)
+				if ctx := e.contextualGoType(n); hasPrefix(ctx, "*rt.OrderedMap[") {
+					t = ctx
+				}
 			}
 			if !hasPrefix(t, "*rt.OrderedMap[") {
 				e.fail(n, "new Map of type "+t)
 			}
-			return expr{c: "rt.NewMap[" + t[len("*rt.OrderedMap["):len(t)-1] + "]()", t: t}
+			typeArgs := t[len("*rt.OrderedMap[") : len(t)-1]
+			if len(args) == 0 {
+				return expr{c: "rt.NewMap[" + typeArgs + "]()", t: t}
+			}
+			kType, vType, _ := strings.Cut(typeArgs, ", ")
+			if ast.IsArrayLiteralExpression(args[0]) {
+				var b strings.Builder
+				b.WriteString("rt.NewMap[" + typeArgs + "]()")
+				for _, entry := range args[0].AsArrayLiteralExpression().Elements.Nodes {
+					if !ast.IsArrayLiteralExpression(entry) || len(entry.AsArrayLiteralExpression().Elements.Nodes) != 2 {
+						e.fail(entry, "new Map entry")
+					}
+					pair := entry.AsArrayLiteralExpression().Elements.Nodes
+					b.WriteString(".Set(" + e.coerce(e.expr(pair[0]), kType, pair[0]) + ", " + e.coerce(e.expr(pair[1]), vType, pair[1]) + ")")
+				}
+				return expr{c: b.String(), t: t}
+			}
+			src := e.expr(args[0])
+			if hasPrefix(src.t, "*rt.Array[*rt.Array[") {
+				el := src.t[len("*rt.Array[*rt.Array[") : len(src.t)-2]
+				mVar, it := e.fresh("m"), e.fresh("e")
+				return expr{c: "func() " + t + " { " + mVar + " := rt.NewMap[" + typeArgs + "](); for _, " + it + " := range " + src.c + ".Items { " + mVar + ".Set(" + e.coerce(expr{c: it + ".At(0)", t: el}, kType, args[0]) + ", " + e.coerce(expr{c: it + ".At(1)", t: el}, vType, args[0]) + ") }; return " + mVar + " }()", t: t}
+			}
+			e.fail(n, "new Map with entries of type "+src.t)
 		}
 		e.fail(n, "new "+name)
 	}
@@ -536,15 +884,22 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 	return expr{c: "New" + cls + typeArgs + "(" + e.arguments(args, sig, n) + ")", t: t}
 }
 
-// namespaceMember resolves ns.name where ns is `import * as ns` of a program
-// module: the member is that module's top-level declaration.
+// namespaceMember resolves ns.name where ns is `import * as ns` or
+// `export * as ns` of a program module: the member is that module's top-level
+// declaration.
 func (e *Emitter) namespaceMember(n *ast.Node) (expr, bool) {
 	object := n.Expression()
-	if !ast.IsIdentifier(object) {
+	var objSym *ast.Symbol
+	switch {
+	case ast.IsIdentifier(object):
+		objSym = e.c.GetSymbolAtLocation(object)
+	case ast.IsPropertyAccessExpression(object):
+		objSym = e.c.GetSymbolAtLocation(object.Name())
+	default:
 		return expr{}, false
 	}
-	d := e.plan.declarationOf(e.c.GetSymbolAtLocation(object))
-	if d == nil || !ast.IsSourceFile(d) {
+	d := e.plan.declarationOf(objSym)
+	if d == nil || (!ast.IsSourceFile(d) && d.Kind != ast.KindNamespaceExport) {
 		return expr{}, false
 	}
 	member := e.plan.declarationOf(e.c.GetSymbolAtLocation(n.Name()))
@@ -663,18 +1018,41 @@ func (e *Emitter) isRegExp(n *ast.Node) bool { return e.m.goType(e.typeOf(n)) ==
 // passes the match, each group, the offset and the input positionally, so
 // callback parameter i takes rt.ReplaceArg(..., i).
 func (e *Emitter) replacer(cb *ast.Node) string {
-	if !ast.IsArrowFunction(cb) && !ast.IsFunctionExpression(cb) {
-		e.fail(cb, "replace callback that is not a function literal")
+	for ast.IsParenthesizedExpression(cb) {
+		cb = cb.Expression()
 	}
-	fn := e.functionLiteral(cb, -1)
-	sig := e.signature(cb)
+	var fnCode, retType string
+	var paramTypes []string
+	if ast.IsArrowFunction(cb) || ast.IsFunctionExpression(cb) {
+		fn := e.functionLiteral(cb, -1)
+		sig := e.signature(cb)
+		fnCode, paramTypes, retType = "("+fn.c+")", sig.types, sig.ret
+	} else {
+		fn := e.expr(cb)
+		if !hasPrefix(fn.t, "func(") {
+			e.fail(cb, "replace callback that is not a function")
+		}
+		sigs := e.c.GetSignaturesOfType(e.typeOf(cb), checker.SignatureKindCall)
+		if len(sigs) == 0 {
+			e.fail(cb, "replace callback signature")
+		}
+		fnCode = fn.c
+		for _, p := range sigs[0].Parameters() {
+			t := e.m.goType(e.c.GetTypeOfSymbol(p))
+			if t == "" {
+				t = Dyn
+			}
+			paramTypes = append(paramTypes, t)
+		}
+		retType = e.m.goType(e.c.GetReturnTypeOfSignature(sigs[0]))
+	}
 	var args []string
-	for i, t := range sig.types {
+	for i, t := range paramTypes {
 		a := expr{c: "rt.ReplaceArg(groups, offset, input, " + strconv.Itoa(i) + ")", t: Dyn}
 		args = append(args, e.coerce(a, t, cb))
 	}
-	call := "(" + fn.c + ")(" + strings.Join(args, ", ") + ")"
-	if sig.ret != "string" {
+	call := fnCode + "(" + strings.Join(args, ", ") + ")"
+	if retType != "string" {
 		call = "rt.ToString(" + call + ")"
 	}
 	return "func(groups []rt.Value, offset float64, input string) string { return " + call + " }"

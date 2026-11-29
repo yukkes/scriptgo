@@ -236,6 +236,33 @@ func StrMatch(s string, r *RegExp) Value {
 	return &Array[Value]{Items: all}
 }
 
+// StrMatchAll is String.prototype.matchAll with a global RegExp.
+func StrMatchAll(s string, r *RegExp) *Array[Value] {
+	if !r.global {
+		Throw(NewTypeError("String.prototype.matchAll called with a non-global RegExp argument"))
+	}
+	p := newPositions(s)
+	var all []Value
+	start := p.toRune(int(r.LastIndex))
+	m, _ := r.re.FindRunesMatchStartingAt(p.runes, start)
+	for m != nil {
+		all = append(all, r.matchArray(m, s, p))
+		if m.Length == 0 {
+			next := m.Index + 1
+			if next > len(p.runes) {
+				break
+			}
+			m, _ = r.re.FindRunesMatchStartingAt(p.runes, next)
+		} else {
+			m, _ = r.re.FindNextMatch(m)
+		}
+	}
+	if all == nil {
+		all = []Value{}
+	}
+	return &Array[Value]{Items: all}
+}
+
 // StrSearch is String.prototype.search.
 func StrSearch(s string, r *RegExp) float64 {
 	p := newPositions(s)

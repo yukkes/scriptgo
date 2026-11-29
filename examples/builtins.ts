@@ -1,0 +1,51 @@
+// Strings & RegExp
+console.log("  hi  ".trimStart() + "|", "  hi  ".trimEnd() + "|");
+console.log("A😀B".codePointAt(0), "A😀B".codePointAt(1), "A😀B".codePointAt(9), "hello".isWellFormed());
+console.log(String.fromCharCode(65, 66, 67), String.fromCodePoint(65, 0x1f600));
+console.log("banana".indexOf("na", 3), "banana".lastIndexOf("na"), "banana".includes("na", 5));
+console.log("abcdef".startsWith("cd", 2), "abcdef".endsWith("cd", 4));
+console.log("a,b,c,d".split(",", 2));
+console.log("foo bar foo".replace("foo", (m, off) => `${m}@${off}`));
+console.log("foo bar foo".replaceAll("foo", (m, off) => `${m}@${off}`));
+
+const matches: string[] = [];
+for (const m of "x1 y22 z333".matchAll(/([a-z])(\d+)/g)) {
+  matches.push(`${m[1]}=${m[2]}@${m.index}`);
+}
+console.log(matches.join(" "));
+
+// Numbers & Math
+console.log(Number.isFinite(10), Number.isFinite(Infinity), Number.isNaN(NaN), Number.isSafeInteger(42));
+console.log(Number.parseInt("ff", 16), Number.parseFloat("3.5px"), isFinite(1 / 0));
+console.log((3.14159).toFixed(2), (255).toString(16), Math.sign(-5), Math.sign(0), Math.sign(7));
+
+// Arrays
+const arr = [3, 1, 4, 1, 5];
+console.log(Array.isArray(arr), Array.isArray("nope"));
+console.log(Array.from("ab😀"), Array.from(new Set([2, 1, 2])), Array.from([1, 2, 3], (x) => x * 10));
+console.log([10, 2, 1, 20].sort(), [10, 2, 1, 20].sort((a, b) => a - b));
+const mut = ["b", "c"];
+console.log(mut.unshift("a"), mut.shift(), mut.splice(0, 1, "x", "y"), mut.reverse(), mut.concat(["z"]));
+console.log([0, 0, 0, 0].fill(7, 1, 3));
+console.log(arr.find((x) => x > 3), arr.find((x) => x > 9), arr.findIndex((x) => x === 1), arr.findLastIndex((x) => x === 1));
+console.log([1, 2, 3].flatMap((x) => [x, x * 10]));
+
+// Map & Set
+const scores = new Map<string, number>([["ada", 10], ["bob", 20]]);
+console.log(scores.get("ada"), scores.get("nobody"), scores.get("nobody") ?? -1);
+console.log([...scores.keys()], [...scores.values()]);
+
+// Object, Symbol, structuredClone
+const rec: Record<string, number> = { a: 1, b: 2 };
+const pairs: string[] = [];
+for (const [k, v] of Object.entries(rec)) {
+  pairs.push(`${k}:${v}`);
+}
+const frozen = Object.freeze({ x: 1 });
+const assigned = Object.assign({ a: 1 }, { b: 2, a: 3 });
+console.log(pairs.join(","), frozen, assigned);
+console.log(Symbol.for("k") === Symbol.for("k"), Symbol("k") === Symbol("k"), typeof Symbol.for("k"));
+const orig = [1, 2, 3];
+const copy = structuredClone(orig);
+copy.push(4);
+console.log(orig, copy);

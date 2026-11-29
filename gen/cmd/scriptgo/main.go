@@ -33,10 +33,10 @@ func newProgram(files []string) *compiler.Program {
 	host := compiler.NewCompilerHost(cwd, fs, bundled.LibPath(), nil, nil)
 	opts := &core.CompilerOptions{
 		Strict:                     core.TSTrue,
-		Target:                     core.ScriptTargetES2023,
+		Target:                     core.ScriptTargetES2024,
 		Module:                     core.ModuleKindESNext,
 		ModuleResolution:           core.ModuleResolutionKindBundler,
-		Lib:                        []string{"lib.es2023.d.ts", "lib.dom.d.ts"},
+		Lib:                        []string{"lib.es2024.d.ts", "lib.dom.d.ts"},
 		AllowImportingTsExtensions: core.TSTrue,
 		NoEmit:                     core.TSTrue,
 		SkipLibCheck:               core.TSTrue,

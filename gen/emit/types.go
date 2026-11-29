@@ -77,6 +77,9 @@ func (m *typeMapper) arrayElement(t *checker.Type) *checker.Type {
 			return args[0]
 		}
 	}
+	if s := t.Symbol(); s != nil && s.Name == "TemplateStringsArray" && m.isLib(s) {
+		return m.c.GetStringType()
+	}
 	return nil
 }
 

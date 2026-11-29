@@ -1,6 +1,9 @@
 package rt
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
 
 // Array is a JavaScript array of T. Arrays are reference values, so generated
 // code always holds *Array[T].
@@ -52,6 +55,146 @@ func (a *Array[T]) Pop() T {
 	v := a.Items[len(a.Items)-1]
 	a.Items = a.Items[:len(a.Items)-1]
 	return v
+}
+
+// Shift removes the first element.
+func (a *Array[T]) Shift() T {
+	var zero T
+	if len(a.Items) == 0 {
+		return zero
+	}
+	v := a.Items[0]
+	a.Items = a.Items[1:]
+	return v
+}
+
+// Unshift prepends values and returns the new length.
+func (a *Array[T]) Unshift(vs ...T) float64 {
+	if len(vs) > 0 {
+		a.Items = append(append([]T(nil), vs...), a.Items...)
+	}
+	return a.Length()
+}
+
+// Reverse reverses the array in place and returns it.
+func (a *Array[T]) Reverse() *Array[T] {
+	for i, j := 0, len(a.Items)-1; i < j; i, j = i+1, j-1 {
+		a.Items[i], a.Items[j] = a.Items[j], a.Items[i]
+	}
+	return a
+}
+
+// Sort sorts the array stably in place and returns it.
+func (a *Array[T]) Sort(cmp ...func(T, T) float64) *Array[T] {
+	if len(cmp) > 0 && cmp[0] != nil {
+		f := cmp[0]
+		sort.SliceStable(a.Items, func(i, j int) bool {
+			return f(a.Items[i], a.Items[j]) < 0
+		})
+	} else {
+		sort.SliceStable(a.Items, func(i, j int) bool {
+			return ToString(any(a.Items[i])) < ToString(any(a.Items[j]))
+		})
+	}
+	return a
+}
+
+// Splice removes deleteCount elements starting at start, inserts items, and
+// returns the removed elements.
+func (a *Array[T]) Splice(start float64, hasCount bool, deleteCount float64, items ...T) *Array[T] {
+	n := len(a.Items)
+	s := int(start)
+	if start < 0 {
+		s = n + int(start)
+	}
+	if s < 0 {
+		s = 0
+	}
+	if s > n {
+		s = n
+	}
+	dc := n - s
+	if hasCount {
+		dc = int(deleteCount)
+		if dc < 0 {
+			dc = 0
+		}
+		if dc > n-s {
+			dc = n - s
+		}
+	}
+	removed := append([]T(nil), a.Items[s:s+dc]...)
+	next := make([]T, 0, n-dc+len(items))
+	next = append(next, a.Items[:s]...)
+	next = append(next, items...)
+	next = append(next, a.Items[s+dc:]...)
+	a.Items = next
+	return &Array[T]{Items: removed}
+}
+
+// Find returns the first matching element, or undefined.
+func (a *Array[T]) Find(f func(T, float64) bool) Value {
+	for i, v := range a.Items {
+		if f(v, float64(i)) {
+			return v
+		}
+	}
+	return Undefined
+}
+
+// FindIndex returns the index of the first matching element, or -1.
+func (a *Array[T]) FindIndex(f func(T, float64) bool) float64 {
+	for i, v := range a.Items {
+		if f(v, float64(i)) {
+			return float64(i)
+		}
+	}
+	return -1
+}
+
+// FindLastIndex returns the index of the last matching element, or -1.
+func (a *Array[T]) FindLastIndex(f func(T, float64) bool) float64 {
+	for i := len(a.Items) - 1; i >= 0; i-- {
+		if f(a.Items[i], float64(i)) {
+			return float64(i)
+		}
+	}
+	return -1
+}
+
+// Fill fills elements from start to end with v and returns the array.
+func (a *Array[T]) Fill(v T, bounds ...float64) *Array[T] {
+	start, end := sliceBounds(len(a.Items), bounds)
+	for i := start; i < end; i++ {
+		a.Items[i] = v
+	}
+	return a
+}
+
+// FlatMap is Array.prototype.flatMap.
+func FlatMap[T, U any](a *Array[T], f func(T, float64) *Array[U]) *Array[U] {
+	out := []U{}
+	for i, v := range a.Items {
+		if sub := f(v, float64(i)); sub != nil {
+			out = append(out, sub.Items...)
+		}
+	}
+	return &Array[U]{Items: out}
+}
+
+// IsArray is Array.isArray.
+func IsArray(v Value) bool {
+	_, ok := v.(arrayLike)
+	return ok
+}
+
+// ArrayFromString splits a string into its Unicode code points (Array.from(s)).
+func ArrayFromString(s string) *Array[string] {
+	out := []string{}
+	for _, r := range s {
+		out = append(out, string(r))
+	}
+	return &Array[string]{Items: out}
 }
 
 // Map is Array.prototype.map.
@@ -201,6 +344,29 @@ func (m *OrderedMap[K, V]) Get(k K) V {
 	return zero
 }
 
+// GetValue is Map.prototype.get returning Value, so missing keys yield undefined
+// even when V is a primitive type such as float64 or string.
+func (m *OrderedMap[K, V]) GetValue(k K) Value {
+	if i, ok := m.index[k]; ok {
+		return m.vals[i]
+	}
+	return Undefined
+}
+
+// KeysArray returns a snapshot array of keys in insertion order.
+func (m *OrderedMap[K, V]) KeysArray() *Array[K] {
+	out := []K{}
+	m.Entries(func(k K, _ V) bool { out = append(out, k); return true })
+	return &Array[K]{Items: out}
+}
+
+// ValuesArray returns a snapshot array of values in insertion order.
+func (m *OrderedMap[K, V]) ValuesArray() *Array[V] {
+	out := []V{}
+	m.Entries(func(_ K, v V) bool { out = append(out, v); return true })
+	return &Array[V]{Items: out}
+}
+
 // Has is Map.prototype.has.
 func (m *OrderedMap[K, V]) Has(k K) bool {
 	_, ok := m.index[k]
@@ -320,4 +486,13 @@ func Concat[T any](parts ...[]T) *Array[T] {
 		out = []T{}
 	}
 	return &Array[T]{Items: out}
+}
+
+// ToValues converts a typed slice into []Value for spreading into variadic Value calls.
+func ToValues[T any](xs []T) []Value {
+	out := make([]Value, len(xs))
+	for i, x := range xs {
+		out[i] = x
+	}
+	return out
 }

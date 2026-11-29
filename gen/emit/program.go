@@ -150,9 +150,20 @@ func (p *Plan) assignNames() {
 	for _, m := range p.Modules {
 		for _, s := range m.File.Statements.Nodes {
 			switch {
-			case ast.IsFunctionDeclaration(s) || ast.IsClassDeclaration(s):
+			case ast.IsFunctionDeclaration(s):
+				if s.Body() == nil {
+					continue
+				}
 				if s.Name() != nil {
 					add(s, s.Name().Text(), m)
+				} else if ast.HasSyntacticModifier(s, ast.ModifierFlagsDefault) {
+					add(s, "default", m)
+				}
+			case ast.IsClassDeclaration(s):
+				if s.Name() != nil {
+					add(s, s.Name().Text(), m)
+				} else if ast.HasSyntacticModifier(s, ast.ModifierFlagsDefault) {
+					add(s, "default", m)
 				}
 			case ast.IsVariableStatement(s):
 				for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {

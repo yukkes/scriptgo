@@ -405,8 +405,12 @@ func (e *Emitter) typeParams(n *ast.Node) (decl, use string) {
 
 func (e *Emitter) functionDeclaration(n *ast.Node) {
 	fd := n.AsFunctionDeclaration()
-	if n.Name() == nil || n.Body() == nil {
-		e.fail(n, "function without name or body")
+	if n.Body() == nil {
+		// Overload signature or ambient declaration; skip.
+		return
+	}
+	if e.plan.nameOf(n) == "" {
+		e.fail(n, "function without name")
 	}
 	if fd.AsteriskToken != nil {
 		e.fail(n, "generator function")

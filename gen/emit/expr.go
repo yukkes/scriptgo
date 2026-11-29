@@ -201,6 +201,10 @@ func (e *Emitter) expr(n *ast.Node) expr {
 		return e.elementAccess(n)
 	case ast.IsArrowFunction(n) || ast.IsFunctionExpression(n):
 		return e.functionLiteral(n, -1)
+	case ast.IsTaggedTemplateExpression(n):
+		return e.taggedTemplate(n)
+	case n.Kind == ast.KindDeleteExpression:
+		return e.deleteExpr(n)
 	case n.Kind == ast.KindTypeOfExpression:
 		return expr{c: "rt.TypeOf(" + e.expr(n.Expression()).c + ")", t: "string"}
 	case n.Kind == ast.KindAwaitExpression:
@@ -355,10 +359,14 @@ func (e *Emitter) binary(n *ast.Node) expr {
 		return e.logical(n)
 	case ast.KindInKeyword:
 		obj := e.expr(be.Right)
-		if !hasPrefix(obj.t, "*rt.Record[") {
-			e.fail(n, "in on "+obj.t)
+		key := e.coerce(e.expr(be.Left), "string", be.Left)
+		switch {
+		case hasPrefix(obj.t, "*rt.Record["):
+			return expr{c: obj.c + ".Has(" + key + ")", t: "bool"}
+		case obj.t == Dyn:
+			return expr{c: "rt.HasProp(" + obj.c + ", " + key + ")", t: "bool"}
 		}
-		return expr{c: obj.c + ".Has(" + e.coerce(e.expr(be.Left), "string", be.Left) + ")", t: "bool"}
+		e.fail(n, "in on "+obj.t)
 	case ast.KindInstanceOfKeyword:
 		v := e.expr(be.Left)
 		s := e.c.GetSymbolAtLocation(be.Right)
@@ -761,4 +769,79 @@ func (e *Emitter) recordLiteral(n *ast.Node, t string) expr {
 		}
 	}
 	return expr{c: "rt.NewRecord[" + v + "]([]string{" + strings.Join(keys, ", ") + "}, []" + v + "{" + strings.Join(values, ", ") + "})", t: t}
+}
+
+func (e *Emitter) deleteExpr(n *ast.Node) expr {
+	target := n.Expression()
+	switch {
+	case ast.IsElementAccessExpression(target):
+		obj := e.expr(target.Expression())
+		arg := target.AsElementAccessExpression().ArgumentExpression
+		key := e.coerce(e.expr(arg), "string", arg)
+		if hasPrefix(obj.t, "*rt.Record[") {
+			return expr{c: obj.c + ".Delete(" + key + ")", t: "bool"}
+		}
+		if obj.t == Dyn {
+			return expr{c: "rt.DeleteProp(" + obj.c + ", " + key + ")", t: "bool"}
+		}
+	case ast.IsPropertyAccessExpression(target):
+		obj := e.expr(target.Expression())
+		key := strconv.Quote(target.Name().Text())
+		if hasPrefix(obj.t, "*rt.Record[") {
+			return expr{c: obj.c + ".Delete(" + key + ")", t: "bool"}
+		}
+		if obj.t == Dyn {
+			return expr{c: "rt.DeleteProp(" + obj.c + ", " + key + ")", t: "bool"}
+		}
+	}
+	e.fail(n, "delete of this target")
+	return expr{}
+}
+
+func (e *Emitter) taggedTemplate(n *ast.Node) expr {
+	tt := n.AsTaggedTemplateExpression()
+	var parts []string
+	var exprArgs []*ast.Node
+	if tt.Template.Kind == ast.KindNoSubstitutionTemplateLiteral {
+		parts = append(parts, strconv.Quote(tt.Template.Text()))
+	} else if ast.IsTemplateExpression(tt.Template) {
+		te := tt.Template.AsTemplateExpression()
+		parts = append(parts, strconv.Quote(te.Head.Text()))
+		for _, span := range te.TemplateSpans.Nodes {
+			sp := span.AsTemplateSpan()
+			exprArgs = append(exprArgs, sp.Expression)
+			parts = append(parts, strconv.Quote(sp.Literal.Text()))
+		}
+	} else {
+		e.fail(n, "tagged template")
+	}
+	tag := e.expr(tt.Tag)
+	if !hasPrefix(tag.t, "func(") {
+		e.fail(n, "tagged template with tag of type "+tag.t)
+	}
+	sig := e.c.GetResolvedSignature(n)
+	if sig == nil {
+		e.fail(n, "unresolved tagged template")
+	}
+	callArgs := []string{"rt.NewArray[string](" + strings.Join(parts, ", ") + ")"}
+	params := sig.Parameters()
+	for i := 1; i < len(params); i++ {
+		decl := params[i].ValueDeclaration
+		if decl != nil && ast.IsParameterDeclaration(decl) && decl.AsParameterDeclaration().DotDotDotToken != nil {
+			t := e.paramType(decl)
+			el := t[len("*rt.Array[") : len(t)-1]
+			for _, a := range exprArgs[min(i-1, len(exprArgs)):] {
+				callArgs = append(callArgs, e.coerce(e.expr(a), el, a))
+			}
+			break
+		}
+		if i-1 < len(exprArgs) {
+			t := e.m.goType(e.c.GetTypeOfSymbol(params[i]))
+			if t == "" {
+				t = Dyn
+			}
+			callArgs = append(callArgs, e.coerce(e.expr(exprArgs[i-1]), t, exprArgs[i-1]))
+		}
+	}
+	return expr{c: tag.c + "(" + strings.Join(callArgs, ", ") + ")", t: e.goTypeOf(n)}
 }

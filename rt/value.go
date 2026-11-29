@@ -67,6 +67,8 @@ func TypeOf(v Value) string {
 		return "number"
 	case string:
 		return "string"
+	case *Symbol:
+		return "symbol"
 	case Func:
 		return "function"
 	}

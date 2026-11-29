@@ -65,7 +65,7 @@ func (e *Emitter) constructorOf(n *ast.Node) *ast.Node {
 }
 
 func (e *Emitter) classDeclaration(n *ast.Node) {
-	if n.Name() == nil {
+	if e.plan.nameOf(n) == "" {
 		e.fail(n, "anonymous class")
 	}
 	if e.plan.extendsExpression(n) != nil && e.plan.base[n] == nil {
@@ -213,8 +213,12 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		names = append(names, `"`+f.name+`"`)
 		values = append(values, "this."+f.name)
 	}
+	displayName := "default"
+	if n.Name() != nil {
+		displayName = n.Name().Text()
+	}
 	e.line("func (this *%s%s) InspectFields() (string, []string, []rt.Value) {", name, tpUse)
-	e.line("\treturn %q, []string{%s}, []rt.Value{%s}", n.Name().Text(), strings.Join(names, ", "), strings.Join(values, ", "))
+	e.line("\treturn %q, []string{%s}, []rt.Value{%s}", displayName, strings.Join(names, ", "), strings.Join(values, ", "))
 	e.line("}")
 	e.line("")
 }

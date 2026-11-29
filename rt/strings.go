@@ -2,6 +2,7 @@ package rt
 
 import (
 	"strings"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -77,8 +78,67 @@ func StrCharAt(s string, i float64) string {
 }
 
 // StrIndexOf is String.prototype.indexOf.
-func StrIndexOf(s, sub string) float64 {
-	i := strings.Index(s, sub)
+func StrIndexOf(s, sub string, from ...float64) float64 {
+	start := 0
+	if len(from) > 0 {
+		u := int(from[0])
+		if u > 0 {
+			if isASCII(s) {
+				if u > len(s) {
+					return -1
+				}
+				start = u
+			} else {
+				pos := 0
+				for idx, r := range s {
+					if pos >= u {
+						start = idx
+						break
+					}
+					pos += utf16.RuneLen(r)
+					start = len(s)
+				}
+				if pos < u {
+					return -1
+				}
+			}
+		}
+	}
+	i := strings.Index(s[start:], sub)
+	if i < 0 {
+		return -1
+	}
+	return StrLen(s[:start+i])
+}
+
+// StrLastIndexOf is String.prototype.lastIndexOf.
+func StrLastIndexOf(s, sub string, from ...float64) float64 {
+	limit := len(s)
+	if len(from) > 0 && from[0] == from[0] {
+		u := int(from[0])
+		if u < 0 {
+			u = 0
+		}
+		if isASCII(s) {
+			if u+len(sub) < limit {
+				limit = u + len(sub)
+			}
+		} else {
+			pos := 0
+			bytePos := len(s)
+			for idx, r := range s {
+				if pos >= u {
+					bytePos = idx
+					break
+				}
+				pos += utf16.RuneLen(r)
+			}
+			if bytePos+len(sub) < limit {
+				limit = bytePos + len(sub)
+			}
+		}
+	}
+	i := strings.LastIndex(s[:limit], sub)
 	if i < 0 {
 		return -1
 	}
@@ -93,6 +153,47 @@ func StrCharCodeAt(s string, i float64) float64 {
 		return nan()
 	}
 	return float64(u[n])
+}
+
+// StrCodePointAt is String.prototype.codePointAt.
+func StrCodePointAt(s string, i float64) Value {
+	u := units(s)
+	n := int(i)
+	if n < 0 || n >= len(u) {
+		return Undefined
+	}
+	first := u[n]
+	if first >= 0xD800 && first <= 0xDBFF && n+1 < len(u) {
+		second := u[n+1]
+		if second >= 0xDC00 && second <= 0xDFFF {
+			return float64(utf16.DecodeRune(rune(first), rune(second)))
+		}
+	}
+	return float64(first)
+}
+
+// StrIsWellFormed is String.prototype.isWellFormed.
+func StrIsWellFormed(s string) bool { return utf8.ValidString(s) }
+
+// StrFromCharCode is String.fromCharCode.
+func StrFromCharCode(codes ...float64) string {
+	u := make([]uint16, len(codes))
+	for i, c := range codes {
+		u[i] = uint16(ToInt32(c))
+	}
+	return fromUnits(u)
+}
+
+// StrFromCodePoint is String.fromCodePoint.
+func StrFromCodePoint(codes ...float64) string {
+	var b strings.Builder
+	for _, c := range codes {
+		if c < 0 || c > 0x10FFFF || float64(int(c)) != c {
+			Throw(&Error{Name: "RangeError", Message: "Invalid code point " + NumberToString(c)})
+		}
+		b.WriteRune(rune(int(c)))
+	}
+	return b.String()
 }
 
 // StrRepeat is String.prototype.repeat.
@@ -125,19 +226,74 @@ func pad2(s string, n float64, pad []string, start bool) string {
 }
 
 // StrSplit is String.prototype.split with a string separator.
-func StrSplit(s, sep string) *Array[string] {
+func StrSplit(s, sep string, limit ...float64) *Array[string] {
+	hasLimit, lim := false, 0
+	if len(limit) > 0 {
+		hasLimit = true
+		lim = int(ToUint32(limit[0]))
+		if lim == 0 {
+			return NewArray[string]()
+		}
+	}
+	var out []string
 	if sep == "" {
 		u := units(s)
-		out := make([]string, len(u))
+		out = make([]string, len(u))
 		for i := range u {
 			out[i] = fromUnits(u[i : i+1])
 		}
-		return NewArray(out...)
+	} else {
+		out = strings.Split(s, sep)
 	}
-	return NewArray(strings.Split(s, sep)...)
+	if hasLimit && len(out) > lim {
+		out = out[:lim]
+	}
+	return NewArray(out...)
 }
 
 // StrTrim is String.prototype.trim.
 func StrTrim(s string) string { return strings.TrimSpace(s) }
+
+// StrTrimStart is String.prototype.trimStart.
+func StrTrimStart(s string) string { return strings.TrimLeftFunc(s, unicode.IsSpace) }
+
+// StrTrimEnd is String.prototype.trimEnd.
+func StrTrimEnd(s string) string { return strings.TrimRightFunc(s, unicode.IsSpace) }
+
+// StrReplaceFunc is String.prototype.replace / replaceAll with a string pattern and callback.
+func StrReplaceFunc(s, pattern string, f func(groups []Value, offset float64, input string) string, all bool) string {
+	if pattern == "" {
+		if !all {
+			return f([]Value{""}, 0, s) + s
+		}
+		u := units(s)
+		var b strings.Builder
+		for i := 0; i <= len(u); i++ {
+			b.WriteString(f([]Value{""}, float64(i), s))
+			if i < len(u) {
+				b.WriteString(fromUnits(u[i : i+1]))
+			}
+		}
+		return b.String()
+	}
+	var b strings.Builder
+	pos := 0
+	for {
+		idx := strings.Index(s[pos:], pattern)
+		if idx < 0 {
+			b.WriteString(s[pos:])
+			break
+		}
+		matchStart := pos + idx
+		b.WriteString(s[pos:matchStart])
+		b.WriteString(f([]Value{pattern}, StrLen(s[:matchStart]), s))
+		pos = matchStart + len(pattern)
+		if !all {
+			b.WriteString(s[pos:])
+			break
+		}
+	}
+	return b.String()
+}
 
 func nan() float64 { return ToNumber(Undefined) }
