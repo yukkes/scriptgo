@@ -3,7 +3,7 @@
 # compares stdout, stderr and the exit code.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
-export PATH=$HOME/.local/go-sdk-1.26/go/bin:$PATH GOTOOLCHAIN=local
+export GOTOOLCHAIN=local
 (cd "$root" && go build -o .work/bin/scriptgo ./gen/cmd/scriptgo) || exit 1
 node=${NODE:-node}
 work=$root/.work/examples
