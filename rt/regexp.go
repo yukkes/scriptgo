@@ -110,7 +110,8 @@ func NewRegExp(pattern string, flags ...string) *RegExp {
 				opts = opts&^regexp2.ECMAScript | regexp2.Unicode
 			}
 		}
-		c, err := regexp2.Compile(pattern, opts)
+		translated := translateJSRegExp(pattern, f)
+		c, err := regexp2.Compile(translated, opts)
 		if err != nil {
 			Throw(&Error{Name: "SyntaxError", Message: "Invalid regular expression: /" + pattern + "/" + f + ": " + err.Error()})
 		}

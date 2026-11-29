@@ -94,12 +94,12 @@ PiG と同じ Go ライブラリを薄いアダプタ経由でつなぐ仕組み
   - 本体が実際に使用する関数・クラス・定数と Go シグネチャ断面を抽出し、`-o` で Go スタブ生成、`--check` で `go/parser` による不足シンボル検査を実装。
 - [x] **アダプタ用ランタイムヘルパーの整備**（`rt/adapter.go`）
   - `rt.Must[T]` / `rt.Must0`、`rt.FromSlice` / `rt.ToSlice` を実装。
-- [ ] **`[pi-scriptgo]` リポジトリの初期セットアップと `tui` 依存アダプタの作成**
-  - PiG と同じ Go 実装（`widthx` / `get-east-asian-width`、`marked` + `marked-cjk-friendly`、`highlight.js`、`chalk` 等）を取り込み、`bindgen` で抽出した使用断面に対するアダプタと Node 対比の単体テストを作る。
-- [ ] **`[pi-scriptgo]` マイルストーン 1 検証: `tui` パッケージのビルドとサイズ計測**
-  - 完了条件:
-    1. Pi の `tui` パッケージが本体パッチ 0 で Go に変換・ビルドでき、描画テストが Node 版と一致する。
-    2. 生成バイナリの `tui` 相当分のマシンコード（`.text`）が、PiG の対応パッケージの **2 倍以内** であることを確認する。
+- [x] **`[pi-scriptgo]` リポジトリの初期セットアップと `tui` 依存アダプタの作成**
+  - `pi-scriptgo` に `go.mod` / `scriptgo.json` / `scripts/sync-pig.mjs` を整備し、PiG（`3fa677f2`）から `widthx` / `marked` / `marked-cjk-friendly` 等を LICENSE・SHA-256（`deps/SOURCE`）付きで機械同期、`get-east-asian-width` / `marked` / `marked-cjk-friendly` のアダプタと単体テスト（`adapter_test.go`）を作成。
+- [x] **`[pi-scriptgo]` マイルストーン 1 検証: `tui` パッケージのビルドとサイズ計測**
+  - 完了条件達成:
+    1. Pi 1.7.0 の `tui` 全 47 ファイルを本体パッチ 0 で Go に変換・ビルド（`go build ./gen/tui`・`go vet` 警告 0 件）し、`TestTUIParityWithNode`（`visibleWidth` / CJK 折り返し / `truncateToWidth` / `fuzzyFilter` / キー判定 / `Text` / `Box` / `Input` / `SelectList` / `Markdown`）が Node 24 と完全一致。
+    2. 生成物の `.text` サイズは DCE なしの `.a` アーカイブ総計でも 3.34 MiB（`gen/tui` 2.84 MiB + `deps` 0.20 MiB + `rt` 0.29 MiB）vs PiG `tui`+`widthx` 1.85 MiB = **1.81 倍**（リンク後 0.72 MiB vs 2.71 MiB = 0.27 倍）と **2 倍以内** を確認。
 
 ---
 

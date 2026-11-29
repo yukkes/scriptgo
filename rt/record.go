@@ -30,7 +30,11 @@ func (r *Record[V]) Elem(k string) Value {
 	if !r.m.Has(k) {
 		return Undefined
 	}
-	return r.m.Get(k)
+	v := any(r.m.Get(k))
+	if o, ok := v.(optValuer); ok {
+		return o.OptValue()
+	}
+	return v
 }
 
 // Has is the in operator.
@@ -43,6 +47,30 @@ func (r *Record[V]) Set(k string, v V) { r.m.Set(k, v) }
 func (r *Record[V]) Delete(k string) bool {
 	r.m.Delete(k)
 	return true
+}
+
+// GetField implements Fields so rt.GetProp reads entries from a typed Record.
+func (r *Record[V]) GetField(name string) (Value, bool) {
+	if r == nil || !r.m.Has(name) {
+		return Undefined, false
+	}
+	v := any(r.m.Get(name))
+	if o, ok := v.(optValuer); ok {
+		return o.OptValue(), true
+	}
+	return v, true
+}
+
+// SetField implements Fields so rt.SetProp writes entries into a typed Record.
+func (r *Record[V]) SetField(name string, v Value) bool {
+	if r == nil {
+		return false
+	}
+	if x, ok := v.(V); ok {
+		r.m.Set(name, x)
+		return true
+	}
+	return false
 }
 
 func arrayIndex(k string) (uint64, bool) {

@@ -129,6 +129,9 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		return "rt.Await(" + x.c + ")"
 	}
 	if x.t == Dyn {
+		if (x.c == "rt.Null" || x.c == "rt.Undefined") && (nilable(want) || e.plan.unions[want] != nil) {
+			return "nil"
+		}
 		if toSt := e.plan.structOf(want); toSt != nil {
 			return e.plan.structFromDyn(toSt) + "(" + x.c + ")"
 		}
@@ -142,6 +145,13 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			return "rt.ToString(" + x.c + ")"
 		case "bool":
 			return "rt.Truthy(" + x.c + ")"
+		}
+		if hasPrefix(want, "*rt.Array[") {
+			el := want[len("*rt.Array[") : len(want)-1]
+			return "rt.AsArray[" + el + "](" + x.c + ", func(_v rt.Value) " + el + " { return " + e.coerce(expr{c: "_v", t: Dyn}, el, n) + " })"
+		}
+		if nilable(want) {
+			return "rt.As[" + want + "](" + x.c + ")"
 		}
 		return x.c + ".(" + want + ")"
 	}
@@ -159,7 +169,14 @@ func (e *Emitter) condition(n *ast.Node) string {
 		be := n.AsBinaryExpression()
 		switch be.OperatorToken.Kind {
 		case ast.KindAmpersandAmpersandToken:
-			return "(" + e.condition(be.Left) + " && " + e.condition(be.Right) + ")"
+			l, r := e.condition(be.Left), e.condition(be.Right)
+			if l == r {
+				return l
+			}
+			if strings.HasPrefix(r, "("+l+" && ") {
+				return r
+			}
+			return "(" + l + " && " + r + ")"
 		case ast.KindBarBarToken:
 			return "(" + e.condition(be.Left) + " || " + e.condition(be.Right) + ")"
 		}
@@ -175,6 +192,8 @@ func (e *Emitter) truthy(v expr, n *ast.Node) string {
 		return "(" + v.c + " != 0 && " + v.c + " == " + v.c + ")"
 	case v.t == "string":
 		return "(" + v.c + ` != "")`
+	case hasPrefix(v.t, "func(") && strings.Contains(v.c, "."):
+		return "func() bool { _f := " + v.c + "; return _f != nil }()"
 	case nilable(v.t) || e.plan.unions[v.t] != nil:
 		return "(" + v.c + " != nil)"
 	case v.t == Dyn:
@@ -528,7 +547,25 @@ func (e *Emitter) arrayLiteral(n *ast.Node) expr {
 	return expr{c: "rt.Concat[" + el + "](" + strings.Join(parts, ", ") + ")", t: t}
 }
 
+func isInsideSpreadAssignment(n *ast.Node) bool {
+	for cur := n.Parent; cur != nil; cur = cur.Parent {
+		switch {
+		case ast.IsSpreadAssignment(cur):
+			return true
+		case ast.IsParenthesizedExpression(cur), ast.IsConditionalExpression(cur),
+			ast.IsBinaryExpression(cur):
+			continue
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func (e *Emitter) objectLiteral(n *ast.Node) expr {
+	if isInsideSpreadAssignment(n) {
+		return e.dynamicObjectLiteral(n)
+	}
 	ctxType := e.c.GetContextualType(n, checker.ContextFlagsNone)
 	if ctxType != nil && ctxType.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
 		return e.dynamicObjectLiteral(n)
@@ -856,15 +893,15 @@ func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) s
 		}
 		if inner, ok := isOptType(left.t); ok && right.t == inner {
 			if negate {
-				return "(!" + left.c + ".Ok || " + left.c + ".V != " + right.c + ")"
+				return "rt.OptNe(" + left.c + ", " + right.c + ")"
 			}
-			return "(" + left.c + ".Ok && " + left.c + ".V == " + right.c + ")"
+			return "rt.OptEq(" + left.c + ", " + right.c + ")"
 		}
 		if inner, ok := isOptType(right.t); ok && left.t == inner {
 			if negate {
-				return "(!" + right.c + ".Ok || " + left.c + " != " + right.c + ".V)"
+				return "rt.OptNe(" + right.c + ", " + left.c + ")"
 			}
-			return "(" + right.c + ".Ok && " + left.c + " == " + right.c + ".V)"
+			return "rt.OptEq(" + right.c + ", " + left.c + ")"
 		}
 		bang := ""
 		if negate {
@@ -1165,11 +1202,6 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 	case obj.t == Dyn:
 		test = "rt.IsNullish(" + v + ")"
 	}
-	// The checker narrows: a chain whose type has no undefined cannot
-	// short-circuit here, whatever the Go type of its object.
-	if _, nullish := e.m.withoutNullish(e.typeOf(n)); !nullish && e.typeOf(n).Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) == 0 {
-		test = ""
-	}
 	e.preset[object] = presetVal
 	e.plainRoot[root] = true
 	e.inChain[n] = true
@@ -1189,6 +1221,12 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 		t, body = "", inner.c
 	} else {
 		t = orDyn(e.goTypeOf(n))
+		// Even when TS without noUncheckedIndexedAccess narrows out undefined
+		// (e.g. arr[0]?.prop), the optional chain can still short-circuit to
+		// undefined at runtime, so bare primitives must become rt.Opt[T].
+		if t == "string" || t == "float64" || t == "bool" {
+			t = "rt.Opt[" + t + "]"
+		}
 		body = "return " + e.coerce(inner, t, n)
 	}
 	ret := ""

@@ -17,6 +17,37 @@ func (m *OrderedMap[K, V]) All() iter.Seq2[K, V] {
 // SymbolIterator is the well-known Symbol.iterator value.
 var SymbolIterator = SymbolFor("Symbol.iterator")
 
+// As unboxes a dynamic Value to a nilable Go type T, returning the zero value
+// (nil) when v is nil, Undefined, or Null.
+func As[T any](v Value) T {
+	if v == nil || v == Undefined || v == Null {
+		var zero T
+		return zero
+	}
+	return v.(T)
+}
+
+// AsArray unboxes a dynamic Value into *Array[T]. If v is already *Array[T],
+// it returns v directly without copying; if v is another *Array[U], it maps
+// each element with conv.
+func AsArray[T any](v Value, conv func(Value) T) *Array[T] {
+	if v == nil || v == Undefined || v == Null {
+		return nil
+	}
+	if a, ok := v.(*Array[T]); ok {
+		return a
+	}
+	if a, ok := v.(arrayLike); ok {
+		vals := a.inspectValues()
+		out := make([]T, len(vals))
+		for i, x := range vals {
+			out[i] = conv(x)
+		}
+		return &Array[T]{Items: out}
+	}
+	return v.(*Array[T])
+}
+
 // Keys iterates a Map's keys.
 func (m *OrderedMap[K, V]) Keys() iter.Seq[K] {
 	return func(yield func(K) bool) {
@@ -348,6 +379,12 @@ func GetProp(v Value, name string) Value {
 			return f
 		}
 	}
+	if m, ok := v.(Methods); ok && m.HasMethod(name) {
+		return func(args ...Value) Value {
+			res, _ := m.CallMethod(name, args...)
+			return res
+		}
+	}
 	if IsNullish(v) {
 		Throw(NewTypeError("Cannot read properties of " + ToString(v) + " (reading '" + name + "')"))
 	}
@@ -372,6 +409,9 @@ func SetProp(v Value, name string, value Value) {
 
 // HasProp is the in operator on a dynamic value.
 func HasProp(v Value, name string) bool {
+	if m, ok := v.(Methods); ok && m.HasMethod(name) {
+		return true
+	}
 	switch x := v.(type) {
 	case *Object:
 		return x.Has(name)

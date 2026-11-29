@@ -14,6 +14,12 @@ func Some[T any](v T) Opt[T] { return Opt[T]{V: v, Ok: true} }
 // None is an absent Opt (undefined).
 func None[T any]() Opt[T] { return Opt[T]{} }
 
+// OptEq reports whether o is present and equal to v.
+func OptEq[T comparable](o Opt[T], v T) bool { return o.Ok && o.V == v }
+
+// OptNe reports whether o is absent or not equal to v.
+func OptNe[T comparable](o Opt[T], v T) bool { return !o.Ok || o.V != v }
+
 // Or returns the value if present, otherwise fallback.
 func (o Opt[T]) Or(fallback T) T {
 	if o.Ok {

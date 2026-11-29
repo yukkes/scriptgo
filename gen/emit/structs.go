@@ -357,6 +357,9 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 		if toSt := p.structOf(toType); toSt != nil {
 			return p.structFromDyn(toSt) + "(" + src + ")"
 		}
+		if u := p.unions[toType]; u != nil {
+			return p.unionFromDyn(u) + "(" + src + ")"
+		}
 		switch toType {
 		case "float64":
 			return "rt.ToNumber(" + src + ")"
@@ -364,6 +367,13 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 			return "rt.ToString(" + src + ")"
 		case "bool":
 			return "rt.Truthy(" + src + ")"
+		}
+		if strings.HasPrefix(toType, "*rt.Array[") {
+			el := toType[len("*rt.Array[") : len(toType)-1]
+			return "rt.AsArray[" + el + "](" + src + ", func(_v rt.Value) " + el + " { return " + p.convertFieldExpr("_v", Dyn, el) + " })"
+		}
+		if nilable(toType) {
+			return "rt.As[" + toType + "](" + src + ")"
 		}
 		return src + ".(" + toType + ")"
 	}
@@ -459,7 +469,7 @@ func (p *Plan) EmitTypesFile() string {
 		b.WriteString("\t}\n\treturn false\n}\n\n")
 	}
 
-	// Emit GetField/SetField ONLY for program classes that can enter rt.Value.
+	// Emit GetField/SetField/HasMethod/CallMethod ONLY for program classes that can enter rt.Value.
 	for _, clsName := range p.dynClassOrder {
 		rawFields, ok := p.classFields[clsName]
 		if !ok {
@@ -471,11 +481,30 @@ func (p *Plan) EmitTypesFile() string {
 			lastIdx[f.tsName] = i
 		}
 		var fields []structField
+		fieldSeen := map[string]bool{}
 		for i, f := range rawFields {
 			if lastIdx[f.tsName] == i {
 				fields = append(fields, f)
+				fieldSeen[f.tsName] = true
 			}
 		}
+		// Deduplicate getters/setters, keeping derived.
+		dedupAccessors := func(raw []structField) []structField {
+			last := map[string]int{}
+			for i, a := range raw {
+				last[a.tsName] = i
+			}
+			var out []structField
+			for i, a := range raw {
+				if last[a.tsName] == i && !fieldSeen[a.tsName] {
+					out = append(out, a)
+				}
+			}
+			return out
+		}
+		getters := dedupAccessors(p.classGetters[clsName])
+		setters := dedupAccessors(p.classSetters[clsName])
+
 		b.WriteString(fmt.Sprintf("func (s *%s) GetField(name string) (rt.Value, bool) {\n\tswitch name {\n", clsName))
 		for _, f := range fields {
 			val := "s." + f.goName
@@ -484,6 +513,13 @@ func (p *Plan) EmitTypesFile() string {
 			}
 			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\treturn %s, true\n", f.tsName, val))
 		}
+		for _, g := range getters {
+			val := "s." + g.goName + "()"
+			if _, ok := isOptType(g.typ); ok {
+				val += ".OptValue()"
+			}
+			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\treturn %s, true\n", g.tsName, val))
+		}
 		b.WriteString("\t}\n\treturn nil, false\n}\n\n")
 
 		b.WriteString(fmt.Sprintf("func (s *%s) SetField(name string, v rt.Value) bool {\n\tswitch name {\n", clsName))
@@ -491,7 +527,71 @@ func (p *Plan) EmitTypesFile() string {
 			conv := p.convertFieldExpr("v", Dyn, f.typ)
 			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\ts.%s = %s\n\t\treturn true\n", f.tsName, f.goName, conv))
 		}
+		for _, st := range setters {
+			conv := p.convertFieldExpr("v", Dyn, st.typ)
+			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\ts.%s(%s)\n\t\treturn true\n", st.tsName, st.goName, conv))
+		}
 		b.WriteString("\t}\n\treturn false\n}\n\n")
+
+		// Deduplicate methods by tsName, keeping derived.
+		rawMethods := p.classMethods[clsName]
+		lastM := map[string]int{}
+		for i, m := range rawMethods {
+			lastM[m.tsName] = i
+		}
+		var methods []classMethodInfo
+		for i, m := range rawMethods {
+			if lastM[m.tsName] == i {
+				methods = append(methods, m)
+			}
+		}
+		if len(methods) > 0 {
+			b.WriteString(fmt.Sprintf("func (s *%s) HasMethod(name string) bool {\n\tswitch name {\n", clsName))
+			var mnames []string
+			for _, m := range methods {
+				mnames = append(mnames, fmt.Sprintf("%q", m.tsName))
+			}
+			b.WriteString("\tcase " + strings.Join(mnames, ", ") + ":\n\t\treturn true\n")
+			b.WriteString("\t}\n\treturn false\n}\n\n")
+
+			b.WriteString(fmt.Sprintf("func (s *%s) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {\n\tswitch name {\n", clsName))
+			for _, m := range methods {
+				b.WriteString(fmt.Sprintf("\tcase %q:\n", m.tsName))
+				var callArgs []string
+				variadic := false
+				for i, pt := range m.paramTypes {
+					if strings.HasPrefix(pt, "...") {
+						variadic = true
+						el := pt[3:]
+						if el == Dyn {
+							b.WriteString(fmt.Sprintf("\t\tvar _rest []rt.Value\n\t\tif len(args) > %d {\n\t\t\t_rest = args[%d:]\n\t\t}\n", i, i))
+							callArgs = append(callArgs, "_rest...")
+						} else {
+							b.WriteString(fmt.Sprintf("\t\tvar _rest []%s\n\t\tfor _i := %d; _i < len(args); _i++ {\n\t\t\t_rest = append(_rest, %s)\n\t\t}\n", el, i, p.convertFieldExpr("args[_i]", Dyn, el)))
+							callArgs = append(callArgs, "_rest...")
+						}
+						break
+					}
+					argVar := fmt.Sprintf("_a%d", i)
+					b.WriteString(fmt.Sprintf("\t\tvar %s %s\n", argVar, pt))
+					if pt == Dyn {
+						b.WriteString(fmt.Sprintf("\t\t%s = rt.Undefined\n", argVar))
+					}
+					b.WriteString(fmt.Sprintf("\t\tif len(args) > %d {\n\t\t\t%s = %s\n\t\t}\n", i, argVar, p.convertFieldExpr(fmt.Sprintf("args[%d]", i), Dyn, pt)))
+					callArgs = append(callArgs, argVar)
+				}
+				_ = variadic
+				call := fmt.Sprintf("s.%s(%s)", m.goName, strings.Join(callArgs, ", "))
+				if m.retType == "" {
+					b.WriteString(fmt.Sprintf("\t\t%s\n\t\treturn rt.Undefined, true\n", call))
+				} else if _, ok := isOptType(m.retType); ok {
+					b.WriteString(fmt.Sprintf("\t\treturn %s.OptValue(), true\n", call))
+				} else {
+					b.WriteString(fmt.Sprintf("\t\treturn %s, true\n", call))
+				}
+			}
+			b.WriteString("\t}\n\treturn nil, false\n}\n\n")
+		}
 	}
 
 	for i := 0; i < len(p.convOrder); i++ {

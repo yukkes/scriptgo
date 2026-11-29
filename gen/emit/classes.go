@@ -19,6 +19,13 @@ type boundBaseRef struct {
 	field  string
 }
 
+type classMethodInfo struct {
+	tsName     string
+	goName     string
+	paramTypes []string
+	retType    string
+}
+
 func (e *Emitter) computedMemberKey(nameNode *ast.Node) (goIdent, keyExpr string, ok bool) {
 	if !ast.IsComputedPropertyName(nameNode) {
 		return "", "", false
@@ -336,13 +343,31 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	// if the class ever enters rt.Value.
 	var names, values []string
 	var cfields []structField
-	for _, f := range e.allFields(n) {
-		names = append(names, `"`+f.tsName+`"`)
-		values = append(values, "this."+f.name)
-		cfields = append(cfields, structField{tsName: f.tsName, goName: f.name, typ: f.typ})
+	var collectFields func(c *ast.Node, prefix string)
+	collectFields = func(c *ast.Node, prefix string) {
+		if b := e.plan.base[c]; b != nil {
+			collectFields(b, prefix+e.plan.nameOf(b)+".")
+		}
+		own, _ := e.fields(c)
+		for _, f := range own {
+			sel := prefix + f.name
+			names = append(names, `"`+f.tsName+`"`)
+			values = append(values, "this."+sel)
+			cfields = append(cfields, structField{tsName: f.tsName, goName: sel, typ: f.typ})
+		}
 	}
+	collectFields(n, "")
 	if tp == "" {
 		e.plan.classFields[name] = cfields
+		e.recordClassMethods(n, name)
+		if n.AsClassDeclaration().HeritageClauses != nil {
+			for _, hc := range n.AsClassDeclaration().HeritageClauses.Nodes {
+				if hc.AsHeritageClause().Token == ast.KindImplementsKeyword {
+					e.plan.markDynClass("*" + name)
+					break
+				}
+			}
+		}
 	}
 	displayName := "default"
 	if n.Name() != nil {
@@ -352,6 +377,49 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	e.line("\treturn %q, []string{%s}, []rt.Value{%s}", displayName, strings.Join(names, ", "), strings.Join(values, ", "))
 	e.line("}")
 	e.line("")
+}
+
+func (e *Emitter) recordClassMethods(n *ast.Node, clsName string) {
+	var chain []*ast.Node
+	for c := n; c != nil; c = e.plan.base[c] {
+		chain = append(chain, c)
+	}
+	// Walk root-to-derived so derived overrides win.
+	var methods []classMethodInfo
+	var getters, setters []structField
+	for i := len(chain) - 1; i >= 0; i-- {
+		c := chain[i]
+		for _, m := range c.Members() {
+			if ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) || m.Body() == nil || m.Name() == nil || !ast.IsIdentifier(m.Name()) {
+				continue
+			}
+			tsName := m.Name().Text()
+			switch {
+			case ast.IsMethodDeclaration(m):
+				if len(m.TypeParameters()) > 0 {
+					continue
+				}
+				msig := e.methodSignature(c, m)
+				methods = append(methods, classMethodInfo{
+					tsName:     tsName,
+					goName:     e.methodName(m),
+					paramTypes: msig.types,
+					retType:    msig.ret,
+				})
+			case ast.IsGetAccessorDeclaration(m):
+				msig := e.methodSignature(c, m)
+				getters = append(getters, structField{tsName: tsName, goName: e.methodName(m), typ: msig.ret})
+			case ast.IsSetAccessorDeclaration(m):
+				msig := e.methodSignature(c, m)
+				if len(msig.types) == 1 {
+					setters = append(setters, structField{tsName: tsName, goName: e.methodName(m), typ: msig.types[0]})
+				}
+			}
+		}
+	}
+	e.plan.classMethods[clsName] = methods
+	e.plan.classGetters[clsName] = getters
+	e.plan.classSetters[clsName] = setters
 }
 
 // hasBaseMethod reports whether any ancestor class declares an instance method named goMethod.

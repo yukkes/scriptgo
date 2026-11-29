@@ -144,6 +144,10 @@ func (g *Generator[T]) ToArray() *Array[T] {
 	return &Array[T]{Items: out}
 }
 
+func (g *Generator[T]) iterValuesDyn() []Value {
+	return ToValues(g.ToArray().Items)
+}
+
 // YieldAll implements `yield*` for a Generator or Array inside a sync generator.
 func YieldAll[T any](yield func(T), src any) {
 	switch s := src.(type) {

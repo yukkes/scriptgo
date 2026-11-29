@@ -53,6 +53,9 @@ type Plan struct {
 	convBodies    map[string]string
 	convOrder     []string
 	classFields   map[string][]structField
+	classMethods  map[string][]classMethodInfo
+	classGetters  map[string][]structField
+	classSetters  map[string][]structField
 	dynClasses    map[string]bool
 	dynClassOrder []string
 	config        *Config
@@ -95,6 +98,9 @@ func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		convNames:     map[string]string{},
 		convBodies:    map[string]string{},
 		classFields:   map[string][]structField{},
+		classMethods:  map[string][]classMethodInfo{},
+		classGetters:  map[string][]structField{},
+		classSetters:  map[string][]structField{},
 		dynClasses:    map[string]bool{},
 		nodeDefaults:  defaultNodeBindings(),
 		boundSyms:     map[*ast.Symbol]*boundImportRef{},
