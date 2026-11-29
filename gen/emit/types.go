@@ -34,9 +34,18 @@ func GoName(name string) string {
 
 type typeMapper struct {
 	c         *checker.Checker
+	plan      *Plan
 	classOf   func(*ast.Symbol) string
 	classType func(*ast.Symbol) string
 	isLib     func(*ast.Symbol) bool
+}
+
+// isOptType reports whether t is "rt.Opt[T]" and returns T.
+func isOptType(t string) (string, bool) {
+	if strings.HasPrefix(t, "rt.Opt[") && strings.HasSuffix(t, "]") {
+		return t[len("rt.Opt[") : len(t)-1], true
+	}
+	return "", false
 }
 
 func (m *typeMapper) isNumber(t *checker.Type) bool  { return t.Flags()&checker.TypeFlagsNumberLike != 0 }
@@ -145,10 +154,18 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		return "bool"
 	}
 	if stripped, _ := m.withoutNullish(t); stripped != t {
-		// T | undefined is representable only when T's Go zero value is nil.
+		hasNull := false
+		for _, p := range t.Types() {
+			if p.Flags()&checker.TypeFlagsNull != 0 {
+				hasNull = true
+			}
+		}
 		inner := m.goType(stripped)
-		if strings.HasPrefix(inner, "*") || strings.HasPrefix(inner, "func(") {
+		if strings.HasPrefix(inner, "*") || strings.HasPrefix(inner, "func(") || isClassInterface(inner) || (m.plan != nil && m.plan.unions[inner] != nil) {
 			return inner
+		}
+		if !hasNull && (inner == "float64" || inner == "string" || inner == "bool") {
+			return "rt.Opt[" + inner + "]"
 		}
 		return Dyn
 	}
@@ -221,6 +238,11 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			ret = " " + ret
 		}
 		return "func(" + strings.Join(params, ", ") + ")" + ret
+	}
+	if m.plan != nil {
+		if st := m.plan.resolveStruct(t, m); st != "" {
+			return "*" + st
+		}
 	}
 	return Dyn
 }

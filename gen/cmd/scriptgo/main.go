@@ -102,6 +102,18 @@ func build(entry, out string) int {
 		}
 		failed += len(e.Unsupported)
 	}
+	if typesSrc := plan.EmitTypesFile(); typesSrc != "" {
+		src := []byte(typesSrc)
+		if formatted, err := format.Source(src); err == nil {
+			src = formatted
+		} else {
+			fmt.Fprintln(os.Stderr, "scriptgo: generated types file does not parse:", err)
+		}
+		if err := os.WriteFile(filepath.Join(out, "scriptgo_types.go"), src, 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+	}
 	if failed > 0 {
 		return 3
 	}

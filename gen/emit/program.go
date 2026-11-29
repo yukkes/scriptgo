@@ -33,12 +33,47 @@ type Plan struct {
 	// derived marks the classes something extends.
 	base    map[*ast.Node]*ast.Node
 	derived map[*ast.Node]bool
+	// structs, unions and converters generated across all modules.
+	usedNames     map[string]bool
+	implemented   map[*ast.Symbol]bool
+	structs       map[string]*structInfo
+	structOrder   []string
+	structBySym   map[*ast.Symbol]string
+	structByShape map[string]string
+	resolving     map[*checker.Type]bool
+	anonSeq       int
+	unions        map[string]*unionInfo
+	unionOrder    []string
+	unionByKey    map[string]string
+	structUnions  map[string][]*unionInfo
+	convNames     map[string]string
+	convBodies    map[string]string
+	convOrder     []string
 }
 
 // NewPlan collects the program's own source files: every file that is not a
 // default library, a declaration file, or a file under node_modules.
 func NewPlan(program *compiler.Program, c *checker.Checker) *Plan {
-	p := &Plan{program: program, c: c, byFile: map[*ast.SourceFile]*Module{}, names: map[*ast.Node]string{}, classes: map[*ast.Node]string{}, base: map[*ast.Node]*ast.Node{}, derived: map[*ast.Node]bool{}}
+	p := &Plan{
+		program:       program,
+		c:             c,
+		byFile:        map[*ast.SourceFile]*Module{},
+		names:         map[*ast.Node]string{},
+		classes:       map[*ast.Node]string{},
+		base:          map[*ast.Node]*ast.Node{},
+		derived:       map[*ast.Node]bool{},
+		usedNames:     map[string]bool{},
+		implemented:   map[*ast.Symbol]bool{},
+		structs:       map[string]*structInfo{},
+		structBySym:   map[*ast.Symbol]string{},
+		structByShape: map[string]string{},
+		resolving:     map[*checker.Type]bool{},
+		unions:        map[string]*unionInfo{},
+		unionByKey:    map[string]string{},
+		structUnions:  map[string][]*unionInfo{},
+		convNames:     map[string]string{},
+		convBodies:    map[string]string{},
+	}
 	stems := map[string]int{}
 	for _, sf := range program.GetSourceFiles() {
 		if sf.IsDeclarationFile || program.IsSourceFileDefaultLibrary(sf.Path()) || strings.Contains(sf.FileName(), "/node_modules/") {
@@ -58,6 +93,7 @@ func NewPlan(program *compiler.Program, c *checker.Checker) *Plan {
 	}
 	p.assignNames()
 	p.linkClasses()
+	p.collectImplementedInterfaces()
 	return p
 }
 
@@ -185,8 +221,11 @@ func (p *Plan) assignNames() {
 			name = d.m.Stem + "_" + d.name
 		}
 		p.names[d.node] = name
+		p.usedNames[name] = true
 		if ast.IsClassDeclaration(d.node) {
 			p.classes[d.node] = name
+			p.usedNames["New"+name] = true
+			p.usedNames[name+"Like"] = true
 		}
 	}
 }

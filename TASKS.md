@@ -65,15 +65,14 @@
 
 Pi 本体で多用されるオブジェクト型・spread・判別共用体を Go の静的な型へ写し、コード膨張と動的呼び出しを抑える（[PLAN.md §2.3](PLAN.md)）。
 
-- [ ] **名前付き `interface` とオブジェクト型 `type` の `struct` 生成**（`gen/emit/types.go`, `gen/emit/program.go`, `gen/emit/expr.go`）
-  - 固定フィールドを持つ `interface` / `type` から Go の `struct` を生成し、オブジェクトリテラル初期化・プロパティ読み書き・省略可能フィールドを静的なフィールド操作にする。
-  - 完了条件: ネストした `interface` を持つ例が `rt.Value` を使わずに Go の `struct` ポインタへ変換され、Node と出力が一致する。
-- [ ] **無名オブジェクト型と構造的型付けの変換**（`gen/emit/types.go`, `gen/emit/emit.go`）
-  - 引数・戻り値のインライン型 `{ a: string; b: number }` の正規化構造体生成と、構造的に互換な別名 `struct` 間の詰め替えヘルパー生成を実装する。
-- [ ] **オブジェクト spread と残余プロパティ（`{ ...a, x: 1 }` / `const { x, ...rest } = a`）**（`gen/emit/expr.go`, `gen/emit/destructure.go`）
-  - 既知の `struct` 同士は浅いコピー＋フィールド上書きに展開し、動的型を含む場合はランタイムマージ関数を呼ぶ。
-- [ ] **プリミティブの nullish ユニオン（`number | undefined`, `string | undefined`, `boolean | undefined`）の静的表現**（`rt/`, `gen/emit/types.go`）
-  - `rt.Opt[T]`（値型）とポインタ表現のコードサイズ・割り当てを比較して決定し、`rt.Value` への退化をなくす。
+- [x] **名前付き `interface` とオブジェクト型 `type` の `struct` 生成**（`gen/emit/structs.go`, `gen/emit/types.go`, `gen/emit/program.go`, `gen/emit/expr.go`, `examples/structs.ts`）
+  - 固定フィールドを持つ `interface` / `type`（再帰型含む）から Go の `struct` を生成し、オブジェクトリテラル初期化・プロパティ読み書き・省略可能フィールドを静的なフィールド操作にした。
+- [x] **無名オブジェクト型と構造的型付けの変換**（`gen/emit/structs.go`, `gen/emit/expr.go`, `examples/structs.ts`）
+  - 引数・戻り値のインライン型 `{ x: number; y: number }` の正規化構造体生成と、構造的に互換な別名 `struct` 間の詰め替えヘルパー `conv_A_to_B`・`as_S` を実装。
+- [x] **オブジェクト spread と残余プロパティ（`{ ...a, x: 1 }` / `const { x, ...rest } = a`）**（`gen/emit/expr.go`, `gen/emit/destructure.go`, `rt/opt.go`, `examples/structs.ts`）
+  - 既知の `struct` 同士は浅いコピー＋フィールド上書きに展開し、Record・動的オブジェクト・配列残余も対応。
+- [x] **プリミティブの nullish ユニオン（`number | undefined`, `string | undefined`, `boolean | undefined`）の静的表現**（`rt/opt.go`, `gen/emit/types.go`, `gen/emit/expr.go`）
+  - ヒープ割り当てのない値型 `rt.Opt[T]` を採用し、`=== undefined`・`??`・オプショナルチェーン・省略可能フィールドを静的に処理。
 - [ ] **判別可能なユニオン型（Discriminated Unions）と型の絞り込み**（`gen/emit/types.go`, `gen/emit/stmt.go`, `gen/emit/expr.go`）
   - `{ type: "a", ... } | { type: "b", ... }` を Go の封じ込めインターフェース＋分岐ごとの `struct` に写し、`switch (x.type)` と `if (x.type === "a")` を Go の型 switch / 型アサーションに変換する。
   - 完了条件: LLM メッセージ／イベントを模したタグ付きユニオンの例が静的な型 switch に変換され、Node と一致する。

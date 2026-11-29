@@ -590,6 +590,12 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 	case ast.IsPropertyAccessExpression(target):
 		obj := e.expr(target.Expression())
 		prop := target.Name().Text()
+		if st := e.plan.structOf(obj.t); st != nil {
+			if f, ok := st.fieldMap[prop]; ok {
+				fieldRef := obj.c + "." + f.goName
+				return fieldRef + " = " + value(fieldRef)
+			}
+		}
 		if isClassPointer(obj.t) || isClassInterface(obj.t) {
 			s := e.c.GetSymbolAtLocation(target.Name())
 			if s != nil && s.Flags&ast.SymbolFlagsSetAccessor != 0 {

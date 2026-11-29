@@ -124,6 +124,7 @@ var identifier = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
 func Inspect(v Value) string { return inspect(v, 0) }
 
 func inspect(v Value, depth int) string {
+	v = unwrapOpt(v)
 	switch x := v.(type) {
 	case string:
 		if depth == 0 {

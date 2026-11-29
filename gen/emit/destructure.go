@@ -2,6 +2,7 @@ package emit
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 )
@@ -14,16 +15,23 @@ func (e *Emitter) destructure(pattern *ast.Node, src expr, declare bool) {
 	e.line("%s := %s", tmp, src.c)
 	e.line("_ = %s", tmp)
 	value := expr{c: tmp, t: src.t}
+	var seenKeys []string
 	for i, el := range pattern.AsBindingPattern().Elements.Nodes {
 		if ast.IsOmittedExpression(el) || el.Name() == nil {
 			continue
 		}
 		be := el.AsBindingElement()
-		if be.DotDotDotToken != nil {
-			e.fail(el, "rest element in a destructuring pattern")
-		}
 		var part expr
-		if ast.IsObjectBindingPattern(pattern) {
+		if be.DotDotDotToken != nil {
+			if ast.IsArrayBindingPattern(pattern) {
+				if !hasPrefix(value.t, "*rt.Array[") {
+					e.fail(el, "rest element on "+value.t)
+				}
+				part = expr{c: value.c + ".Slice(" + strconv.Itoa(i) + ".0)", t: value.t}
+			} else {
+				part = e.objectRest(value, seenKeys, el)
+			}
+		} else if ast.IsObjectBindingPattern(pattern) {
 			key := el.Name()
 			if be.PropertyName != nil {
 				key = be.PropertyName
@@ -31,6 +39,7 @@ func (e *Emitter) destructure(pattern *ast.Node, src expr, declare bool) {
 			if !ast.IsIdentifier(key) && !ast.IsStringLiteral(key) {
 				e.fail(el, "computed key in a destructuring pattern")
 			}
+			seenKeys = append(seenKeys, key.Text())
 			part = e.memberOf(value, key.Text(), pattern, el)
 		} else {
 			part = e.elementOf(value, i, be.Initializer != nil, el)
@@ -60,9 +69,36 @@ func (e *Emitter) destructure(pattern *ast.Node, src expr, declare bool) {
 	}
 }
 
+func (e *Emitter) objectRest(value expr, omit []string, el *ast.Node) expr {
+	want := e.paramType(el)
+	if dstSt, srcSt := e.plan.structOf(want), e.plan.structOf(value.t); dstSt != nil && srcSt != nil {
+		var inits []string
+		for _, f := range dstSt.fields {
+			if sf, ok := srcSt.fieldMap[f.tsName]; ok {
+				inits = append(inits, f.goName+": "+e.plan.convertFieldExpr(value.c+"."+sf.goName, sf.typ, f.typ))
+			}
+		}
+		return expr{c: "&" + dstSt.name + "{" + strings.Join(inits, ", ") + "}", t: want}
+	}
+	var quoted []string
+	for _, k := range omit {
+		quoted = append(quoted, strconv.Quote(k))
+	}
+	if hasPrefix(value.t, "*rt.Record[") {
+		return expr{c: "rt.OmitRecord(" + value.c + ", " + strings.Join(quoted, ", ") + ")", t: value.t}
+	}
+	return expr{c: "rt.OmitObject(" + value.c + ", " + strings.Join(quoted, ", ") + ")", t: Dyn}
+}
+
 // memberOf reads a property of a destructured value.
 func (e *Emitter) memberOf(value expr, key string, pattern, el *ast.Node) expr {
 	switch {
+	case e.plan.structOf(value.t) != nil:
+		st := e.plan.structOf(value.t)
+		if f, ok := st.fieldMap[key]; ok {
+			return expr{c: value.c + "." + f.goName, t: f.typ}
+		}
+		return expr{c: "rt.GetProp(" + value.c + ", " + strconv.Quote(key) + ")", t: Dyn}
 	case isClassPointer(value.t):
 		s := e.c.GetPropertyOfType(e.typeOf(pattern), key)
 		if s != nil && s.Flags&ast.SymbolFlagsGetAccessor != 0 {
@@ -110,6 +146,8 @@ func (e *Emitter) withDefault(part expr, init, el *ast.Node) expr {
 		test = "rt.IsUndefined(" + v + ")"
 	case nilable(part.t):
 		test = v + " == nil"
+	case func() bool { _, ok := isOptType(part.t); return ok }():
+		test = "!" + v + ".Ok"
 	default:
 		// A typed value is never undefined.
 		return part

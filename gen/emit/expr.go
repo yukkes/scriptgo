@@ -32,14 +32,45 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		if x.t == "" {
 			e.fail(n, "void value used")
 		}
+		if _, ok := isOptType(x.t); ok {
+			return x.c + ".OptValue()"
+		}
 		return x.c
 	case isClassInterface(want) && (isClassPointer(x.t) || isClassInterface(x.t)):
 		// Go converts a class struct pointer, or a derived class's interface,
 		// to a base class's interface implicitly.
 		return x.c
+	case e.plan.unions[want] != nil && e.plan.structOf(x.t) != nil:
+		return x.c
 	case x.t == "nil":
+		if _, ok := isOptType(want); ok {
+			return want + "{}"
+		}
 		return "nil"
-	case x.t == Dyn:
+	}
+	if inner, ok := isOptType(want); ok {
+		switch {
+		case x.t == inner:
+			return "rt.Some(" + x.c + ")"
+		case x.t == Dyn:
+			return "rt.OptFrom[" + inner + "](" + x.c + ")"
+		}
+	}
+	if inner, ok := isOptType(x.t); ok {
+		if want == inner {
+			return x.c + ".V"
+		}
+		if want == "bool" {
+			return e.truthy(x, n)
+		}
+	}
+	if fromSt, toSt := e.plan.structOf(x.t), e.plan.structOf(want); fromSt != nil && toSt != nil {
+		return e.plan.structConv(fromSt, toSt) + "(" + x.c + ")"
+	}
+	if x.t == Dyn {
+		if toSt := e.plan.structOf(want); toSt != nil {
+			return e.plan.structFromDyn(toSt) + "(" + x.c + ")"
+		}
 		switch want {
 		case "float64":
 			return "rt.ToNumber(" + x.c + ")"
@@ -64,10 +95,20 @@ func (e *Emitter) truthy(v expr, n *ast.Node) string {
 		return "(" + v.c + " != 0 && " + v.c + " == " + v.c + ")"
 	case v.t == "string":
 		return "(" + v.c + ` != "")`
-	case nilable(v.t):
+	case nilable(v.t) || e.plan.unions[v.t] != nil:
 		return "(" + v.c + " != nil)"
 	case v.t == Dyn:
 		return "rt.Truthy(" + v.c + ")"
+	}
+	if inner, ok := isOptType(v.t); ok {
+		switch inner {
+		case "bool":
+			return "(" + v.c + ".Ok && " + v.c + ".V)"
+		case "string":
+			return "(" + v.c + `.Ok && ` + v.c + `.V != "")`
+		case "float64":
+			return "(" + v.c + ".Ok && " + v.c + ".V != 0 && " + v.c + ".V == " + v.c + ".V)"
+		}
 	}
 	e.fail(n, "truthiness of "+v.t)
 	return ""
@@ -79,6 +120,9 @@ func (e *Emitter) toStringCode(v expr) string {
 		return v.c
 	case "float64":
 		return "rt.NumberToString(" + v.c + ")"
+	}
+	if _, ok := isOptType(v.t); ok {
+		return "rt.ToString(" + v.c + ".OptValue())"
 	}
 	return "rt.ToString(" + v.c + ")"
 }
@@ -119,8 +163,11 @@ func (e *Emitter) expr(n *ast.Node) expr {
 		inner := e.expr(n.Expression())
 		return expr{c: "(" + inner.c + ")", t: inner.t, k: inner.k}
 	case ast.IsAsExpression(n) || ast.IsNonNullExpression(n) || ast.IsSatisfiesExpression(n) || ast.IsTypeAssertion(n):
-		inner := e.expr(n.Expression())
 		want := e.goTypeOf(n)
+		if ast.IsObjectLiteralExpression(n.Expression()) && hasPrefix(want, "*rt.Record[") {
+			return e.recordLiteral(n.Expression(), want)
+		}
+		inner := e.expr(n.Expression())
 		if inner.t == Dyn && want != "" && want != Dyn {
 			return expr{c: e.coerce(inner, want, n), t: want}
 		}
@@ -217,8 +264,12 @@ func (e *Emitter) expr(n *ast.Node) expr {
 func (e *Emitter) identifier(n *ast.Node) expr {
 	switch n.Text() {
 	case "undefined":
-		if want := e.contextualGoType(n); nilable(want) {
+		want := e.contextualGoType(n)
+		if nilable(want) || e.plan.unions[want] != nil {
 			return expr{c: "nil", t: want}
+		}
+		if _, ok := isOptType(want); ok {
+			return expr{c: want + "{}", t: want}
 		}
 		return expr{c: "rt.Undefined", t: Dyn}
 	case "NaN":
@@ -310,27 +361,150 @@ func (e *Emitter) arrayLiteral(n *ast.Node) expr {
 }
 
 func (e *Emitter) objectLiteral(n *ast.Node) expr {
+	ctxType := e.c.GetContextualType(n, checker.ContextFlagsNone)
+	if ctxType != nil && ctxType.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
+		return e.dynamicObjectLiteral(n)
+	}
 	t := e.goTypeOf(n)
-	if !hasPrefix(t, "*rt.Record[") {
-		if ctx := e.contextualGoType(n); hasPrefix(ctx, "*rt.Record[") {
-			t = ctx
-		}
+	ctx := e.contextualGoType(n)
+	if hasPrefix(ctx, "*rt.Record[") {
+		t = ctx
+	} else if e.plan.structOf(ctx) != nil {
+		t = ctx
 	}
 	if hasPrefix(t, "*rt.Record[") {
 		return e.recordLiteral(n, t)
 	}
-	var parts []string
-	for _, p := range n.AsObjectLiteralExpression().Properties.Nodes {
+	if st := e.plan.structOf(t); st != nil {
+		return e.structLiteral(n, st)
+	}
+	return e.dynamicObjectLiteral(n)
+}
+
+func (e *Emitter) dynamicObjectLiteral(n *ast.Node) expr {
+	props := n.AsObjectLiteralExpression().Properties.Nodes
+	hasSpread := false
+	for _, p := range props {
+		if ast.IsSpreadAssignment(p) {
+			hasSpread = true
+			break
+		}
+	}
+	if !hasSpread {
+		var parts []string
+		for _, p := range props {
+			switch {
+			case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
+				parts = append(parts, strconv.Quote(p.Name().Text()), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
+			case ast.IsShorthandPropertyAssignment(p):
+				parts = append(parts, strconv.Quote(p.Name().Text()), e.coerce(e.identifier(p.Name()), Dyn, p))
+			default:
+				e.fail(p, "object literal member")
+			}
+		}
+		return expr{c: "rt.NewObject(" + strings.Join(parts, ", ") + ")", t: Dyn}
+	}
+	var segments, curKV []string
+	flushKV := func() {
+		if len(curKV) > 0 {
+			segments = append(segments, "rt.NewObject("+strings.Join(curKV, ", ")+")")
+			curKV = nil
+		}
+	}
+	for _, p := range props {
 		switch {
-		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
-			parts = append(parts, strconv.Quote(p.Name().Text()), e.expr(p.Initializer()).c)
+		case ast.IsSpreadAssignment(p):
+			flushKV()
+			segments = append(segments, e.coerce(e.expr(p.Expression()), Dyn, p.Expression()))
+		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
+			curKV = append(curKV, strconv.Quote(p.Name().Text()), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
 		case ast.IsShorthandPropertyAssignment(p):
-			parts = append(parts, strconv.Quote(p.Name().Text()), GoName(p.Name().Text()))
+			curKV = append(curKV, strconv.Quote(p.Name().Text()), e.coerce(e.identifier(p.Name()), Dyn, p))
 		default:
 			e.fail(p, "object literal member")
 		}
 	}
-	return expr{c: "rt.NewObject(" + strings.Join(parts, ", ") + ")", t: Dyn}
+	flushKV()
+	return expr{c: "rt.SpreadObject(" + strings.Join(segments, ", ") + ")", t: Dyn}
+}
+
+func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
+	props := n.AsObjectLiteralExpression().Properties.Nodes
+	hasSpread := false
+	for _, p := range props {
+		if ast.IsSpreadAssignment(p) {
+			hasSpread = true
+			break
+		}
+	}
+	if !hasSpread {
+		var inits []string
+		for _, p := range props {
+			var name string
+			var val expr
+			switch {
+			case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
+				name = p.Name().Text()
+				val = e.expr(p.Initializer())
+			case ast.IsShorthandPropertyAssignment(p):
+				name = p.Name().Text()
+				val = e.identifier(p.Name())
+			default:
+				e.fail(p, "object literal member")
+			}
+			f, ok := st.fieldMap[name]
+			if !ok {
+				continue
+			}
+			inits = append(inits, f.goName+": "+e.coerce(val, f.typ, p))
+		}
+		return expr{c: "&" + st.name + "{" + strings.Join(inits, ", ") + "}", t: "*" + st.name}
+	}
+	o := e.fresh("o")
+	var stmts []string
+	stmts = append(stmts, o+" := &"+st.name+"{}")
+	for _, p := range props {
+		switch {
+		case ast.IsSpreadAssignment(p):
+			src := e.expr(p.Expression())
+			sv := e.fresh("s")
+			stmts = append(stmts, sv+" := "+src.c)
+			if srcSt := e.plan.structOf(src.t); srcSt != nil {
+				if srcSt == st {
+					stmts = append(stmts, "if "+sv+" != nil { *"+o+" = *"+sv+" }")
+				} else {
+					var copies []string
+					for _, tf := range st.fields {
+						if sf, ok := srcSt.fieldMap[tf.tsName]; ok {
+							copies = append(copies, o+"."+tf.goName+" = "+e.plan.convertFieldExpr(sv+"."+sf.goName, sf.typ, tf.typ))
+						}
+					}
+					stmts = append(stmts, "if "+sv+" != nil { "+strings.Join(copies, "; ")+" }")
+				}
+			} else if src.t == Dyn {
+				var copies []string
+				for _, tf := range st.fields {
+					raw := "rt.GetProp(" + sv + ", " + strconv.Quote(tf.tsName) + ")"
+					copies = append(copies, "if rt.HasProp("+sv+", "+strconv.Quote(tf.tsName)+") { "+o+"."+tf.goName+" = "+e.plan.convertFieldExpr(raw, Dyn, tf.typ)+" }")
+				}
+				stmts = append(stmts, "if !rt.IsNullish("+sv+") { "+strings.Join(copies, "; ")+" }")
+			} else {
+				e.fail(p, "spread of "+src.t+" into *"+st.name)
+			}
+		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
+			if f, ok := st.fieldMap[p.Name().Text()]; ok {
+				stmts = append(stmts, o+"."+f.goName+" = "+e.coerce(e.expr(p.Initializer()), f.typ, p.Initializer()))
+			}
+		case ast.IsShorthandPropertyAssignment(p):
+			if f, ok := st.fieldMap[p.Name().Text()]; ok {
+				stmts = append(stmts, o+"."+f.goName+" = "+e.coerce(e.identifier(p.Name()), f.typ, p))
+			}
+		default:
+			e.fail(p, "object literal member")
+		}
+	}
+	stmts = append(stmts, "return "+o)
+	return expr{c: "func() *" + st.name + " { " + strings.Join(stmts, "; ") + " }()", t: "*" + st.name}
 }
 
 func (e *Emitter) prefixUnary(n *ast.Node) expr {
@@ -367,7 +541,7 @@ func (e *Emitter) binary(n *ast.Node) expr {
 		switch {
 		case hasPrefix(obj.t, "*rt.Record["):
 			return expr{c: obj.c + ".Has(" + key + ")", t: "bool"}
-		case obj.t == Dyn:
+		case e.plan.structOf(obj.t) != nil || obj.t == Dyn || isClassPointer(obj.t) || isClassInterface(obj.t):
 			return expr{c: "rt.HasProp(" + obj.c + ", " + key + ")", t: "bool"}
 		}
 		e.fail(n, "in on "+obj.t)
@@ -421,10 +595,13 @@ func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) s
 		if left.t == "float64" && right.t == "float64" {
 			return left.c + " + " + right.c
 		}
-		if left.t == "string" || right.t == "string" {
+		if e.m.isNumber(e.typeOf(ln)) && e.m.isNumber(e.typeOf(rn)) {
+			return numc(left, ln) + " + " + numc(right, rn)
+		}
+		if left.t == "string" || right.t == "string" || e.m.isString(e.typeOf(ln)) || e.m.isString(e.typeOf(rn)) {
 			return e.toStringCode(left) + " + " + e.toStringCode(right)
 		}
-		return "rt.Add(" + left.c + ", " + right.c + ")"
+		return "rt.Add(" + e.coerce(left, Dyn, ln) + ", " + e.coerce(right, Dyn, rn) + ")"
 	case "-", "*", "/":
 		return numc(left, ln) + " " + op + " " + numc(right, rn)
 	case "%":
@@ -453,8 +630,35 @@ func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) s
 			eq, ne = ne, eq
 		}
 		_ = ne
-		if other != nil && nilable(other.t) {
+		if other != nil && (nilable(other.t) || e.plan.unions[other.t] != nil) {
 			return other.c + " " + eq + " nil"
+		}
+		if other != nil {
+			if _, ok := isOptType(other.t); ok {
+				if loose || isUndefinedLiteral(ln) || isUndefinedLiteral(rn) {
+					if negate {
+						return other.c + ".Ok"
+					}
+					return "!" + other.c + ".Ok"
+				}
+				// opt === null is always false; opt !== null is always true
+				if negate {
+					return "true"
+				}
+				return "false"
+			}
+		}
+		if inner, ok := isOptType(left.t); ok && right.t == inner {
+			if negate {
+				return "(!" + left.c + ".Ok || " + left.c + ".V != " + right.c + ")"
+			}
+			return "(" + left.c + ".Ok && " + left.c + ".V == " + right.c + ")"
+		}
+		if inner, ok := isOptType(right.t); ok && left.t == inner {
+			if negate {
+				return "(!" + right.c + ".Ok || " + left.c + " != " + right.c + ".V)"
+			}
+			return "(" + right.c + ".Ok && " + left.c + " == " + right.c + ".V)"
 		}
 		bang := ""
 		if negate {
@@ -464,7 +668,9 @@ func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) s
 			return bang + "rt.IsNullish(" + other.c + ")"
 		}
 		if left.t == right.t && left.t != Dyn && left.t != "" {
-			return left.c + " " + eq + " " + right.c
+			if _, ok := isOptType(left.t); !ok {
+				return left.c + " " + eq + " " + right.c
+			}
 		}
 		f := "rt.StrictEquals"
 		if loose {
@@ -549,7 +755,7 @@ func (e *Emitter) logical(n *ast.Node) expr {
 		return expr{c: left.c + " " + op + " " + right, t: "bool"}
 	}
 	rightExpr := e.expr(be.Right)
-	if kind == ast.KindQuestionQuestionToken && t != Dyn && !canCoerce(rightExpr.t, t) {
+	if kind == ast.KindQuestionQuestionToken && t != Dyn && !e.canCoerce(rightExpr.t, t) {
 		if isEmptyArrayLiteral(be.Right) && hasPrefix(t, "*rt.Array[") {
 			el := t[len("*rt.Array[") : len(t)-1]
 			rightExpr = expr{c: "rt.NewArray[" + el + "]()", t: t}
@@ -563,8 +769,10 @@ func (e *Emitter) logical(n *ast.Node) expr {
 	switch kind {
 	case ast.KindQuestionQuestionToken:
 		switch {
-		case nilable(left.t):
+		case nilable(left.t) || e.plan.unions[left.t] != nil:
 			test = v + " != nil"
+		case func() bool { _, ok := isOptType(left.t); return ok }():
+			test = v + ".Ok"
 		case left.t == Dyn:
 			test = "!rt.IsNullish(" + v + ")"
 		default:
@@ -580,9 +788,22 @@ func (e *Emitter) logical(n *ast.Node) expr {
 	return expr{c: "func() " + t + " { if " + v + " := " + left.c + "; " + test + " { return " + keep + " }; return " + right + " }()", t: t}
 }
 
-func canCoerce(from, want string) bool {
-	return want == "" || from == want || want == Dyn || from == "nil" || from == Dyn ||
-		(isClassInterface(want) && (isClassPointer(from) || isClassInterface(from)))
+func (e *Emitter) canCoerce(from, want string) bool {
+	if want == "" || from == want || want == Dyn || from == "nil" || from == Dyn ||
+		(isClassInterface(want) && (isClassPointer(from) || isClassInterface(from))) ||
+		(e.plan.unions[want] != nil && e.plan.structOf(from) != nil) {
+		return true
+	}
+	if inner, ok := isOptType(want); ok && from == inner {
+		return true
+	}
+	if inner, ok := isOptType(from); ok && want == inner {
+		return true
+	}
+	if e.plan.structOf(from) != nil && e.plan.structOf(want) != nil {
+		return true
+	}
+	return false
 }
 
 func isEmptyArrayLiteral(n *ast.Node) bool {
@@ -690,9 +911,14 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 	}
 	v := e.fresh("v")
 	var test string
+	presetVal := expr{c: v, t: obj.t}
 	switch {
-	case nilable(obj.t):
+	case nilable(obj.t) || e.plan.unions[obj.t] != nil:
 		test = v + " == nil"
+	case func() bool { _, ok := isOptType(obj.t); return ok }():
+		inner, _ := isOptType(obj.t)
+		test = "!" + v + ".Ok"
+		presetVal = expr{c: v + ".V", t: inner}
 	case obj.t == Dyn:
 		test = "rt.IsNullish(" + v + ")"
 	}
@@ -701,7 +927,7 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 	if _, nullish := e.m.withoutNullish(e.typeOf(n)); !nullish && e.typeOf(n).Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) == 0 {
 		test = ""
 	}
-	e.preset[object] = expr{c: v, t: obj.t}
+	e.preset[object] = presetVal
 	e.plainRoot[root] = true
 	e.inChain[n] = true
 	inner := e.expr(n)
@@ -764,20 +990,54 @@ func (e *Emitter) maybeMissing(n *ast.Node) expr {
 // recordLiteral builds a dictionary record from an object literal.
 func (e *Emitter) recordLiteral(n *ast.Node, t string) expr {
 	v := t[len("*rt.Record[") : len(t)-1]
-	var keys, values []string
-	for _, p := range n.AsObjectLiteralExpression().Properties.Nodes {
+	props := n.AsObjectLiteralExpression().Properties.Nodes
+	hasSpread := false
+	for _, p := range props {
+		if ast.IsSpreadAssignment(p) {
+			hasSpread = true
+			break
+		}
+	}
+	if !hasSpread {
+		var keys, values []string
+		for _, p := range props {
+			switch {
+			case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
+				keys = append(keys, strconv.Quote(p.Name().Text()))
+				values = append(values, e.coerce(e.expr(p.Initializer()), v, p.Initializer()))
+			case ast.IsShorthandPropertyAssignment(p):
+				keys = append(keys, strconv.Quote(p.Name().Text()))
+				values = append(values, e.coerce(e.identifier(p.Name()), v, p))
+			default:
+				e.fail(p, "record literal member")
+			}
+		}
+		return expr{c: "rt.NewRecord[" + v + "]([]string{" + strings.Join(keys, ", ") + "}, []" + v + "{" + strings.Join(values, ", ") + "})", t: t}
+	}
+	var parts, curK, curV []string
+	flush := func() {
+		if len(curK) > 0 {
+			parts = append(parts, "rt.NewRecord["+v+"]([]string{"+strings.Join(curK, ", ")+"}, []"+v+"{"+strings.Join(curV, ", ")+"})")
+			curK, curV = nil, nil
+		}
+	}
+	for _, p := range props {
 		switch {
+		case ast.IsSpreadAssignment(p):
+			flush()
+			parts = append(parts, e.coerce(e.expr(p.Expression()), t, p.Expression()))
 		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
-			keys = append(keys, strconv.Quote(p.Name().Text()))
-			values = append(values, e.coerce(e.expr(p.Initializer()), v, p.Initializer()))
+			curK = append(curK, strconv.Quote(p.Name().Text()))
+			curV = append(curV, e.coerce(e.expr(p.Initializer()), v, p.Initializer()))
 		case ast.IsShorthandPropertyAssignment(p):
-			keys = append(keys, strconv.Quote(p.Name().Text()))
-			values = append(values, e.coerce(e.identifier(p.Name()), v, p))
+			curK = append(curK, strconv.Quote(p.Name().Text()))
+			curV = append(curV, e.coerce(e.identifier(p.Name()), v, p))
 		default:
 			e.fail(p, "record literal member")
 		}
 	}
-	return expr{c: "rt.NewRecord[" + v + "]([]string{" + strings.Join(keys, ", ") + "}, []" + v + "{" + strings.Join(values, ", ") + "})", t: t}
+	flush()
+	return expr{c: "rt.SpreadRecord[" + v + "](" + strings.Join(parts, ", ") + ")", t: t}
 }
 
 func (e *Emitter) deleteExpr(n *ast.Node) expr {

@@ -26,13 +26,28 @@ func (e *Emitter) call(n *ast.Node) expr {
 	for ast.IsParenthesizedExpression(callee) {
 		callee = callee.Expression()
 	}
+	retType := func(sig *checker.Signature, fnType string) string {
+		if e.inChain[n] {
+			if fnType != "" {
+				if r, ok := funcReturnType(fnType); ok {
+					return r
+				}
+			}
+			if sig != nil && sig.Declaration() != nil {
+				if dsig := e.c.GetSignatureFromDeclaration(sig.Declaration()); dsig != nil {
+					return e.m.goType(e.c.GetReturnTypeOfSignature(dsig))
+				}
+			}
+		}
+		return e.goTypeOf(n)
+	}
 	if ast.IsPropertyAccessExpression(callee) {
 		if callee.AsPropertyAccessExpression().QuestionDotToken != nil && !e.plainRoot[callee] {
 			e.fail(callee, "optional chaining")
 		}
 		if fn, ok := e.namespaceMember(callee); ok {
 			sig := e.c.GetResolvedSignature(n)
-			return expr{c: fn.c + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
+			return expr{c: fn.c + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, fn.t)}
 		}
 		if x, ok := e.builtinCall(callee, args, n); ok {
 			return x
@@ -42,7 +57,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 		if ast.IsIdentifier(object) {
 			if cls := e.plan.className(e.c.GetSymbolAtLocation(object)); cls != "" {
 				sig := e.c.GetResolvedSignature(n)
-				return expr{c: cls + "_" + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
+				return expr{c: cls + "_" + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
 			}
 		}
 		if object.Kind == ast.KindSuperKeyword {
@@ -52,7 +67,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 				e.fail(n, "super call outside a derived class")
 			}
 			sig := e.c.GetResolvedSignature(n)
-			return expr{c: "this." + e.plan.nameOf(base) + "." + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
+			return expr{c: "this." + e.plan.nameOf(base) + "." + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
 		}
 		if e.m.className(e.objectType(object)) != "" {
 			obj := e.expr(object)
@@ -61,7 +76,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 			if object.Kind == ast.KindThisKeyword {
 				target = e.virtualThis(callee.Name())
 			}
-			return expr{c: target + "." + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
+			return expr{c: target + "." + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
 		}
 		e.fail(n, "method call "+method+" on "+e.goTypeOf(object))
 	}
@@ -74,18 +89,37 @@ func (e *Emitter) call(n *ast.Node) expr {
 			e.fail(n, "call of a dynamic value")
 		}
 		sig := e.c.GetResolvedSignature(n)
-		return expr{c: target.c + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
+		return expr{c: target.c + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, target.t)}
 	}
 	target := e.expr(callee)
 	if hasPrefix(target.t, "func(") {
 		sig := e.c.GetResolvedSignature(n)
-		return expr{c: target.c + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
+		return expr{c: target.c + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, target.t)}
 	}
 	if target.t == Dyn {
 		e.fail(n, "call of a dynamic value")
 	}
 	e.fail(n, "call of "+callee.Kind.String())
 	return expr{}
+}
+
+func funcReturnType(t string) (string, bool) {
+	if !strings.HasPrefix(t, "func(") {
+		return "", false
+	}
+	depth := 0
+	for i := 4; i < len(t); i++ {
+		switch t[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return strings.TrimSpace(t[i+1:]), true
+			}
+		}
+	}
+	return "", false
 }
 
 func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Node) string {
@@ -210,6 +244,9 @@ func isUndefinedLiteral(n *ast.Node) bool {
 func zeroOf(t string) string {
 	if nilable(t) {
 		return "nil"
+	}
+	if _, ok := isOptType(t); ok {
+		return t + "{}"
 	}
 	return "rt.Undefined"
 }
@@ -500,8 +537,12 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			case "assign":
 				if len(args) >= 1 {
 					var parts []string
-					for _, a := range args {
-						parts = append(parts, e.expr(a).c)
+					for i, a := range args {
+						if i == 0 && ast.IsObjectLiteralExpression(a) {
+							parts = append(parts, e.dynamicObjectLiteral(a).c)
+						} else {
+							parts = append(parts, e.coerce(e.expr(a), Dyn, a))
+						}
 					}
 					return expr{c: "rt.ObjectAssign(" + strings.Join(parts, ", ") + ")", t: Dyn}, true
 				}
@@ -977,6 +1018,12 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		f := map[string]string{"segment": "Segment", "index": "Index", "input": "Input", "isWordLike": "IsWordLike"}[name]
 		t := map[string]string{"segment": "string", "index": "float64", "input": "string", "isWordLike": Dyn}[name]
 		return expr{c: obj.c + "." + f, t: t}
+	case e.plan.structOf(obj.t) != nil:
+		st := e.plan.structOf(obj.t)
+		if f, ok := st.fieldMap[name]; ok {
+			return expr{c: obj.c + "." + f.goName, t: f.typ}
+		}
+		return expr{c: "rt.GetProp(" + obj.c + ", " + strconv.Quote(name) + ")", t: Dyn}
 	case isClassPointer(obj.t) || isClassInterface(obj.t):
 		s := e.c.GetSymbolAtLocation(n.Name())
 		if s != nil && s.Flags&ast.SymbolFlagsGetAccessor != 0 {

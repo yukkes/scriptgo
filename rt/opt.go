@@ -1,0 +1,147 @@
+package rt
+
+// Opt holds an optional primitive value (number | undefined, string | undefined,
+// boolean | undefined) without heap allocation or boxing. The zero value
+// represents undefined (Ok == false).
+type Opt[T any] struct {
+	V  T
+	Ok bool
+}
+
+// Some wraps a present value in an Opt.
+func Some[T any](v T) Opt[T] { return Opt[T]{V: v, Ok: true} }
+
+// None is an absent Opt (undefined).
+func None[T any]() Opt[T] { return Opt[T]{} }
+
+// Or returns the value if present, otherwise fallback.
+func (o Opt[T]) Or(fallback T) T {
+	if o.Ok {
+		return o.V
+	}
+	return fallback
+}
+
+// OptValue converts an Opt to a dynamic Value (V or Undefined).
+func (o Opt[T]) OptValue() Value {
+	if !o.Ok {
+		return Undefined
+	}
+	return o.V
+}
+
+// OptFrom extracts an Opt[T] from a dynamic Value.
+func OptFrom[T any](v Value) Opt[T] {
+	if IsNullish(v) {
+		return Opt[T]{}
+	}
+	if x, ok := v.(T); ok {
+		return Opt[T]{V: x, Ok: true}
+	}
+	var zero T
+	switch any(zero).(type) {
+	case float64:
+		return Opt[T]{V: any(ToNumber(v)).(T), Ok: true}
+	case string:
+		return Opt[T]{V: any(ToString(v)).(T), Ok: true}
+	case bool:
+		return Opt[T]{V: any(Truthy(v)).(T), Ok: true}
+	}
+	return Opt[T]{}
+}
+
+type optValuer interface{ OptValue() Value }
+
+// SpreadObject builds a new dynamic *Object by copying own properties from
+// each source (an *Object, *Record, Inspectable struct, or key-value pair
+// slice passed via ObjectProps) in order.
+func SpreadObject(parts ...Value) *Object {
+	out := NewObject()
+	for _, p := range parts {
+		if IsNullish(p) {
+			continue
+		}
+		switch s := p.(type) {
+		case *Object:
+			for _, k := range s.keys {
+				out.Put(k, s.props[k])
+			}
+		case interface{ inspectRecord() ([]string, []Value) }:
+			ks, vs := s.inspectRecord()
+			for i, k := range ks {
+				out.Put(k, vs[i])
+			}
+		case Inspectable:
+			_, ks, vs := s.InspectFields()
+			for i, k := range ks {
+				out.Put(k, vs[i])
+			}
+		}
+	}
+	return out
+}
+
+// SpreadRecord builds a new *Record[V] by merging records and key-value maps in order.
+func SpreadRecord[V any](parts ...*Record[V]) *Record[V] {
+	out := NewRecord[V](nil, nil)
+	for _, p := range parts {
+		if p == nil {
+			continue
+		}
+		p.m.Entries(func(k string, v V) bool {
+			out.Set(k, v)
+			return true
+		})
+	}
+	return out
+}
+
+// OmitObject returns a new *Object containing all own properties of src except omit.
+func OmitObject(src Value, omit ...string) *Object {
+	skip := map[string]bool{}
+	for _, k := range omit {
+		skip[k] = true
+	}
+	out := NewObject()
+	switch s := src.(type) {
+	case *Object:
+		for _, k := range s.keys {
+			if !skip[k] {
+				out.Put(k, s.props[k])
+			}
+		}
+	case interface{ inspectRecord() ([]string, []Value) }:
+		ks, vs := s.inspectRecord()
+		for i, k := range ks {
+			if !skip[k] {
+				out.Put(k, vs[i])
+			}
+		}
+	case Inspectable:
+		_, ks, vs := s.InspectFields()
+		for i, k := range ks {
+			if !skip[k] {
+				out.Put(k, vs[i])
+			}
+		}
+	}
+	return out
+}
+
+// OmitRecord returns a new *Record[V] containing all keys of src except omit.
+func OmitRecord[V any](src *Record[V], omit ...string) *Record[V] {
+	skip := map[string]bool{}
+	for _, k := range omit {
+		skip[k] = true
+	}
+	out := NewRecord[V](nil, nil)
+	if src != nil {
+		src.m.Entries(func(k string, v V) bool {
+			if !skip[k] {
+				out.Set(k, v)
+			}
+			return true
+		})
+	}
+	return out
+}

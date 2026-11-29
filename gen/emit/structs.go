@@ -1,0 +1,417 @@
+package emit
+
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/checker"
+)
+
+type structField struct {
+	tsName   string
+	goName   string
+	typ      string
+	optional bool
+}
+
+type structInfo struct {
+	name     string
+	fields   []structField
+	fieldMap map[string]structField
+}
+
+// fieldGoName turns a JS property name into a valid Go struct field name.
+func fieldGoName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteRune('_')
+		}
+	}
+	s := b.String()
+	if s == "" || s == "_" || (s[0] >= '0' && s[0] <= '9') {
+		s = "f_" + s
+	}
+	return GoName(s)
+}
+
+// collectImplementedInterfaces records every interface that a program class
+// implements, so those interfaces are not turned into concrete structs.
+func (p *Plan) collectImplementedInterfaces() {
+	for decl := range p.classes {
+		clauses := decl.AsClassDeclaration().HeritageClauses
+		if clauses == nil {
+			continue
+		}
+		for _, h := range clauses.Nodes {
+			hc := h.AsHeritageClause()
+			if hc.Token != ast.KindImplementsKeyword {
+				continue
+			}
+			for _, tn := range hc.Types.Nodes {
+				if sym := p.c.GetSymbolAtLocation(tn.Expression()); sym != nil {
+					if sym.Flags&ast.SymbolFlagsAlias != 0 {
+						if t := p.c.GetAliasedSymbol(sym); t != nil {
+							sym = t
+						}
+					}
+					p.implemented[sym] = true
+				}
+			}
+		}
+	}
+}
+
+// structOf returns the structInfo if t is "*<StructName>" for a generated struct.
+func (p *Plan) structOf(t string) *structInfo {
+	if !strings.HasPrefix(t, "*") {
+		return nil
+	}
+	return p.structs[t[1:]]
+}
+
+// resolveStruct maps a plain TypeScript object/interface type to a generated
+// Go struct name, or "" if the type should not be a struct.
+func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
+	if t == nil || t.Flags()&checker.TypeFlagsObject == 0 {
+		return ""
+	}
+	if len(p.c.GetSignaturesOfType(t, checker.SignatureKindCall)) > 0 ||
+		len(p.c.GetSignaturesOfType(t, checker.SignatureKindConstruct)) > 0 ||
+		len(p.c.GetIndexInfosOfType(t)) > 0 {
+		return ""
+	}
+	if s := t.Symbol(); s != nil {
+		if s.Flags&ast.SymbolFlagsClass != 0 || m.isLib(s) || p.implemented[s] {
+			return ""
+		}
+	}
+	props := p.c.GetPropertiesOfType(t)
+	if len(props) == 0 {
+		return ""
+	}
+	for _, prop := range props {
+		if strings.HasPrefix(prop.Name, "__@") {
+			return ""
+		}
+		if prop.Flags&ast.SymbolFlagsMethod != 0 {
+			return ""
+		}
+		if m.isLib(prop) {
+			return ""
+		}
+		// Reject callable properties if the property declaration itself is a method signature.
+		if prop.ValueDeclaration != nil && prop.ValueDeclaration.Kind == ast.KindMethodSignature {
+			return ""
+		}
+	}
+
+	// Check if this is a non-generic named interface or type alias in the program.
+	var namedSym *ast.Symbol
+	if al := t.Alias(); al != nil && al.Symbol() != nil && len(al.TypeArguments()) == 0 && !m.isLib(al.Symbol()) {
+		if d := p.declarationOf(al.Symbol()); d != nil && ast.IsTypeAliasDeclaration(d) && len(d.TypeParameters()) == 0 && p.byFile[ast.GetSourceFileOfNode(d)] != nil {
+			namedSym = al.Symbol()
+		}
+	} else if s := t.Symbol(); s != nil && !m.isLib(s) {
+		if d := p.declarationOf(s); d != nil && ast.IsInterfaceDeclaration(d) && len(d.TypeParameters()) == 0 && p.byFile[ast.GetSourceFileOfNode(d)] != nil {
+			namedSym = s
+		}
+	}
+
+	if namedSym != nil {
+		if name, ok := p.structBySym[namedSym]; ok {
+			return name
+		}
+		name := p.allocStructName(namedSym)
+		st := &structInfo{name: name, fieldMap: map[string]structField{}}
+		p.structBySym[namedSym] = name
+		p.structs[name] = st
+		p.structOrder = append(p.structOrder, name)
+		p.populateStruct(st, props, m)
+		return name
+	}
+
+	// Guard against recursive anonymous object types.
+	if p.resolving[t] {
+		return ""
+	}
+	p.resolving[t] = true
+	defer delete(p.resolving, t)
+
+	fields := p.buildFields(props, m)
+	key := shapeKey(fields)
+	if name, ok := p.structByShape[key]; ok {
+		return name
+	}
+	p.anonSeq++
+	name := fmt.Sprintf("Obj%d", p.anonSeq)
+	for p.usedNames[name] {
+		p.anonSeq++
+		name = fmt.Sprintf("Obj%d", p.anonSeq)
+	}
+	p.usedNames[name] = true
+	st := &structInfo{name: name, fields: fields, fieldMap: map[string]structField{}}
+	for _, f := range fields {
+		st.fieldMap[f.tsName] = f
+	}
+	p.structByShape[key] = name
+	p.structs[name] = st
+	p.structOrder = append(p.structOrder, name)
+	return name
+}
+
+func (p *Plan) allocStructName(sym *ast.Symbol) string {
+	d := p.declarationOf(sym)
+	base := GoName(sym.Name)
+	if !p.usedNames[base] {
+		p.usedNames[base] = true
+		return base
+	}
+	stem := "t"
+	if f := ast.GetSourceFileOfNode(d); f != nil {
+		if mod := p.byFile[f]; mod != nil {
+			stem = mod.Stem
+		}
+	}
+	name := stem + "_" + sym.Name
+	for p.usedNames[name] {
+		name += "_"
+	}
+	p.usedNames[name] = true
+	return name
+}
+
+func (p *Plan) populateStruct(st *structInfo, props []*ast.Symbol, m *typeMapper) {
+	fields := p.buildFields(props, m)
+	st.fields = fields
+	for _, f := range fields {
+		st.fieldMap[f.tsName] = f
+	}
+}
+
+func (p *Plan) buildFields(props []*ast.Symbol, m *typeMapper) []structField {
+	used := map[string]int{}
+	fields := make([]structField, 0, len(props))
+	for _, prop := range props {
+		pt := p.c.GetTypeOfSymbol(prop)
+		ft := m.goType(pt)
+		if ft == "" {
+			ft = Dyn
+		}
+		opt := prop.Flags&ast.SymbolFlagsOptional != 0
+		if opt && (ft == "float64" || ft == "string" || ft == "bool") {
+			ft = "rt.Opt[" + ft + "]"
+		}
+		gn := fieldGoName(prop.Name)
+		if used[gn] > 0 {
+			gn = fmt.Sprintf("%s_%d", gn, used[gn])
+		}
+		used[gn]++
+		fields = append(fields, structField{
+			tsName:   prop.Name,
+			goName:   gn,
+			typ:      ft,
+			optional: opt,
+		})
+	}
+	return fields
+}
+
+func shapeKey(fields []structField) string {
+	parts := make([]string, len(fields))
+	for i, f := range fields {
+		opt := ""
+		if f.optional {
+			opt = "?"
+		}
+		parts[i] = f.tsName + opt + ":" + f.typ
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ";")
+}
+
+// structConv registers and returns the name of a conversion function from *from to *to.
+func (p *Plan) structConv(from, to *structInfo) string {
+	key := from.name + "->" + to.name
+	if fn, ok := p.convNames[key]; ok {
+		return fn
+	}
+	fn := "conv_" + from.name + "_to_" + to.name
+	p.convNames[key] = fn
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("func %s(v *%s) *%s {\n", fn, from.name, to.name))
+	b.WriteString("\tif v == nil {\n\t\treturn nil\n\t}\n")
+	b.WriteString(fmt.Sprintf("\treturn &%s{\n", to.name))
+	for _, tf := range to.fields {
+		ff, ok := from.fieldMap[tf.tsName]
+		if !ok {
+			continue
+		}
+		val := p.convertFieldExpr("v."+ff.goName, ff.typ, tf.typ)
+		b.WriteString(fmt.Sprintf("\t\t%s: %s,\n", tf.goName, val))
+	}
+	b.WriteString("\t}\n}\n")
+	p.convOrder = append(p.convOrder, key)
+	p.convBodies[key] = b.String()
+	return fn
+}
+
+// structFromDyn registers and returns the name of a dynamic-to-struct converter.
+func (p *Plan) structFromDyn(to *structInfo) string {
+	key := "dyn->" + to.name
+	if fn, ok := p.convNames[key]; ok {
+		return fn
+	}
+	fn := "as_" + to.name
+	p.convNames[key] = fn
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("func %s(v rt.Value) *%s {\n", fn, to.name))
+	b.WriteString("\tif rt.IsNullish(v) {\n\t\treturn nil\n\t}\n")
+	b.WriteString(fmt.Sprintf("\tif s, ok := v.(*%s); ok {\n\t\treturn s\n\t}\n", to.name))
+	b.WriteString(fmt.Sprintf("\treturn &%s{\n", to.name))
+	for _, tf := range to.fields {
+		raw := "rt.GetProp(v, " + strconv.Quote(tf.tsName) + ")"
+		val := p.convertFieldExpr(raw, Dyn, tf.typ)
+		b.WriteString(fmt.Sprintf("\t\t%s: %s,\n", tf.goName, val))
+	}
+	b.WriteString("\t}\n}\n")
+	p.convOrder = append(p.convOrder, key)
+	p.convBodies[key] = b.String()
+	return fn
+}
+
+func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
+	if fromType == toType {
+		return src
+	}
+	if toType == Dyn {
+		if _, ok := isOptType(fromType); ok {
+			return src + ".OptValue()"
+		}
+		return src
+	}
+	if inner, ok := isOptType(toType); ok {
+		if fromType == inner {
+			return "rt.Some(" + src + ")"
+		}
+		if fromType == Dyn {
+			return "rt.OptFrom[" + inner + "](" + src + ")"
+		}
+	}
+	if inner, ok := isOptType(fromType); ok && toType == inner {
+		return src + ".V"
+	}
+	if fromSt, toSt := p.structOf(fromType), p.structOf(toType); fromSt != nil && toSt != nil {
+		return p.structConv(fromSt, toSt) + "(" + src + ")"
+	}
+	if fromType == Dyn {
+		if toSt := p.structOf(toType); toSt != nil {
+			return p.structFromDyn(toSt) + "(" + src + ")"
+		}
+		switch toType {
+		case "float64":
+			return "rt.ToNumber(" + src + ")"
+		case "string":
+			return "rt.ToString(" + src + ")"
+		case "bool":
+			return "rt.Truthy(" + src + ")"
+		}
+		return src + ".(" + toType + ")"
+	}
+	return src
+}
+
+// EmitTypesFile returns the generated Go source for shared data structs,
+// discriminated unions, and structural conversion helpers, or "" if none exist.
+func (p *Plan) EmitTypesFile() string {
+	if len(p.structOrder) == 0 && len(p.unionOrder) == 0 && len(p.convOrder) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("// Code generated by scriptgo. DO NOT EDIT.\n\npackage main\n\n")
+	b.WriteString("import (\n\t\"scriptgo/rt\"\n)\n\nvar _ rt.Value\n\n")
+
+	for _, name := range p.unionOrder {
+		u := p.unions[name]
+		b.WriteString(fmt.Sprintf("type %s interface {\n\tis%s()\n\t%s() string\n}\n\n", u.name, u.name, u.tagMethod))
+	}
+
+	for _, name := range p.structOrder {
+		st := p.structs[name]
+		b.WriteString(fmt.Sprintf("type %s struct {\n", st.name))
+		for _, f := range st.fields {
+			b.WriteString(fmt.Sprintf("\t%s %s\n", f.goName, f.typ))
+		}
+		b.WriteString("}\n\n")
+
+		// Union interface markers if this struct is a variant of any union.
+		for _, u := range p.structUnions[st.name] {
+			b.WriteString(fmt.Sprintf("func (s *%s) is%s() {}\n", st.name, u.name))
+			tf := st.fieldMap[u.tagProp]
+			b.WriteString(fmt.Sprintf("func (s *%s) %s() string { return s.%s }\n\n", st.name, u.tagMethod, tf.goName))
+		}
+
+		// InspectFields for console.log.
+		b.WriteString(fmt.Sprintf("func (s *%s) InspectFields() (string, []string, []rt.Value) {\n", st.name))
+		b.WriteString("\tvar ks []string\n\tvar vs []rt.Value\n")
+		for _, f := range st.fields {
+			if f.optional {
+				if _, ok := isOptType(f.typ); ok {
+					b.WriteString(fmt.Sprintf("\tif s.%s.Ok {\n\t\tks = append(ks, %q)\n\t\tvs = append(vs, s.%s.V)\n\t}\n", f.goName, f.tsName, f.goName))
+					continue
+				}
+				if nilable(f.typ) {
+					b.WriteString(fmt.Sprintf("\tif s.%s != nil {\n\t\tks = append(ks, %q)\n\t\tvs = append(vs, s.%s)\n\t}\n", f.goName, f.tsName, f.goName))
+					continue
+				}
+				if f.typ == Dyn {
+					b.WriteString(fmt.Sprintf("\tif !rt.IsUndefined(s.%s) {\n\t\tks = append(ks, %q)\n\t\tvs = append(vs, s.%s)\n\t}\n", f.goName, f.tsName, f.goName))
+					continue
+				}
+			}
+			val := "s." + f.goName
+			if _, ok := isOptType(f.typ); ok {
+				val += ".OptValue()"
+			}
+			b.WriteString(fmt.Sprintf("\tks = append(ks, %q)\n\tvs = append(vs, %s)\n", f.tsName, val))
+		}
+		b.WriteString("\treturn \"\", ks, vs\n}\n\n")
+
+		// GetField and SetField for dynamic interoperability.
+		b.WriteString(fmt.Sprintf("func (s *%s) GetField(name string) (rt.Value, bool) {\n\tswitch name {\n", st.name))
+		for _, f := range st.fields {
+			val := "s." + f.goName
+			if _, ok := isOptType(f.typ); ok {
+				val += ".OptValue()"
+			}
+			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\treturn %s, true\n", f.tsName, val))
+		}
+		b.WriteString("\t}\n\treturn nil, false\n}\n\n")
+
+		b.WriteString(fmt.Sprintf("func (s *%s) SetField(name string, v rt.Value) bool {\n\tswitch name {\n", st.name))
+		for _, f := range st.fields {
+			conv := p.convertFieldExpr("v", Dyn, f.typ)
+			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\ts.%s = %s\n\t\treturn true\n", f.tsName, f.goName, conv))
+		}
+		b.WriteString("\t}\n\treturn false\n}\n\n")
+	}
+
+	for i := 0; i < len(p.convOrder); i++ {
+		key := p.convOrder[i]
+		b.WriteString(p.convBodies[key])
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+type unionInfo struct {
+	name      string
+	tagProp   string
+	tagMethod string
+	variants  map[string]*structInfo // literal tag value -> variant struct
+}

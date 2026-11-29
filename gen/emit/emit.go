@@ -89,7 +89,7 @@ func New(plan *Plan, m *Module) *Emitter {
 		plainRoot: map[*ast.Node]bool{},
 		inChain:   map[*ast.Node]bool{},
 	}
-	e.m = &typeMapper{c: plan.c, classOf: plan.className, classType: plan.classType, isLib: e.isLib}
+	e.m = &typeMapper{c: plan.c, plan: plan, classOf: plan.className, classType: plan.classType, isLib: e.isLib}
 	e.countReferences(m.File.AsNode())
 	return e
 }

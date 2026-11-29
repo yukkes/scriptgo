@@ -29,9 +29,17 @@ var (
 // Func is a function held as a dynamic value. this is Undefined for a plain call.
 type Func func(this Value, args ...Value) Value
 
+func unwrapOpt(v Value) Value {
+	if o, ok := v.(optValuer); ok {
+		return o.OptValue()
+	}
+	return v
+}
+
 // IsNullish reports whether v is undefined or null. A nil interface or nil
 // pointer counts as undefined.
 func IsNullish(v Value) bool {
+	v = unwrapOpt(v)
 	switch v.(type) {
 	case nil, UndefinedType, NullType:
 		return true
@@ -41,6 +49,7 @@ func IsNullish(v Value) bool {
 
 // Truthy is ToBoolean.
 func Truthy(v Value) bool {
+	v = unwrapOpt(v)
 	switch x := v.(type) {
 	case nil, UndefinedType, NullType:
 		return false
@@ -56,6 +65,7 @@ func Truthy(v Value) bool {
 
 // TypeOf is the typeof operator.
 func TypeOf(v Value) string {
+	v = unwrapOpt(v)
 	switch v.(type) {
 	case nil, UndefinedType:
 		return "undefined"
@@ -80,6 +90,7 @@ func TypeOf(v Value) string {
 
 // ToNumber is the ToNumber abstract operation for the values this runtime holds.
 func ToNumber(v Value) float64 {
+	v = unwrapOpt(v)
 	switch x := v.(type) {
 	case nil, UndefinedType:
 		return math.NaN()
@@ -100,6 +111,7 @@ func ToNumber(v Value) float64 {
 
 // ToString is the ToString abstract operation.
 func ToString(v Value) string {
+	v = unwrapOpt(v)
 	switch x := v.(type) {
 	case nil, UndefinedType:
 		return "undefined"
@@ -122,6 +134,7 @@ func ToString(v Value) string {
 
 // StrictEquals is ===.
 func StrictEquals(a, b Value) bool {
+	a, b = unwrapOpt(a), unwrapOpt(b)
 	switch x := a.(type) {
 	case float64:
 		y, ok := b.(float64)
@@ -137,6 +150,7 @@ func StrictEquals(a, b Value) bool {
 
 // LooseEquals is == for the values this runtime holds.
 func LooseEquals(a, b Value) bool {
+	a, b = unwrapOpt(a), unwrapOpt(b)
 	if IsNullish(a) || IsNullish(b) {
 		return IsNullish(a) && IsNullish(b)
 	}
@@ -156,6 +170,7 @@ func LooseEquals(a, b Value) bool {
 }
 
 func isUndefined(v Value) bool {
+	v = unwrapOpt(v)
 	switch v.(type) {
 	case nil, UndefinedType:
 		return true
