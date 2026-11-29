@@ -1,0 +1,164 @@
+# scriptgo タスク一覧
+
+[PLAN.md](PLAN.md) に基づき、Pi Coding Agent 本体の自動変換と PiG と同じ Go ライブラリ群による移植を実現するための作業一覧。
+
+## 運用ルール
+
+- **状態の表記**: `[x]` 完了、`[-]` 作業中、`[ ]` 未着手。
+- **対象リポジトリの表記**: 特に記載のない項目は本リポジトリ（`scriptgo`）の作業。`[pi-scriptgo]` 付きは Pi 移植側リポジトリの作業。
+- **進め方**: 1 タスクごとに `examples/` の比較テストまたは単体テストを追加し、`scripts/test-examples.sh` と `scriptgo scan` で退行がないことを確かめてから次へ進む。Pi 本体の TS コードには一切パッチを当てない。
+
+---
+
+## 完了済み（基盤・初期構文）
+
+- [x] `typescript-go`（v7.0.2）をサブモジュール＋shim 方式で同一プロセスに組み込み、`build` / `scan` CLI を作成
+- [x] 基本型（`number`, `string`, `boolean`, `void`）、算術・比較・論理演算、IEEE 754 リテラル定数畳み込み（`examples/basics.ts`）
+- [x] 関数宣言・アロー関数・クロージャ、省略引数・既定値引数・可変長引数 `...rest`（`examples/params.ts`）
+- [x] クラス（フィールド、コンストラクタ、パラメータプロパティ、メソッド、getter/setter、static）（`examples/classes.ts`）
+- [x] プログラム内クラス間の単一継承（`<Class>Like` インターフェース、構造体埋め込み、`self` による仮想ディスパッチ、`super`、`instanceof`）（`examples/inheritance.ts`）
+- [x] 単一 Go パッケージへの複数 TS モジュール出力、名前衝突回避、ES モジュール順の `init_<stem>()` 実行、default / namespace import と re-export の一部（`examples/modules/`）
+- [x] オプショナルチェーン `?.`（プロパティ・要素・呼び出しの短絡評価）と Null 合体演算子 `??`（`examples/chains.ts`）
+- [x] オブジェクト・配列の分割代入（変数宣言・関数引数・入れ子・リネーム・既定値）（`examples/destructuring.ts`）
+- [x] `Array<T>`、挿入順を保つ `Map<K, V>` / `Set<T>`、配列スプレッド（`examples/sets.ts`）
+- [x] `github.com/dlclark/regexp2` による正規表現（リテラル、`new RegExp`、`test` / `exec` / `split` 等）（`examples/regex.ts`）
+- [x] `Error` と基本的な `throw` / `try` / `catch` / `finally`（`examples/errors.ts`）
+
+---
+
+## フェーズ 1: 基本構文と標準組み込みの仕上げ（`tui` の構文ブロッカー解消）
+
+`tui` パッケージ（47 ファイル）の `scriptgo scan` で検出された未対応構文（外部 `import` を除く）をすべて解消する。
+
+### 1.1 作業中の型と演算の完了
+- [-] **タプル型と辞書型 `Record<string, V>` の仕上げ**（`gen/emit/types.go`, `gen/emit/expr.go`, `rt/record.go`, `examples/records.ts`）
+  - 完了条件: `codes["missing"] ?? "none"` のように `Record` 要素アクセスと異なる型を結ぶ `??` / `||` が正しく型付けされ、`examples/records.ts` が Node と完全一致する。
+
+### 1.2 制御構文・モジュール構文・呼び出しの一般化
+- [ ] **`try` / `catch` / `finally` 内の `return` / `break` / `continue` 対応**（`gen/emit/stmt.go`）
+  - 名前付き戻り値と脱出種別タグを用い、補助関数を増やさずに `finally` 実行後の関数リターン・ループ脱出を再現する。
+  - 完了条件: `examples/errors.ts`（または新規例）に `try` 内 `return` / `break` / `continue` + `finally` のケースを追加して Node と一致する。
+- [ ] **残りの `export` 構文の対応**（`gen/emit/program.go`, `gen/emit/stmt.go`）
+  - `export { a, b as c }`、`export * from "./mod"`、`export * as ns from "./mod"`、`export type` などを漏れなく処理する。
+  - 完了条件: `tui` 走査の `export statement` 未対応（40 件）が 0 件になる。
+- [ ] **関数呼び出し・生成式の一般化**（`gen/emit/calls.go`, `gen/emit/expr.go`）
+  - 関数リテラル以外のコールバック変数渡し（`arr.map(fn)`）、スプレッド引数（`fn(...args)`）、括弧付き式の呼び出し（`(a || b)()`）、オプショナル呼び出しの残りケース、動的なコンストラクタ式の `new`、タグ付きテンプレートリテラルに対応する。
+  - 完了条件: 対応する例が Node と一致し、`tui` 走査から該当項目が消える。
+- [ ] **`in` 演算子と `delete` 演算子の対象拡大**（`gen/emit/expr.go`, `gen/emit/stmt.go`, `rt/dynamic.go`）
+  - `*rt.Record[V]` に加え、`rt.Value` や構造体に対する `"key" in obj` および `delete obj[k]` / `delete obj.k` に対応する。
+
+### 1.3 標準組み込みオブジェクト・メソッドの拡充
+- [ ] **文字列・正規表現メソッドの残り対応**（`gen/emit/calls.go`, `rt/strings.go`, `rt/regexp.go`）
+  - `String.prototype.match` / `matchAll`、正規表現またはコールバック関数を受け取る `replace` / `replaceAll`、正規表現区切りの `split`、`trimStart` / `trimEnd`、`codePointAt`、`isWellFormed`、`String.fromCharCode` / `fromCodePoint`。
+  - 完了条件: 正規表現・文字列操作の例が Node と一致し、`tui` の `replace` / `match` / `split` 未対応が 0 件になる。
+- [ ] **配列・Map・Set の残りメソッド対応**（`gen/emit/calls.go`, `rt/collections.go`）
+  - `Array.from`、`Array.isArray`、`Array.prototype.sort`（JS 互換の安定ソートと既定の文字列比較）、`splice`、`unshift`、`findIndex`、`flat` / `flatMap`、初期エントリ付き `new Map([...])`、プリミティブ値を返す `Map.get` の `undefined` 判定、`for-of` の対象イテラブル拡充。
+- [ ] **グローバル・`Number`・`Object`・`Symbol`・`Intl` 組み込み**（`rt/`）
+  - `Number.isFinite` / `isNaN` / `parseInt` / `parseFloat`、`Math.random`、`Object.keys` / `values` / `entries` / `assign` / `freeze`、`Symbol` / `Symbol.for`、`structuredClone`、`Intl.Segmenter`（PiG と同じ文字・単語境界分割ロジックを `rt` または束縛として用意）。
+- [ ] **`tui` パッケージの構文ブロッカー 0 件の確認**
+  - 完了条件: `scriptgo scan` を Pi の `tui` 全 47 ファイルに実行し、未束縛の外部 `import` 以外の `blockedUnits` が **0** になる。
+
+---
+
+## フェーズ 2: オブジェクト型とユニオン型の静的化（`rt.Value` 退化の削減）
+
+Pi 本体で多用されるオブジェクト型・spread・判別共用体を Go の静的な型へ写し、コード膨張と動的呼び出しを抑える（[PLAN.md §2.3](PLAN.md)）。
+
+- [ ] **名前付き `interface` とオブジェクト型 `type` の `struct` 生成**（`gen/emit/types.go`, `gen/emit/program.go`, `gen/emit/expr.go`）
+  - 固定フィールドを持つ `interface` / `type` から Go の `struct` を生成し、オブジェクトリテラル初期化・プロパティ読み書き・省略可能フィールドを静的なフィールド操作にする。
+  - 完了条件: ネストした `interface` を持つ例が `rt.Value` を使わずに Go の `struct` ポインタへ変換され、Node と出力が一致する。
+- [ ] **無名オブジェクト型と構造的型付けの変換**（`gen/emit/types.go`, `gen/emit/emit.go`）
+  - 引数・戻り値のインライン型 `{ a: string; b: number }` の正規化構造体生成と、構造的に互換な別名 `struct` 間の詰め替えヘルパー生成を実装する。
+- [ ] **オブジェクト spread と残余プロパティ（`{ ...a, x: 1 }` / `const { x, ...rest } = a`）**（`gen/emit/expr.go`, `gen/emit/destructure.go`）
+  - 既知の `struct` 同士は浅いコピー＋フィールド上書きに展開し、動的型を含む場合はランタイムマージ関数を呼ぶ。
+- [ ] **プリミティブの nullish ユニオン（`number | undefined`, `string | undefined`, `boolean | undefined`）の静的表現**（`rt/`, `gen/emit/types.go`）
+  - `rt.Opt[T]`（値型）とポインタ表現のコードサイズ・割り当てを比較して決定し、`rt.Value` への退化をなくす。
+- [ ] **判別可能なユニオン型（Discriminated Unions）と型の絞り込み**（`gen/emit/types.go`, `gen/emit/stmt.go`, `gen/emit/expr.go`）
+  - `{ type: "a", ... } | { type: "b", ... }` を Go の封じ込めインターフェース＋分岐ごとの `struct` に写し、`switch (x.type)` と `if (x.type === "a")` を Go の型 switch / 型アサーションに変換する。
+  - 完了条件: LLM メッセージ／イベントを模したタグ付きユニオンの例が静的な型 switch に変換され、Node と一致する。
+- [ ] **`rt.Value` 境界検査と動的クラスのプロパティ表生成**（`gen/emit/classes.go`, `rt/dynamic.go`）
+  - `rt.Value` に格納されうるクラスだけを静的に特定してプロパティ表を出力し（`reflect.MethodByName` は不使用）、`rt.Value` から型付き値への境界変換を整備する。
+- [ ] **`scan` に静的型率メトリクスを追加**（`gen/cmd/scriptgo/main.go`）
+  - 式・変数のうち静的な Go の型になった割合と `rt.Value` になった割合を JSON レポートに出力し、Pi 本体での型付け率を計測できるようにする。
+
+---
+
+## フェーズ 3: パッケージ束縛機構と `tui` マイルストーン実証（マイルストーン 1）
+
+PiG と同じ Go ライブラリを薄いアダプタ経由でつなぐ仕組み（[PLAN.md §2.8](PLAN.md)）を作り、`tui` パッケージでバイナリサイズと動作を実証する。
+
+- [ ] **`scriptgo.json` の設計と読み込み実装**（`gen/cmd/scriptgo/`, `gen/emit/program.go`）
+  - npm パッケージ名 → Go パッケージパスの対応表、および必要に応じた型オーバーライド設定を読み込む。
+- [ ] **束縛パッケージのコード生成**（`gen/emit/calls.go`, `gen/emit/expr.go`, `gen/emit/types.go`）
+  - 束縛されたパッケージからの named / default / namespace import を Go の import とパッケージ修飾呼び出しに変換し、アダプタ側の静的な Go 型をそのまま呼び出し側へ伝播させる。
+- [ ] **`scriptgo bindgen` と `--check` モードの実装**（`gen/cmd/scriptgo/`）
+  - プログラム本体が各 npm パッケージから実際に使っている関数・クラス・プロパティと期待シグネチャだけを抽出し、アダプタの Go スタブ生成および不足シンボルの差分検査を行う。
+- [ ] **アダプタ用ランタイムヘルパーの整備**（`rt/`）
+  - `rt.Must[T](val T, err error) T`（`error` を JS 例外に変換）、`[]T` と `*rt.Array[T]` のゼロコピーラッパなどを追加する。
+- [ ] **`[pi-scriptgo]` リポジトリの初期セットアップと `tui` 依存アダプタの作成**
+  - PiG と同じ Go 実装（`widthx` / `get-east-asian-width`、`marked` + `marked-cjk-friendly`、`highlight.js`、`chalk` 等）を取り込み、`bindgen` で抽出した使用断面に対するアダプタと Node 対比の単体テストを作る。
+- [ ] **`[pi-scriptgo]` マイルストーン 1 検証: `tui` パッケージのビルドとサイズ計測**
+  - 完了条件:
+    1. Pi の `tui` パッケージが本体パッチ 0 で Go に変換・ビルドでき、描画テストが Node 版と一致する。
+    2. 生成バイナリの `tui` 相当分のマシンコード（`.text`）が、PiG の対応パッケージの **2 倍以内** であることを確認する。
+
+---
+
+## フェーズ 4: 非同期処理（`async` / `await` / ジェネレータ）と協調スケジューラ
+
+関数分割を行わずに JS のシングルスレッド意味論と microtask 順序を再現する（[PLAN.md §2.5](PLAN.md)）。
+
+- [ ] **シングルトークン協調スケジューラとタイマーの実装**（`rt/loop.go`）
+  - 同時に 1 つの JS ゴルーチンだけが実行権トークンを持つスケジューラ、microtask キュー、`queueMicrotask`、`setTimeout` / `clearTimeout`、`setImmediate` を実装する。
+  - 完了条件: microtask と timer が入り組んだ順序検証テストが Node と 1 行ずつ同じ順序で出力される。
+- [ ] **`rt.Promise[T]` と `async` / `await` のコード生成**（`rt/promise.go`, `gen/emit/stmt.go`, `gen/emit/expr.go`）
+  - `new Promise`、`Promise.resolve` / `reject` / `all` / `allSettled` / `race` / `any`、`.then` / `.catch` / `.finally`、および `async` 関数内での `await`（トークン解放→待機→再開）と例外伝播（unhandled rejection 含む）を実装する。
+- [ ] **Go のブロッキング処理と `AbortSignal` のブリッジ**（`rt/`）
+  - 裏のゴルーチンで Go ライブラリを実行してイベントループへ結果を戻す `rt.Async` と、JS の `AbortController` / `AbortSignal` を Go の `context.Context` に連動させるヘルパーを実装する。
+- [ ] **ジェネレータ（`function*`）と非同期ジェネレータ（`async function*` / `for await`）の対応**（`gen/emit/`, `rt/`）
+  - LLM の SSE ストリーム処理で使われる `async function*`、`yield`、`yield*`、`for await (const ev of stream)` に対応する。
+  - 完了条件: 非同期ストリームの生成・消費・途中 `break` / 例外中断の例が Node と一致する。
+
+---
+
+## フェーズ 5: ワークスペース分割と Node 組み込みランタイム
+
+モノレポ構成の Pi 全体を高速に分割ビルドし、システム操作・通信を動かせるようにする（[PLAN.md §2.1, §2.7](PLAN.md)）。
+
+- [ ] **マルチパッケージ（npm ワークスペース）出力対応**（`gen/cmd/scriptgo/`, `gen/emit/program.go`）
+  - ワークスペース内のパッケージ（`tui`, `ai`, `agent`, `coding-agent`）ごとに独立した Go パッケージを生成し、パッケージ外へ export される関数・型・変数を先頭大文字の識別子にする。パッケージ間の初期化順を保証する。
+  - 完了条件: 複数パッケージ構成のワークスペース例で、`go build` のパッケージ単位キャッシュが効き Node と出力が一致する。
+- [ ] **`Uint8Array` / `Buffer` の実装**（`rt/buffer.go`, `gen/emit/`）
+  - `[]byte` を裏に持つゼロコピー表現、`Buffer.from` / `alloc` / `concat` / `byteLength`、UTF-8 / Base64 / Hex エンコード・デコード、`TextEncoder` / `TextDecoder` を実装する。
+- [ ] **Node 組み込みモジュール: ファイル・パス・OS・ユーティリティ**（`rt/node/`）
+  - `node:path`、`node:os`、`node:url`（`fileURLToPath` 等）、`node:events`（`EventEmitter`）、`node:util`、`node:fs` および `node:fs/promises`（Pi 本体が使用する API 断面を優先実装）。
+- [ ] **Node 組み込みモジュール: プロセス・ストリーム・端末**（`rt/node/`）
+  - `node:process`（`argv`, `env`, `cwd`, `exit`, `stdin`/`stdout`/`stderr`, シグナル処理）、`node:child_process`（`spawn`, `execFile` 等）、`node:stream`（Readable / Writable / Web Streams 変換）、`node:readline`、`node:tty`。
+- [ ] **Node 組み込みモジュール: HTTP・`fetch`・暗号・圧縮**（`rt/node/`）
+  - `net/http` ベースの `fetch`（ストリーミング `Response.body`、`Headers`、`AbortSignal`、PiG 準拠のタイムアウト既定値）、`node:http` / `https`、`node:crypto`（ハッシュ・乱数・HMAC・UUID）、`node:zlib`。
+  - 完了条件: 各 Node モジュールのスモークテストが Node 本家と同じ結果を返し、未使用モジュールがリンクされないことを確認する。
+
+---
+
+## フェーズ 6: Pi 全体の結合・E2E 検証・自動追従 CI（マイルストーン 2）
+
+`pi-scriptgo` にて Pi 全体のバイナリを組み立て、PiG 水準のサイズ・性能と無修正での本家追従を達成する（[PLAN.md §2.8, §3, §4](PLAN.md)）。
+
+- [ ] **`[pi-scriptgo]` 全 4 パッケージの `scan` と `bindgen` 断面確定**
+  - Pi 1.7.0 の全 488 ファイルに対して未対応構文 0 件を確認し、全 30 個の npm 依存の使用 API 一覧を確定させる。
+- [ ] **`[pi-scriptgo]` 分類 A（Go 定番ライブラリ）のアダプタ作成と単体比較テスト**
+  - `proper-lockfile`（`gofrs/flock`）、`@silvia-odwyer/photon`（`golang.org/x/image`）、`quickjs-wasi`（`tetratelabs/wazero`）、Bedrock SDK（`aws-sdk-go-v2`）、HTTP プロキシ（`net/http`）のアダプタを実装する。
+- [ ] **`[pi-scriptgo]` 分類 B（PiG の純 Go 実装パッケージ）の取り込み自動化とアダプタ作成**
+  - コミットハッシュ・LICENSE・各ファイルの SHA-256（`SOURCE`）を記録して PiG から機械的に同期するスクリプトを作り、`yaml`、`minimatch`、`diff`、`semver`、`ignore`、`cross-spawn`、`hosted-git-info`、`lovely-mermaid`、`typebox`（検証部 + スキーマ構築アダプタ）、`partial-json` を束縛して Node 版との比較テストを通す。
+- [ ] **`[pi-scriptgo]` 分類 C（LLM プロバイダ SDK）のアダプタ実装**
+  - `openai`、`@anthropic-ai/sdk`、`@google/genai` について、`bindgen` で抽出した `ai` パッケージの使用断面に対し、公式 Go SDK または PiG 準拠の `net/http` + SSE 実装でアダプタを作成し、モック SSE サーバーで Node 版とイベント列を比較する。
+- [ ] **`[pi-scriptgo]` 分類 D（`jiti` 実行時拡張）のホストブリッジ実装**
+  - PiG と同じ Node 子プロセスブリッジ（またはオプションの組み込み実行）を実装する。
+- [ ] **`[pi-scriptgo]` マイルストーン 2 検証: Pi 全体の E2E テストと性能・サイズ計測**
+  - 完了条件:
+    1. Pi 本体のパッチ 0 で単一バイナリ `pi` が生成される。
+    2. `--version`、モック LLM による `-p` 会話実行、RPC モード、TUI 起動、比較テストスイートが通る。
+    3. マシンコード（`.text`）**40 MB 以下**、`--version` **200 ms 以下**、TUI 待機時 RSS **80 MB 以下**を満たす。
+- [ ] **`[pi-scriptgo]` 本家タグへの自動追従 CI と過去版遡及テスト**
+  - Linux ランナー上で「本家の新タグ検知 → `scan` & `bindgen --check` → `scriptgo build` & `go build -trimpath` → 比較テスト & サイズ上限検査 → リリース（失敗時は不足構文・API 差分の Issue 自動起票）」を回すワークフローを作成する。
+  - 完了条件: Pi 1.5.0〜1.7.0 の複数リリースタグを、本体コード無修正のまま同じパイプラインで連続ビルド・通過できることを確認する。
