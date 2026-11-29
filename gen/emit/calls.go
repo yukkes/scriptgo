@@ -255,7 +255,7 @@ func (e *Emitter) callback(arg *ast.Node, paramTypes []string, retType string) s
 		arg = arg.Expression()
 	}
 	if ast.IsArrowFunction(arg) || ast.IsFunctionExpression(arg) {
-		return e.functionLiteral(arg, len(paramTypes)).c
+		return e.functionLiteral(arg, len(paramTypes), retType).c
 	}
 	if name, lib := e.libIdentifier(arg); lib {
 		v := e.fresh("v")
@@ -446,6 +446,8 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				case hasPrefix(src.t, "*rt.OrderedSet["):
 					el := src.t[len("*rt.OrderedSet[") : len(src.t)-1]
 					base = expr{c: "rt.NewArray[" + el + "](" + src.c + ".Values()...)", t: "*rt.Array[" + el + "]"}
+				case src.t == "*rt.Segments":
+					base = expr{c: "rt.NewArray[*rt.SegmentData](" + src.c + ".Items...)", t: "*rt.Array[*rt.SegmentData]"}
 				case src.t == "string":
 					base = expr{c: "rt.ArrayFromString(" + src.c + ")", t: "*rt.Array[string]"}
 				default:
@@ -621,6 +623,16 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		}
 		e.fail(n, "string method "+method)
 	}
+	if e.m.goType(objType) == "*rt.Segmenter" && method == "segment" {
+		return expr{c: e.expr(object).c + ".Segment(" + strArg(0) + ")", t: "*rt.Segments"}, true
+	}
+	if e.m.goType(objType) == "*rt.Segments" && method == "containing" {
+		idx := "0.0"
+		if len(args) > 0 {
+			idx = numArg(0)
+		}
+		return expr{c: e.expr(object).c + ".Containing(" + idx + ")", t: "*rt.SegmentData"}, true
+	}
 	if e.m.goType(objType) == "*rt.RegExp" {
 		re := e.expr(object).c
 		switch method {
@@ -784,6 +796,16 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 		args = ne.Arguments.Nodes
 	}
 	if ast.IsPropertyAccessExpression(ne.Expression) {
+		if id, lib := e.libIdentifier(ne.Expression.Expression()); lib && id == "Intl" && ne.Expression.Name().Text() == "Segmenter" {
+			locale := `""`
+			if len(args) > 0 && !isUndefinedLiteral(args[0]) {
+				locale = e.coerce(e.expr(args[0]), "string", args[0])
+			}
+			if len(args) > 1 {
+				return expr{c: "rt.NewSegmenter(" + locale + ", " + e.expr(args[1]).c + ")", t: "*rt.Segmenter"}
+			}
+			return expr{c: "rt.NewSegmenter(" + locale + ")", t: "*rt.Segmenter"}
+		}
 		if cls := e.plan.className(e.c.GetSymbolAtLocation(ne.Expression.Name())); cls != "" {
 			sig := e.c.GetResolvedSignature(n)
 			t := e.goTypeOf(n)
@@ -951,6 +973,10 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		return expr{c: obj.c + "." + map[string]string{"lastIndex": "LastIndex", "source": "Source", "flags": "Flags"}[name], t: t}
 	case obj.t == "*rt.Error" && (name == "message" || name == "name"):
 		return expr{c: obj.c + "." + map[string]string{"message": "Message", "name": "Name"}[name], t: "string"}
+	case obj.t == "*rt.SegmentData" && (name == "segment" || name == "index" || name == "input" || name == "isWordLike"):
+		f := map[string]string{"segment": "Segment", "index": "Index", "input": "Input", "isWordLike": "IsWordLike"}[name]
+		t := map[string]string{"segment": "string", "index": "float64", "input": "string", "isWordLike": Dyn}[name]
+		return expr{c: obj.c + "." + f, t: t}
 	case isClassPointer(obj.t) || isClassInterface(obj.t):
 		s := e.c.GetSymbolAtLocation(n.Name())
 		if s != nil && s.Flags&ast.SymbolFlagsGetAccessor != 0 {

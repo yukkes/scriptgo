@@ -198,6 +198,12 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			return "*rt.Error"
 		case "RegExp":
 			return "*rt.RegExp"
+		case "Segmenter":
+			return "*rt.Segmenter"
+		case "Segments":
+			return "*rt.Segments"
+		case "SegmentData":
+			return "*rt.SegmentData"
 		}
 	}
 	if t.Flags()&checker.TypeFlagsTypeParameter != 0 && t.Symbol() != nil {

@@ -49,3 +49,15 @@ const orig = [1, 2, 3];
 const copy = structuredClone(orig);
 copy.push(4);
 console.log(orig, copy);
+
+// Intl.Segmenter
+const graphemeSeg = new Intl.Segmenter("en", { granularity: "grapheme" });
+const graphemes: string[] = [];
+for (const { segment, index } of graphemeSeg.segment("a👨‍👩‍👧‍👦b🇯🇵")) {
+  graphemes.push(`${segment}@${index}`);
+}
+console.log(graphemes.join(" "));
+const wordSeg = new Intl.Segmenter("en", { granularity: "word" });
+const words = [...wordSeg.segment("hello, world! don't stop")].filter((s) => s.isWordLike).map((s) => s.segment);
+console.log(words.join("|"));
+console.log(graphemeSeg.segment("a😀b").containing(2)?.segment);

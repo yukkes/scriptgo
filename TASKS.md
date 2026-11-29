@@ -54,8 +54,8 @@
   - `Array.from`、`Array.isArray`、`sort`（安定ソート・既定の文字列比較）、`splice`、`unshift`、`shift`、`reverse`、`concat`、`fill`、`find` / `findIndex` / `findLastIndex`、`flatMap`、初期エントリ付き `new Map([...])`、プリミティブ値の `Map.get`（`GetValue`）、`Map.keys()` / `values()`、`Set.values()`、分割代入付き `for-of` に対応。
 - [x] **グローバル・`Number`・`Math`・`Object`・`Symbol` 組み込み**（`gen/emit/calls.go`, `rt/number.go`, `rt/dynamic.go`, `examples/builtins.ts`）
   - `Number.isFinite` / `isNaN` / `isSafeInteger` / `parseInt` / `parseFloat`、`toFixed`、`toString(radix)`、グローバル `isFinite` / `parseFloat`、`Math.random` / `sign`、`Object.keys` / `values` / `entries` / `assign` / `freeze`、`Symbol` / `Symbol.for`、`structuredClone` に対応。
-- [ ] **`Intl.Segmenter` 組み込み**（`rt/`）
-  - PiG と同じグラフェム・単語境界分割ロジックを `rt` または束縛として用意する。
+- [x] **`Intl.Segmenter` 組み込み**（`rt/segmenter.go`, `gen/emit/`, `examples/builtins.ts`）
+  - グラフェム（ZWJ 絵文字・国旗・結合文字含む）・単語・文分割と `.containing()` を実装し、`examples/builtins.ts` が Node と一致する。
 - [ ] **`tui` パッケージの構文ブロッカー 0 件の確認**
   - 完了条件: `scriptgo scan` を Pi の `tui` 全 47 ファイルに実行し、未束縛の外部 `import` 以外の `blockedUnits` が **0** になる。
 

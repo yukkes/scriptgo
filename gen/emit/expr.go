@@ -294,6 +294,10 @@ func (e *Emitter) arrayLiteral(n *ast.Node) expr {
 			parts = append(parts, src.c+".Items")
 		case src.t == "*rt.OrderedSet["+el+"]":
 			parts = append(parts, src.c+".Values()")
+		case src.t == "*rt.Segments" && el == "*rt.SegmentData":
+			parts = append(parts, src.c+".Items")
+		case src.t == "*rt.Segments" && el == Dyn:
+			parts = append(parts, "rt.ToValues("+src.c+".Items)")
 		default:
 			e.fail(x, "spread of "+src.t+" into "+t)
 		}
@@ -591,7 +595,7 @@ func isEmptyArrayLiteral(n *ast.Node) bool {
 // functionLiteral translates an arrow function or function expression.
 // arity, when not -1, pads the parameters with unused float64 indexes:
 // array method callbacks always receive (value, index).
-func (e *Emitter) functionLiteral(n *ast.Node, arity int) expr {
+func (e *Emitter) functionLiteral(n *ast.Node, arity int, wantRet ...string) expr {
 	if ast.HasSyntacticModifier(n, ast.ModifierFlagsAsync) {
 		e.fail(n, "async function")
 	}
@@ -599,6 +603,9 @@ func (e *Emitter) functionLiteral(n *ast.Node, arity int) expr {
 		e.fail(n, "function expression using this")
 	}
 	sig := e.signature(n)
+	if len(wantRet) > 0 && wantRet[0] != "" {
+		sig.ret = wantRet[0]
+	}
 	params, types := sig.params, append([]string(nil), sig.types...)
 	if arity >= 0 {
 		for i := len(sig.names); i < arity; i++ {
@@ -622,7 +629,9 @@ func (e *Emitter) functionLiteral(n *ast.Node, arity int) expr {
 		savedTry := e.tryStack
 		e.tryStack = nil
 		e.indent++
-		if sig.ret != "" {
+		if sig.ret == "bool" {
+			e.line("return %s", e.truthy(e.expr(body), body))
+		} else if sig.ret != "" {
 			e.line("return %s", e.coerce(e.expr(body), sig.ret, body))
 		} else {
 			e.line("%s", e.simpleStatement(body))

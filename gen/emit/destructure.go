@@ -69,6 +69,14 @@ func (e *Emitter) memberOf(value expr, key string, pattern, el *ast.Node) expr {
 			return expr{c: value.c + ".get_" + key + "()", t: e.paramType(el)}
 		}
 		return expr{c: value.c + "." + GoName(key), t: e.paramType(el)}
+	case value.t == "*rt.SegmentData":
+		f := map[string]string{"segment": "Segment", "index": "Index", "input": "Input", "isWordLike": "IsWordLike"}[key]
+		t := map[string]string{"segment": "string", "index": "float64", "input": "string", "isWordLike": Dyn}[key]
+		if f != "" {
+			return expr{c: value.c + "." + f, t: t}
+		}
+	case hasPrefix(value.t, "*rt.Record["):
+		return expr{c: value.c + ".Elem(" + strconv.Quote(key) + ")", t: Dyn}
 	case value.t == Dyn:
 		return expr{c: "rt.GetProp(" + value.c + ", " + strconv.Quote(key) + ")", t: Dyn}
 	}

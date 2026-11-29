@@ -213,6 +213,19 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 			e.destructure(target, expr{c: items + ".Items[" + i + "]", t: elem}, true)
 			e.indent--
 		}
+	case src.t == "*rt.Segments":
+		items, i := e.fresh("items"), e.fresh("i")
+		e.line("for %s, %s := %s, 0; %s < len(%s.Items); %s++ {", items, i, src.c, i, items, i)
+		if ast.IsIdentifier(target) {
+			e.line("\t%s := %s.Items[%s]", GoName(target.Text()), items, i)
+			if e.unused(target) {
+				e.line("\t_ = %s", GoName(target.Text()))
+			}
+		} else {
+			e.indent++
+			e.destructure(target, expr{c: items + ".Items[" + i + "]", t: "*rt.SegmentData"}, true)
+			e.indent--
+		}
 	case isMapType(e, iterable):
 		if !ast.IsArrayBindingPattern(target) || len(target.AsBindingPattern().Elements.Nodes) != 2 {
 			e.fail(target, "for-of over Map")
