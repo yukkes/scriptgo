@@ -38,6 +38,26 @@ func GetProp(v Value, name string) Value {
 	switch x := v.(type) {
 	case *Object:
 		return x.Get(name)
+	case *MatchArray:
+		switch name {
+		case "index":
+			return x.Index
+		case "input":
+			return x.Input
+		case "groups":
+			return x.Groups
+		case "length":
+			return float64(len(x.Items))
+		}
+	case *RegExp:
+		switch name {
+		case "source":
+			return x.Source
+		case "flags":
+			return x.Flags
+		case "lastIndex":
+			return x.LastIndex
+		}
 	case *Error:
 		switch name {
 		case "message":

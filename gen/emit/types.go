@@ -141,8 +141,13 @@ func (m *typeMapper) goType(t *checker.Type) string {
 	if cls := m.className(t); cls != "" {
 		return "*" + cls
 	}
-	if s := t.Symbol(); s != nil && s.Name == "Error" && m.isLib(s) {
-		return "*rt.Error"
+	if s := t.Symbol(); s != nil && m.isLib(s) {
+		switch s.Name {
+		case "Error":
+			return "*rt.Error"
+		case "RegExp":
+			return "*rt.RegExp"
+		}
 	}
 	if t.Flags()&checker.TypeFlagsTypeParameter != 0 && t.Symbol() != nil {
 		return GoName(t.Symbol().Name)

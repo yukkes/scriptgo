@@ -114,6 +114,10 @@ func (e *Emitter) expr(n *ast.Node) expr {
 		return x
 	case n.Kind == ast.KindStringLiteral || n.Kind == ast.KindNoSubstitutionTemplateLiteral:
 		return expr{c: strconv.Quote(n.Text()), t: "string"}
+	case n.Kind == ast.KindRegularExpressionLiteral:
+		text := n.Text()
+		end := strings.LastIndexByte(text, '/')
+		return expr{c: "rt.NewRegExp(" + strconv.Quote(text[1:end]) + ", " + strconv.Quote(text[end+1:]) + ")", t: "*rt.RegExp"}
 	case n.Kind == ast.KindTrueKeyword:
 		return expr{c: "true", t: "bool"}
 	case n.Kind == ast.KindFalseKeyword:

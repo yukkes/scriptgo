@@ -401,6 +401,9 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 			f := obj.c + "." + GoName(prop)
 			return f + " = " + value(f)
 		}
+		if obj.t == "*rt.RegExp" && prop == "lastIndex" {
+			return obj.c + ".LastIndex = " + value(obj.c+".LastIndex")
+		}
 		if obj.t == Dyn {
 			return "rt.SetProp(" + obj.c + ", \"" + prop + "\", " + value("rt.GetProp("+obj.c+", \""+prop+"\")") + ")"
 		}

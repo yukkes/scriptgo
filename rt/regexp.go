@@ -1,0 +1,424 @@
+package rt
+
+import (
+	"strings"
+	"sync"
+	"unicode/utf16"
+
+	"github.com/dlclark/regexp2"
+)
+
+// RegExp is a JavaScript regular expression, run by regexp2 in its
+// ECMAScript mode. regexp2 counts positions in runes; JavaScript counts
+// UTF-16 code units, so positions are converted at the boundary.
+type RegExp struct {
+	Source    string
+	Flags     string
+	LastIndex float64
+	global    bool
+	sticky    bool
+	re        *regexp2.Regexp
+	order     []groupRef
+}
+
+// groupRef names a capture group of regexp2 in JavaScript's numbering:
+// JavaScript numbers every group by its opening parenthesis, while regexp2,
+// like .NET, numbers the unnamed groups first and the named ones after.
+type groupRef struct {
+	name string // the group's name, or "" for an unnamed group
+	num  int    // regexp2's number of an unnamed group
+}
+
+type compiledRegExp struct {
+	re    *regexp2.Regexp
+	order []groupRef
+}
+
+// captureOrder lists the capture groups of a pattern in JavaScript's order.
+func captureOrder(pattern string) []groupRef {
+	var out []groupRef
+	unnamed, inClass := 0, false
+	for i := 0; i < len(pattern); i++ {
+		switch c := pattern[i]; {
+		case c == '\\':
+			i++
+		case inClass:
+			inClass = c != ']'
+		case c == '[':
+			inClass = true
+		case c == '(':
+			rest := pattern[i+1:]
+			switch {
+			case strings.HasPrefix(rest, "?<") && !strings.HasPrefix(rest, "?<=") && !strings.HasPrefix(rest, "?<!"):
+				if end := strings.IndexByte(rest, '>'); end > 2 {
+					out = append(out, groupRef{name: rest[2:end]})
+				}
+			case strings.HasPrefix(rest, "?"):
+			default:
+				unnamed++
+				out = append(out, groupRef{num: unnamed})
+			}
+		}
+	}
+	return out
+}
+
+// groups returns the match and its groups in JavaScript's numbering; a nil
+// entry is a group that did not take part.
+func (r *RegExp) groups(m *regexp2.Match) []*regexp2.Group {
+	out := []*regexp2.Group{&m.Groups()[0]}
+	for _, g := range r.order {
+		var grp *regexp2.Group
+		if g.name != "" {
+			grp = m.GroupByName(g.name)
+		} else {
+			grp = m.GroupByNumber(g.num)
+		}
+		if grp != nil && len(grp.Captures) == 0 {
+			grp = nil
+		}
+		out = append(out, grp)
+	}
+	return out
+}
+
+var compiled sync.Map // pattern + "/" + flags -> *regexp2.Regexp
+
+// NewRegExp is a regular expression literal or new RegExp(pattern, flags).
+// Every evaluation makes a new object, as in JavaScript, but a pattern is
+// compiled once.
+func NewRegExp(pattern string, flags ...string) *RegExp {
+	f := ""
+	if len(flags) > 0 {
+		f = flags[0]
+	}
+	key := pattern + "/" + f
+	re, ok := compiled.Load(key)
+	if !ok {
+		opts := regexp2.RegexOptions(regexp2.ECMAScript)
+		for _, c := range f {
+			switch c {
+			case 'i':
+				opts |= regexp2.IgnoreCase
+			case 'm':
+				opts |= regexp2.Multiline
+			case 's':
+				opts |= regexp2.Singleline
+			case 'u', 'v':
+				// ECMAScript mode rejects Unicode; regexp2 reads \u{...} and
+				// code points with its Unicode option instead.
+				opts = opts&^regexp2.ECMAScript | regexp2.Unicode
+			}
+		}
+		c, err := regexp2.Compile(pattern, opts)
+		if err != nil {
+			Throw(&Error{Name: "SyntaxError", Message: "Invalid regular expression: /" + pattern + "/" + f + ": " + err.Error()})
+		}
+		re, _ = compiled.LoadOrStore(key, &compiledRegExp{re: c, order: captureOrder(pattern)})
+	}
+	c := re.(*compiledRegExp)
+	return &RegExp{Source: pattern, Flags: f, global: strings.ContainsRune(f, 'g'), sticky: strings.ContainsRune(f, 'y'), re: c.re, order: c.order}
+}
+
+// JSString is RegExp.prototype.toString.
+func (r *RegExp) JSString() string { return "/" + r.Source + "/" + r.Flags }
+
+// positions converts between rune and UTF-16 offsets of one string.
+type positions struct {
+	runes []rune
+	u16   []int // u16[i] is the UTF-16 offset of rune i; u16[len] is the length
+}
+
+func newPositions(s string) *positions {
+	rs := []rune(s)
+	p := &positions{runes: rs, u16: make([]int, len(rs)+1)}
+	for i, r := range rs {
+		p.u16[i+1] = p.u16[i] + utf16.RuneLen(r)
+	}
+	return p
+}
+
+func (p *positions) toRune(u int) int {
+	for i, x := range p.u16 {
+		if x >= u {
+			return i
+		}
+	}
+	return len(p.runes)
+}
+
+// match runs the expression from lastIndex as exec does, updating it for
+// global and sticky expressions.
+func (r *RegExp) match(s string, p *positions) *regexp2.Match {
+	start := 0
+	if r.global || r.sticky {
+		if r.LastIndex > float64(p.u16[len(p.runes)]) {
+			r.LastIndex = 0
+			return nil
+		}
+		start = p.toRune(int(r.LastIndex))
+	}
+	m, err := r.re.FindRunesMatchStartingAt(p.runes, start)
+	if err != nil || m == nil || (r.sticky && m.Index != start) {
+		if r.global || r.sticky {
+			r.LastIndex = 0
+		}
+		return nil
+	}
+	if r.global || r.sticky {
+		r.LastIndex = float64(p.u16[m.Index+m.Length])
+	}
+	return m
+}
+
+// Test is RegExp.prototype.test.
+func (r *RegExp) Test(s string) bool { return r.match(s, newPositions(s)) != nil }
+
+// MatchArray is the array exec and match return: the match and its groups,
+// with the index, input and named groups as properties.
+type MatchArray struct {
+	Items  []Value
+	Index  float64
+	Input  string
+	Groups Value
+}
+
+func (m *MatchArray) inspectValues() []Value { return m.Items }
+
+func (r *RegExp) matchArray(m *regexp2.Match, s string, p *positions) *MatchArray {
+	out := &MatchArray{Index: float64(p.u16[m.Index]), Input: s, Groups: Undefined}
+	var named *Object
+	for i, g := range r.groups(m) {
+		var v Value = Undefined
+		if g != nil {
+			v = g.String()
+		}
+		out.Items = append(out.Items, v)
+		if i > 0 && r.order[i-1].name != "" {
+			if named == nil {
+				named = NewObject()
+			}
+			named.Put(r.order[i-1].name, v)
+		}
+	}
+	if named != nil {
+		out.Groups = named
+	}
+	return out
+}
+
+// Exec is RegExp.prototype.exec: a MatchArray, or null.
+func (r *RegExp) Exec(s string) Value {
+	p := newPositions(s)
+	m := r.match(s, p)
+	if m == nil {
+		return Null
+	}
+	return r.matchArray(m, s, p)
+}
+
+// StrMatch is String.prototype.match with a RegExp.
+func StrMatch(s string, r *RegExp) Value {
+	if !r.global {
+		return r.Exec(s)
+	}
+	p := newPositions(s)
+	var all []Value
+	m, _ := r.re.FindRunesMatchStartingAt(p.runes, 0)
+	for m != nil {
+		all = append(all, m.String())
+		m, _ = r.re.FindNextMatch(m)
+	}
+	r.LastIndex = 0
+	if len(all) == 0 {
+		return Null
+	}
+	return &Array[Value]{Items: all}
+}
+
+// StrSearch is String.prototype.search.
+func StrSearch(s string, r *RegExp) float64 {
+	p := newPositions(s)
+	m, _ := r.re.FindRunesMatchStartingAt(p.runes, 0)
+	if m == nil {
+		return -1
+	}
+	return float64(p.u16[m.Index])
+}
+
+// replaceAll visits the matches replace would replace: every match for a
+// global expression, else the first.
+func (r *RegExp) replace(s string, sub func(m *regexp2.Match, p *positions) string) string {
+	p := newPositions(s)
+	var b strings.Builder
+	last := 0
+	m, _ := r.re.FindRunesMatchStartingAt(p.runes, 0)
+	for m != nil {
+		b.WriteString(string(p.runes[last:m.Index]))
+		b.WriteString(sub(m, p))
+		last = m.Index + m.Length
+		if !r.global {
+			break
+		}
+		m, _ = r.re.FindNextMatch(m)
+	}
+	b.WriteString(string(p.runes[last:]))
+	if r.global {
+		r.LastIndex = 0
+	}
+	return b.String()
+}
+
+// StrReplaceRe is String.prototype.replace with a RegExp and a replacement
+// string, which may use $&, $1 to $99, $<name>, $$, $` and $'.
+func StrReplaceRe(s string, r *RegExp, repl string) string {
+	return r.replace(s, func(m *regexp2.Match, p *positions) string {
+		return expand(repl, r.groups(m), m, p)
+	})
+}
+
+// StrReplaceReFunc is String.prototype.replace with a RegExp and a function:
+// f receives the match and the groups, with undefined for a group that did
+// not take part, then the UTF-16 offset of the match and the input.
+func StrReplaceReFunc(s string, r *RegExp, f func(groups []Value, offset float64, input string) string) string {
+	return r.replace(s, func(m *regexp2.Match, p *positions) string {
+		a := r.matchArray(m, s, p)
+		return f(a.Items, a.Index, s)
+	})
+}
+
+func expand(repl string, groups []*regexp2.Group, m *regexp2.Match, p *positions) string {
+	if !strings.Contains(repl, "$") {
+		return repl
+	}
+	var b strings.Builder
+	for i := 0; i < len(repl); i++ {
+		c := repl[i]
+		if c != '$' || i+1 >= len(repl) {
+			b.WriteByte(c)
+			continue
+		}
+		next := repl[i+1]
+		switch {
+		case next == '$':
+			b.WriteByte('$')
+			i++
+		case next == '&':
+			b.WriteString(m.String())
+			i++
+		case next == '`':
+			b.WriteString(string(p.runes[:m.Index]))
+			i++
+		case next == '\'':
+			b.WriteString(string(p.runes[m.Index+m.Length:]))
+			i++
+		case next >= '0' && next <= '9':
+			n, width := int(next-'0'), 1
+			if i+2 < len(repl) && repl[i+2] >= '0' && repl[i+2] <= '9' {
+				if two := n*10 + int(repl[i+2]-'0'); two > 0 && two < len(groups) {
+					n, width = two, 2
+				}
+			}
+			if n == 0 || n >= len(groups) {
+				b.WriteByte(c)
+				continue
+			}
+			if groups[n] != nil {
+				b.WriteString(groups[n].String())
+			}
+			i += width
+		case next == '<':
+			end := strings.IndexByte(repl[i:], '>')
+			if end < 0 {
+				b.WriteByte(c)
+				continue
+			}
+			if g := m.GroupByName(repl[i+2 : i+end]); g != nil {
+				b.WriteString(g.String())
+			}
+			i += end
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// StrSplitRe is String.prototype.split with a RegExp separator. Groups of
+// the separator are spliced into the result, as in JavaScript.
+func StrSplitRe(s string, r *RegExp) *Array[string] {
+	p := newPositions(s)
+	if len(p.runes) == 0 {
+		if m, _ := r.re.FindRunesMatchStartingAt(p.runes, 0); m != nil {
+			return NewArray[string]()
+		}
+		return NewArray(s)
+	}
+	var out []string
+	last := 0
+	m, _ := r.re.FindRunesMatchStartingAt(p.runes, 0)
+	for m != nil {
+		if m.Length == 0 && (m.Index == last || m.Index >= len(p.runes)) {
+			if m.Index >= len(p.runes) {
+				break
+			}
+			m, _ = r.re.FindRunesMatchStartingAt(p.runes, m.Index+1)
+			if m != nil && m.Length == 0 {
+				out = append(out, string(p.runes[last:m.Index]))
+				last = m.Index
+			}
+			continue
+		}
+		out = append(out, string(p.runes[last:m.Index]))
+		for _, g := range r.groups(m)[1:] {
+			if g != nil {
+				out = append(out, g.String())
+			} else {
+				out = append(out, "undefined")
+			}
+		}
+		last = m.Index + m.Length
+		m, _ = r.re.FindNextMatch(m)
+	}
+	out = append(out, string(p.runes[last:]))
+	return NewArray(out...)
+}
+
+// GetIndex reads v[i] on a dynamic value with a numeric index.
+func GetIndex(v Value, i float64) Value {
+	switch x := v.(type) {
+	case *MatchArray:
+		n := int(i)
+		if float64(n) == i && n >= 0 && n < len(x.Items) {
+			return x.Items[n]
+		}
+		return Undefined
+	case arrayLike:
+		items := x.inspectValues()
+		n := int(i)
+		if float64(n) == i && n >= 0 && n < len(items) {
+			return items[n]
+		}
+		return Undefined
+	case string:
+		if i >= 0 && i < StrLen(x) {
+			return StrCharAt(x, i)
+		}
+		return Undefined
+	}
+	return GetProp(v, NumberToString(i))
+}
+
+// ReplaceArg is argument i of a replace callback: the match and its groups,
+// then the offset, then the input.
+func ReplaceArg(groups []Value, offset float64, input string, i int) Value {
+	switch {
+	case i < len(groups):
+		return groups[i]
+	case i == len(groups):
+		return offset
+	case i == len(groups)+1:
+		return input
+	}
+	return Undefined
+}

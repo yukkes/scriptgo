@@ -1,6 +1,7 @@
 package emit
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
@@ -291,13 +292,33 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			}
 			return call(map[string]string{"padStart": "rt.StrPadStart", "padEnd": "rt.StrPadEnd"}[method], "string", extra...)
 		case "split":
+			if len(args) > 0 && e.isRegExp(args[0]) && len(args) == 1 {
+				return call("rt.StrSplitRe", "*rt.Array[string]", e.expr(args[0]).c)
+			}
 			if len(args) == 0 || !e.m.isString(e.typeOf(args[0])) {
 				e.fail(n, "split without a string separator")
 			}
 			return call("rt.StrSplit", "*rt.Array[string]", strArg(0))
+		case "match":
+			if len(args) != 1 || !e.isRegExp(args[0]) {
+				e.fail(n, "match without a RegExp")
+			}
+			return call("rt.StrMatch", Dyn, e.expr(args[0]).c)
+		case "search":
+			if len(args) != 1 || !e.isRegExp(args[0]) {
+				e.fail(n, "search without a RegExp")
+			}
+			return call("rt.StrSearch", "float64", e.expr(args[0]).c)
 		case "replace", "replaceAll":
+			if len(args) == 2 && e.isRegExp(args[0]) {
+				re := e.expr(args[0]).c
+				if e.m.isString(e.typeOf(args[1])) {
+					return call("rt.StrReplaceRe", "string", re, strArg(1))
+				}
+				return call("rt.StrReplaceReFunc", "string", re, e.replacer(args[1]))
+			}
 			if len(args) != 2 || !e.m.isString(e.typeOf(args[0])) || !e.m.isString(e.typeOf(args[1])) {
-				e.fail(n, "replace with a pattern or a function")
+				e.fail(n, "replace with a string pattern and a function")
 			}
 			e.use("strings")
 			if method == "replace" {
@@ -308,6 +329,16 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: s, t: "string"}, true
 		}
 		e.fail(n, "string method "+method)
+	}
+	if e.m.goType(objType) == "*rt.RegExp" {
+		re := e.expr(object).c
+		switch method {
+		case "test":
+			return expr{c: re + ".Test(" + strArg(0) + ")", t: "bool"}, true
+		case "exec":
+			return expr{c: re + ".Exec(" + strArg(0) + ")", t: Dyn}, true
+		}
+		e.fail(n, "RegExp method "+method)
 	}
 	if e.m.isNumber(objType) && method == "toString" && len(args) == 0 {
 		return expr{c: "rt.NumberToString(" + e.coerce(e.expr(object), "float64", object) + ")", t: "string"}, true
@@ -397,6 +428,15 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 				msg = e.coerce(e.expr(args[0]), "string", args[0])
 			}
 			return expr{c: map[string]string{"Error": "rt.NewError", "TypeError": "rt.NewTypeError"}[name] + "(" + msg + ")", t: "*rt.Error"}
+		case "RegExp":
+			if len(args) == 0 || len(args) > 2 || e.isRegExp(args[0]) {
+				e.fail(n, "new RegExp of this form")
+			}
+			parts := []string{e.coerce(e.expr(args[0]), "string", args[0])}
+			if len(args) == 2 {
+				parts = append(parts, e.coerce(e.expr(args[1]), "string", args[1]))
+			}
+			return expr{c: "rt.NewRegExp(" + strings.Join(parts, ", ") + ")", t: "*rt.RegExp"}
 		case "Map":
 			if len(args) > 0 {
 				e.fail(n, "new Map with entries")
@@ -480,6 +520,9 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		return expr{c: obj.c + ".Length()", t: "float64"}
 	case name == "size" && hasPrefix(obj.t, "*rt.OrderedMap["):
 		return expr{c: obj.c + ".Size()", t: "float64"}
+	case obj.t == "*rt.RegExp" && (name == "lastIndex" || name == "source" || name == "flags"):
+		t := map[string]string{"lastIndex": "float64", "source": "string", "flags": "string"}[name]
+		return expr{c: obj.c + "." + map[string]string{"lastIndex": "LastIndex", "source": "Source", "flags": "Flags"}[name], t: t}
 	case obj.t == "*rt.Error" && (name == "message" || name == "name"):
 		return expr{c: obj.c + "." + map[string]string{"message": "Message", "name": "Name"}[name], t: "string"}
 	case isClassPointer(obj.t):
@@ -516,7 +559,32 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 		return expr{c: "rt.StrCharAt(" + e.coerce(obj, "string", ea.Expression) + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: "string"}
 	case obj.t == Dyn && ast.IsStringLiteral(arg):
 		return expr{c: "rt.GetProp(" + obj.c + ", \"" + arg.Text() + "\")", t: Dyn}
+	case obj.t == Dyn && e.m.isNumber(e.typeOf(arg)):
+		return expr{c: "rt.GetIndex(" + obj.c + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: Dyn}
 	}
 	e.fail(n, "element access on "+obj.t)
 	return expr{}
+}
+
+func (e *Emitter) isRegExp(n *ast.Node) bool { return e.m.goType(e.typeOf(n)) == "*rt.RegExp" }
+
+// replacer adapts a replace callback to rt.StrReplaceReFunc: JavaScript
+// passes the match, each group, the offset and the input positionally, so
+// callback parameter i takes rt.ReplaceArg(..., i).
+func (e *Emitter) replacer(cb *ast.Node) string {
+	if !ast.IsArrowFunction(cb) && !ast.IsFunctionExpression(cb) {
+		e.fail(cb, "replace callback that is not a function literal")
+	}
+	fn := e.functionLiteral(cb, -1)
+	sig := e.signature(cb)
+	var args []string
+	for i, t := range sig.types {
+		a := expr{c: "rt.ReplaceArg(groups, offset, input, " + strconv.Itoa(i) + ")", t: Dyn}
+		args = append(args, e.coerce(a, t, cb))
+	}
+	call := "(" + fn.c + ")(" + strings.Join(args, ", ") + ")"
+	if sig.ret != "string" {
+		call = "rt.ToString(" + call + ")"
+	}
+	return "func(groups []rt.Value, offset float64, input string) string { return " + call + " }"
 }
