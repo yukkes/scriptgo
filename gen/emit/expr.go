@@ -611,6 +611,8 @@ func (e *Emitter) functionLiteral(n *ast.Node, arity int) expr {
 			e.fail(n, "rest or destructured parameter of an arrow function with an expression body")
 		}
 		e.returnType = append(e.returnType, sig.ret)
+		savedTry := e.tryStack
+		e.tryStack = nil
 		e.indent++
 		if sig.ret != "" {
 			e.line("return %s", e.coerce(e.expr(body), sig.ret, body))
@@ -618,6 +620,7 @@ func (e *Emitter) functionLiteral(n *ast.Node, arity int) expr {
 			e.line("%s", e.simpleStatement(body))
 		}
 		e.indent--
+		e.tryStack = savedTry
 		e.returnType = e.returnType[:len(e.returnType)-1]
 	}
 	inner := e.lines

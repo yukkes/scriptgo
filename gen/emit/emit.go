@@ -37,6 +37,17 @@ type expr struct {
 
 type unhandled struct{}
 
+// tryCtx tracks an enclosing try block whose body, catch or finally exits via
+// return, break or continue.
+type tryCtx struct {
+	jumpVar       string
+	retVar        string
+	retType       string
+	breakDepth    int
+	continueDepth int
+	inFinally     bool
+}
+
 // Emitter translates one source file.
 type Emitter struct {
 	Unsupported []Unsupported
@@ -54,6 +65,7 @@ type Emitter struct {
 	refs       map[*ast.Symbol]int
 	topLevel   map[*ast.Symbol]bool
 	returnType []string
+	tryStack   []*tryCtx
 	tmp        int
 	// preset holds the value an optional chain already evaluated for a node,
 	// and plainRoot the `?.` nodes inside the chain being translated.
@@ -413,6 +425,8 @@ func (e *Emitter) functionDeclaration(n *ast.Node) {
 func (e *Emitter) functionBody(body *ast.Node, sig signature) {
 	ret := sig.ret
 	e.returnType = append(e.returnType, ret)
+	savedTry := e.tryStack
+	e.tryStack = nil
 	e.indent++
 	for _, l := range sig.prologue {
 		e.line("%s", l)
@@ -427,6 +441,7 @@ func (e *Emitter) functionBody(body *ast.Node, sig signature) {
 		e.line(`panic("scriptgo: missing return")`)
 	}
 	e.indent--
+	e.tryStack = savedTry
 	e.returnType = e.returnType[:len(e.returnType)-1]
 }
 

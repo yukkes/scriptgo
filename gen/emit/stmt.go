@@ -15,20 +15,7 @@ func (e *Emitter) statement(n *ast.Node) {
 	case ast.IsExpressionStatement(n):
 		e.line("%s", e.simpleStatement(n.Expression()))
 	case ast.IsReturnStatement(n):
-		ret := ""
-		if len(e.returnType) > 0 {
-			ret = e.returnType[len(e.returnType)-1]
-		}
-		x := n.Expression()
-		switch {
-		case x == nil:
-			e.line("return")
-		case ret == "":
-			e.line("%s", e.simpleStatement(x))
-			e.line("return")
-		default:
-			e.line("return %s", e.coerce(e.expr(x), ret, x))
-		}
+		e.emitReturn(n)
 	case ast.IsIfStatement(n):
 		e.ifStatement(n, "")
 	case ast.IsBlock(n):
@@ -41,23 +28,27 @@ func (e *Emitter) statement(n *ast.Node) {
 		e.forOfStatement(n)
 	case n.Kind == ast.KindWhileStatement:
 		e.line("for %s {", e.condition(n.Expression()))
+		e.enterLoop(true)
 		e.body(n.AsWhileStatement().Statement)
+		e.leaveLoop(true)
 		e.line("}")
 	case n.Kind == ast.KindDoStatement:
 		first := e.fresh("first")
 		e.line("for %s := true; %s || %s; %s = false {", first, first, e.condition(n.Expression()), first)
+		e.enterLoop(true)
 		e.body(n.AsDoStatement().Statement)
+		e.leaveLoop(true)
 		e.line("}")
 	case n.Kind == ast.KindBreakStatement:
 		if n.AsBreakStatement().Label != nil {
 			e.fail(n, "labeled break")
 		}
-		e.line("break")
+		e.emitBreak()
 	case n.Kind == ast.KindContinueStatement:
 		if n.AsContinueStatement().Label != nil {
 			e.fail(n, "labeled continue")
 		}
-		e.line("continue")
+		e.emitContinue()
 	case ast.IsThrowStatement(n):
 		e.line("rt.Throw(%s)", e.expr(n.Expression()).c)
 	case ast.IsTryStatement(n):
@@ -190,7 +181,9 @@ func (e *Emitter) forStatement(n *ast.Node) {
 		post = e.simpleStatement(fs.Incrementor)
 	}
 	e.line("for %s; %s; %s {", init, cond, post)
+	e.enterLoop(true)
 	e.body(fs.Statement)
+	e.leaveLoop(true)
 	e.line("}")
 }
 
@@ -244,7 +237,9 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 	default:
 		e.fail(fo.Expression, "for-of over this iterable")
 	}
+	e.enterLoop(true)
 	e.body(fo.Statement)
+	e.leaveLoop(true)
 	e.line("}")
 }
 
@@ -253,13 +248,148 @@ func isMapType(e *Emitter, t *checker.Type) bool {
 	return k != nil
 }
 
+func (e *Emitter) enterLoop(isLoop bool) {
+	if len(e.tryStack) == 0 {
+		return
+	}
+	top := e.tryStack[len(e.tryStack)-1]
+	top.breakDepth++
+	if isLoop {
+		top.continueDepth++
+	}
+}
+
+func (e *Emitter) leaveLoop(isLoop bool) {
+	if len(e.tryStack) == 0 {
+		return
+	}
+	top := e.tryStack[len(e.tryStack)-1]
+	top.breakDepth--
+	if isLoop {
+		top.continueDepth--
+	}
+}
+
+func (e *Emitter) emitReturn(n *ast.Node) {
+	ret := ""
+	if len(e.returnType) > 0 {
+		ret = e.returnType[len(e.returnType)-1]
+	}
+	x := n.Expression()
+	val := ""
+	switch {
+	case x == nil:
+	case ret == "":
+		e.line("%s", e.simpleStatement(x))
+	default:
+		val = e.coerce(e.expr(x), ret, x)
+	}
+	e.emitReturnValue(val)
+}
+
+func (e *Emitter) emitReturnValue(val string) {
+	if len(e.tryStack) > 0 {
+		ctx := e.tryStack[len(e.tryStack)-1]
+		if val != "" && ctx.retVar != "" {
+			e.line("%s = %s", ctx.retVar, val)
+		}
+		e.line("%s = 1", ctx.jumpVar)
+		if ctx.inFinally {
+			e.line("return true")
+		} else {
+			e.line("return")
+		}
+		return
+	}
+	if val != "" {
+		e.line("return %s", val)
+	} else {
+		e.line("return")
+	}
+}
+
+func (e *Emitter) emitBreak() {
+	if len(e.tryStack) > 0 {
+		ctx := e.tryStack[len(e.tryStack)-1]
+		if ctx.breakDepth == 0 {
+			e.line("%s = 2", ctx.jumpVar)
+			if ctx.inFinally {
+				e.line("return true")
+			} else {
+				e.line("return")
+			}
+			return
+		}
+	}
+	e.line("break")
+}
+
+func (e *Emitter) emitContinue() {
+	if len(e.tryStack) > 0 {
+		ctx := e.tryStack[len(e.tryStack)-1]
+		if ctx.continueDepth == 0 {
+			e.line("%s = 3", ctx.jumpVar)
+			if ctx.inFinally {
+				e.line("return true")
+			} else {
+				e.line("return")
+			}
+			return
+		}
+	}
+	e.line("continue")
+}
+
 func (e *Emitter) tryStatement(n *ast.Node) {
 	ts := n.AsTryStatement()
-	if containsJump(ts.TryBlock) || (ts.CatchClause != nil && containsJump(ts.CatchClause.AsCatchClause().Block)) ||
-		(ts.FinallyBlock != nil && containsJump(ts.FinallyBlock)) {
-		e.fail(n, "return, break or continue inside try")
+	hasRet, hasBreak, hasCont := tryJumps(ts)
+	if !hasRet && !hasBreak && !hasCont {
+		e.line("rt.Try(func() {")
+		e.block(ts.TryBlock)
+		if ts.CatchClause != nil {
+			cc := ts.CatchClause.AsCatchClause()
+			name := "_"
+			if cc.VariableDeclaration != nil && ast.IsIdentifier(cc.VariableDeclaration.Name()) {
+				name = GoName(cc.VariableDeclaration.Name().Text())
+			}
+			e.line("}, func(%s rt.Value) {", name)
+			e.block(cc.Block)
+		} else {
+			e.line("}, nil, func() {")
+		}
+		switch {
+		case ts.FinallyBlock != nil:
+			if ts.CatchClause != nil {
+				e.line("}, func() {")
+			}
+			e.block(ts.FinallyBlock)
+			e.line("})")
+		default:
+			e.line("}, nil)")
+		}
+		return
 	}
-	e.line("rt.Try(func() {")
+
+	retType := ""
+	if len(e.returnType) > 0 {
+		retType = e.returnType[len(e.returnType)-1]
+	}
+	ctx := &tryCtx{
+		jumpVar: e.fresh("jump"),
+		retType: retType,
+	}
+	e.line("var %s int", ctx.jumpVar)
+	if hasRet && retType != "" {
+		ctx.retVar = e.fresh("ret")
+		e.line("var %s %s", ctx.retVar, retType)
+	}
+	e.tryStack = append(e.tryStack, ctx)
+
+	fn := "rt.Try"
+	if ts.FinallyBlock != nil {
+		fn = "rt.TryJump"
+	}
+	e.line("%s(func() {", fn)
 	e.block(ts.TryBlock)
 	if ts.CatchClause != nil {
 		cc := ts.CatchClause.AsCatchClause()
@@ -270,17 +400,51 @@ func (e *Emitter) tryStatement(n *ast.Node) {
 		e.line("}, func(%s rt.Value) {", name)
 		e.block(cc.Block)
 	} else {
-		e.line("}, nil, func() {")
+		e.line("}, nil")
 	}
-	switch {
-	case ts.FinallyBlock != nil:
+	if ts.FinallyBlock != nil {
 		if ts.CatchClause != nil {
-			e.line("}, func() {")
+			e.line("}, func() bool {")
+		} else {
+			// replace trailing `}, nil` with `}, nil, func() bool {`
+			e.lines[len(e.lines)-1] += ", func() bool {"
 		}
+		ctx.inFinally = true
 		e.block(ts.FinallyBlock)
+		e.indent++
+		e.line("return false")
+		e.indent--
+		ctx.inFinally = false
 		e.line("})")
-	default:
+	} else {
 		e.line("}, nil)")
+	}
+
+	e.tryStack = e.tryStack[:len(e.tryStack)-1]
+
+	first := true
+	branch := func(code int, emit func()) {
+		if first {
+			e.line("if %s == %d {", ctx.jumpVar, code)
+			first = false
+		} else {
+			e.line("} else if %s == %d {", ctx.jumpVar, code)
+		}
+		e.indent++
+		emit()
+		e.indent--
+	}
+	if hasRet {
+		branch(1, func() { e.emitReturnValue(ctx.retVar) })
+	}
+	if hasBreak {
+		branch(2, func() { e.emitBreak() })
+	}
+	if hasCont {
+		branch(3, func() { e.emitContinue() })
+	}
+	if !first {
+		e.line("}")
 	}
 }
 
@@ -288,6 +452,7 @@ func (e *Emitter) switchStatement(n *ast.Node) {
 	ss := n.AsSwitchStatement()
 	subject := e.expr(ss.Expression)
 	e.line("switch %s {", subject.c)
+	e.enterLoop(false)
 	var pending []string
 	for _, clause := range ss.CaseBlock.AsCaseBlock().Clauses.Nodes {
 		isDefault := clause.Kind == ast.KindDefaultClause
@@ -328,6 +493,7 @@ func (e *Emitter) switchStatement(n *ast.Node) {
 		}
 		e.indent--
 	}
+	e.leaveLoop(false)
 	e.line("}")
 }
 
@@ -488,27 +654,40 @@ func compoundOperator(k ast.Kind) string {
 	return ""
 }
 
-func containsJump(root *ast.Node) bool {
-	found := false
-	var visit func(n *ast.Node, loops int)
-	visit = func(n *ast.Node, loops int) {
-		if found || ast.IsFunctionLike(n) {
+func tryJumps(ts *ast.TryStatement) (hasRet, hasBreak, hasCont bool) {
+	var visit func(n *ast.Node, breakDepth, contDepth int)
+	visit = func(n *ast.Node, breakDepth, contDepth int) {
+		if n == nil || ast.IsFunctionLike(n) {
 			return
 		}
-		if ast.IsReturnStatement(n) {
-			found = true
+		switch {
+		case ast.IsReturnStatement(n):
+			hasRet = true
+		case n.Kind == ast.KindBreakStatement && breakDepth == 0:
+			hasBreak = true
+		case n.Kind == ast.KindContinueStatement && contDepth == 0:
+			hasCont = true
 		}
-		if (n.Kind == ast.KindBreakStatement || n.Kind == ast.KindContinueStatement) && loops == 0 {
-			found = true
+		bd, cd := breakDepth, contDepth
+		if ast.IsIterationStatement(n, false) {
+			bd++
+			cd++
+		} else if ast.IsSwitchStatement(n) {
+			bd++
 		}
-		inner := loops
-		if ast.IsIterationStatement(n, false) || ast.IsSwitchStatement(n) {
-			inner++
-		}
-		n.ForEachChild(func(c *ast.Node) bool { visit(c, inner); return false })
+		n.ForEachChild(func(c *ast.Node) bool { visit(c, bd, cd); return false })
 	}
-	root.ForEachChild(func(c *ast.Node) bool { visit(c, 0); return false })
-	return found
+	scan := func(root *ast.Node) {
+		if root != nil {
+			root.ForEachChild(func(c *ast.Node) bool { visit(c, 0, 0); return false })
+		}
+	}
+	scan(ts.TryBlock)
+	if ts.CatchClause != nil {
+		scan(ts.CatchClause.AsCatchClause().Block)
+	}
+	scan(ts.FinallyBlock)
+	return
 }
 
 func (e *Emitter) isTopLevelStatement(n *ast.Node) bool {

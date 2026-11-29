@@ -59,6 +59,50 @@ func Try(body func(), catch func(Value), finally func()) {
 	}
 }
 
+// TryJump is Try for a block that can exit via return, break or continue.
+// When finally returns true (because it executed its own return, break or
+// continue), any pending JavaScript exception from body or catch is suppressed.
+func TryJump(body func(), catch func(Value), finally func() bool) {
+	var pending *Thrown
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t, ok := r.(*Thrown)
+				if !ok {
+					panic(r)
+				}
+				pending = t
+			}
+		}()
+		if catch == nil {
+			body()
+			return
+		}
+		var caught *Thrown
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t, ok := r.(*Thrown)
+					if !ok {
+						panic(r)
+					}
+					caught = t
+				}
+			}()
+			body()
+		}()
+		if caught != nil {
+			catch(caught.Value)
+		}
+	}()
+	if finally != nil && finally() {
+		return
+	}
+	if pending != nil {
+		panic(pending)
+	}
+}
+
 // Run runs a program's top-level code. An uncaught JavaScript exception is
 // reported on stderr the way Node reports it, and the process exits with 1.
 func Run(body func()) {

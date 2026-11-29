@@ -28,6 +28,9 @@ func (e *Emitter) call(n *ast.Node) expr {
 		}
 	}
 	callee := ce.Expression
+	for ast.IsParenthesizedExpression(callee) {
+		callee = callee.Expression()
+	}
 	if ast.IsPropertyAccessExpression(callee) {
 		if callee.AsPropertyAccessExpression().QuestionDotToken != nil && !e.plainRoot[callee] {
 			e.fail(callee, "optional chaining")
@@ -77,6 +80,14 @@ func (e *Emitter) call(n *ast.Node) expr {
 		}
 		sig := e.c.GetResolvedSignature(n)
 		return expr{c: target.c + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
+	}
+	target := e.expr(callee)
+	if hasPrefix(target.t, "func(") {
+		sig := e.c.GetResolvedSignature(n)
+		return expr{c: target.c + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
+	}
+	if target.t == Dyn {
+		e.fail(n, "call of a dynamic value")
 	}
 	e.fail(n, "call of "+callee.Kind.String())
 	return expr{}

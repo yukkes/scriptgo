@@ -49,3 +49,62 @@ do {
   i += 3;
 } while (i < 10);
 console.log("do-while", i);
+
+function tryReturn(x: number): number {
+  let v = x;
+  try {
+    if (x < 0) throw new Error("neg");
+    return v;
+  } catch {
+    return -1;
+  } finally {
+    v = 999;
+  }
+}
+
+function finallyOverrides(doThrow: boolean): string {
+  try {
+    if (doThrow) throw new Error("ignored");
+    return "from-try";
+  } finally {
+    return "from-finally";
+  }
+}
+
+function nestedTryReturn(a: boolean): string {
+  const trace: string[] = [];
+  const res = ((): string => {
+    try {
+      try {
+        if (a) return "inner";
+        throw new Error("boom");
+      } finally {
+        trace.push("inner-fin");
+      }
+    } catch {
+      return "outer-catch";
+    } finally {
+      trace.push("outer-fin");
+    }
+  })();
+  return `${res}:${trace.join(",")}`;
+}
+
+function loopTryJumps(): string {
+  const out: string[] = [];
+  for (let k = 0; k < 5; k++) {
+    try {
+      if (k === 1) continue;
+      if (k === 3) break;
+      out.push(`body:${k}`);
+    } finally {
+      out.push(`fin:${k}`);
+    }
+  }
+  return out.join(" ");
+}
+
+console.log("try-return", tryReturn(42), tryReturn(-5));
+console.log("finally-override", finallyOverrides(false), finallyOverrides(true));
+console.log("nested-try", nestedTryReturn(true), nestedTryReturn(false));
+console.log("loop-try", loopTryJumps());

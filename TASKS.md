@@ -35,7 +35,7 @@
   - 完了条件: `codes["missing"] ?? "none"` のように `Record` 要素アクセスと異なる型を結ぶ `??` / `||` が正しく型付けされ、`examples/records.ts` が Node と完全一致する。
 
 ### 1.2 制御構文・モジュール構文・呼び出しの一般化
-- [ ] **`try` / `catch` / `finally` 内の `return` / `break` / `continue` 対応**（`gen/emit/stmt.go`）
+- [x] **`try` / `catch` / `finally` 内の `return` / `break` / `continue` 対応**（`gen/emit/stmt.go`, `rt/errors.go`）
   - 名前付き戻り値と脱出種別タグを用い、補助関数を増やさずに `finally` 実行後の関数リターン・ループ脱出を再現する。
   - 完了条件: `examples/errors.ts`（または新規例）に `try` 内 `return` / `break` / `continue` + `finally` のケースを追加して Node と一致する。
 - [ ] **残りの `export` 構文の対応**（`gen/emit/program.go`, `gen/emit/stmt.go`）
