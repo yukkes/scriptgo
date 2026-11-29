@@ -1,0 +1,202 @@
+// Package fetch implements the Web/Node fetch API on Go's net/http with
+// PiG-compatible transport defaults (10s dial timeout, env proxy support)
+// and streaming AsyncGenerator body iteration. Placed in its own subpackage
+// so net/http is never linked into programs that do not call fetch.
+package fetch
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"scriptgo/rt"
+)
+
+var defaultClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	},
+}
+
+// Headers is the Fetch Headers object (case-insensitive keys).
+type Headers struct {
+	h http.Header
+}
+
+func NewHeaders(init ...rt.Value) *Headers {
+	hd := &Headers{h: http.Header{}}
+	if len(init) > 0 && !rt.IsNullish(init[0]) {
+		ks := rt.ObjectKeys(init[0])
+		for _, k := range ks.Items {
+			hd.Set(k, rt.ToString(rt.GetProp(init[0], k)))
+		}
+	}
+	return hd
+}
+
+func (h *Headers) Get(name string) rt.Value {
+	vs := h.h.Values(name)
+	if len(vs) == 0 {
+		return rt.Null
+	}
+	return strings.Join(vs, ", ")
+}
+
+func (h *Headers) Has(name string) bool       { return len(h.h.Values(name)) > 0 }
+func (h *Headers) Set(name, val string)       { h.h.Set(name, val) }
+func (h *Headers) Append(name, val string)    { h.h.Add(name, val) }
+func (h *Headers) Delete(name string)         { h.h.Del(name) }
+
+// Response is the Fetch Response object.
+type Response struct {
+	Status     float64
+	StatusText string
+	Ok         bool
+	Url        string
+	Headers    *Headers
+	rawBody    io.ReadCloser
+}
+
+// Text reads the entire body as UTF-8 text asynchronously.
+func (r *Response) Text() *rt.Promise[string] {
+	return rt.Async(func() (string, error) {
+		if r.rawBody == nil {
+			return "", nil
+		}
+		defer r.rawBody.Close()
+		b, err := io.ReadAll(r.rawBody)
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	})
+}
+
+// Json reads and parses the body as JSON asynchronously.
+func (r *Response) Json() *rt.Promise[rt.Value] {
+	return rt.RunAsync(func() rt.Value {
+		txt := rt.Await(r.Text())
+		return rt.JSONParse(txt)
+	})
+}
+
+// Bytes reads the entire body as *rt.Bytes asynchronously.
+func (r *Response) Bytes() *rt.Promise[*rt.Bytes] {
+	return rt.Async(func() (*rt.Bytes, error) {
+		if r.rawBody == nil {
+			return rt.BytesFromSlice(nil, false), nil
+		}
+		defer r.rawBody.Close()
+		b, err := io.ReadAll(r.rawBody)
+		if err != nil {
+			return nil, err
+		}
+		return rt.BytesFromSlice(b, false), nil
+	})
+}
+
+// BodyStream yields response body chunks as an AsyncGenerator[*rt.Bytes],
+// suitable for SSE streaming and `for await (const chunk of res.body)`.
+func (r *Response) BodyStream() *rt.AsyncGenerator[*rt.Bytes] {
+	return rt.NewAsyncGenerator(func(yield func(*rt.Bytes)) {
+		if r.rawBody == nil {
+			return
+		}
+		defer r.rawBody.Close()
+		for {
+			chunk := rt.Await(rt.Async(func() (*rt.Bytes, error) {
+				buf := make([]byte, 4096)
+				n, err := r.rawBody.Read(buf)
+				if n > 0 {
+					return rt.BytesFromSlice(buf[:n], false), nil
+				}
+				if err == io.EOF {
+					return nil, nil
+				}
+				return nil, err
+			}))
+			if chunk == nil {
+				return
+			}
+			yield(chunk)
+		}
+	})
+}
+
+// Fetch performs an HTTP request off the JS event loop via rt.Async.
+func Fetch(rawURL string, init ...rt.Value) *rt.Promise[*Response] {
+	method := "GET"
+	ctx := context.Background()
+	hdr := http.Header{}
+	var bodyBytes []byte
+
+	if len(init) > 0 && !rt.IsNullish(init[0]) {
+		opt := init[0]
+		if m := rt.GetProp(opt, "method"); !rt.IsNullish(m) {
+			method = strings.ToUpper(rt.ToString(m))
+		}
+		if sig, ok := rt.GetProp(opt, "signal").(*rt.AbortSignal); ok && sig != nil {
+			ctx = sig.Context()
+		}
+		if h := rt.GetProp(opt, "headers"); !rt.IsNullish(h) {
+			if hs, ok := h.(*Headers); ok {
+				for k, vs := range hs.h {
+					for _, v := range vs {
+						hdr.Add(k, v)
+					}
+				}
+			} else {
+				for _, k := range rt.ObjectKeys(h).Items {
+					hdr.Set(k, rt.ToString(rt.GetProp(h, k)))
+				}
+			}
+		}
+		if b := rt.GetProp(opt, "body"); !rt.IsNullish(b) {
+			switch x := b.(type) {
+			case string:
+				bodyBytes = []byte(x)
+			case *rt.Bytes:
+				bodyBytes = append([]byte(nil), x.Data...)
+			default:
+				bodyBytes = []byte(rt.ToString(b))
+			}
+		}
+	}
+
+	return rt.Async(func() (*Response, error) {
+		var bodyReader io.Reader
+		if len(bodyBytes) > 0 {
+			bodyReader = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
+		if err != nil {
+			return nil, err
+		}
+		req.Header = hdr
+		resp, err := defaultClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		return &Response{
+			Status:     float64(resp.StatusCode),
+			StatusText: http.StatusText(resp.StatusCode),
+			Ok:         resp.StatusCode >= 200 && resp.StatusCode < 300,
+			Url:        resp.Request.URL.String(),
+			Headers:    &Headers{h: resp.Header},
+			rawBody:    resp.Body,
+		}, nil
+	})
+}

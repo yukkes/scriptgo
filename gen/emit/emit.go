@@ -105,6 +105,10 @@ func New(plan *Plan, m *Module) *Emitter {
 			e.useAlias(spec.Alias, spec.Package)
 			plan.typesImports[spec.Alias] = spec.Package
 		},
+		onFetchUse: func() {
+			e.useAlias("node_fetch", "scriptgo/rt/node/fetch")
+			plan.typesImports["node_fetch"] = "scriptgo/rt/node/fetch"
+		},
 	}
 	e.countReferences(m.File.AsNode())
 	return e

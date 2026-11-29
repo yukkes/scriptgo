@@ -144,6 +144,10 @@ func (l *eventLoop) compactTimers() {
 	l.timers = out
 }
 
+// Drain runs the cooperative event loop until all microtasks, timers, and
+// pending background I/O operations complete.
+func Drain() { loop.drain() }
+
 func (l *eventLoop) drain() {
 	for {
 		l.drainMicrotasks()

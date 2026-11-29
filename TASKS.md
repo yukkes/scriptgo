@@ -126,13 +126,13 @@ PiG と同じ Go ライブラリを薄いアダプタ経由でつなぐ仕組み
   - `scriptgo.json` の `workspace` 設定からパッケージごとに独立した Go パッケージを出力し、公開シンボル・クラス・構造体メンバの大文字化と `Init()` によるパッケージ間初期化順を実装（`examples/workspace/` が Node 24 と一致）。
 - [x] **`Uint8Array` / `Buffer` と `JSON` の実装**（`rt/buffer.go`, `rt/json.go`, `gen/emit/`, `examples/buffers.ts`）
   - `[]byte` を裏に持つゼロコピー表現 `*rt.Bytes`、`Buffer.from` / `alloc` / `concat` / `byteLength` / `isBuffer`、UTF-8 / Base64 / Base64URL / Hex エンコード・デコード、`TextEncoder` / `TextDecoder`、`JSON.parse` / `JSON.stringify` を実装（`examples/buffers.ts` が Node 24 と一致）。
-- [ ] **Node 組み込みモジュール: ファイル・パス・OS・ユーティリティ**（`rt/node/`）
-  - `node:path`、`node:os`、`node:url`（`fileURLToPath` 等）、`node:events`（`EventEmitter`）、`node:util`、`node:fs` および `node:fs/promises`（Pi 本体が使用する API 断面を優先実装）。
-- [ ] **Node 組み込みモジュール: プロセス・ストリーム・端末**（`rt/node/`）
-  - `node:process`（`argv`, `env`, `cwd`, `exit`, `stdin`/`stdout`/`stderr`, シグナル処理）、`node:child_process`（`spawn`, `execFile` 等）、`node:stream`（Readable / Writable / Web Streams 変換）、`node:readline`、`node:tty`。
-- [ ] **Node 組み込みモジュール: HTTP・`fetch`・暗号・圧縮**（`rt/node/`）
-  - `net/http` ベースの `fetch`（ストリーミング `Response.body`、`Headers`、`AbortSignal`、PiG 準拠のタイムアウト既定値）、`node:http` / `https`、`node:crypto`（ハッシュ・乱数・HMAC・UUID）、`node:zlib`。
-  - 完了条件: 各 Node モジュールのスモークテストが Node 本家と同じ結果を返し、未使用モジュールがリンクされないことを確認する。
+- [x] **Node 組み込みモジュール: ファイル・パス・OS・ユーティリティ**（`rt/node/`, `examples/nodeapi/`）
+  - `node:path`、`node:os`、`node:url`（`URL` / `fileURLToPath` / `pathToFileURL`）、`node:events`（`EventEmitter`）、`node:util`（`stripVTControlCharacters` / `format` / `inspect`）、`node:fs` および `node:fs/promises` を実装し、`examples/nodeapi/` が Node 24 と完全一致。
+- [x] **Node 組み込みモジュール: プロセス・ストリーム・端末**（`rt/node/`, `rt/node/node_test.go`, `examples/nodeapi/`）
+  - `node:process`（`argv`, `env`, `cwd`, `chdir`, `exit`, `nextTick`, `stdin`/`stdout`/`stderr`）、`node:child_process`（`execFileSync`, `spawnSync`, `execFileAsync`, `AbortSignal` 連動）、`node:stream`（`PassThrough`, `ReadableFrom`）、`node:readline`、`node:tty`、`node:buffer` を実装し、単体テスト・Node 比較テストを確認。
+- [x] **Node 組み込みモジュール: HTTP・`fetch`・暗号・圧縮**（`rt/node/`, `rt/node/node_test.go`, `examples/nodeapi/`）
+  - `net/http` ベースの `fetch`（独立サブパッケージ `rt/node/fetch`、ストリーミング `BodyStream()`、`Headers`、`AbortSignal`、PiG 準拠の接続タイムアウト 10 秒）、`node:http` / `https`、`node:crypto`（ハッシュ・HMAC・乱数・UUID・`timingSafeEqual`）、`node:zlib`（`gzip`/`gunzip`/`deflate`/`inflate`）を実装。
+  - 完了条件達成: `examples/nodeapi/` を含む全 21 例が Node 24 と一致、`go test ./...` 通過、`basics` / `nodeapi` バイナリに `net/http` がリンクされないこと（0 シンボル）を確認。
 
 ---
 

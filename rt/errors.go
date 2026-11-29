@@ -111,20 +111,27 @@ func TryJump(body func(), catch func(Value), finally func() bool) {
 	}
 }
 
-// Run runs a program's top-level code and drains the cooperative event loop
-// until all microtasks, timers and pending async I/O complete. An uncaught
-// JavaScript exception is reported on stderr and exits with 1.
+// Run runs a program's top-level code (including top-level await) and drains
+// the cooperative event loop until all microtasks, timers and pending async I/O
+// complete. An uncaught JavaScript exception is reported on stderr and exits with 1.
 func Run(body func()) {
-	defer func() {
-		if r := recover(); r != nil {
-			t, ok := r.(*Thrown)
-			if !ok {
-				panic(r)
-			}
-			ErrorLog("Uncaught " + Inspect(t.Value))
-			os.Exit(1)
+	var uncaught Value
+	hasUncaught := false
+	p := RunAsyncVoid(body)
+	if p.state == promiseRejected {
+		p.handled = true
+		ErrorLog("Uncaught " + Inspect(p.reason))
+		os.Exit(1)
+	}
+	p.onSettled(func() {
+		if p.state == promiseRejected {
+			uncaught = p.reason
+			hasUncaught = true
 		}
-	}()
-	body()
+	})
 	loop.drain()
+	if hasUncaught {
+		ErrorLog("Uncaught " + Inspect(uncaught))
+		os.Exit(1)
+	}
 }

@@ -1,0 +1,103 @@
+/// <reference path="./node.d.ts" />
+import * as path from "node:path";
+import * as os from "node:os";
+import * as url from "node:url";
+import { EventEmitter } from "node:events";
+import * as util from "node:util";
+import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
+import * as crypto from "node:crypto";
+import * as zlib from "node:zlib";
+import { Buffer } from "node:buffer";
+import * as cp from "node:child_process";
+
+// ---- node:path ----
+console.log("path.join:", path.join("a", "b", "../c/file.ts"));
+console.log("path.dirname:", path.dirname("/a/b/c.ts"));
+console.log("path.basename:", path.basename("/a/b/c.ts"), path.basename("/a/b/c.ts", ".ts"));
+console.log("path.extname:", path.extname("/a/b/c.ts"), path.extname(".env"));
+console.log("path.relative:", path.relative("/a/b/c", "/a/d/e"));
+console.log("path.isAbsolute:", path.isAbsolute("/a"), path.isAbsolute("a/b"));
+const parsed = path.parse("/usr/local/bin/app.ts");
+console.log("path.parse:", parsed.root, parsed.dir, parsed.base, parsed.ext, parsed.name);
+
+// ---- node:os ----
+console.log("os.platform/arch:", os.platform(), os.arch(), os.homedir().length > 0, os.tmpdir().length > 0, os.cpus().length > 0);
+
+// ---- node:url ----
+const u = new url.URL("/v1/chat?model=claude#top", "https://api.example.com:8443");
+console.log("url:", u.protocol, u.hostname, u.port, u.pathname, u.search, u.hash, u.origin);
+const fileUrl = url.pathToFileURL("/tmp/demo/file.txt");
+console.log("fileURL:", fileUrl.href, url.fileURLToPath(fileUrl));
+
+// ---- node:events ----
+const ee = new EventEmitter();
+const log: string[] = [];
+ee.on("msg", (a: string, b: number) => {
+	log.push(`${a}:${b}`);
+});
+ee.once("msg", (a: string) => {
+	log.push(`once:${a}`);
+});
+console.log("listeners before:", ee.listenerCount("msg"));
+ee.emit("msg", "hi", 1);
+ee.emit("msg", "yo", 2);
+console.log("events:", log.join(","), "after:", ee.listenerCount("msg"));
+
+// ---- node:util ----
+console.log("stripVT:", util.stripVTControlCharacters("\x1b[31mhello\x1b[0m world"));
+console.log("format:", util.format("count=%d name=%s", 42, "pi"));
+
+// ---- node:crypto ----
+const sha = crypto.createHash("sha256").update("scriptgo").digest("hex");
+console.log("sha256:", sha);
+const hmac = crypto.createHmac("sha256", "secret").update("payload").digest("hex");
+console.log("hmac:", hmac);
+const uuid = crypto.randomUUID();
+console.log("uuid len/dashes:", uuid.length, uuid.split("-").length);
+const rb = crypto.randomBytes(8);
+console.log("randomBytes len:", rb.length);
+console.log("timingSafeEqual:", crypto.timingSafeEqual(Buffer.from("abcd"), Buffer.from("abcd")), crypto.timingSafeEqual(Buffer.from("abcd"), Buffer.from("abce")));
+
+// ---- node:zlib & node:buffer ----
+const src = "hello scriptgo ".repeat(10);
+const gz = zlib.gzipSync(src);
+const ungz = zlib.gunzipSync(gz);
+console.log("gzip roundtrip:", new TextDecoder().decode(ungz) === src, gz.length < src.length);
+const def = zlib.deflateSync(src);
+const inf = zlib.inflateSync(def);
+console.log("deflate roundtrip:", new TextDecoder().decode(inf) === src);
+console.log("buffer:", Buffer.byteLength("日本語"), Buffer.isBuffer(Buffer.from("x")));
+
+// ---- node:child_process ----
+const out = cp.execFileSync("echo", ["hello", "child"], { encoding: "utf8" });
+console.log("execFileSync:", out.trim());
+const sr = cp.spawnSync("printf", ["%s-%s", "pi", "go"], { encoding: "utf8" });
+console.log("spawnSync:", sr.status, sr.stdout, sr.stderr);
+
+// ---- node:fs & node:fs/promises ----
+async function testFS(): Promise<void> {
+	const dir = path.join(os.tmpdir(), "scriptgo-nodeapi-" + crypto.randomUUID());
+	fs.mkdirSync(path.join(dir, "sub"), { recursive: true });
+	try {
+		const f1 = path.join(dir, "hello.txt");
+		fs.writeFileSync(f1, "alpha");
+		fs.appendFileSync(f1, "-beta");
+		console.log("fs.exists:", fs.existsSync(f1));
+		console.log("fs.read:", fs.readFileSync(f1, "utf8"));
+		const st = fs.statSync(f1);
+		console.log("fs.stat:", st.isFile(), st.isDirectory(), st.size);
+
+		const f2 = path.join(dir, "async.txt");
+		await fsp.writeFile(f2, "gamma");
+		const content = await fsp.readFile(f2, "utf8");
+		const st2 = await fsp.stat(f2);
+		const entries = await fsp.readdir(dir);
+		console.log("fsp:", content, st2.size, entries.join(","));
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+	console.log("cleaned:", !fs.existsSync(dir));
+}
+
+await testFS();

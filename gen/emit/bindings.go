@@ -35,12 +35,13 @@ type WorkspacePkg struct {
 
 // BindingSpec maps one npm package name to a Go adapter package.
 type BindingSpec struct {
-	Package string            `json:"package"`
-	Alias   string            `json:"alias,omitempty"`
-	Dir     string            `json:"dir,omitempty"`
-	Types   map[string]string `json:"types,omitempty"`
-	Dynamic []string          `json:"dynamic,omitempty"`
-	dynSet  map[string]bool
+	Package  string            `json:"package"`
+	Alias    string            `json:"alias,omitempty"`
+	Dir      string            `json:"dir,omitempty"`
+	Types    map[string]string `json:"types,omitempty"`
+	RetTypes map[string]string `json:"retTypes,omitempty"`
+	Dynamic  []string          `json:"dynamic,omitempty"`
+	dynSet   map[string]bool
 }
 
 // UnmarshalJSON accepts either a Go package path string or a full object.
@@ -167,11 +168,78 @@ type boundClassInfo struct {
 	newFunc string // e.g. "bind_mini_util.NewFormatter"
 }
 
-// collectBoundImports indexes imports that resolve to configured bindings.
-func (p *Plan) collectBoundImports() {
-	if p.config == nil || len(p.config.Bindings) == 0 {
-		return
+// defaultNodeBindings returns the built-in Node.js module bindings. Programs
+// only import the Go packages for Node modules they actually reference, so
+// unused modules (like net/http) are never linked.
+func defaultNodeBindings() map[string]*BindingSpec {
+	specs := map[string]*BindingSpec{
+		"path": {
+			Package: "scriptgo/rt/node/path",
+			Types:   map[string]string{"ParsedPath": "*ParsedPath"},
+		},
+		"os":     {Package: "scriptgo/rt/node/os"},
+		"url":    {Package: "scriptgo/rt/node/url", Types: map[string]string{"URL": "*URL"}},
+		"events": {Package: "scriptgo/rt/node/events", Types: map[string]string{"EventEmitter": "*EventEmitter"}},
+		"util":   {Package: "scriptgo/rt/node/util"},
+		"fs": {
+			Package: "scriptgo/rt/node/fs",
+			Types:   map[string]string{"Stats": "*Stats"},
+			Dynamic: []string{"readFileSync"},
+		},
+		"fs/promises": {
+			Package:  "scriptgo/rt/node/fspromises",
+			Types:    map[string]string{"Stats": "*Stats"},
+			RetTypes: map[string]string{"readFile": "*rt.Promise[rt.Value]"},
+		},
+		"process": {Package: "scriptgo/rt/node/process"},
+		"child_process": {
+			Package: "scriptgo/rt/node/childprocess",
+			Types:   map[string]string{"ChildProcess": "*ChildProcess", "SpawnSyncResult": "*SpawnSyncResult", "SpawnSyncReturns": "*SpawnSyncResult"},
+			Dynamic: []string{"execFileSync", "execSync"},
+		},
+		"stream":   {Package: "scriptgo/rt/node/stream", Types: map[string]string{"Readable": "*Readable", "Writable": "*Writable", "PassThrough": "*PassThrough"}},
+		"readline": {Package: "scriptgo/rt/node/readline", Types: map[string]string{"Interface": "*Interface"}},
+		"tty":      {Package: "scriptgo/rt/node/tty", Types: map[string]string{"ReadStream": "*ReadStream", "WriteStream": "*WriteStream"}},
+		"crypto": {
+			Package: "scriptgo/rt/node/crypto",
+			Types:   map[string]string{"Hash": "*Hash"},
+			Dynamic: []string{"digest"},
+		},
+		"zlib":   {Package: "scriptgo/rt/node/zlib"},
+		"http":   {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
+		"https":  {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
+		"buffer": {Package: "scriptgo/rt/node/buffer", Types: map[string]string{"Buffer": "*rt.Bytes"}},
 	}
+	out := map[string]*BindingSpec{}
+	for name, spec := range specs {
+		spec.Alias = "node_" + sanitizeIdent(name)
+		spec.dynSet = map[string]bool{}
+		for _, d := range spec.Dynamic {
+			spec.dynSet[d] = true
+		}
+		out[name] = spec
+		out["node:"+name] = spec
+	}
+	return out
+}
+
+func (p *Plan) lookupBinding(pkgName string) *BindingSpec {
+	if p.config != nil && p.config.Bindings != nil {
+		if spec, ok := p.config.Bindings[pkgName]; ok {
+			return spec
+		}
+	}
+	if p.nodeDefaults != nil {
+		if spec, ok := p.nodeDefaults[pkgName]; ok {
+			return spec
+		}
+	}
+	return nil
+}
+
+// collectBoundImports indexes imports that resolve to configured bindings or
+// built-in Node.js modules.
+func (p *Plan) collectBoundImports() {
 	for _, m := range p.Modules {
 		for _, s := range m.File.Statements.Nodes {
 			if !ast.IsImportDeclaration(s) || ast.IsTypeOnlyImportOrExportDeclaration(s) {
@@ -182,8 +250,8 @@ func (p *Plan) collectBoundImports() {
 				continue
 			}
 			pkgName := id.ModuleSpecifier.Text()
-			spec, ok := p.config.Bindings[pkgName]
-			if !ok {
+			spec := p.lookupBinding(pkgName)
+			if spec == nil {
 				continue
 			}
 			clause := id.ImportClause
@@ -226,29 +294,60 @@ func (p *Plan) collectBoundImports() {
 	}
 }
 
-func (p *Plan) registerBoundType(target *ast.Symbol, spec *BindingSpec, exportName string) {
+func (p *Plan) registerBoundType(target *ast.Symbol, spec *BindingSpec, exportName string) *boundClassInfo {
 	if target == nil || target.Flags&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) == 0 {
-		return
+		return nil
 	}
 	goName := GoExportName(exportName)
 	goType := "*" + spec.Alias + "." + goName
 	if custom, ok := spec.Types[exportName]; ok {
-		if strings.HasPrefix(custom, "*") {
+		if strings.Contains(custom, ".") {
+			goType = custom
+		} else if strings.HasPrefix(custom, "*") {
 			goType = "*" + spec.Alias + "." + custom[1:]
 		} else {
 			goType = spec.Alias + "." + custom
 		}
 	}
-	p.boundTypes[target] = &boundClassInfo{
+	bi := &boundClassInfo{
 		spec:    spec,
 		goType:  goType,
 		newFunc: spec.Alias + ".New" + goName,
 	}
+	p.boundTypes[target] = bi
+	return bi
 }
 
-// isBoundType reports whether goType belongs to a bound Go adapter package.
+// lookupBoundType returns the boundClassInfo for sym, lazily resolving types
+// declared inside an ambient `declare module "<pkg>"` matching a binding.
+func (p *Plan) lookupBoundType(sym *ast.Symbol) *boundClassInfo {
+	if p == nil || sym == nil {
+		return nil
+	}
+	if bi, ok := p.boundTypes[sym]; ok {
+		return bi
+	}
+	for _, decl := range sym.Declarations {
+		for cur := decl.Parent; cur != nil; cur = cur.Parent {
+			if cur.Kind == ast.KindModuleDeclaration {
+				md := cur.AsModuleDeclaration()
+				if md.Name() != nil && ast.IsStringLiteral(md.Name()) {
+					if spec := p.lookupBinding(md.Name().Text()); spec != nil {
+						if _, ok := spec.Types[sym.Name]; ok {
+							return p.registerBoundType(sym, spec, sym.Name)
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// isBoundType reports whether goType belongs to a bound Go adapter package
+// (either configured in scriptgo.json or a built-in Node runtime package).
 func (p *Plan) isBoundType(goType string) *BindingSpec {
-	if p == nil || p.config == nil {
+	if p == nil {
 		return nil
 	}
 	bare := strings.TrimPrefix(goType, "*")
@@ -257,7 +356,14 @@ func (p *Plan) isBoundType(goType string) *BindingSpec {
 		return nil
 	}
 	alias := bare[:dot]
-	for _, b := range p.config.Bindings {
+	if p.config != nil {
+		for _, b := range p.config.Bindings {
+			if b.Alias == alias {
+				return b
+			}
+		}
+	}
+	for _, b := range p.nodeDefaults {
 		if b.Alias == alias {
 			return b
 		}

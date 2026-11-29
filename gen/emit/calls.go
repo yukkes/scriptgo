@@ -88,10 +88,12 @@ func (e *Emitter) call(n *ast.Node) expr {
 			e.useAlias(ref.spec.Alias, ref.spec.Package)
 			sig := e.c.GetResolvedSignature(n)
 			rtT := retType(sig, "")
-			if ref.spec.dynSet[ref.exportName] {
+			if rtOverride, ok := ref.spec.RetTypes[ref.exportName]; ok {
+				rtT = rtOverride
+			} else if ref.spec.dynSet[ref.exportName] {
 				rtT = Dyn
 			}
-			return expr{c: ref.spec.Alias + "." + GoExportName(ref.exportName) + "(" + e.arguments(args, sig, n) + ")", t: rtT}
+			return expr{c: ref.spec.Alias + "." + GoExportName(ref.exportName) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}
 		}
 		if name, lib := e.libIdentifier(callee); lib {
 			return e.globalFunction(name, args, n)
@@ -140,14 +142,19 @@ func (e *Emitter) boundCall(callee *ast.Node, args []*ast.Node, n *ast.Node, ret
 	object := callee.Expression()
 	method := callee.Name().Text()
 	if ast.IsIdentifier(object) {
-		if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(object)]; ok && (ref.isNamespace || ref.isDefault) {
+		if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(object)]; ok {
 			e.useAlias(ref.spec.Alias, ref.spec.Package)
 			sig := e.c.GetResolvedSignature(n)
 			rtT := retType(sig, "")
-			if ref.spec.dynSet[method] {
+			if rtOverride, ok := ref.spec.RetTypes[method]; ok {
+				rtT = rtOverride
+			} else if ref.spec.dynSet[method] {
 				rtT = Dyn
 			}
-			return expr{c: ref.spec.Alias + "." + GoExportName(method) + "(" + e.arguments(args, sig, n) + ")", t: rtT}, true
+			if ref.isNamespace || ref.isDefault {
+				return expr{c: ref.spec.Alias + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}, true
+			}
+			return expr{c: ref.spec.Alias + "." + GoExportName(ref.exportName) + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}, true
 		}
 	}
 	objType := e.objectType(object)
@@ -157,12 +164,78 @@ func (e *Emitter) boundCall(callee *ast.Node, args []*ast.Node, n *ast.Node, ret
 		obj := e.expr(object)
 		sig := e.c.GetResolvedSignature(n)
 		rtT := retType(sig, "")
-		if spec.dynSet[method] {
+		if rtOverride, ok := spec.RetTypes[method]; ok {
+			rtT = rtOverride
+		} else if spec.dynSet[method] {
 			rtT = Dyn
 		}
-		return expr{c: obj.c + "." + GoExportName(method) + "(" + e.arguments(args, sig, n) + ")", t: rtT}, true
+		return expr{c: obj.c + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}, true
 	}
 	return expr{}, false
+}
+
+// boundArguments emits call arguments for bound Go adapter functions/methods.
+// Unlike scriptgo-compiled TS functions, Go adapters represent optional
+// trailing parameters as Go variadics (e.g. opts ...rt.Value) and polymorphic
+// callbacks (like EventEmitter.On) as rt.Value.
+func (e *Emitter) boundArguments(args []*ast.Node, sig *checker.Signature, n *ast.Node) string {
+	if sig == nil {
+		e.fail(n, "unresolved call")
+	}
+	var out []string
+	params := sig.Parameters()
+	for i, param := range params {
+		decl := param.ValueDeclaration
+		if decl == nil || !ast.IsParameterDeclaration(decl) {
+			if i >= len(args) {
+				break
+			}
+			t := e.m.goType(e.c.GetTypeOfSymbol(param))
+			if t == "" {
+				t = Dyn
+			}
+			arg := e.expr(args[i])
+			if strings.HasPrefix(t, "func(") && strings.HasPrefix(arg.t, "func(") && arg.t != t {
+				out = append(out, arg.c)
+			} else {
+				out = append(out, e.coerce(arg, t, args[i]))
+			}
+			continue
+		}
+		pd := decl.AsParameterDeclaration()
+		t := e.paramType(decl)
+		if pd.QuestionToken != nil {
+			if inner, ok := isOptType(t); ok {
+				t = inner
+			}
+		}
+		if pd.DotDotDotToken != nil {
+			el := t[len("*rt.Array[") : len(t)-1]
+			rest := e.variadicArgs(args[min(i, len(args)):], el, n)
+			if rest != "" {
+				out = append(out, rest)
+			}
+			return strings.Join(out, ", ")
+		}
+		if i < len(args) {
+			if ast.IsSpreadElement(args[i]) {
+				e.fail(args[i], "spread argument")
+			}
+			arg := e.expr(args[i])
+			if strings.HasPrefix(t, "func(") && strings.HasPrefix(arg.t, "func(") && arg.t != t {
+				out = append(out, arg.c)
+			} else {
+				out = append(out, e.coerce(arg, t, args[i]))
+			}
+			continue
+		}
+		// Omitted trailing optional parameter: omit so Go variadic receives len==0.
+		if pd.QuestionToken != nil || pd.Initializer != nil {
+			break
+		}
+		e.fail(n, "call with omitted arguments")
+	}
+	return strings.Join(out, ", ")
 }
 
 func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Node) string {
@@ -450,6 +523,13 @@ func (e *Emitter) globalFunction(name string, args []*ast.Node, n *ast.Node) exp
 		return expr{c: "rt.SetImmediate(" + e.callback(args[0], nil, "") + ")", t: "float64"}
 	case "clearImmediate":
 		return expr{c: "rt.ClearImmediate(" + e.coerce(a(0), "float64", args[0]) + ")"}
+	case "fetch":
+		e.useAlias("node_fetch", "scriptgo/rt/node/fetch")
+		urlStr := e.coerce(a(0), "string", args[0])
+		if len(args) > 1 {
+			return expr{c: "node_fetch.Fetch(" + urlStr + ", " + e.coerce(a(1), Dyn, args[1]) + ")", t: "*rt.Promise[*node_fetch.Response]"}
+		}
+		return expr{c: "node_fetch.Fetch(" + urlStr + ")", t: "*rt.Promise[*node_fetch.Response]"}
 	}
 	e.fail(n, "global function "+name)
 	return expr{}
@@ -808,6 +888,32 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		}
 		return expr{c: e.expr(object).c + ".Next()", t: "*rt.GenResult[" + inner + "]"}, true
 	}
+	if e.m.goType(objType) == "*node_fetch.Response" {
+		r := e.expr(object).c
+		switch method {
+		case "text":
+			return expr{c: r + ".Text()", t: "*rt.Promise[string]"}, true
+		case "json":
+			return expr{c: r + ".Json()", t: "*rt.Promise[rt.Value]"}, true
+		case "bytes":
+			return expr{c: r + ".Bytes()", t: "*rt.Promise[*rt.Bytes]"}, true
+		}
+	}
+	if e.m.goType(objType) == "*node_fetch.Headers" {
+		h := e.expr(object).c
+		switch method {
+		case "get":
+			return expr{c: h + ".Get(" + strArg(0) + ")", t: Dyn}, true
+		case "has":
+			return expr{c: h + ".Has(" + strArg(0) + ")", t: "bool"}, true
+		case "set":
+			return expr{c: h + ".Set(" + strArg(0) + ", " + strArg(1) + ")"}, true
+		case "append":
+			return expr{c: h + ".Append(" + strArg(0) + ", " + strArg(1) + ")"}, true
+		case "delete":
+			return expr{c: h + ".Delete(" + strArg(0) + ")"}, true
+		}
+	}
 	if e.m.goType(objType) == "*rt.Bytes" {
 		b := e.expr(object).c
 		switch method {
@@ -1115,7 +1221,7 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 						goType = ref.spec.Alias + "." + custom
 					}
 				}
-				return expr{c: ref.spec.Alias + ".New" + goName + "(" + e.arguments(args, sig, n) + ")", t: goType}
+				return expr{c: ref.spec.Alias + ".New" + goName + "(" + e.boundArguments(args, sig, n) + ")", t: goType}
 			}
 		}
 		if id, lib := e.libIdentifier(ne.Expression.Expression()); lib && id == "Intl" && ne.Expression.Name().Text() == "Segmenter" {
@@ -1153,11 +1259,17 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 				goType = ref.spec.Alias + "." + custom
 			}
 		}
-		return expr{c: ref.spec.Alias + ".New" + goName + "(" + e.arguments(args, sig, n) + ")", t: goType}
+		return expr{c: ref.spec.Alias + ".New" + goName + "(" + e.boundArguments(args, sig, n) + ")", t: goType}
 	}
 	name, lib := e.libIdentifier(ne.Expression)
 	if lib {
 		switch name {
+		case "Headers":
+			e.useAlias("node_fetch", "scriptgo/rt/node/fetch")
+			if len(args) > 0 {
+				return expr{c: "node_fetch.NewHeaders(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "*node_fetch.Headers"}
+			}
+			return expr{c: "node_fetch.NewHeaders()", t: "*node_fetch.Headers"}
 		case "AbortController":
 			return expr{c: "rt.NewAbortController()", t: "*rt.AbortController"}
 		case "Uint8Array":
@@ -1311,14 +1423,17 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		return x
 	}
 	if ast.IsIdentifier(pa.Expression) {
-		if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(pa.Expression)]; ok && (ref.isNamespace || ref.isDefault) {
+		if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(pa.Expression)]; ok {
 			e.useAlias(ref.spec.Alias, ref.spec.Package)
 			prop := n.Name().Text()
 			t := e.goTypeOf(n)
 			if ref.spec.dynSet[prop] || t == "" {
 				t = Dyn
 			}
-			return expr{c: ref.spec.Alias + "." + GoExportName(prop), t: t}
+			if ref.isNamespace || ref.isDefault {
+				return expr{c: ref.spec.Alias + "." + GoExportName(prop), t: t}
+			}
+			return expr{c: ref.spec.Alias + "." + GoExportName(ref.exportName) + "." + GoExportName(prop), t: t}
 		}
 	}
 	name := n.Name().Text()
@@ -1355,6 +1470,21 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 			return expr{c: obj.c + ".Done", t: "bool"}
 		}
 		return expr{c: obj.c + ".Value", t: obj.t[len("*rt.GenResult[") : len(obj.t)-1]}
+	case obj.t == "*node_fetch.Response":
+		switch name {
+		case "status":
+			return expr{c: obj.c + ".Status", t: "float64"}
+		case "statusText":
+			return expr{c: obj.c + ".StatusText", t: "string"}
+		case "ok":
+			return expr{c: obj.c + ".Ok", t: "bool"}
+		case "url":
+			return expr{c: obj.c + ".Url", t: "string"}
+		case "headers":
+			return expr{c: obj.c + ".Headers", t: "*node_fetch.Headers"}
+		case "body":
+			return expr{c: obj.c + ".BodyStream()", t: "*rt.AsyncGenerator[*rt.Bytes]"}
+		}
 	case obj.t == "*rt.AbortController" && name == "signal":
 		return expr{c: obj.c + ".Signal", t: "*rt.AbortSignal"}
 	case obj.t == "*rt.AbortSignal" && name == "aborted":

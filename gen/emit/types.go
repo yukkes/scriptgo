@@ -39,6 +39,7 @@ type typeMapper struct {
 	classType  func(*ast.Symbol) string
 	isLib      func(*ast.Symbol) bool
 	onBoundUse func(*BindingSpec)
+	onFetchUse func()
 }
 
 // isOptType reports whether t is "rt.Opt[T]" and returns T.
@@ -263,8 +264,8 @@ func (m *typeMapper) goType(t *checker.Type) string {
 	}
 	if m.plan != nil {
 		if s := t.Symbol(); s != nil {
-			if bi, ok := m.plan.boundTypes[s]; ok {
-				if m.onBoundUse != nil {
+			if bi := m.plan.lookupBoundType(s); bi != nil {
+				if m.onBoundUse != nil && !strings.HasPrefix(bi.goType, "*rt.") && !strings.HasPrefix(bi.goType, "rt.") {
 					m.onBoundUse(bi.spec)
 				}
 				return bi.goType
@@ -293,6 +294,16 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			return "*rt.TextEncoder"
 		case "TextDecoder":
 			return "*rt.TextDecoder"
+		case "Headers":
+			if m.onFetchUse != nil {
+				m.onFetchUse()
+			}
+			return "*node_fetch.Headers"
+		case "Response":
+			if m.onFetchUse != nil {
+				m.onFetchUse()
+			}
+			return "*node_fetch.Response"
 		}
 	}
 	if t.Flags()&checker.TypeFlagsTypeParameter != 0 && t.Symbol() != nil {

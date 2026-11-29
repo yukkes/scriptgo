@@ -55,6 +55,7 @@ type Plan struct {
 	dynClasses    map[string]bool
 	dynClassOrder []string
 	config        *Config
+	nodeDefaults  map[string]*BindingSpec
 	boundSyms     map[*ast.Symbol]*boundImportRef
 	boundTypes    map[*ast.Symbol]*boundClassInfo
 	typesImports  map[string]string // alias -> goPkgPath used in scriptgo_types.go
@@ -92,6 +93,7 @@ func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		convBodies:    map[string]string{},
 		classFields:   map[string][]structField{},
 		dynClasses:    map[string]bool{},
+		nodeDefaults:  defaultNodeBindings(),
 		boundSyms:     map[*ast.Symbol]*boundImportRef{},
 		boundTypes:    map[*ast.Symbol]*boundClassInfo{},
 		typesImports:  map[string]string{},
@@ -124,6 +126,7 @@ func NewPlan(program *compiler.Program, c *checker.Checker) *Plan {
 	p.assignNames()
 	p.linkClasses()
 	p.collectImplementedInterfaces()
+	p.collectBoundImports()
 	return p
 }
 
