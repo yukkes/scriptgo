@@ -181,3 +181,19 @@ func AccessSync(path string) {
 	_, err := os.Stat(path)
 	rt.Must0(err)
 }
+
+func WriteSync(fd float64, data rt.Value) float64 {
+	var raw []byte
+	switch x := data.(type) {
+	case string:
+		raw = []byte(x)
+	case *rt.Bytes:
+		raw = x.Data
+	default:
+		raw = []byte(rt.ToString(data))
+	}
+	f := os.NewFile(uintptr(int(fd)), "")
+	n, err := f.Write(raw)
+	rt.Must0(err)
+	return float64(n)
+}

@@ -4,9 +4,11 @@ package childprocess
 import (
 	"bytes"
 	"context"
+	"io"
 	"os/exec"
 
 	"scriptgo/rt"
+	nodeevents "scriptgo/rt/node/events"
 )
 
 // SpawnSyncResult is the return value of spawnSync.
@@ -52,6 +54,91 @@ func signalContext(opts ...rt.Value) context.Context {
 		}
 	}
 	return context.Background()
+}
+
+func ExecSync(command string, opts ...rt.Value) rt.Value {
+	cmd := exec.CommandContext(signalContext(opts...), "sh", "-c", command)
+	enc := applyOpts(cmd, opts...)
+	out, err := cmd.Output()
+	if err != nil {
+		rt.Throw(rt.NewError(err.Error()))
+	}
+	if enc != "" {
+		return rt.BytesFromSlice(out, true).ToString(enc)
+	}
+	return rt.BytesFromSlice(out, true)
+}
+
+// ChildProcess represents a spawned child process returned by spawn().
+type ChildProcess struct {
+	*nodeevents.EventEmitter
+	Stdout *nodeevents.EventEmitter
+	Stderr *nodeevents.EventEmitter
+	cmd    *exec.Cmd
+	Pid    float64
+	Killed bool
+}
+
+func (c *ChildProcess) Kill(sig ...rt.Value) bool {
+	if c.cmd == nil || c.cmd.Process == nil {
+		return false
+	}
+	c.Killed = true
+	return c.cmd.Process.Kill() == nil
+}
+
+func Spawn(file string, args *rt.Array[string], opts ...rt.Value) *ChildProcess {
+	cmd := exec.CommandContext(signalContext(opts...), file, extractArgs(args)...)
+	applyOpts(cmd, opts...)
+	cp := &ChildProcess{
+		EventEmitter: nodeevents.NewEventEmitter(),
+		Stdout:       nodeevents.NewEventEmitter(),
+		Stderr:       nodeevents.NewEventEmitter(),
+		cmd:          cmd,
+	}
+	stdoutPipe, err1 := cmd.StdoutPipe()
+	stderrPipe, err2 := cmd.StderrPipe()
+	if err1 != nil || err2 != nil {
+		return cp
+	}
+	if err := cmd.Start(); err != nil {
+		rt.QueueMicrotask(func() { cp.Emit("error", rt.NewError(err.Error())) })
+		return cp
+	}
+	if cmd.Process != nil {
+		cp.Pid = float64(cmd.Process.Pid)
+	}
+	// Run process I/O off the JS thread and deliver chunks/close back onto the event loop.
+	type spawnOut struct {
+		stdout []byte
+		stderr []byte
+		code   float64
+	}
+	p := rt.Async(func() (spawnOut, error) {
+		outBytes, _ := io.ReadAll(stdoutPipe)
+		errBytes, _ := io.ReadAll(stderrPipe)
+		waitErr := cmd.Wait()
+		code := 0.0
+		if waitErr != nil {
+			if ee, ok := waitErr.(*exec.ExitError); ok {
+				code = float64(ee.ExitCode())
+			} else {
+				code = -1
+			}
+		}
+		return spawnOut{stdout: outBytes, stderr: errBytes, code: code}, nil
+	})
+	rt.Then(p, func(res spawnOut) rt.Void {
+		if len(res.stdout) > 0 {
+			cp.Stdout.Emit("data", rt.BytesFromSlice(res.stdout, true))
+		}
+		if len(res.stderr) > 0 {
+			cp.Stderr.Emit("data", rt.BytesFromSlice(res.stderr, true))
+		}
+		cp.Emit("close", res.code)
+		return rt.Void{}
+	})
+	return cp
 }
 
 func ExecFileSync(file string, args *rt.Array[string], opts ...rt.Value) rt.Value {

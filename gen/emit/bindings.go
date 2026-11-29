@@ -208,8 +208,9 @@ func defaultNodeBindings() map[string]*BindingSpec {
 		"zlib":   {Package: "scriptgo/rt/node/zlib"},
 		"http":   {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
 		"https":  {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
-		"buffer": {Package: "scriptgo/rt/node/buffer", Types: map[string]string{"Buffer": "*rt.Bytes"}},
-		"module": {Package: "scriptgo/rt/node/module", Types: map[string]string{"RequireFunc": "*RequireFunc"}},
+		"buffer":     {Package: "scriptgo/rt/node/buffer", Types: map[string]string{"Buffer": "*rt.Bytes"}},
+		"module":     {Package: "scriptgo/rt/node/module", Types: map[string]string{"RequireFunc": "*RequireFunc"}},
+		"perf_hooks": {Package: "scriptgo/rt/node/perfhooks"},
 	}
 	out := map[string]*BindingSpec{}
 	for name, spec := range specs {
