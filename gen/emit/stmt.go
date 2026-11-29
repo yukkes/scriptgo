@@ -95,8 +95,12 @@ func (e *Emitter) body(n *ast.Node) {
 
 func (e *Emitter) variableStatement(n *ast.Node) {
 	for _, d := range n.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
-		if !ast.IsIdentifier(d.Name()) {
-			e.fail(d, "destructuring declaration")
+		if ast.IsBindingPattern(d.Name()) {
+			if d.Initializer() == nil {
+				e.fail(d, "destructuring declaration without an initializer")
+			}
+			e.destructure(d.Name(), e.expr(d.Initializer()), !e.isTopLevelStatement(n))
+			continue
 		}
 		name := GoName(d.Name().Text())
 		t := e.declaredType(d)
@@ -138,7 +142,7 @@ func (e *Emitter) localFunction(n *ast.Node) {
 	name := GoName(n.Name().Text())
 	e.line("var %s func(%s)%s", name, strings.Join(sig.types, ", "), retSuffix(sig.ret))
 	e.line("%s = func(%s)%s {", name, sig.params, retSuffix(sig.ret))
-	e.functionBody(n.Body(), sig.ret, sig.prologue...)
+	e.functionBody(n.Body(), sig)
 	e.line("}")
 	if e.unused(n.Name()) {
 		e.line("_ = %s", name)
@@ -485,4 +489,8 @@ func containsJump(root *ast.Node) bool {
 	}
 	root.ForEachChild(func(c *ast.Node) bool { visit(c, 0); return false })
 	return found
+}
+
+func (e *Emitter) isTopLevelStatement(n *ast.Node) bool {
+	return n.Parent != nil && ast.IsSourceFile(n.Parent)
 }

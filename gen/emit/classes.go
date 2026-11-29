@@ -201,7 +201,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		} else {
 			e.line("func (this *%s%s) %s(%s)%s {", name, tpUse, method, msig.params, retSuffix(msig.ret))
 		}
-		e.functionBody(member.Body(), msig.ret, msig.prologue...)
+		e.functionBody(member.Body(), msig)
 		e.line("}")
 		e.line("")
 	}

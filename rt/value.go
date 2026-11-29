@@ -179,3 +179,6 @@ func StringToNumber(s string) float64 {
 	}
 	return parseNumberLiteral(t)
 }
+
+// IsUndefined reports whether v is undefined, which a default value replaces.
+func IsUndefined(v Value) bool { return isUndefined(v) }

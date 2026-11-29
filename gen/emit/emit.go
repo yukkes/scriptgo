@@ -203,6 +203,9 @@ func (e *Emitter) EmitFile(entry bool) string {
 		case ast.IsVariableStatement(s):
 			for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
 				if !ast.IsIdentifier(d.Name()) {
+					forEachBinding(d.Name(), func(el *ast.Node) {
+						e.pkgLines = append(e.pkgLines, fmt.Sprintf("var %s %s", e.plan.nameOf(el), e.paramType(el)))
+					})
 					continue
 				}
 				if sym := e.c.GetSymbolAtLocation(d.Name()); sym != nil {
@@ -303,6 +306,13 @@ type signature struct {
 	// prologue lines start the body: a rest parameter arrives as a Go
 	// variadic slice and becomes the array the body uses.
 	prologue []string
+	// patterns are the destructured parameters, bound first in the body.
+	patterns []paramPattern
+}
+
+type paramPattern struct {
+	pattern *ast.Node
+	arg     expr
 }
 
 func (e *Emitter) signature(n *ast.Node) signature {
@@ -314,8 +324,18 @@ func (e *Emitter) signature(n *ast.Node) signature {
 	var parts []string
 	for _, p := range n.Parameters() {
 		pd := p.AsParameterDeclaration()
-		if !ast.IsIdentifier(p.Name()) {
-			e.fail(p, "destructured parameter")
+		if ast.IsBindingPattern(p.Name()) {
+			// The parameter arrives whole and is destructured first in the body.
+			if pd.DotDotDotToken != nil || pd.Initializer != nil {
+				e.fail(p, "destructured parameter with a default or rest")
+			}
+			name := e.fresh("arg")
+			t := e.paramType(p)
+			s.names = append(s.names, name)
+			s.types = append(s.types, t)
+			parts = append(parts, name+" "+t)
+			s.patterns = append(s.patterns, paramPattern{pattern: p.Name(), arg: expr{c: name, t: t}})
+			continue
 		}
 		name := GoName(p.Name().Text())
 		t := e.paramType(p)
@@ -385,16 +405,20 @@ func (e *Emitter) functionDeclaration(n *ast.Node) {
 	sig := e.signature(n)
 	tp, _ := e.typeParams(n)
 	e.line("func %s%s(%s)%s {", e.plan.nameOf(n), tp, sig.params, retSuffix(sig.ret))
-	e.functionBody(n.Body(), sig.ret, sig.prologue...)
+	e.functionBody(n.Body(), sig)
 	e.line("}")
 	e.line("")
 }
 
-func (e *Emitter) functionBody(body *ast.Node, ret string, prologue ...string) {
+func (e *Emitter) functionBody(body *ast.Node, sig signature) {
+	ret := sig.ret
 	e.returnType = append(e.returnType, ret)
 	e.indent++
-	for _, l := range prologue {
+	for _, l := range sig.prologue {
 		e.line("%s", l)
+	}
+	for _, p := range sig.patterns {
+		e.destructure(p.pattern, p.arg, true)
 	}
 	for _, s := range body.Statements() {
 		e.statement(s)

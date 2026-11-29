@@ -158,7 +158,9 @@ func (p *Plan) assignNames() {
 				for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
 					if ast.IsIdentifier(d.Name()) {
 						add(d, d.Name().Text(), m)
+						continue
 					}
+					forEachBinding(d.Name(), func(el *ast.Node) { add(el, el.Name().Text(), m) })
 				}
 			case ast.IsExportAssignment(s) && !s.AsExportAssignment().IsExportEquals:
 				add(s, "default", m)
@@ -221,4 +223,21 @@ func (p *Plan) moduleOf(specifier *ast.Node) *Module {
 func (p *Plan) external(decl *ast.Node) bool {
 	f := ast.GetSourceFileOfNode(decl)
 	return f != nil && p.byFile[f] == nil && !p.program.IsSourceFileDefaultLibrary(f.Path())
+}
+
+// forEachBinding visits the binding elements that bind a name in a pattern.
+func forEachBinding(pattern *ast.Node, f func(el *ast.Node)) {
+	if !ast.IsBindingPattern(pattern) {
+		return
+	}
+	for _, el := range pattern.AsBindingPattern().Elements.Nodes {
+		if ast.IsOmittedExpression(el) || el.Name() == nil {
+			continue
+		}
+		if ast.IsBindingPattern(el.Name()) {
+			forEachBinding(el.Name(), f)
+		} else if el.Name() != nil {
+			f(el)
+		}
+	}
 }
