@@ -104,6 +104,20 @@ func (m *typeMapper) setElement(t *checker.Type) *checker.Type {
 	return nil
 }
 
+// recordValue is V for a type made only of a string index signature, such
+// as Record<string, V>; nil for any other type.
+func (m *typeMapper) recordValue(t *checker.Type) *checker.Type {
+	if t.Flags()&checker.TypeFlagsObject == 0 || len(m.c.GetPropertiesOfType(t)) != 0 ||
+		len(m.c.GetSignaturesOfType(t, checker.SignatureKindCall)) != 0 {
+		return nil
+	}
+	infos := m.c.GetIndexInfosOfType(t)
+	if len(infos) != 1 || infos[0].KeyType().Flags()&checker.TypeFlagsString == 0 {
+		return nil
+	}
+	return infos[0].ValueType()
+}
+
 func (m *typeMapper) className(t *checker.Type) string {
 	s := t.Symbol()
 	if s == nil || s.Flags&ast.SymbolFlagsClass == 0 {
@@ -146,6 +160,25 @@ func (m *typeMapper) goType(t *checker.Type) string {
 	}
 	if el := m.arrayElement(t); el != nil {
 		return "*rt.Array[" + m.goType(el) + "]"
+	}
+	if checker.IsTupleType(t) {
+		// A tuple is an array: of its elements' Go type when they share one.
+		el := ""
+		for i, a := range m.c.GetTypeArguments(t) {
+			g := m.goType(a)
+			if i == 0 {
+				el = g
+			} else if g != el {
+				el = Dyn
+			}
+		}
+		if el == "" {
+			el = Dyn
+		}
+		return "*rt.Array[" + el + "]"
+	}
+	if v := m.recordValue(t); v != nil {
+		return "*rt.Record[" + m.goType(v) + "]"
 	}
 	if el := m.setElement(t); el != nil {
 		return "*rt.OrderedSet[" + m.goType(el) + "]"

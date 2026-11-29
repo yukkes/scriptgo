@@ -302,6 +302,15 @@ func (e *Emitter) arrayLiteral(n *ast.Node) expr {
 }
 
 func (e *Emitter) objectLiteral(n *ast.Node) expr {
+	t := e.goTypeOf(n)
+	if !hasPrefix(t, "*rt.Record[") {
+		if ctx := e.contextualGoType(n); hasPrefix(ctx, "*rt.Record[") {
+			t = ctx
+		}
+	}
+	if hasPrefix(t, "*rt.Record[") {
+		return e.recordLiteral(n, t)
+	}
 	var parts []string
 	for _, p := range n.AsObjectLiteralExpression().Properties.Nodes {
 		switch {
@@ -344,6 +353,12 @@ func (e *Emitter) binary(n *ast.Node) expr {
 	switch kind {
 	case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
 		return e.logical(n)
+	case ast.KindInKeyword:
+		obj := e.expr(be.Right)
+		if !hasPrefix(obj.t, "*rt.Record[") {
+			e.fail(n, "in on "+obj.t)
+		}
+		return expr{c: obj.c + ".Has(" + e.coerce(e.expr(be.Left), "string", be.Left) + ")", t: "bool"}
 	case ast.KindInstanceOfKeyword:
 		v := e.expr(be.Left)
 		s := e.c.GetSymbolAtLocation(be.Right)
@@ -521,6 +536,15 @@ func (e *Emitter) logical(n *ast.Node) expr {
 		}
 		return expr{c: left.c + " " + op + " " + right, t: "bool"}
 	}
+	rightExpr := e.expr(be.Right)
+	if kind == ast.KindQuestionQuestionToken && t != Dyn && !canCoerce(rightExpr.t, t) {
+		if isEmptyArrayLiteral(be.Right) && hasPrefix(t, "*rt.Array[") {
+			el := t[len("*rt.Array[") : len(t)-1]
+			rightExpr = expr{c: "rt.NewArray[" + el + "]()", t: t}
+		} else {
+			t = Dyn
+		}
+	}
 	v := e.fresh("v")
 	lv := expr{c: v, t: left.t}
 	var test string
@@ -540,8 +564,20 @@ func (e *Emitter) logical(n *ast.Node) expr {
 		test = "!" + e.truthy(lv, be.Left)
 	}
 	keep := e.coerce(lv, t, be.Left)
-	right := e.coerce(e.expr(be.Right), t, be.Right)
+	right := e.coerce(rightExpr, t, be.Right)
 	return expr{c: "func() " + t + " { if " + v + " := " + left.c + "; " + test + " { return " + keep + " }; return " + right + " }()", t: t}
+}
+
+func canCoerce(from, want string) bool {
+	return want == "" || from == want || want == Dyn || from == "nil" || from == Dyn ||
+		(isClassInterface(want) && (isClassPointer(from) || isClassInterface(from)))
+}
+
+func isEmptyArrayLiteral(n *ast.Node) bool {
+	for ast.IsParenthesizedExpression(n) {
+		n = n.Expression()
+	}
+	return ast.IsArrayLiteralExpression(n) && len(n.AsArrayLiteralExpression().Elements.Nodes) == 0
 }
 
 // functionLiteral translates an arrow function or function expression.
@@ -689,10 +725,37 @@ func (e *Emitter) maybeMissing(n *ast.Node) expr {
 	}
 	if ast.IsElementAccessExpression(x) && !ast.IsOptionalChain(x) {
 		obj := e.expr(x.Expression())
+		arg := x.AsElementAccessExpression().ArgumentExpression
 		if hasPrefix(obj.t, "*rt.Array[") {
-			arg := x.AsElementAccessExpression().ArgumentExpression
 			return expr{c: "rt.ArrayElem(" + obj.c + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: Dyn}
+		}
+		if hasPrefix(obj.t, "*rt.Record[") {
+			return expr{c: obj.c + ".Elem(" + e.coerce(e.expr(arg), "string", arg) + ")", t: Dyn}
+		}
+	}
+	if ast.IsPropertyAccessExpression(x) && !ast.IsOptionalChain(x) {
+		if obj := e.expr(x.Expression()); hasPrefix(obj.t, "*rt.Record[") {
+			return expr{c: obj.c + ".Elem(" + strconv.Quote(x.Name().Text()) + ")", t: Dyn}
 		}
 	}
 	return e.expr(n)
+}
+
+// recordLiteral builds a dictionary record from an object literal.
+func (e *Emitter) recordLiteral(n *ast.Node, t string) expr {
+	v := t[len("*rt.Record[") : len(t)-1]
+	var keys, values []string
+	for _, p := range n.AsObjectLiteralExpression().Properties.Nodes {
+		switch {
+		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
+			keys = append(keys, strconv.Quote(p.Name().Text()))
+			values = append(values, e.coerce(e.expr(p.Initializer()), v, p.Initializer()))
+		case ast.IsShorthandPropertyAssignment(p):
+			keys = append(keys, strconv.Quote(p.Name().Text()))
+			values = append(values, e.coerce(e.identifier(p.Name()), v, p))
+		default:
+			e.fail(p, "record literal member")
+		}
+	}
+	return expr{c: "rt.NewRecord[" + v + "]([]string{" + strings.Join(keys, ", ") + "}, []" + v + "{" + strings.Join(values, ", ") + "})", t: t}
 }

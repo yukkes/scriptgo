@@ -1,7 +1,7 @@
 // Command scriptgo translates TypeScript to Go.
 //
 //	scriptgo build <entry.ts> -o <dir>   write one Go file per module into <dir>
-//	scriptgo scan <file.ts>...           report the constructs the emitter does not handle
+//	scriptgo scan [-v] <file.ts>...      report the constructs the emitter does not handle
 //
 // It type-checks the input with typescript-go in this process: the same
 // checker as TypeScript 7, with no checker server to talk to.
@@ -109,6 +109,10 @@ func build(entry, out string) int {
 }
 
 func scan(files []string) int {
+	verbose := len(files) > 0 && files[0] == "-v"
+	if verbose {
+		files = files[1:]
+	}
 	files = absAll(files)
 	program := newProgram(files)
 	ctx := context.Background()
@@ -132,6 +136,9 @@ func scan(files []string) int {
 		for _, u := range e.Unsupported {
 			byKind[u.Kind]++
 			total++
+			if verbose {
+				fmt.Fprintf(os.Stderr, "%s:%d: %s: %s\n", u.File, u.Line, u.Kind, u.Text)
+			}
 		}
 	}
 	type kind struct {

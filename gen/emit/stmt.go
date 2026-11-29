@@ -1,6 +1,7 @@
 package emit
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
@@ -355,6 +356,16 @@ func (e *Emitter) simpleStatement(x *ast.Node) string {
 			return e.store(operand, func(cur string) string { return cur + " " + delta + " 1" })
 		}
 	}
+	if x.Kind == ast.KindDeleteExpression {
+		target := x.Expression()
+		if ast.IsElementAccessExpression(target) {
+			if obj := e.expr(target.Expression()); strings.HasPrefix(obj.t, "*rt.Record[") {
+				arg := target.AsElementAccessExpression().ArgumentExpression
+				return obj.c + ".Delete(" + e.coerce(e.expr(arg), "string", arg) + ")"
+			}
+		}
+		e.fail(x, "delete of this target")
+	}
 	v := e.expr(x)
 	if (ast.IsCallExpression(x) || ast.IsNewExpression(x)) && !strings.HasPrefix(v.c, "func() ") {
 		return v.c
@@ -418,6 +429,10 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 			}
 			return f + " = " + value(f)
 		}
+		if strings.HasPrefix(obj.t, "*rt.Record[") {
+			key := strconv.Quote(prop)
+			return obj.c + ".Set(" + key + ", " + value(obj.c+".Get("+key+")") + ")"
+		}
 		if obj.t == "*rt.RegExp" && prop == "lastIndex" {
 			return obj.c + ".LastIndex = " + value(obj.c+".LastIndex")
 		}
@@ -427,6 +442,11 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 		e.fail(target, "property assignment on "+obj.t)
 	case ast.IsElementAccessExpression(target):
 		obj := e.expr(target.Expression())
+		if strings.HasPrefix(obj.t, "*rt.Record[") {
+			arg := target.AsElementAccessExpression().ArgumentExpression
+			key := e.coerce(e.expr(arg), "string", arg)
+			return obj.c + ".Set(" + key + ", " + value(obj.c+".Get("+key+")") + ")"
+		}
 		if strings.HasPrefix(obj.t, "*rt.Array[") {
 			arg := target.AsElementAccessExpression().ArgumentExpression
 			index := e.coerce(e.expr(arg), "float64", arg)

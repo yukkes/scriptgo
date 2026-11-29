@@ -31,7 +31,7 @@
 `tui` パッケージ（47 ファイル）の `scriptgo scan` で検出された未対応構文（外部 `import` を除く）をすべて解消する。
 
 ### 1.1 作業中の型と演算の完了
-- [-] **タプル型と辞書型 `Record<string, V>` の仕上げ**（`gen/emit/types.go`, `gen/emit/expr.go`, `rt/record.go`, `examples/records.ts`）
+- [x] **タプル型と辞書型 `Record<string, V>` の仕上げ**（`gen/emit/types.go`, `gen/emit/expr.go`, `rt/record.go`, `examples/records.ts`）
   - 完了条件: `codes["missing"] ?? "none"` のように `Record` 要素アクセスと異なる型を結ぶ `??` / `||` が正しく型付けされ、`examples/records.ts` が Node と完全一致する。
 
 ### 1.2 制御構文・モジュール構文・呼び出しの一般化

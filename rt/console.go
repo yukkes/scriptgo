@@ -150,6 +150,9 @@ func inspect(v Value, depth int) string {
 		return fmt.Sprintf("Map(%d) { %s }", len(ks), strings.Join(parts, ", "))
 	case *Object:
 		return inspectFields("", x.keys, func(i int) Value { return x.props[x.keys[i]] }, depth)
+	case interface{ inspectRecord() ([]string, []Value) }:
+		keys, values := x.inspectRecord()
+		return inspectFields("", keys, func(i int) Value { return values[i] }, depth)
 	case Inspectable:
 		name, names, values := x.InspectFields()
 		return inspectFields(name, names, func(i int) Value { return values[i] }, depth)

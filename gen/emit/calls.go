@@ -260,6 +260,16 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			if method == "isInteger" {
 				return expr{c: "rt.IsInteger(" + numArg(0) + ")", t: "bool"}, true
 			}
+		case "Object":
+			if (method == "keys" || method == "values") && len(args) == 1 {
+				if r := e.expr(args[0]); hasPrefix(r.t, "*rt.Record[") {
+					if method == "keys" {
+						return expr{c: r.c + ".Keys()", t: "*rt.Array[string]"}, true
+					}
+					return expr{c: r.c + ".Values()", t: "*rt.Array[" + r.t[len("*rt.Record["):len(r.t)-1] + "]"}, true
+				}
+			}
+			e.fail(n, "Object."+method)
 		}
 	}
 	objType := e.objectType(object)
@@ -599,6 +609,8 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 			return expr{c: obj.c + ".as" + e.plan.nameOf(e.declaringClass(s)) + "()." + GoName(name), t: t}
 		}
 		return expr{c: obj.c + "." + GoName(name), t: t}
+	case hasPrefix(obj.t, "*rt.Record["):
+		return expr{c: obj.c + ".Get(" + strconv.Quote(name) + ")", t: obj.t[len("*rt.Record[") : len(obj.t)-1]}
 	case obj.t == Dyn:
 		return expr{c: "rt.GetProp(" + obj.c + ", \"" + name + "\")", t: Dyn}
 	}
@@ -621,6 +633,10 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 		return expr{c: obj.c + ".At(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: obj.t[len("*rt.Array[") : len(obj.t)-1]}
 	case e.m.isString(e.objectType(ea.Expression)):
 		return expr{c: "rt.StrCharAt(" + e.coerce(obj, "string", ea.Expression) + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: "string"}
+	case hasPrefix(obj.t, "*rt.Record[") && e.inChain[n]:
+		return expr{c: obj.c + ".Elem(" + e.coerce(e.expr(arg), "string", arg) + ")", t: Dyn}
+	case hasPrefix(obj.t, "*rt.Record["):
+		return expr{c: obj.c + ".Get(" + e.coerce(e.expr(arg), "string", arg) + ")", t: obj.t[len("*rt.Record[") : len(obj.t)-1]}
 	case obj.t == Dyn && ast.IsStringLiteral(arg):
 		return expr{c: "rt.GetProp(" + obj.c + ", \"" + arg.Text() + "\")", t: Dyn}
 	case obj.t == Dyn && e.m.isNumber(e.typeOf(arg)):
