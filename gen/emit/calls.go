@@ -18,7 +18,7 @@ func (e *Emitter) libIdentifier(n *ast.Node) (string, bool) {
 
 func (e *Emitter) call(n *ast.Node) expr {
 	ce := n.AsCallExpression()
-	if ce.QuestionDotToken != nil {
+	if ce.QuestionDotToken != nil && !e.plainRoot[n] {
 		e.fail(n, "optional call")
 	}
 	args := ce.Arguments.Nodes
@@ -29,7 +29,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 	}
 	callee := ce.Expression
 	if ast.IsPropertyAccessExpression(callee) {
-		if callee.AsPropertyAccessExpression().QuestionDotToken != nil {
+		if callee.AsPropertyAccessExpression().QuestionDotToken != nil && !e.plainRoot[callee] {
 			e.fail(callee, "optional chaining")
 		}
 		if fn, ok := e.namespaceMember(callee); ok {
@@ -47,7 +47,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 				return expr{c: cls + "_" + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
 			}
 		}
-		if e.m.className(e.typeOf(object)) != "" {
+		if e.m.className(e.objectType(object)) != "" {
 			obj := e.expr(object)
 			sig := e.c.GetResolvedSignature(n)
 			return expr{c: obj.c + "." + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
@@ -249,7 +249,7 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			}
 		}
 	}
-	objType := e.typeOf(object)
+	objType := e.objectType(object)
 	if e.m.isString(objType) {
 		s := e.coerce(e.expr(object), "string", object)
 		call := func(f, t string, extra ...string) (expr, bool) {
@@ -490,7 +490,7 @@ func (e *Emitter) namespaceMember(n *ast.Node) (expr, bool) {
 
 func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	pa := n.AsPropertyAccessExpression()
-	if pa.QuestionDotToken != nil {
+	if pa.QuestionDotToken != nil && !e.plainRoot[n] {
 		e.fail(n, "optional chaining")
 	}
 	if x, ok := e.namespaceMember(n); ok {
@@ -511,7 +511,7 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 			e.fail(n, "static property")
 		}
 	}
-	objType := e.typeOf(object)
+	objType := e.objectType(object)
 	obj := e.expr(object)
 	switch {
 	case name == "length" && (e.m.isString(objType) || obj.t == "string"):
@@ -547,15 +547,18 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 
 func (e *Emitter) elementAccess(n *ast.Node) expr {
 	ea := n.AsElementAccessExpression()
-	if ea.QuestionDotToken != nil {
+	if ea.QuestionDotToken != nil && !e.plainRoot[n] {
 		e.fail(n, "optional chaining")
 	}
 	obj := e.expr(ea.Expression)
 	arg := ea.ArgumentExpression
 	switch {
+	case hasPrefix(obj.t, "*rt.Array[") && e.inChain[n]:
+		// The end of an optional chain yields undefined past the array's end.
+		return expr{c: "rt.ArrayElem(" + obj.c + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: Dyn}
 	case hasPrefix(obj.t, "*rt.Array["):
 		return expr{c: obj.c + ".At(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: obj.t[len("*rt.Array[") : len(obj.t)-1]}
-	case e.m.isString(e.typeOf(ea.Expression)):
+	case e.m.isString(e.objectType(ea.Expression)):
 		return expr{c: "rt.StrCharAt(" + e.coerce(obj, "string", ea.Expression) + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: "string"}
 	case obj.t == Dyn && ast.IsStringLiteral(arg):
 		return expr{c: "rt.GetProp(" + obj.c + ", \"" + arg.Text() + "\")", t: Dyn}

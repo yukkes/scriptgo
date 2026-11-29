@@ -244,3 +244,13 @@ func (m *OrderedMap[K, V]) Entries(f func(K, V) bool) {
 		}
 	}
 }
+
+// ArrayElem reads a[i] as JavaScript does where the program tests the result
+// for undefined: an index out of range yields undefined, not the zero value.
+func ArrayElem[T any](a *Array[T], i float64) Value {
+	n := int(i)
+	if float64(n) != i || n < 0 || n >= len(a.Items) {
+		return Undefined
+	}
+	return a.Items[n]
+}

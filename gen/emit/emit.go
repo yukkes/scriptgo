@@ -55,6 +55,11 @@ type Emitter struct {
 	topLevel   map[*ast.Symbol]bool
 	returnType []string
 	tmp        int
+	// preset holds the value an optional chain already evaluated for a node,
+	// and plainRoot the `?.` nodes inside the chain being translated.
+	preset    map[*ast.Node]expr
+	plainRoot map[*ast.Node]bool
+	inChain   map[*ast.Node]bool
 }
 
 // New prepares an emitter for one module of the plan.
@@ -68,6 +73,9 @@ func New(plan *Plan, m *Module) *Emitter {
 		imports:  map[string]bool{"scriptgo/rt": true},
 		refs:     map[*ast.Symbol]int{},
 		topLevel: map[*ast.Symbol]bool{},
+		preset:    map[*ast.Node]expr{},
+		plainRoot: map[*ast.Node]bool{},
+		inChain:   map[*ast.Node]bool{},
 	}
 	e.m = &typeMapper{c: plan.c, classOf: plan.className, isLib: e.isLib}
 	e.countReferences(m.File.AsNode())
@@ -116,6 +124,13 @@ func (e *Emitter) fail(n *ast.Node, kind string) {
 func (e *Emitter) typeOf(n *ast.Node) *checker.Type { return e.c.GetTypeAtLocation(n) }
 
 func (e *Emitter) goTypeOf(n *ast.Node) string { return e.m.goType(e.typeOf(n)) }
+
+// objectType is the type of a member access's object without undefined and
+// null: inside an optional chain the object is known to be present.
+func (e *Emitter) objectType(n *ast.Node) *checker.Type {
+	t, _ := e.m.withoutNullish(e.typeOf(n))
+	return t
+}
 
 func (e *Emitter) fresh(prefix string) string {
 	e.tmp++

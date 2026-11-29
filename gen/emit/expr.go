@@ -96,6 +96,12 @@ func (e *Emitter) numberCode(k float64) string {
 func num(k float64) expr { return expr{t: "float64", k: &k} }
 
 func (e *Emitter) expr(n *ast.Node) expr {
+	if x, ok := e.preset[n]; ok {
+		return x
+	}
+	if ast.IsOptionalChain(n) && ast.IsOutermostOptionalChain(n) && !e.inChain[n] {
+		return e.optionalChain(n)
+	}
 	switch {
 	case ast.IsParenthesizedExpression(n):
 		inner := e.expr(n.Expression())
@@ -316,7 +322,21 @@ func (e *Emitter) binary(n *ast.Node) expr {
 		}
 		return expr{c: "func() bool { _, ok := any(" + v.c + ").(" + target + "); return ok }()", t: "bool"}
 	}
-	left, right := e.expr(be.Left), e.expr(be.Right)
+	isNullishLit := func(x *ast.Node) bool {
+		return x.Kind == ast.KindNullKeyword || (ast.IsIdentifier(x) && x.Text() == "undefined")
+	}
+	var left, right expr
+	switch kind {
+	case ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken, ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken:
+		if isNullishLit(be.Right) {
+			left, right = e.maybeMissing(be.Left), e.expr(be.Right)
+		} else if isNullishLit(be.Left) {
+			left, right = e.expr(be.Left), e.maybeMissing(be.Right)
+		}
+	}
+	if left.c == "" {
+		left, right = e.expr(be.Left), e.expr(be.Right)
+	}
 	op := scanner.TokenToString(kind)
 	if left.k != nil && right.k != nil {
 		if k, ok := foldNumber(op, *left.k, *right.k); ok {
@@ -447,6 +467,9 @@ func (e *Emitter) logical(n *ast.Node) expr {
 	be := n.AsBinaryExpression()
 	kind := be.OperatorToken.Kind
 	left := e.expr(be.Left)
+	if kind == ast.KindQuestionQuestionToken {
+		left = e.maybeMissing(be.Left)
+	}
 	t := e.goTypeOf(n)
 	if t == "" {
 		t = Dyn
@@ -553,4 +576,84 @@ func containsThis(root *ast.Node) bool {
 	}
 	root.ForEachChild(visit)
 	return found
+}
+
+// optionalChain translates a chain such as a?.b.c or a?.m(): when the object
+// of the `?.` nearest the chain's end is undefined or null, the whole chain is
+// undefined. A `?.` further in is its own chain: (a?.b)?.c reads the same.
+func (e *Emitter) optionalChain(n *ast.Node) expr {
+	root := n
+	for !ast.IsOptionalChainRoot(root) {
+		root = root.Expression()
+	}
+	object := root.Expression()
+	var obj expr
+	if ast.IsOptionalChain(object) {
+		obj = e.optionalChain(object)
+	} else {
+		obj = e.maybeMissing(object)
+	}
+	v := e.fresh("v")
+	var test string
+	switch {
+	case nilable(obj.t):
+		test = v + " == nil"
+	case obj.t == Dyn:
+		test = "rt.IsNullish(" + v + ")"
+	}
+	// The checker narrows: a chain whose type has no undefined cannot
+	// short-circuit here, whatever the Go type of its object.
+	if _, nullish := e.m.withoutNullish(e.typeOf(n)); !nullish && e.typeOf(n).Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) == 0 {
+		test = ""
+	}
+	e.preset[object] = expr{c: v, t: obj.t}
+	e.plainRoot[root] = true
+	e.inChain[n] = true
+	inner := e.expr(n)
+	delete(e.preset, object)
+	delete(e.plainRoot, root)
+	delete(e.inChain, n)
+	if test == "" {
+		// The object cannot be undefined: the chain reads as a plain access.
+		return expr{c: "func() " + orDyn(inner.t) + " { " + v + " := " + obj.c + "; return " + inner.c + " }()", t: orDyn(inner.t)}
+	}
+	t := orDyn(e.goTypeOf(n))
+	body := "return " + e.coerce(inner, t, n)
+	if inner.t == "" {
+		t, body = "", inner.c
+	}
+	ret := ""
+	if t != "" {
+		ret = " " + t
+	}
+	zero := ""
+	if t != "" {
+		zero = " " + zeroOf(t)
+	}
+	return expr{c: "func()" + ret + " { " + v + " := " + obj.c + "; if " + test + " { return" + zero + " }; " + body + " }()", t: t}
+}
+
+func orDyn(t string) string {
+	if t == "" {
+		return Dyn
+	}
+	return t
+}
+
+// maybeMissing translates an operand whose undefined-ness the program tests.
+// A typed array element would read as Go's zero value past the end, so it
+// is read through rt.ArrayElem, which yields undefined there.
+func (e *Emitter) maybeMissing(n *ast.Node) expr {
+	x := n
+	for ast.IsParenthesizedExpression(x) {
+		x = x.Expression()
+	}
+	if ast.IsElementAccessExpression(x) && !ast.IsOptionalChain(x) {
+		obj := e.expr(x.Expression())
+		if hasPrefix(obj.t, "*rt.Array[") {
+			arg := x.AsElementAccessExpression().ArgumentExpression
+			return expr{c: "rt.ArrayElem(" + obj.c + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: Dyn}
+		}
+	}
+	return e.expr(n)
 }
