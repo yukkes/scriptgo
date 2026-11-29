@@ -2,7 +2,7 @@
 
 Pi（`@earendil-works/pi-coding-agent`）の TypeScript のソースを、素直な Go のコードに機械的に変換して、Go のネイティブバイナリにする。
 
-**状態**: 2026-11-29 から停止中。今は scriptc の改善を優先する。この文書は、再開するときの指針である。
+**状態**: 2026-11-29 に、この方針で一から作り始めた。フェーズ 0 の 1（tui パッケージの変換の試作）に取り組んでいる。
 
 ## 方針
 
@@ -305,7 +305,8 @@ Pi が使う 25 モジュールと `fetch` を実装する。pi-scriptc の `scr
 ## 7. リポジトリ
 
 - **GitHub の `yukkes/scriptgo`**: 削除する予定である。scriptc v0.4.17 のコピーで、Actions は無効にしてある。削除には `gh` の `delete_repo` の権限が要る。
-- **手元の `~/work/scriptgo`**: scriptc v0.4.17 のコピーと、IR から Go を生成する試作（`go/`）が入っている。新しい方針では、scriptc の全体のコピーは要らない。再開するときは、新しいリポジトリを生成器、ランタイム、`deps/` だけで作り直す。
+- **手元の `~/work/scriptgo`**: 2026-11-29 に一から作り直したリポジトリ。生成器（`gen/`）、ランタイム（`rt/`）、例（`examples/`）だけを持つ。リモートはまだ設定していない。
+- **手元の `~/work/scriptgo-ir-prototype`**: 前の方針の作業ツリー。scriptc v0.4.17 のコピーと、IR から Go を生成する試作（`go/`）が入っている。参照用に残している。
 - **scriptc の改善**: `~/work/scriptc-fork/src`（`yukkes/scriptc`、公開）で行い、本家に PR を送る。
 
 ## 8. リスク
