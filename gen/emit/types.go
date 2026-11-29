@@ -128,6 +128,24 @@ func (m *typeMapper) promiseElement(t *checker.Type) *checker.Type {
 	return nil
 }
 
+func (m *typeMapper) generatorElement(t *checker.Type) (*checker.Type, bool) {
+	s := t.Symbol()
+	if s == nil || !m.isLib(s) {
+		return nil, false
+	}
+	switch s.Name {
+	case "Generator", "IterableIterator", "Iterator":
+		if args := m.c.GetTypeArguments(t); len(args) >= 1 {
+			return args[0], false
+		}
+	case "AsyncGenerator", "AsyncIterableIterator", "AsyncIterable":
+		if args := m.c.GetTypeArguments(t); len(args) >= 1 {
+			return args[0], true
+		}
+	}
+	return nil, false
+}
+
 // recordValue is V for a type made only of a string index signature, such
 // as Record<string, V>; nil for any other type.
 func (m *typeMapper) recordValue(t *checker.Type) *checker.Type {
@@ -223,6 +241,16 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			inner = "rt.Void"
 		}
 		return "*rt.Promise[" + inner + "]"
+	}
+	if el, isAsync := m.generatorElement(t); el != nil {
+		inner := m.goType(el)
+		if inner == "" {
+			inner = Dyn
+		}
+		if isAsync {
+			return "*rt.AsyncGenerator[" + inner + "]"
+		}
+		return "*rt.Generator[" + inner + "]"
 	}
 	if el := m.setElement(t); el != nil {
 		return "*rt.OrderedSet[" + m.goType(el) + "]"

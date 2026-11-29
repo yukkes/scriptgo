@@ -67,9 +67,11 @@ type Emitter struct {
 	importAliases map[string]string // alias -> goPkgPath
 	refs          map[*ast.Symbol]int
 	topLevel   map[*ast.Symbol]bool
-	returnType []string
-	tryStack   []*tryCtx
-	tmp        int
+	returnType   []string
+	tryStack     []*tryCtx
+	genYieldType string
+	genAsync     bool
+	tmp          int
 	// preset holds the value an optional chain already evaluated for a node,
 	// and plainRoot the `?.` nodes inside the chain being translated.
 	preset    map[*ast.Node]expr
@@ -425,16 +427,12 @@ func (e *Emitter) typeParams(n *ast.Node) (decl, use string) {
 }
 
 func (e *Emitter) functionDeclaration(n *ast.Node) {
-	fd := n.AsFunctionDeclaration()
 	if n.Body() == nil {
 		// Overload signature or ambient declaration; skip.
 		return
 	}
 	if e.plan.nameOf(n) == "" {
 		e.fail(n, "function without name")
-	}
-	if fd.AsteriskToken != nil {
-		e.fail(n, "generator function")
 	}
 	sig := e.signature(n)
 	tp, _ := e.typeParams(n)
@@ -444,8 +442,47 @@ func (e *Emitter) functionDeclaration(n *ast.Node) {
 	e.line("")
 }
 
+func isGeneratorNode(n *ast.Node) bool {
+	switch {
+	case ast.IsFunctionDeclaration(n):
+		return n.AsFunctionDeclaration().AsteriskToken != nil
+	case ast.IsMethodDeclaration(n):
+		return n.AsMethodDeclaration().AsteriskToken != nil
+	case ast.IsFunctionExpression(n):
+		return n.AsFunctionExpression().AsteriskToken != nil
+	}
+	return false
+}
+
 func (e *Emitter) emitFuncBody(n, body *ast.Node, sig signature) {
-	if !ast.HasSyntacticModifier(n, ast.ModifierFlagsAsync) {
+	isAsync := ast.HasSyntacticModifier(n, ast.ModifierFlagsAsync)
+	isGen := isGeneratorNode(n)
+	if isGen {
+		el := Dyn
+		ctor := "rt.NewGenerator"
+		if isAsync {
+			ctor = "rt.NewAsyncGenerator"
+			if strings.HasPrefix(sig.ret, "*rt.AsyncGenerator[") && strings.HasSuffix(sig.ret, "]") {
+				el = sig.ret[len("*rt.AsyncGenerator[") : len(sig.ret)-1]
+			}
+		} else {
+			if strings.HasPrefix(sig.ret, "*rt.Generator[") && strings.HasSuffix(sig.ret, "]") {
+				el = sig.ret[len("*rt.Generator[") : len(sig.ret)-1]
+			}
+		}
+		innerSig := sig
+		innerSig.ret = ""
+		savedYield, savedAsync := e.genYieldType, e.genAsync
+		e.genYieldType, e.genAsync = el, isAsync
+		e.indent++
+		e.line("return %s[%s](func(_yield func(%s)) {", ctor, el, el)
+		e.functionBody(body, innerSig)
+		e.line("})")
+		e.indent--
+		e.genYieldType, e.genAsync = savedYield, savedAsync
+		return
+	}
+	if !isAsync {
 		e.functionBody(body, sig)
 		return
 	}

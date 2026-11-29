@@ -186,15 +186,93 @@ func (e *Emitter) forStatement(n *ast.Node) {
 
 func (e *Emitter) forOfStatement(n *ast.Node) {
 	fo := n.AsForInOrOfStatement()
-	if fo.AwaitModifier != nil {
-		e.fail(n, "for await")
-	}
 	if !ast.IsVariableDeclarationList(fo.Initializer) || len(fo.Initializer.AsVariableDeclarationList().Declarations.Nodes) != 1 {
 		e.fail(n, "for-of target")
 	}
 	target := fo.Initializer.AsVariableDeclarationList().Declarations.Nodes[0].Name()
 	iterable := e.typeOf(fo.Expression)
 	src := e.expr(fo.Expression)
+	if fo.AwaitModifier != nil {
+		if hasPrefix(src.t, "*rt.AsyncGenerator[") {
+			el := src.t[len("*rt.AsyncGenerator[") : len(src.t)-1]
+			g, r := e.fresh("g"), e.fresh("r")
+			e.line("%s := %s", g, src.c)
+			e.line("for {")
+			e.line("\t%s := rt.Await(%s.Next())", r, g)
+			e.line("\tif %s.Done {", r)
+			e.line("\t\tbreak")
+			e.line("\t}")
+			if ast.IsIdentifier(target) {
+				e.line("\t%s := %s.Value", GoName(target.Text()), r)
+				if e.unused(target) {
+					e.line("\t_ = %s", GoName(target.Text()))
+				}
+			} else {
+				e.indent++
+				e.destructure(target, expr{c: r + ".Value", t: el}, true)
+				e.indent--
+			}
+			e.enterLoop(true)
+			e.body(fo.Statement)
+			e.leaveLoop(true)
+			e.line("}")
+			e.line("rt.Await(%s.Close())", g)
+			return
+		}
+		if hasPrefix(src.t, "*rt.Array[") {
+			el := src.t[len("*rt.Array[") : len(src.t)-1]
+			items, i := e.fresh("items"), e.fresh("i")
+			e.line("for %s, %s := %s, 0; %s < len(%s.Items); %s++ {", items, i, src.c, i, items, i)
+			valExpr := items + ".Items[" + i + "]"
+			valType := el
+			if hasPrefix(el, "*rt.Promise[") {
+				valExpr = "rt.Await(" + valExpr + ")"
+				valType = el[len("*rt.Promise[") : len(el)-1]
+			}
+			if ast.IsIdentifier(target) {
+				e.line("\t%s := %s", GoName(target.Text()), valExpr)
+				if e.unused(target) {
+					e.line("\t_ = %s", GoName(target.Text()))
+				}
+			} else {
+				e.indent++
+				e.destructure(target, expr{c: valExpr, t: valType}, true)
+				e.indent--
+			}
+			e.enterLoop(true)
+			e.body(fo.Statement)
+			e.leaveLoop(true)
+			e.line("}")
+			return
+		}
+		e.fail(fo.Expression, "for await over "+src.t)
+	}
+	if hasPrefix(src.t, "*rt.Generator[") {
+		el := src.t[len("*rt.Generator[") : len(src.t)-1]
+		g, r := e.fresh("g"), e.fresh("r")
+		e.line("%s := %s", g, src.c)
+		e.line("for {")
+		e.line("\t%s := %s.Next()", r, g)
+		e.line("\tif %s.Done {", r)
+		e.line("\t\tbreak")
+		e.line("\t}")
+		if ast.IsIdentifier(target) {
+			e.line("\t%s := %s.Value", GoName(target.Text()), r)
+			if e.unused(target) {
+				e.line("\t_ = %s", GoName(target.Text()))
+			}
+		} else {
+			e.indent++
+			e.destructure(target, expr{c: r + ".Value", t: el}, true)
+			e.indent--
+		}
+		e.enterLoop(true)
+		e.body(fo.Statement)
+		e.leaveLoop(true)
+		e.line("}")
+		e.line("%s.Close()", g)
+		return
+	}
 	switch {
 	case hasPrefix(src.t, "*rt.Array["):
 		elem := src.t[len("*rt.Array[") : len(src.t)-1]

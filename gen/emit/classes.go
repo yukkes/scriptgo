@@ -188,9 +188,6 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		if member.Body() == nil {
 			continue
 		}
-		if ast.IsMethodDeclaration(member) && member.AsMethodDeclaration().AsteriskToken != nil {
-			e.fail(member, "generator method")
-		}
 		msig := e.signature(member)
 		method := methodName(member)
 		if ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {

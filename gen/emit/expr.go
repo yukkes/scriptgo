@@ -275,6 +275,24 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 		return e.deleteExpr(n)
 	case n.Kind == ast.KindTypeOfExpression:
 		return expr{c: "rt.TypeOf(" + e.expr(n.Expression()).c + ")", t: "string"}
+	case n.Kind == ast.KindYieldExpression:
+		ye := n.AsYieldExpression()
+		el := e.genYieldType
+		if el == "" {
+			el = Dyn
+		}
+		if ye.AsteriskToken != nil {
+			src := e.expr(ye.Expression)
+			if e.genAsync {
+				return expr{c: "rt.AsyncYieldAll[" + el + "](_yield, " + src.c + ")", t: ""}
+			}
+			return expr{c: "rt.YieldAll[" + el + "](_yield, " + src.c + ")", t: ""}
+		}
+		val := zeroOf(el)
+		if ye.Expression != nil {
+			val = e.coerce(e.expr(ye.Expression), el, ye.Expression)
+		}
+		return expr{c: "_yield(" + val + ")", t: ""}
 	case n.Kind == ast.KindAwaitExpression:
 		v := e.expr(n.Expression())
 		if hasPrefix(v.t, "*rt.Promise[") {
@@ -392,6 +410,8 @@ func (e *Emitter) arrayLiteral(n *ast.Node) expr {
 			parts = append(parts, src.c+".Items")
 		case src.t == "*rt.OrderedSet["+el+"]":
 			parts = append(parts, src.c+".Values()")
+		case src.t == "*rt.Generator["+el+"]":
+			parts = append(parts, src.c+".ToArray().Items")
 		case src.t == "*rt.Segments" && el == "*rt.SegmentData":
 			parts = append(parts, src.c+".Items")
 		case src.t == "*rt.Segments" && el == Dyn:

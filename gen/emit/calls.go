@@ -540,6 +540,9 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				case hasPrefix(src.t, "*rt.OrderedSet["):
 					el := src.t[len("*rt.OrderedSet[") : len(src.t)-1]
 					base = expr{c: "rt.NewArray[" + el + "](" + src.c + ".Values()...)", t: "*rt.Array[" + el + "]"}
+				case hasPrefix(src.t, "*rt.Generator["):
+					el := src.t[len("*rt.Generator[") : len(src.t)-1]
+					base = expr{c: src.c + ".ToArray()", t: "*rt.Array[" + el + "]"}
 				case src.t == "*rt.Segments":
 					base = expr{c: "rt.NewArray[*rt.SegmentData](" + src.c + ".Items...)", t: "*rt.Array[*rt.SegmentData]"}
 				case src.t == "string":
@@ -780,6 +783,16 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: s, t: "string"}, true
 		}
 		e.fail(n, "string method "+method)
+	}
+	if el, isAsync := e.m.generatorElement(objType); el != nil && method == "next" {
+		inner := e.m.goType(el)
+		if inner == "" {
+			inner = Dyn
+		}
+		if isAsync {
+			return expr{c: e.expr(object).c + ".Next()", t: "*rt.Promise[*rt.GenResult[" + inner + "]]"}, true
+		}
+		return expr{c: e.expr(object).c + ".Next()", t: "*rt.GenResult[" + inner + "]"}, true
 	}
 	if e.m.goType(objType) == "*rt.AbortController" && method == "abort" {
 		if len(args) > 0 {
@@ -1247,6 +1260,11 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	case obj.t == "*rt.RegExp" && (name == "lastIndex" || name == "source" || name == "flags"):
 		t := map[string]string{"lastIndex": "float64", "source": "string", "flags": "string"}[name]
 		return expr{c: obj.c + "." + map[string]string{"lastIndex": "LastIndex", "source": "Source", "flags": "Flags"}[name], t: t}
+	case hasPrefix(obj.t, "*rt.GenResult[") && (name == "value" || name == "done"):
+		if name == "done" {
+			return expr{c: obj.c + ".Done", t: "bool"}
+		}
+		return expr{c: obj.c + ".Value", t: obj.t[len("*rt.GenResult[") : len(obj.t)-1]}
 	case obj.t == "*rt.AbortController" && name == "signal":
 		return expr{c: obj.c + ".Signal", t: "*rt.AbortSignal"}
 	case obj.t == "*rt.AbortSignal" && name == "aborted":

@@ -113,9 +113,8 @@ PiG と同じ Go ライブラリを薄いアダプタ経由でつなぐ仕組み
   - `new Promise`、`Promise.resolve` / `reject` / `all` / `allSettled` / `race`、`.then`（Promise 平坦化含む） / `.catch` / `.finally`、`async` 関数・メソッド・アロー関数（関数分割なし）と `await`・例外伝播を実装。
 - [x] **Go のブロッキング処理と `AbortSignal` のブリッジ**（`rt/loop.go`, `rt/abort.go`, `examples/async.ts`）
   - 裏ゴルーチンで Go ライブラリを並列実行する `rt.Async` / `rt.AsyncVoid` と、`AbortController` / `AbortSignal` ↔ `context.Context` ブリッジを実装。
-- [ ] **ジェネレータ（`function*`）と非同期ジェネレータ（`async function*` / `for await`）の対応**（`gen/emit/`, `rt/`）
-  - LLM の SSE ストリーム処理で使われる `async function*`、`yield`、`yield*`、`for await (const ev of stream)` に対応する。
-  - 完了条件: 非同期ストリームの生成・消費・途中 `break` / 例外中断の例が Node と一致する。
+- [x] **ジェネレータ（`function*`）と非同期ジェネレータ（`async function*` / `for await`）の対応**（`rt/generator.go`, `gen/emit/`, `examples/generators.ts`）
+  - 同期 `function*`・非同期 `async function*`、`yield` / `yield*`、`for-of` / `for await`、途中 `break` 時の `finally` 即時実行、例外伝播を実装し、`examples/generators.ts` が Node 24 と完全一致。
 
 ---
 

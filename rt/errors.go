@@ -64,9 +64,14 @@ func Try(body func(), catch func(Value), finally func()) {
 // continue), any pending JavaScript exception from body or catch is suppressed.
 func TryJump(body func(), catch func(Value), finally func() bool) {
 	var pending *Thrown
+	var stopped bool
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
+				if _, ok := r.(genStop); ok {
+					stopped = true
+					return
+				}
 				t, ok := r.(*Thrown)
 				if !ok {
 					panic(r)
@@ -97,6 +102,9 @@ func TryJump(body func(), catch func(Value), finally func() bool) {
 	}()
 	if finally != nil && finally() {
 		return
+	}
+	if stopped {
+		panic(genStop{})
 	}
 	if pending != nil {
 		panic(pending)
