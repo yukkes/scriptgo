@@ -33,9 +33,9 @@ func GoName(name string) string {
 }
 
 type typeMapper struct {
-	c          *checker.Checker
-	classNames map[string]bool
-	isLib      func(*ast.Symbol) bool
+	c       *checker.Checker
+	classOf func(*ast.Symbol) string
+	isLib   func(*ast.Symbol) bool
 }
 
 func (m *typeMapper) isNumber(t *checker.Type) bool  { return t.Flags()&checker.TypeFlagsNumberLike != 0 }
@@ -91,12 +91,13 @@ func (m *typeMapper) mapTypes(t *checker.Type) (*checker.Type, *checker.Type) {
 	return args[0], args[1]
 }
 
+// className is the Go type name of the program class t instantiates, or "".
 func (m *typeMapper) className(t *checker.Type) string {
 	s := t.Symbol()
-	if s == nil || s.Flags&ast.SymbolFlagsClass == 0 || !m.classNames[s.Name] {
+	if s == nil || s.Flags&ast.SymbolFlagsClass == 0 {
 		return ""
 	}
-	return s.Name
+	return m.classOf(s)
 }
 
 // goType maps a checker type to Go. "" means no value (void).
@@ -138,7 +139,7 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		return "*rt.OrderedMap[" + m.goType(k) + ", " + m.goType(v) + "]"
 	}
 	if cls := m.className(t); cls != "" {
-		return "*" + GoName(cls)
+		return "*" + cls
 	}
 	if s := t.Symbol(); s != nil && s.Name == "Error" && m.isLib(s) {
 		return "*rt.Error"

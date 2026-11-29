@@ -196,8 +196,16 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		return expr{c: e.numberCode(math.Inf(1)), t: "float64"}
 	}
 	t := e.goTypeOf(n)
-	if s := e.c.GetSymbolAtLocation(n); s != nil && s.ValueDeclaration != nil {
-		d := s.ValueDeclaration
+	name := GoName(n.Text())
+	s := e.c.GetSymbolAtLocation(n)
+	if d := e.plan.declarationOf(s); d != nil {
+		if top := e.plan.nameOf(d); top != "" {
+			name = top
+		} else if e.plan.external(d) {
+			e.fail(n, "value from a package or Node module")
+		}
+	}
+	if d := e.plan.declarationOf(s); d != nil {
 		if (ast.IsVariableDeclaration(d) || ast.IsParameterDeclaration(d)) && ast.IsIdentifier(d.Name()) {
 			// The Go variable keeps its declared type; narrowing does not change it.
 			t = e.m.goType(e.c.GetTypeAtLocation(d.Name()))
@@ -212,7 +220,7 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			t = e.m.goType(e.c.GetTypeOfSymbolAtLocation(s, n))
 		}
 	}
-	return expr{c: GoName(n.Text()), t: t}
+	return expr{c: name, t: t}
 }
 
 func (e *Emitter) contextualGoType(n *ast.Node) string {
@@ -293,9 +301,14 @@ func (e *Emitter) binary(n *ast.Node) expr {
 		if s == nil {
 			e.fail(be.Right, "instanceof target")
 		}
-		target := "*" + GoName(s.Name)
-		if s.Name == "Error" {
+		var target string
+		switch cls := e.plan.className(s); {
+		case cls != "":
+			target = "*" + cls
+		case s.Name == "Error" && e.isLib(s):
 			target = "*rt.Error"
+		default:
+			e.fail(be.Right, "instanceof target")
 		}
 		return expr{c: "func() bool { _, ok := any(" + v.c + ").(" + target + "); return ok }()", t: "bool"}
 	}

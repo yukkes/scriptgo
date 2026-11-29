@@ -1,0 +1,171 @@
+package emit
+
+import (
+	"path/filepath"
+	"strings"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/checker"
+	"github.com/microsoft/typescript-go/internal/compiler"
+)
+
+// Module is one TypeScript source file of the program, emitted as one Go
+// file of the program's Go package.
+type Module struct {
+	File *ast.SourceFile
+	// Stem names the Go file and prefixes the names that would collide.
+	Stem string
+	// InitFunc runs the module's top-level code once, after the modules it
+	// imports, which is the evaluation order of ES modules.
+	InitFunc string
+}
+
+// Plan holds what every file's emitter needs to know about the others: the
+// modules, and the Go name of each top-level declaration.
+type Plan struct {
+	Modules []*Module
+	program *compiler.Program
+	c       *checker.Checker
+	byFile  map[*ast.SourceFile]*Module
+	names   map[*ast.Node]string
+	classes map[*ast.Node]string
+}
+
+// NewPlan collects the program's own source files: every file that is not a
+// default library, a declaration file, or a file under node_modules.
+func NewPlan(program *compiler.Program, c *checker.Checker) *Plan {
+	p := &Plan{program: program, c: c, byFile: map[*ast.SourceFile]*Module{}, names: map[*ast.Node]string{}, classes: map[*ast.Node]string{}}
+	stems := map[string]int{}
+	for _, sf := range program.GetSourceFiles() {
+		if sf.IsDeclarationFile || program.IsSourceFileDefaultLibrary(sf.Path()) || strings.Contains(sf.FileName(), "/node_modules/") {
+			continue
+		}
+		stem := stemOf(sf.FileName())
+		if stems[stem] > 0 {
+			stem = stemOf(filepath.Dir(sf.FileName())) + "_" + stem
+		}
+		for stems[stem] > 0 {
+			stem += "_"
+		}
+		stems[stem]++
+		m := &Module{File: sf, Stem: stem, InitFunc: "init_" + stem}
+		p.Modules = append(p.Modules, m)
+		p.byFile[sf] = m
+	}
+	p.assignNames()
+	return p
+}
+
+func stemOf(path string) string {
+	base := filepath.Base(path)
+	for _, ext := range []string{".d.ts", ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs"} {
+		if strings.HasSuffix(base, ext) {
+			base = strings.TrimSuffix(base, ext)
+			break
+		}
+	}
+	var b strings.Builder
+	for _, r := range base {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteRune('_')
+		}
+	}
+	s := b.String()
+	if s == "" || s[0] >= '0' && s[0] <= '9' {
+		s = "m_" + s
+	}
+	return s
+}
+
+// assignNames gives each top-level declaration its Go name: the source name
+// when it is unique across the program, and the module stem joined to it
+// when two modules declare the same name.
+func (p *Plan) assignNames() {
+	type decl struct {
+		node *ast.Node
+		name string
+		m    *Module
+	}
+	var decls []decl
+	count := map[string]int{}
+	add := func(n *ast.Node, name string, m *Module) {
+		decls = append(decls, decl{n, name, m})
+		count[GoName(name)]++
+	}
+	for _, m := range p.Modules {
+		for _, s := range m.File.Statements.Nodes {
+			switch {
+			case ast.IsFunctionDeclaration(s) || ast.IsClassDeclaration(s):
+				if s.Name() != nil {
+					add(s, s.Name().Text(), m)
+				}
+			case ast.IsVariableStatement(s):
+				for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+					if ast.IsIdentifier(d.Name()) {
+						add(d, d.Name().Text(), m)
+					}
+				}
+			case ast.IsExportAssignment(s) && !s.AsExportAssignment().IsExportEquals:
+				add(s, "default", m)
+			}
+		}
+	}
+	for _, d := range decls {
+		name := GoName(d.name)
+		// A class takes two names, the struct and its constructor New<Name>.
+		if count[name] > 1 || d.name == "default" {
+			name = d.m.Stem + "_" + d.name
+		}
+		p.names[d.node] = name
+		if ast.IsClassDeclaration(d.node) {
+			p.classes[d.node] = name
+		}
+	}
+}
+
+// declarationOf follows import aliases to the declaration a symbol names.
+func (p *Plan) declarationOf(s *ast.Symbol) *ast.Node {
+	if s == nil {
+		return nil
+	}
+	if s.Flags&ast.SymbolFlagsAlias != 0 {
+		if target := p.c.GetAliasedSymbol(s); target != nil {
+			s = target
+		}
+	}
+	if s.ValueDeclaration != nil {
+		return s.ValueDeclaration
+	}
+	if len(s.Declarations) > 0 {
+		return s.Declarations[0]
+	}
+	return nil
+}
+
+// nameOf is the Go name of a top-level declaration, or "" for a local one.
+func (p *Plan) nameOf(decl *ast.Node) string {
+	return p.names[decl]
+}
+
+// className is the Go type name of the class a symbol declares, or "".
+func (p *Plan) className(s *ast.Symbol) string {
+	return p.classes[p.declarationOf(s)]
+}
+
+// moduleOf is the plan module a module specifier resolves to, or nil.
+func (p *Plan) moduleOf(specifier *ast.Node) *Module {
+	s := p.c.ResolveExternalModuleName(specifier)
+	if s == nil || s.ValueDeclaration == nil || !ast.IsSourceFile(s.ValueDeclaration) {
+		return nil
+	}
+	return p.byFile[s.ValueDeclaration.AsSourceFile()]
+}
+
+// external reports whether decl lies outside the program's own modules, in a
+// package under node_modules or a library the runtime does not provide.
+func (p *Plan) external(decl *ast.Node) bool {
+	f := ast.GetSourceFileOfNode(decl)
+	return f != nil && p.byFile[f] == nil && !p.program.IsSourceFileDefaultLibrary(f.Path())
+}

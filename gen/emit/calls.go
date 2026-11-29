@@ -31,15 +31,19 @@ func (e *Emitter) call(n *ast.Node) expr {
 		if callee.AsPropertyAccessExpression().QuestionDotToken != nil {
 			e.fail(callee, "optional chaining")
 		}
+		if fn, ok := e.namespaceMember(callee); ok {
+			sig := e.c.GetResolvedSignature(n)
+			return expr{c: fn.c + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
+		}
 		if x, ok := e.builtinCall(callee, args, n); ok {
 			return x
 		}
 		method := callee.Name().Text()
 		object := callee.Expression()
 		if ast.IsIdentifier(object) {
-			if s := e.c.GetSymbolAtLocation(object); s != nil && s.Flags&ast.SymbolFlagsClass != 0 {
+			if cls := e.plan.className(e.c.GetSymbolAtLocation(object)); cls != "" {
 				sig := e.c.GetResolvedSignature(n)
-				return expr{c: GoName(s.Name) + "_" + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
+				return expr{c: cls + "_" + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
 			}
 		}
 		if e.m.className(e.typeOf(object)) != "" {
@@ -328,19 +332,49 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 		}
 		e.fail(n, "new "+name)
 	}
+	cls := e.plan.className(e.c.GetSymbolAtLocation(ne.Expression))
+	if cls == "" {
+		e.fail(n, "new of "+name)
+	}
 	sig := e.c.GetResolvedSignature(n)
 	t := e.goTypeOf(n)
 	typeArgs := ""
 	if i := strings.Index(t, "["); i >= 0 {
 		typeArgs = t[i:]
 	}
-	return expr{c: "New" + GoName(name) + typeArgs + "(" + e.arguments(args, sig, n) + ")", t: t}
+	return expr{c: "New" + cls + typeArgs + "(" + e.arguments(args, sig, n) + ")", t: t}
+}
+
+// namespaceMember resolves ns.name where ns is `import * as ns` of a program
+// module: the member is that module's top-level declaration.
+func (e *Emitter) namespaceMember(n *ast.Node) (expr, bool) {
+	object := n.Expression()
+	if !ast.IsIdentifier(object) {
+		return expr{}, false
+	}
+	d := e.plan.declarationOf(e.c.GetSymbolAtLocation(object))
+	if d == nil || !ast.IsSourceFile(d) {
+		return expr{}, false
+	}
+	member := e.plan.declarationOf(e.c.GetSymbolAtLocation(n.Name()))
+	name := e.plan.nameOf(member)
+	if name == "" {
+		e.fail(n, "namespace member that is not a top-level declaration")
+	}
+	t := e.goTypeOf(n)
+	if member != nil && ast.IsVariableDeclaration(member) {
+		t = e.declaredType(member)
+	}
+	return expr{c: name, t: t}, true
 }
 
 func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	pa := n.AsPropertyAccessExpression()
 	if pa.QuestionDotToken != nil {
 		e.fail(n, "optional chaining")
+	}
+	if x, ok := e.namespaceMember(n); ok {
+		return x
 	}
 	name := n.Name().Text()
 	object := pa.Expression

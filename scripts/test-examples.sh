@@ -9,8 +9,9 @@ node=${NODE:-node}
 work=$root/.work/examples
 mkdir -p "$work"
 pass=0 fail=0
-for src in "$root"/examples/*.ts; do
+for src in "$root"/examples/*.ts "$root"/examples/*/main.ts; do
   name=$(basename "$src" .ts)
+  [ "$name" = main ] && name=$(basename "$(dirname "$src")")
   out=$work/$name
   rm -rf "$out" && mkdir -p "$out"
   "$node" --experimental-transform-types --no-warnings "$src" >"$out/node.stdout" 2>"$out/node.stderr"; echo $? >"$out/node.code"

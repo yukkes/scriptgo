@@ -1,6 +1,6 @@
 // Command scriptgo translates TypeScript to Go.
 //
-//	scriptgo build <entry.ts> -o <dir>   write <dir>/main.go
+//	scriptgo build <entry.ts> -o <dir>   write one Go file per module into <dir>
 //	scriptgo scan <file.ts>...           report the constructs the emitter does not handle
 //
 // It type-checks the input with typescript-go in this process: the same
@@ -46,21 +46,6 @@ func newProgram(files []string) *compiler.Program {
 	return compiler.NewProgram(compiler.ProgramOptions{Host: host, Config: config})
 }
 
-func classNames(p *compiler.Program) map[string]bool {
-	names := map[string]bool{}
-	for _, sf := range p.GetSourceFiles() {
-		if sf.IsDeclarationFile {
-			continue
-		}
-		for _, s := range sf.Statements.Nodes {
-			if ast.IsClassDeclaration(s) && s.Name() != nil {
-				names[s.Name().Text()] = true
-			}
-		}
-	}
-	return names
-}
-
 func absAll(files []string) []string {
 	out := make([]string, len(files))
 	for i, f := range files {
@@ -73,39 +58,51 @@ func build(entry, out string) int {
 	files := absAll([]string{entry})
 	program := newProgram(files)
 	ctx := context.Background()
-	sf := program.GetSourceFile(files[0])
-	if sf == nil {
+	if program.GetSourceFile(files[0]) == nil {
 		fmt.Fprintln(os.Stderr, "scriptgo: cannot read", entry)
 		return 1
 	}
-	diags := append(program.GetSyntacticDiagnostics(ctx, sf), program.GetSemanticDiagnostics(ctx, sf)...)
+	c, release := program.GetTypeChecker(ctx)
+	defer release()
+	plan := emit.NewPlan(program, c)
+	var diags []*ast.Diagnostic
+	for _, m := range plan.Modules {
+		diags = append(diags, program.GetSyntacticDiagnostics(ctx, m.File)...)
+		diags = append(diags, program.GetSemanticDiagnostics(ctx, m.File)...)
+	}
 	if len(diags) > 0 {
 		cwd, _ := os.Getwd()
 		diagnosticwriter.FormatDiagnosticsWithColorAndContext(os.Stderr, diagnosticwriter.FromASTDiagnostics(diags),
 			&diagnosticwriter.FormattingOptions{NewLine: "\n", ComparePathsOptions: tspath.ComparePathsOptions{CurrentDirectory: cwd}})
 		return 2
 	}
-	c, release := program.GetTypeChecker(ctx)
-	defer release()
-	e := emit.New(program, c, sf, classNames(program))
-	src := []byte(e.EmitFile())
-	if formatted, err := format.Source(src); err == nil {
-		src = formatted
-	} else {
-		fmt.Fprintln(os.Stderr, "scriptgo: generated code does not parse:", err)
-	}
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	if err := os.WriteFile(filepath.Join(out, "main.go"), src, 0o644); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
+	old, _ := filepath.Glob(filepath.Join(out, "*.go"))
+	for _, f := range old {
+		os.Remove(f)
 	}
-	for _, u := range e.Unsupported {
-		fmt.Fprintf(os.Stderr, "%s:%d: unsupported %s: %s\n", u.File, u.Line, u.Kind, u.Text)
+	failed := 0
+	for _, m := range plan.Modules {
+		e := emit.New(plan, m)
+		src := []byte(e.EmitFile(m.File.FileName() == files[0]))
+		if formatted, err := format.Source(src); err == nil {
+			src = formatted
+		} else {
+			fmt.Fprintln(os.Stderr, "scriptgo: generated code does not parse:", m.Stem, err)
+		}
+		if err := os.WriteFile(filepath.Join(out, m.Stem+".go"), src, 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		for _, u := range e.Unsupported {
+			fmt.Fprintf(os.Stderr, "%s:%d: unsupported %s: %s\n", u.File, u.Line, u.Kind, u.Text)
+		}
+		failed += len(e.Unsupported)
 	}
-	if len(e.Unsupported) > 0 {
+	if failed > 0 {
 		return 3
 	}
 	return 0
@@ -117,17 +114,21 @@ func scan(files []string) int {
 	ctx := context.Background()
 	c, release := program.GetTypeChecker(ctx)
 	defer release()
-	names := classNames(program)
-	byKind := map[string]int{}
-	total, statements := 0, 0
+	plan := emit.NewPlan(program, c)
+	wanted := map[string]bool{}
 	for _, f := range files {
-		sf := program.GetSourceFile(f)
-		if sf == nil {
+		wanted[f] = true
+	}
+	byKind := map[string]int{}
+	total, statements, modules := 0, 0, 0
+	for _, m := range plan.Modules {
+		if !wanted[m.File.FileName()] {
 			continue
 		}
-		statements += len(sf.Statements.Nodes)
-		e := emit.New(program, c, sf, names)
-		e.EmitFile()
+		modules++
+		statements += len(m.File.Statements.Nodes)
+		e := emit.New(plan, m)
+		e.EmitFile(false)
 		for _, u := range e.Unsupported {
 			byKind[u.Kind]++
 			total++
@@ -147,7 +148,7 @@ func scan(files []string) int {
 		}
 		return kinds[i].Kind < kinds[j].Kind
 	})
-	report := map[string]any{"files": len(files), "topLevelStatements": statements, "blockedUnits": total, "byKind": kinds}
+	report := map[string]any{"files": modules, "topLevelStatements": statements, "blockedUnits": total, "byKind": kinds}
 	out, _ := json.MarshalIndent(report, "", "  ")
 	fmt.Println(string(out))
 	return 0

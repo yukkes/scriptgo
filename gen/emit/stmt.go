@@ -102,6 +102,9 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 		t := e.declaredType(d)
 		sym := e.c.GetSymbolAtLocation(d.Name())
 		top := sym != nil && e.topLevel[sym]
+		if top {
+			name = e.plan.nameOf(d)
+		}
 		if init := d.Initializer(); init != nil {
 			v := e.coerce(e.expr(init), t, init)
 			if top {
