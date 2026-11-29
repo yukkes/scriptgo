@@ -184,6 +184,8 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		return "string"
 	case m.isBoolean(t):
 		return "bool"
+	case t.Flags()&checker.TypeFlagsBigIntLike != 0:
+		return "*rt.BigInt"
 	}
 	if stripped, _ := m.withoutNullish(t); stripped != t {
 		hasNull := false
@@ -303,7 +305,7 @@ func (m *typeMapper) goType(t *checker.Type) string {
 	}
 	if s := t.Symbol(); s != nil && m.isLib(s) {
 		switch s.Name {
-		case "Error":
+		case "Error", "TypeError", "RangeError", "SyntaxError":
 			return "*rt.Error"
 		case "Date":
 			return "*rt.Date"
@@ -316,6 +318,27 @@ func (m *typeMapper) goType(t *checker.Type) string {
 				return "*rt.WeakRef[" + el + "]"
 			}
 			return "*rt.WeakRef[rt.Value]"
+		case "WeakMap":
+			if ta := m.c.GetTypeArguments(t); len(ta) == 2 {
+				k, v := m.goType(ta[0]), m.goType(ta[1])
+				if k == "" {
+					k = Dyn
+				}
+				if v == "" {
+					v = Dyn
+				}
+				return "*rt.WeakMap[" + k + ", " + v + "]"
+			}
+			return "*rt.WeakMap[rt.Value, rt.Value]"
+		case "FinalizationRegistry":
+			if ta := m.c.GetTypeArguments(t); len(ta) == 1 {
+				el := m.goType(ta[0])
+				if el == "" {
+					el = Dyn
+				}
+				return "*rt.FinalizationRegistry[" + el + "]"
+			}
+			return "*rt.FinalizationRegistry[rt.Value]"
 		case "RegExp":
 			return "*rt.RegExp"
 		case "Segmenter":
@@ -328,12 +351,48 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			return "*rt.AbortController"
 		case "AbortSignal":
 			return "*rt.AbortSignal"
-		case "Uint8Array", "Buffer":
+		case "Uint8Array", "Buffer", "ArrayBuffer":
 			return "*rt.Bytes"
+		case "SharedArrayBuffer":
+			return "*rt.SharedArrayBuffer"
+		case "Int32Array":
+			return "*rt.Int32Array"
+		case "Float32Array":
+			return "*rt.Float32Array"
+		case "Uint16Array":
+			return "*rt.Uint16Array"
+		case "Blob":
+			return "*rt.Blob"
+		case "WeakSet":
+			if ta := m.c.GetTypeArguments(t); len(ta) == 1 {
+				el := m.goType(ta[0])
+				if el == "" {
+					el = Dyn
+				}
+				return "*rt.WeakSet[" + el + "]"
+			}
+			return "*rt.WeakSet[rt.Value]"
+		case "FormData":
+			if m.onFetchUse != nil {
+				m.onFetchUse()
+			}
+			return "*node_fetch.FormData"
+		case "DataView":
+			return "*rt.DataView"
 		case "TextEncoder":
 			return "*rt.TextEncoder"
 		case "TextDecoder":
 			return "*rt.TextDecoder"
+		case "URL":
+			if m.onBoundUse != nil && m.plan != nil && m.plan.nodeDefaults["url"] != nil {
+				m.onBoundUse(m.plan.nodeDefaults["url"])
+			}
+			return "*node_url.URL"
+		case "URLSearchParams":
+			if m.onBoundUse != nil && m.plan != nil && m.plan.nodeDefaults["url"] != nil {
+				m.onBoundUse(m.plan.nodeDefaults["url"])
+			}
+			return "*node_url.URLSearchParams"
 		case "Headers":
 			if m.onFetchUse != nil {
 				m.onFetchUse()

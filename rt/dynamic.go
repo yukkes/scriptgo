@@ -442,8 +442,10 @@ func DeleteProp(v Value, name string) bool {
 }
 
 // NewTypeError is new TypeError(message).
-func NewTypeError(message string) *Error {
-	return &Error{Name: "TypeError", Message: message}
+func NewTypeError(message string, opts ...Value) *Error {
+	e := NewError(message, opts...)
+	e.Name = "TypeError"
+	return e
 }
 
 // MathMax is Math.max.

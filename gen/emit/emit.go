@@ -391,7 +391,7 @@ func (e *Emitter) signature(n *ast.Node) signature {
 		pd := p.AsParameterDeclaration()
 		if ast.IsBindingPattern(p.Name()) {
 			// The parameter arrives whole and is destructured first in the body.
-			if pd.DotDotDotToken != nil || pd.Initializer != nil {
+			if pd.DotDotDotToken != nil {
 				e.fail(p, "destructured parameter with a default or rest")
 			}
 			name := e.fresh("arg")
@@ -399,6 +399,14 @@ func (e *Emitter) signature(n *ast.Node) signature {
 			s.names = append(s.names, name)
 			s.types = append(s.types, t)
 			parts = append(parts, name+" "+t)
+			if pd.Initializer != nil {
+				initExpr := e.coerce(e.expr(pd.Initializer), t, pd.Initializer)
+				if nilable(t) || e.plan.unions[t] != nil {
+					s.prologue = append(s.prologue, "if "+name+" == nil { "+name+" = "+initExpr+" }")
+				} else if t == Dyn {
+					s.prologue = append(s.prologue, "if rt.IsUndefined("+name+") { "+name+" = "+initExpr+" }")
+				}
+			}
 			s.patterns = append(s.patterns, paramPattern{pattern: p.Name(), arg: expr{c: name, t: t}})
 			continue
 		}

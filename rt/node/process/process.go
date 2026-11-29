@@ -189,3 +189,23 @@ func Kill(pid float64, sig ...rt.Value) bool {
 	}
 	return true
 }
+
+// Self returns a dynamic object view of the Node process object for code that
+// references bare `process` as a value (e.g. `typeof process !== "undefined"`).
+func Self() rt.Value {
+	return rt.NewObject(
+		"env", Env,
+		"argv", Argv,
+		"pid", Pid,
+		"platform", Platform,
+		"arch", Arch,
+		"version", Version,
+		"execPath", ExecPath,
+		"stdin", Stdin,
+		"stdout", Stdout,
+		"stderr", Stderr,
+		"cwd", Cwd,
+		"exit", Exit,
+		"nextTick", NextTick,
+	)
+}

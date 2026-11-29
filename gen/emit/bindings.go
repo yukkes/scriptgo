@@ -178,7 +178,7 @@ func defaultNodeBindings() map[string]*BindingSpec {
 			Types:   map[string]string{"ParsedPath": "*ParsedPath"},
 		},
 		"os":     {Package: "scriptgo/rt/node/os"},
-		"url":    {Package: "scriptgo/rt/node/url", Types: map[string]string{"URL": "*URL"}},
+		"url":    {Package: "scriptgo/rt/node/url", Types: map[string]string{"URL": "*URL", "URLSearchParams": "*URLSearchParams"}},
 		"events": {Package: "scriptgo/rt/node/events", Types: map[string]string{"EventEmitter": "*EventEmitter"}},
 		"util":   {Package: "scriptgo/rt/node/util"},
 		"fs": {
@@ -208,9 +208,15 @@ func defaultNodeBindings() map[string]*BindingSpec {
 		"zlib":   {Package: "scriptgo/rt/node/zlib"},
 		"http":   {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
 		"https":  {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
-		"buffer":     {Package: "scriptgo/rt/node/buffer", Types: map[string]string{"Buffer": "*rt.Bytes"}},
-		"module":     {Package: "scriptgo/rt/node/module", Types: map[string]string{"RequireFunc": "*RequireFunc"}},
-		"perf_hooks": {Package: "scriptgo/rt/node/perfhooks"},
+		"buffer":            {Package: "scriptgo/rt/node/buffer", Types: map[string]string{"Buffer": "*rt.Bytes"}},
+		"module":            {Package: "scriptgo/rt/node/module", Types: map[string]string{"RequireFunc": "*RequireFunc"}},
+		"perf_hooks":        {Package: "scriptgo/rt/node/perfhooks"},
+		"assert/strict":     {Package: "scriptgo/rt/node/assertstrict"},
+		"string_decoder":    {Package: "scriptgo/rt/node/stringdecoder", Types: map[string]string{"StringDecoder": "*StringDecoder"}},
+		"timers/promises":   {Package: "scriptgo/rt/node/timerspromises"},
+		"readline/promises": {Package: "scriptgo/rt/node/readlinepromises", Types: map[string]string{"Interface": "*Interface"}},
+		"stream/promises":   {Package: "scriptgo/rt/node/streampromises"},
+		"worker_threads":    {Package: "scriptgo/rt/node/workerthreads", Types: map[string]string{"Worker": "*Worker"}},
 	}
 	out := map[string]*BindingSpec{}
 	for name, spec := range specs {
@@ -230,6 +236,12 @@ func (p *Plan) lookupBinding(pkgName string) *BindingSpec {
 		if spec, ok := p.config.Bindings[pkgName]; ok {
 			return spec
 		}
+		// Match workspace package subpath imports (e.g. "@scope/pkg/subpath").
+		for k, spec := range p.config.Bindings {
+			if strings.HasPrefix(spec.Alias, "ws_") && strings.HasPrefix(pkgName, k+"/") {
+				return spec
+			}
+		}
 	}
 	if p.nodeDefaults != nil {
 		if spec, ok := p.nodeDefaults[pkgName]; ok {
@@ -244,6 +256,29 @@ func (p *Plan) lookupBinding(pkgName string) *BindingSpec {
 func (p *Plan) collectBoundImports() {
 	for _, m := range p.Modules {
 		for _, s := range m.File.Statements.Nodes {
+			if ast.IsExportDeclaration(s) && !ast.IsTypeOnlyImportOrExportDeclaration(s) {
+				ed := s.AsExportDeclaration()
+				if ed.ModuleSpecifier != nil && ast.IsStringLiteral(ed.ModuleSpecifier) {
+					if spec := p.lookupBinding(ed.ModuleSpecifier.Text()); spec != nil && ed.ExportClause != nil && ast.IsNamedExports(ed.ExportClause) {
+						for _, el := range ed.ExportClause.AsNamedExports().Elements.Nodes {
+							es := el.AsExportSpecifier()
+							if es.IsTypeOnly {
+								continue
+							}
+							orig := es.Name().Text()
+							if es.PropertyName != nil {
+								orig = es.PropertyName.Text()
+							}
+							if sym := p.c.GetSymbolAtLocation(es.Name()); sym != nil && sym.Flags&ast.SymbolFlagsAlias != 0 {
+								if target := p.c.GetAliasedSymbol(sym); target != nil {
+									p.registerBoundType(target, spec, orig)
+								}
+							}
+						}
+					}
+				}
+				continue
+			}
 			if !ast.IsImportDeclaration(s) || ast.IsTypeOnlyImportOrExportDeclaration(s) {
 				continue
 			}

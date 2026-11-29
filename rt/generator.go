@@ -270,6 +270,29 @@ func (g *AsyncGenerator[T]) Close() *Promise[*GenResult[T]] {
 	return p
 }
 
+// Cancel closes the async generator (ReadableStream.prototype.cancel compatibility).
+func (g *AsyncGenerator[T]) Cancel(reason ...Value) *Promise[Void] {
+	return RunAsyncVoid(func() {
+		Await(g.Close())
+	})
+}
+
+// StreamReader adapts an AsyncGenerator to the Web Streams ReadableStreamDefaultReader API.
+type StreamReader[T any] struct {
+	gen *AsyncGenerator[T]
+}
+
+// GetReader returns a Web Streams-compatible reader over this async generator.
+func (g *AsyncGenerator[T]) GetReader() *StreamReader[T] {
+	return &StreamReader[T]{gen: g}
+}
+
+func (r *StreamReader[T]) Read() *Promise[*GenResult[T]] { return r.gen.Next() }
+func (r *StreamReader[T]) Cancel(reason ...Value) *Promise[Void] {
+	return r.gen.Cancel(reason...)
+}
+func (r *StreamReader[T]) ReleaseLock() {}
+
 // AsyncYieldAll implements `yield*` inside an async generator for another
 // AsyncGenerator, a sync Generator, or an Array.
 func AsyncYieldAll[T any](yield func(T), src any) {

@@ -26,6 +26,8 @@ func (e *Emitter) statement(n *ast.Node) {
 		e.forStatement(n)
 	case ast.IsForOfStatement(n):
 		e.forOfStatement(n)
+	case ast.IsForInStatement(n):
+		e.forInStatement(n)
 	case n.Kind == ast.KindWhileStatement:
 		e.line("for %s {", e.condition(n.Expression()))
 		e.enterLoop(true)
@@ -57,7 +59,7 @@ func (e *Emitter) statement(n *ast.Node) {
 		e.switchStatement(n)
 	case ast.IsFunctionDeclaration(n):
 		e.localFunction(n)
-	case n.Kind == ast.KindEmptyStatement, ast.IsInterfaceDeclaration(n), ast.IsTypeAliasDeclaration(n):
+	case n.Kind == ast.KindEmptyStatement, ast.IsInterfaceDeclaration(n), ast.IsTypeAliasDeclaration(n), n.Kind == ast.KindModuleDeclaration:
 	case ast.IsImportDeclaration(n):
 		e.fail(n, "import")
 	case ast.IsExportDeclaration(n) || ast.IsExportAssignment(n):
@@ -151,11 +153,16 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 }
 
 func (e *Emitter) localFunction(n *ast.Node) {
-	if n.Name() == nil || n.Body() == nil {
+	if n.Body() == nil {
+		return
+	}
+	if n.Name() == nil {
 		e.fail(n, "function without name or body")
 	}
+	savedErase := e.m.eraseTypeParams
 	if len(n.TypeParameters()) > 0 {
-		e.fail(n, "generic local function")
+		e.m.eraseTypeParams = true
+		defer func() { e.m.eraseTypeParams = savedErase }()
 	}
 	sig := e.signature(n)
 	name := GoName(n.Name().Text())
@@ -187,15 +194,32 @@ func (e *Emitter) ifStatement(n *ast.Node, prefix string) {
 func (e *Emitter) forStatement(n *ast.Node) {
 	fs := n.AsForStatement()
 	init := ""
+	wrapped := false
 	if fs.Initializer != nil {
 		if ast.IsVariableDeclarationList(fs.Initializer) {
 			decls := fs.Initializer.AsVariableDeclarationList().Declarations.Nodes
-			if len(decls) != 1 || !ast.IsIdentifier(decls[0].Name()) || decls[0].Initializer() == nil {
-				e.fail(fs.Initializer, "for initializer")
+			if len(decls) == 1 && ast.IsIdentifier(decls[0].Name()) && decls[0].Initializer() != nil {
+				d := decls[0]
+				t := e.declaredType(d)
+				init = GoName(d.Name().Text()) + " := " + t + "(" + e.coerce(e.expr(d.Initializer()), t, d.Initializer()) + ")"
+			} else {
+				wrapped = true
+				e.line("{")
+				e.indent++
+				for _, d := range decls {
+					if ast.IsBindingPattern(d.Name()) && d.Initializer() != nil {
+						e.destructure(d.Name(), e.expr(d.Initializer()), true)
+						continue
+					}
+					name := GoName(d.Name().Text())
+					t := e.declaredType(d)
+					if d.Initializer() != nil {
+						e.line("var %s %s = %s", name, t, e.coerce(e.expr(d.Initializer()), t, d.Initializer()))
+					} else {
+						e.line("var %s %s", name, t)
+					}
+				}
 			}
-			d := decls[0]
-			t := e.declaredType(d)
-			init = GoName(d.Name().Text()) + " := " + t + "(" + e.coerce(e.expr(d.Initializer()), t, d.Initializer()) + ")"
 		} else {
 			init = e.simpleStatement(fs.Initializer)
 		}
@@ -212,6 +236,10 @@ func (e *Emitter) forStatement(n *ast.Node) {
 	e.body(fs.Statement)
 	e.leaveLoop(true)
 	e.line("}")
+	if wrapped {
+		e.indent--
+		e.line("}")
+	}
 }
 
 func (e *Emitter) forOfStatement(n *ast.Node) {
@@ -275,7 +303,58 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 			e.line("}")
 			return
 		}
-		e.fail(fo.Expression, "for await over "+src.t)
+		if src.t == "*node_readline.Interface" {
+			g, r := e.fresh("g"), e.fresh("r")
+			e.line("%s := %s.Lines()", g, src.c)
+			e.line("for {")
+			e.line("\t%s := rt.Await(%s.Next())", r, g)
+			e.line("\tif %s.Done {", r)
+			e.line("\t\tbreak")
+			e.line("\t}")
+			if ast.IsIdentifier(target) {
+				e.line("\t%s := %s.Value", GoName(target.Text()), r)
+				if e.unused(target) {
+					e.line("\t_ = %s", GoName(target.Text()))
+				}
+			} else {
+				e.indent++
+				e.destructure(target, expr{c: r + ".Value", t: "string"}, true)
+				e.indent--
+			}
+			e.enterLoop(true)
+			e.body(fo.Statement)
+			e.leaveLoop(true)
+			e.line("}")
+			e.line("rt.Await(%s.Close())", g)
+			return
+		}
+		g, r := e.fresh("g"), e.fresh("r")
+		e.line("%s := rt.AsyncIterValues(%s)", g, src.c)
+		e.line("for {")
+		e.line("\t%s := rt.Await(%s.Next())", r, g)
+		e.line("\tif %s.Done {", r)
+		e.line("\t\tbreak")
+		e.line("\t}")
+		if ast.IsIdentifier(target) {
+			t := e.m.goType(e.c.GetTypeAtLocation(target))
+			if t == "" {
+				t = Dyn
+			}
+			e.line("\tvar %s %s = %s", GoName(target.Text()), t, e.coerce(expr{c: r + ".Value", t: Dyn}, t, target))
+			if e.unused(target) {
+				e.line("\t_ = %s", GoName(target.Text()))
+			}
+		} else {
+			e.indent++
+			e.destructure(target, expr{c: r + ".Value", t: Dyn}, true)
+			e.indent--
+		}
+		e.enterLoop(true)
+		e.body(fo.Statement)
+		e.leaveLoop(true)
+		e.line("}")
+		e.line("rt.Await(%s.Close())", g)
+		return
 	}
 	if hasPrefix(src.t, "*rt.Generator[") {
 		el := src.t[len("*rt.Generator[") : len(src.t)-1]
@@ -367,7 +446,7 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 			e.destructure(target, expr{c: v, t: el}, true)
 			e.indent--
 		}
-	case src.t == Dyn || e.m.isString(iterable) || hasPrefix(src.t, "*rt.Segments"):
+	default:
 		if e.m.isString(iterable) && src.t == "string" {
 			if !ast.IsIdentifier(target) {
 				e.fail(target, "destructured for-of over string")
@@ -390,8 +469,6 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 				e.indent--
 			}
 		}
-	default:
-		e.fail(fo.Expression, "for-of over this iterable")
 	}
 	e.enterLoop(true)
 	e.body(fo.Statement)
@@ -710,8 +787,11 @@ func (e *Emitter) assignment(x *ast.Node) string {
 	be := x.AsBinaryExpression()
 	kind := be.OperatorToken.Kind
 	if kind == ast.KindEqualsToken {
-		if ast.IsArrayLiteralExpression(be.Left) || ast.IsObjectLiteralExpression(be.Left) {
-			e.fail(x, "destructuring assignment")
+		if ast.IsArrayLiteralExpression(be.Left) {
+			return e.arrayDestructAssign(be.Left, be.Right)
+		}
+		if ast.IsObjectLiteralExpression(be.Left) {
+			return e.objectDestructAssign(be.Left, be.Right)
 		}
 		target := e.lvalueType(be.Left)
 		return e.store(be.Left, func(string) string { return e.coerce(e.expr(be.Right), target, be.Right) })
@@ -767,6 +847,9 @@ func (e *Emitter) lvalueType(target *ast.Node) string {
 
 // store writes value(current) into target.
 func (e *Emitter) store(target *ast.Node, value func(current string) string) string {
+	for ast.IsParenthesizedExpression(target) || ast.IsNonNullExpression(target) || ast.IsAsExpression(target) {
+		target = target.Expression()
+	}
 	switch {
 	case ast.IsIdentifier(target):
 		name := GoName(target.Text())
@@ -793,17 +876,23 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 			return fieldRef + " = " + value(fieldRef)
 		}
 		if isClassPointer(obj.t) || isClassInterface(obj.t) {
+			goProp := e.memberPropGoName(target.Name())
 			s := e.c.GetSymbolAtLocation(target.Name())
 			if s != nil && s.Flags&ast.SymbolFlagsSetAccessor != 0 {
 				recv := obj.c
 				if target.Expression().Kind == ast.KindThisKeyword {
 					recv = e.virtualThis(target.Name())
 				}
-				return recv + ".set_" + prop + "(" + value(recv+".get_"+prop+"()") + ")"
+				setName, getName := "set_"+prop, "get_"+prop
+				if ast.IsPrivateIdentifier(target.Name()) {
+					priv := privateGoName(target.Name().Text())
+					setName, getName = "set_"+priv, "get_"+priv
+				}
+				return recv + "." + setName + "(" + value(recv+"."+getName+"()") + ")"
 			}
-			f := obj.c + "." + e.plan.memberGoName(prop)
+			f := obj.c + "." + goProp
 			if isClassInterface(obj.t) {
-				f = obj.c + ".as" + e.plan.nameOf(e.declaringClass(s)) + "()." + e.plan.memberGoName(prop)
+				f = obj.c + ".as" + e.plan.nameOf(e.declaringClass(s)) + "()." + goProp
 			}
 			return f + " = " + value(f)
 		}
@@ -817,7 +906,23 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 		if obj.t == "*rt.RegExp" && prop == "lastIndex" {
 			return obj.c + ".LastIndex = " + value(obj.c+".LastIndex")
 		}
-		if obj.t == Dyn {
+		if obj.t == "*rt.Error" {
+			switch prop {
+			case "name":
+				return obj.c + ".Name = " + value(obj.c+".Name")
+			case "message":
+				return obj.c + ".Message = " + value(obj.c+".Message")
+			case "stack":
+				return obj.c + ".Stack = " + value(obj.c+".Stack")
+			case "cause":
+				return obj.c + ".Cause = " + value(obj.c+".Cause")
+			case "code":
+				return obj.c + ".Code = " + value(obj.c+".Code")
+			default:
+				return "rt.SetProp(" + obj.c + ", " + strconv.Quote(prop) + ", " + value("rt.GetProp("+obj.c+", "+strconv.Quote(prop)+")") + ")"
+			}
+		}
+		if obj.t == Dyn || e.plan.unions[obj.t] != nil || e.isTypeParamName(obj.t) {
 			return "rt.SetProp(" + obj.c + ", \"" + prop + "\", " + value("rt.GetProp("+obj.c+", \""+prop+"\")") + ")"
 		}
 		e.fail(target, "property assignment on "+obj.t)
@@ -828,7 +933,7 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 			key := e.coerce(e.expr(arg), "string", arg)
 			return obj.c + ".Set(" + key + ", " + value(obj.c+".Get("+key+")") + ")"
 		}
-		if obj.t == "*rt.Bytes" {
+		if obj.t == "*rt.Bytes" || obj.t == "*rt.Float32Array" || obj.t == "*rt.Int32Array" || obj.t == "*rt.Uint16Array" {
 			arg := target.AsElementAccessExpression().ArgumentExpression
 			index := e.coerce(e.expr(arg), "float64", arg)
 			return obj.c + ".Set(" + index + ", " + value(obj.c+".At("+index+")") + ")"
@@ -917,4 +1022,126 @@ func tryJumps(ts *ast.TryStatement) (hasRet, hasBreak, hasCont bool) {
 
 func (e *Emitter) isTopLevelStatement(n *ast.Node) bool {
 	return n.Parent != nil && ast.IsSourceFile(n.Parent)
+}
+
+func (e *Emitter) forInStatement(n *ast.Node) {
+	fi := n.AsForInOrOfStatement()
+	rhs := e.expr(fi.Expression)
+	keysExpr := "rt.ObjectKeysAny(" + rhs.c + ")"
+	if strings.HasPrefix(rhs.t, "*rt.Record[") {
+		keysExpr = rhs.c + ".Keys().Items"
+	}
+	var targetName string
+	declVar := false
+	if ast.IsVariableDeclarationList(fi.Initializer) {
+		decl := fi.Initializer.AsVariableDeclarationList().Declarations.Nodes[0]
+		if !ast.IsIdentifier(decl.Name()) {
+			e.fail(decl, "for-in destructuring")
+		}
+		targetName = GoName(decl.Name().Text())
+		declVar = true
+	} else if ast.IsIdentifier(fi.Initializer) {
+		targetName = GoName(fi.Initializer.Text())
+	} else {
+		e.fail(fi.Initializer, "for-in target")
+	}
+	kVar := e.fresh("k")
+	e.line("for _, %s := range %s {", kVar, keysExpr)
+	e.indent++
+	if declVar {
+		e.line("var %s string = %s", targetName, kVar)
+		e.line("_ = %s", targetName)
+	} else {
+		e.line("%s = %s", targetName, kVar)
+	}
+	e.indent--
+	e.enterLoop(true)
+	e.body(fi.Statement)
+	e.leaveLoop(true)
+	e.line("}")
+}
+
+func (e *Emitter) arrayDestructAssign(lhs, rhs *ast.Node) string {
+	src := e.expr(rhs)
+	d := e.fresh("d")
+	var stmts []string
+	stmts = append(stmts, d+" := "+src.c)
+	isArr := strings.HasPrefix(src.t, "*rt.Array[")
+	elType := Dyn
+	if isArr {
+		elType = src.t[len("*rt.Array[") : len(src.t)-1]
+	}
+	for i, el := range lhs.AsArrayLiteralExpression().Elements.Nodes {
+		if el.Kind == ast.KindOmittedExpression {
+			continue
+		}
+		target := el
+		var defNode *ast.Node
+		if ast.IsBinaryExpression(el) && el.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken {
+			target = el.AsBinaryExpression().Left
+			defNode = el.AsBinaryExpression().Right
+		}
+		var itemExpr expr
+		if isArr {
+			itemExpr = expr{c: d + ".At(" + strconv.Itoa(i) + ")", t: elType}
+		} else {
+			itemExpr = expr{c: "rt.GetIndex(" + d + ", " + strconv.Itoa(i) + ".0)", t: Dyn}
+		}
+		lvT := e.lvalueType(target)
+		val := e.coerce(itemExpr, lvT, target)
+		if defNode != nil {
+			v := e.fresh("v")
+			defVal := e.coerce(e.expr(defNode), lvT, defNode)
+			val = "func() " + lvT + " { " + v + " := " + itemExpr.c + "; if rt.IsUndefined(" + v + ") { return " + defVal + " }; return " + e.coerce(expr{c: v, t: itemExpr.t}, lvT, target) + " }()"
+		}
+		stmts = append(stmts, e.store(target, func(string) string { return val }))
+	}
+	return "func() { " + strings.Join(stmts, "; ") + " }()"
+}
+
+func (e *Emitter) objectDestructAssign(lhs, rhs *ast.Node) string {
+	src := e.expr(rhs)
+	d := e.fresh("d")
+	var stmts []string
+	stmts = append(stmts, d+" := "+src.c)
+	st := e.plan.structOf(src.t)
+	for _, prop := range lhs.AsObjectLiteralExpression().Properties.Nodes {
+		var propName string
+		var target *ast.Node
+		var defNode *ast.Node
+		switch {
+		case ast.IsShorthandPropertyAssignment(prop):
+			propName = prop.Name().Text()
+			target = prop.Name()
+			defNode = prop.AsShorthandPropertyAssignment().ObjectAssignmentInitializer
+		case ast.IsPropertyAssignment(prop):
+			propName = prop.Name().Text()
+			target = prop.Initializer()
+			if ast.IsBinaryExpression(target) && target.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken {
+				defNode = target.AsBinaryExpression().Right
+				target = target.AsBinaryExpression().Left
+			}
+		default:
+			e.fail(prop, "destructuring assignment property")
+		}
+		var itemExpr expr
+		if st != nil {
+			if f, ok := st.fieldMap[propName]; ok {
+				itemExpr = expr{c: d + "." + f.goName, t: f.typ}
+			} else {
+				itemExpr = expr{c: "rt.GetProp(" + d + ", " + strconv.Quote(propName) + ")", t: Dyn}
+			}
+		} else {
+			itemExpr = expr{c: "rt.GetProp(" + d + ", " + strconv.Quote(propName) + ")", t: Dyn}
+		}
+		lvT := e.lvalueType(target)
+		val := e.coerce(itemExpr, lvT, target)
+		if defNode != nil {
+			v := e.fresh("v")
+			defVal := e.coerce(e.expr(defNode), lvT, defNode)
+			val = "func() " + lvT + " { " + v + " := " + itemExpr.c + "; if rt.IsUndefined(" + v + ") { return " + defVal + " }; return " + e.coerce(expr{c: v, t: itemExpr.t}, lvT, target) + " }()"
+		}
+		stmts = append(stmts, e.store(target, func(string) string { return val }))
+	}
+	return "func() { " + strings.Join(stmts, "; ") + " }()"
 }

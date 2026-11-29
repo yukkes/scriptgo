@@ -35,6 +35,8 @@ func CreateInterface(opts ...rt.Value) *Interface {
 
 func (rl *Interface) Close() { rl.closed = true }
 
+func (rl *Interface) AsyncIterator() *rt.AsyncGenerator[string] { return rl.Lines() }
+
 // Lines returns an AsyncGenerator yielding each line without blocking the JS loop.
 func (rl *Interface) Lines() *rt.AsyncGenerator[string] {
 	return rt.NewAsyncGenerator(func(yield func(string)) {

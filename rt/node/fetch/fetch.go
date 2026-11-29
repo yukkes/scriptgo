@@ -59,6 +59,85 @@ func (h *Headers) Has(name string) bool       { return len(h.h.Values(name)) > 0
 func (h *Headers) Set(name, val string)       { h.h.Set(name, val) }
 func (h *Headers) Append(name, val string)    { h.h.Add(name, val) }
 func (h *Headers) Delete(name string)         { h.h.Del(name) }
+func (h *Headers) Entries() *rt.Iter[*rt.Array[string]] {
+	var out []*rt.Array[string]
+	for k, vs := range h.h {
+		out = append(out, rt.NewArray(strings.ToLower(k), strings.Join(vs, ", ")))
+	}
+	return rt.NewIter(out)
+}
+
+// NewResponse constructs a Fetch Response from a body and optional init object.
+func NewResponse(args ...rt.Value) *Response {
+	status := 200.0
+	statusText := "OK"
+	hdrs := NewHeaders()
+	var body []byte
+	if len(args) > 0 && !rt.IsNullish(args[0]) {
+		switch b := args[0].(type) {
+		case string:
+			body = []byte(b)
+		case *rt.Bytes:
+			body = b.Data
+		default:
+			body = []byte(rt.ToString(args[0]))
+		}
+	}
+	if len(args) > 1 && !rt.IsNullish(args[1]) {
+		if s := rt.GetProp(args[1], "status"); !rt.IsNullish(s) {
+			status = rt.ToNumber(s)
+		}
+		if st := rt.GetProp(args[1], "statusText"); !rt.IsNullish(st) {
+			statusText = rt.ToString(st)
+		}
+		if h := rt.GetProp(args[1], "headers"); !rt.IsNullish(h) {
+			if existing, ok := h.(*Headers); ok {
+				hdrs = existing
+			} else {
+				hdrs = NewHeaders(h)
+			}
+		}
+	}
+	return &Response{
+		Status:     status,
+		StatusText: statusText,
+		Ok:         status >= 200 && status < 300,
+		Headers:    hdrs,
+		rawBody:    io.NopCloser(bytes.NewReader(body)),
+	}
+}
+
+// FormData implements a minimal Web Fetch FormData container.
+type FormData struct {
+	EntriesList []struct{ Name string; Value rt.Value }
+}
+
+func NewFormData() *FormData { return &FormData{} }
+func (f *FormData) Append(name string, val rt.Value, _ ...rt.Value) {
+	f.EntriesList = append(f.EntriesList, struct{ Name string; Value rt.Value }{name, val})
+}
+func (f *FormData) Set(name string, val rt.Value, _ ...rt.Value) {
+	f.Delete(name)
+	f.Append(name, val)
+}
+func (f *FormData) Get(name string) rt.Value {
+	for _, e := range f.EntriesList {
+		if e.Name == name {
+			return e.Value
+		}
+	}
+	return rt.Null
+}
+func (f *FormData) Has(name string) bool { return f.Get(name) != rt.Null }
+func (f *FormData) Delete(name string) {
+	var out []struct{ Name string; Value rt.Value }
+	for _, e := range f.EntriesList {
+		if e.Name != name {
+			out = append(out, e)
+		}
+	}
+	f.EntriesList = out
+}
 
 // Response is the Fetch Response object.
 type Response struct {

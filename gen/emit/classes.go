@@ -37,7 +37,60 @@ func (e *Emitter) computedMemberKey(nameNode *ast.Node) (goIdent, keyExpr string
 	if ast.IsStringLiteral(ex) {
 		return e.plan.memberGoName(ex.Text()), strconv.Quote(ex.Text()), true
 	}
+	if ast.IsPropertyAccessExpression(ex) {
+		if id, lib := e.libIdentifier(ex.Expression()); lib && id == "Symbol" {
+			switch ex.Name().Text() {
+			case "asyncIterator":
+				return "AsyncIterator", "rt.SymbolIterator", true
+			case "iterator":
+				return "Iterator", "rt.SymbolIterator", true
+			}
+		}
+	}
 	return "", "", false
+}
+
+// baseTypeArgs returns the Go type argument list (e.g. "[T]" or "[A, B]")
+// passed to a generic base class in an extends clause, or "" if non-generic.
+func (e *Emitter) baseTypeArgs(n *ast.Node) string {
+	base := e.plan.base[n]
+	if base == nil || len(base.TypeParameters()) == 0 {
+		return ""
+	}
+	cd := n.AsClassDeclaration()
+	if cd.HeritageClauses != nil {
+		for _, hc := range cd.HeritageClauses.Nodes {
+			if hc.AsHeritageClause().Token != ast.KindExtendsKeyword {
+				continue
+			}
+			for _, t := range hc.AsHeritageClause().Types.Nodes {
+				eta := t.AsExpressionWithTypeArguments()
+				if eta.TypeArguments != nil && len(eta.TypeArguments.Nodes) > 0 {
+					var args []string
+					for _, ta := range eta.TypeArguments.Nodes {
+						gt := e.m.goType(e.c.GetTypeFromTypeNode(ta))
+						if gt == "" {
+							gt = Dyn
+						}
+						args = append(args, gt)
+					}
+					for len(args) < len(base.TypeParameters()) {
+						args = append(args, Dyn)
+					}
+					return "[" + strings.Join(args, ", ") + "]"
+				}
+			}
+		}
+	}
+	var args []string
+	for range base.TypeParameters() {
+		args = append(args, Dyn)
+	}
+	return "[" + strings.Join(args, ", ") + "]"
+}
+
+func privateGoName(text string) string {
+	return "priv_" + strings.TrimPrefix(text, "#")
 }
 
 // staticFields lists static property declarations of a class.
@@ -47,24 +100,44 @@ func (e *Emitter) staticFields(n *ast.Node) []field {
 		if !ast.IsPropertyDeclaration(member) || !ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
 			continue
 		}
-		if !ast.IsIdentifier(member.Name()) {
+		if ast.IsIdentifier(member.Name()) {
+			out = append(out, field{
+				name:   e.plan.memberGoName(member.Name().Text()),
+				tsName: member.Name().Text(),
+				typ:    e.paramType(member),
+				init:   member.Initializer(),
+			})
+		} else if ast.IsPrivateIdentifier(member.Name()) {
+			out = append(out, field{
+				name:   privateGoName(member.Name().Text()),
+				tsName: member.Name().Text(),
+				typ:    e.paramType(member),
+				init:   member.Initializer(),
+			})
+		} else {
 			e.fail(member, "computed static field")
 		}
-		out = append(out, field{
-			name:   e.plan.memberGoName(member.Name().Text()),
-			tsName: member.Name().Text(),
-			typ:    e.paramType(member),
-			init:   member.Initializer(),
-		})
 	}
 	return out
 }
 
-// boundBaseClass resolves `class X extends BoundClass` (e.g. EventEmitter).
+// boundBaseClass resolves `class X extends BoundClass` (e.g. EventEmitter, Error).
 func (e *Emitter) boundBaseClass(n *ast.Node) (*boundClassInfo, string) {
 	ext := e.plan.extendsExpression(n)
 	if ext == nil || e.plan.base[n] != nil {
 		return nil, ""
+	}
+	if id, lib := e.libIdentifier(ext); lib {
+		switch id {
+		case "Error":
+			return &boundClassInfo{goType: "*rt.Error", newFunc: "rt.NewError"}, "Error"
+		case "TypeError":
+			return &boundClassInfo{goType: "*rt.Error", newFunc: "rt.NewTypeError"}, "Error"
+		case "RangeError":
+			return &boundClassInfo{goType: "*rt.Error", newFunc: "rt.NewRangeError"}, "Error"
+		case "SyntaxError":
+			return &boundClassInfo{goType: "*rt.Error", newFunc: "rt.NewSyntaxError"}, "Error"
+		}
 	}
 	var bi *boundClassInfo
 	if ast.IsIdentifier(ext) {
@@ -114,6 +187,8 @@ func (e *Emitter) fields(n *ast.Node) (fields []field, ctor *ast.Node) {
 			}
 			if ast.IsIdentifier(member.Name()) {
 				fields = append(fields, field{name: e.plan.memberGoName(member.Name().Text()), tsName: member.Name().Text(), typ: e.paramType(member), init: member.Initializer()})
+			} else if ast.IsPrivateIdentifier(member.Name()) {
+				fields = append(fields, field{name: privateGoName(member.Name().Text()), tsName: member.Name().Text(), typ: e.paramType(member), init: member.Initializer()})
 			} else if goIdent, keyExpr, ok := e.computedMemberKey(member.Name()); ok {
 				fields = append(fields, field{name: goIdent, tsName: goIdent, typ: e.paramType(member), init: member.Initializer(), computedKey: keyExpr})
 			} else {
@@ -165,7 +240,9 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		e.fail(n, "class extending a library class")
 	}
 	if boundBase != nil {
-		e.useAlias(boundBase.spec.Alias, boundBase.spec.Package)
+		if boundBase.spec != nil {
+			e.useAlias(boundBase.spec.Alias, boundBase.spec.Package)
+		}
 		e.plan.boundBases[e.plan.nameOf(n)] = boundBaseRef{goType: boundBase.goType, field: boundBaseField}
 	}
 	name := e.plan.nameOf(n)
@@ -174,9 +251,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	fields, ctor := e.fields(n)
 	sfields := e.staticFields(n)
 	tp, tpUse := e.typeParams(n)
-	if hier && tp != "" {
-		e.fail(n, "generic class in a hierarchy")
-	}
+	baseTA := e.baseTypeArgs(n)
 
 	for _, sf := range sfields {
 		if sf.init != nil {
@@ -191,11 +266,11 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 
 	if hier {
 		// The interface every value of the class is held through.
-		e.line("type %sLike interface {", name)
+		e.line("type %sLike%s interface {", name, tp)
 		if base != nil {
-			e.line("\t%sLike", e.plan.nameOf(base))
+			e.line("\t%sLike%s", e.plan.nameOf(base), baseTA)
 		}
-		e.line("\tas%s() *%s", name, name)
+		e.line("\tas%s() *%s%s", name, name, tpUse)
 		for _, m := range n.Members() {
 			if method, sig, ok := e.instanceMethod(n, m); ok {
 				if base != nil && e.hasBaseMethod(base, method) {
@@ -210,12 +285,12 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	e.line("type %s%s struct {", name, tp)
 	switch {
 	case base != nil:
-		e.line("\t%s", e.plan.nameOf(base))
+		e.line("\t%s%s", e.plan.nameOf(base), baseTA)
 	case boundBase != nil:
 		e.line("\t%s", boundBase.goType)
 	case hier:
 		// The most derived object: methods called on this dispatch through it.
-		e.line("\tself %sLike", name)
+		e.line("\tself %sLike%s", name, tpUse)
 	}
 	for _, f := range fields {
 		e.line("\t%s %s", f.name, f.typ)
@@ -223,7 +298,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	e.line("}")
 	e.line("")
 	if hier {
-		e.line("func (this *%s) as%s() *%s { return this }", name, name, name)
+		e.line("func (this *%s%s) as%s() *%s%s { return this }", name, tpUse, name, name, tpUse)
 		e.line("")
 	}
 
@@ -278,7 +353,11 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		e.line("this.%s.init_%s(%s)", e.plan.nameOf(base), e.plan.nameOf(base), callArgs(sig))
 		initFields()
 	case ctor == nil && boundBase != nil:
-		e.line("this.%s = %s()", boundBaseField, boundBase.newFunc)
+		if boundBase.goType == "*rt.Error" {
+			e.line("this.%s = %s(\"\")", boundBaseField, boundBase.newFunc)
+		} else {
+			e.line("this.%s = %s()", boundBaseField, boundBase.newFunc)
+		}
 		initFields()
 	case ctor == nil:
 		initFields()
@@ -294,8 +373,12 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 			if isSuperCall(s) {
 				call := s.Expression()
 				if boundBase != nil {
-					e.line("this.%s = %s(%s)", boundBaseField, boundBase.newFunc,
-						e.boundArguments(call.Arguments(), e.c.GetResolvedSignature(call), call))
+					if boundBase.goType == "*rt.Error" && len(call.Arguments()) == 0 {
+						e.line("this.%s = %s(\"\")", boundBaseField, boundBase.newFunc)
+					} else {
+						e.line("this.%s = %s(%s)", boundBaseField, boundBase.newFunc,
+							e.boundArguments(call.Arguments(), e.c.GetResolvedSignature(call), call))
+					}
 				} else {
 					e.line("this.%s.init_%s(%s)", e.plan.nameOf(base), e.plan.nameOf(base),
 						e.arguments(call.Arguments(), e.c.GetResolvedSignature(call), call))
@@ -320,7 +403,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 			continue
 		}
 		method := ""
-		if ast.IsIdentifier(member.Name()) {
+		if ast.IsIdentifier(member.Name()) || ast.IsPrivateIdentifier(member.Name()) {
 			method = e.methodName(member)
 		} else if goIdent, _, ok := e.computedMemberKey(member.Name()); ok {
 			method = goIdent
@@ -476,7 +559,7 @@ func (e *Emitter) instanceMethod(cls, m *ast.Node) (string, signature, bool) {
 	if (!ast.IsMethodDeclaration(m) && !isGet && !isSet) || (m.Body() == nil && !isAbstract) || ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) {
 		return "", signature{}, false
 	}
-	if ast.IsIdentifier(m.Name()) {
+	if ast.IsIdentifier(m.Name()) || ast.IsPrivateIdentifier(m.Name()) {
 		return e.methodName(m), e.methodSignature(cls, m), true
 	}
 	if goIdent, _, ok := e.computedMemberKey(m.Name()); ok {
@@ -487,6 +570,16 @@ func (e *Emitter) instanceMethod(cls, m *ast.Node) (string, signature, bool) {
 }
 
 func (e *Emitter) methodName(m *ast.Node) string {
+	if ast.IsPrivateIdentifier(m.Name()) {
+		base := privateGoName(m.Name().Text())
+		switch {
+		case ast.IsGetAccessorDeclaration(m):
+			return "get_" + base
+		case ast.IsSetAccessorDeclaration(m):
+			return "set_" + base
+		}
+		return base
+	}
 	switch {
 	case ast.IsGetAccessorDeclaration(m):
 		return "get_" + m.Name().Text()

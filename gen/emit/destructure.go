@@ -24,10 +24,11 @@ func (e *Emitter) destructure(pattern *ast.Node, src expr, declare bool) {
 		var part expr
 		if be.DotDotDotToken != nil {
 			if ast.IsArrayBindingPattern(pattern) {
-				if !hasPrefix(value.t, "*rt.Array[") {
-					e.fail(el, "rest element on "+value.t)
+				if hasPrefix(value.t, "*rt.Array[") {
+					part = expr{c: value.c + ".Slice(" + strconv.Itoa(i) + ".0)", t: value.t}
+				} else {
+					part = expr{c: "rt.NewArray[rt.Value](rt.IterValues(" + value.c + ")...).Slice(" + strconv.Itoa(i) + ".0)", t: "*rt.Array[rt.Value]"}
 				}
-				part = expr{c: value.c + ".Slice(" + strconv.Itoa(i) + ".0)", t: value.t}
 			} else {
 				part = e.objectRest(value, seenKeys, el)
 			}
@@ -113,11 +114,10 @@ func (e *Emitter) memberOf(value expr, key string, pattern, el *ast.Node) expr {
 		}
 	case hasPrefix(value.t, "*rt.Record["):
 		return expr{c: value.c + ".Elem(" + strconv.Quote(key) + ")", t: Dyn}
-	case value.t == Dyn:
-		return expr{c: "rt.GetProp(" + value.c + ", " + strconv.Quote(key) + ")", t: Dyn}
+	case value.t == "*rt.AbortController" && key == "signal":
+		return expr{c: value.c + ".Signal", t: "*rt.AbortSignal"}
 	}
-	e.fail(el, "destructuring a property of "+value.t)
-	return expr{}
+	return expr{c: "rt.GetProp(" + value.c + ", " + strconv.Quote(key) + ")", t: Dyn}
 }
 
 // elementOf reads an element of a destructured array. With a default the

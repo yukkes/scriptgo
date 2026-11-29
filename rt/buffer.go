@@ -38,7 +38,24 @@ func NewUint8Array(arg ...Value) *Bytes {
 		}
 		return &Bytes{Data: make([]byte, n)}
 	case *Bytes:
-		return &Bytes{Data: append([]byte(nil), x.Data...)}
+		start := 0
+		if len(arg) > 1 {
+			start = int(ToNumber(arg[1]))
+		}
+		end := len(x.Data)
+		if len(arg) > 2 {
+			end = start + int(ToNumber(arg[2]))
+		}
+		if start < 0 {
+			start = 0
+		}
+		if end > len(x.Data) {
+			end = len(x.Data)
+		}
+		if start > end {
+			start = end
+		}
+		return &Bytes{Data: append([]byte(nil), x.Data[start:end]...)}
 	case *Array[float64]:
 		out := make([]byte, len(x.Items))
 		for i, v := range x.Items {
@@ -354,6 +371,127 @@ func (b *Bytes) InspectBytes() string {
 		parts[i] = fmt.Sprintf("%d", c)
 	}
 	return fmt.Sprintf("Uint8Array(%d) [ %s ]", len(b.Data), strings.Join(parts, ", "))
+}
+
+func (b *Bytes) WriteUInt8(val float64, offset ...float64) float64 {
+	i := 0
+	if len(offset) > 0 {
+		i = int(offset[0])
+	}
+	if i >= 0 && i < len(b.Data) {
+		b.Data[i] = byte(val)
+	}
+	return float64(i + 1)
+}
+
+func (b *Bytes) WriteUInt16LE(val float64, offset ...float64) float64 {
+	i := 0
+	if len(offset) > 0 {
+		i = int(offset[0])
+	}
+	if i >= 0 && i+2 <= len(b.Data) {
+		binary.LittleEndian.PutUint16(b.Data[i:i+2], uint16(val))
+	}
+	return float64(i + 2)
+}
+
+func (b *Bytes) WriteUInt16BE(val float64, offset ...float64) float64 {
+	i := 0
+	if len(offset) > 0 {
+		i = int(offset[0])
+	}
+	if i >= 0 && i+2 <= len(b.Data) {
+		binary.BigEndian.PutUint16(b.Data[i:i+2], uint16(val))
+	}
+	return float64(i + 2)
+}
+
+func (b *Bytes) WriteUInt32BE(val float64, offset ...float64) float64 {
+	i := 0
+	if len(offset) > 0 {
+		i = int(offset[0])
+	}
+	if i >= 0 && i+4 <= len(b.Data) {
+		binary.BigEndian.PutUint32(b.Data[i:i+4], uint32(val))
+	}
+	return float64(i + 4)
+}
+
+func (b *Bytes) WriteUInt32LE(val float64, offset ...float64) float64 {
+	i := 0
+	if len(offset) > 0 {
+		i = int(offset[0])
+	}
+	if i >= 0 && i+4 <= len(b.Data) {
+		binary.LittleEndian.PutUint32(b.Data[i:i+4], uint32(val))
+	}
+	return float64(i + 4)
+}
+
+func (b *Bytes) Fill(val float64, bounds ...float64) *Bytes {
+	n := len(b.Data)
+	start, end := 0, n
+	if len(bounds) > 0 {
+		start = int(bounds[0])
+		if start < 0 {
+			start += n
+		}
+		if start < 0 {
+			start = 0
+		}
+		if start > n {
+			start = n
+		}
+	}
+	if len(bounds) > 1 {
+		end = int(bounds[1])
+		if end < 0 {
+			end += n
+		}
+		if end < 0 {
+			end = 0
+		}
+		if end > n {
+			end = n
+		}
+	}
+	v := byte(ToInt32(val))
+	for i := start; i < end; i++ {
+		b.Data[i] = v
+	}
+	return b
+}
+
+func (b *Bytes) IndexOf(val Value, byteOffset ...float64) float64 {
+	start := 0
+	if len(byteOffset) > 0 {
+		start = int(byteOffset[0])
+		if start < 0 {
+			start += len(b.Data)
+		}
+		if start < 0 {
+			start = 0
+		}
+	}
+	if start > len(b.Data) {
+		return -1
+	}
+	var needle []byte
+	switch x := val.(type) {
+	case float64:
+		needle = []byte{byte(ToInt32(x))}
+	case string:
+		needle = []byte(x)
+	case *Bytes:
+		needle = x.Data
+	default:
+		return -1
+	}
+	idx := bytes.Index(b.Data[start:], needle)
+	if idx < 0 {
+		return -1
+	}
+	return float64(start + idx)
 }
 
 // TextEncoder is the Web/Node TextEncoder.

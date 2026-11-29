@@ -448,3 +448,89 @@ func PromiseAllSettled[T any](ps *Array[*Promise[T]]) *Promise[*Array[Value]] {
 	}
 	return out
 }
+
+type anyPromise interface {
+	awaitValue() Value
+}
+
+func (p *Promise[T]) awaitValue() Value { return Await(p) }
+
+// AwaitAny awaits any *Promise[T] held as a dynamic Value.
+func AwaitAny(p anyPromise) Value { return p.awaitValue() }
+
+// PromiseAllDyn implements Promise.all on heterogeneous/dynamic iterables (e.g. tuples of different Promise types).
+func PromiseAllDyn(items Value) *Promise[*Array[Value]] {
+	return RunAsync[*Array[Value]](func() *Array[Value] {
+		raw := IterValues(items)
+		out := make([]Value, len(raw))
+		for i, item := range raw {
+			if ap, ok := item.(anyPromise); ok {
+				out[i] = AwaitAny(ap)
+			} else {
+				out[i] = item
+			}
+		}
+		return &Array[Value]{Items: out}
+	})
+}
+
+// PromiseAllSettledDyn implements Promise.allSettled on heterogeneous/dynamic iterables.
+func PromiseAllSettledDyn(items Value) *Promise[*Array[Value]] {
+	return RunAsync[*Array[Value]](func() *Array[Value] {
+		raw := IterValues(items)
+		out := make([]Value, len(raw))
+		for i, item := range raw {
+			if ap, ok := item.(anyPromise); ok {
+				var val Value
+				var reason Value
+				rejected := false
+				Try(func() {
+					val = AwaitAny(ap)
+				}, func(e Value) {
+					reason = e
+					rejected = true
+				}, nil)
+				if rejected {
+					out[i] = NewObject("status", "rejected", "reason", reason)
+				} else {
+					out[i] = NewObject("status", "fulfilled", "value", val)
+				}
+			} else {
+				out[i] = NewObject("status", "fulfilled", "value", item)
+			}
+		}
+		return &Array[Value]{Items: out}
+	})
+}
+
+// PromiseRaceDyn implements Promise.race on heterogeneous/dynamic iterables.
+func PromiseRaceDyn(items Value) *Promise[Value] {
+	out := NewPromise[Value]()
+	for _, item := range IterValues(items) {
+		if ap, ok := item.(anyPromise); ok {
+			p := ap
+			RunAsyncVoid(func() {
+				var val Value
+				var reason Value
+				rejected := false
+				Try(func() {
+					val = AwaitAny(p)
+				}, func(e Value) {
+					reason = e
+					rejected = true
+				}, nil)
+				if out.state != promisePending {
+					return
+				}
+				if rejected {
+					out.Reject(reason)
+				} else {
+					out.Resolve(val)
+				}
+			})
+		} else if out.state == promisePending {
+			out.Resolve(item)
+		}
+	}
+	return out
+}

@@ -109,3 +109,23 @@ func AbortSignalTimeout(ms float64) *AbortSignal {
 	}, ms)
 	return c.Signal
 }
+
+// AbortSignalAny is AbortSignal.any(signals).
+func AbortSignalAny(signals Value) *AbortSignal {
+	c := NewAbortController()
+	for _, v := range IterValues(signals) {
+		sig, ok := v.(*AbortSignal)
+		if !ok || sig == nil {
+			continue
+		}
+		if sig.Aborted {
+			c.Abort(sig.Reason)
+			return c.Signal
+		}
+		s := sig
+		s.AddEventListener("abort", func() {
+			c.Abort(s.Reason)
+		})
+	}
+	return c.Signal
+}

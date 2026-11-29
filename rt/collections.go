@@ -595,7 +595,32 @@ func (it *Iter[T]) iterValuesDyn() []Value { return ToValues(it.Items[it.pos:]) 
 
 func (m *OrderedMap[K, V]) KeysIter() *Iter[K]   { return &Iter[K]{Items: m.KeysArray().Items} }
 func (m *OrderedMap[K, V]) ValuesIter() *Iter[V] { return &Iter[V]{Items: m.ValuesArray().Items} }
-func (s *OrderedSet[T]) ValuesIter() *Iter[T]    { return &Iter[T]{Items: s.Values()} }
+func (m *OrderedMap[K, V]) EntriesIter() *Iter[*Array[Value]] {
+	var out []*Array[Value]
+	m.Entries(func(k K, v V) bool {
+		out = append(out, NewArray[Value](k, v))
+		return true
+	})
+	return &Iter[*Array[Value]]{Items: out}
+}
+func (m *OrderedMap[K, V]) iterValuesDyn() []Value {
+	var out []Value
+	m.Entries(func(k K, v V) bool {
+		out = append(out, NewArray[Value](k, v))
+		return true
+	})
+	return out
+}
+func (m *OrderedMap[K, V]) Clone() *OrderedMap[K, V] {
+	out := NewMap[K, V]()
+	m.Entries(func(k K, v V) bool {
+		out.Set(k, v)
+		return true
+	})
+	return out
+}
+func NewIter[T any](items []T) *Iter[T]       { return &Iter[T]{Items: items} }
+func (s *OrderedSet[T]) ValuesIter() *Iter[T] { return &Iter[T]{Items: s.Values()} }
 
 // IterToSlice collects elements of an arbitrary JS iterable and converts each via conv.
 func IterToSlice[T any](v Value, conv func(Value) T) []T {

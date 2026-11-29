@@ -16,6 +16,55 @@ func (e *Emitter) libIdentifier(n *ast.Node) (string, bool) {
 	return n.Text(), e.isLib(s)
 }
 
+func (e *Emitter) memberPropGoName(nameNode *ast.Node) string {
+	if ast.IsPrivateIdentifier(nameNode) {
+		return privateGoName(nameNode.Text())
+	}
+	return e.plan.memberGoName(nameNode.Text())
+}
+
+// dynamicImport emits `import("...")` as a Promise resolving to a module namespace object.
+func (e *Emitter) dynamicImport(args []*ast.Node, n *ast.Node) expr {
+	if len(args) == 0 {
+		return expr{c: "rt.PromiseReject[rt.Value](rt.NewError(\"empty dynamic import\"))", t: "*rt.Promise[rt.Value]"}
+	}
+	if ast.IsStringLiteral(args[0]) {
+		specStr := args[0].Text()
+		// Resolve local program module via checker's module symbol if present.
+		if sym := e.c.GetSymbolAtLocation(args[0]); sym != nil {
+			if d := e.plan.declarationOf(sym); d != nil && ast.IsSourceFile(d) {
+				if mod := e.plan.byFile[d.AsSourceFile()]; mod != nil {
+					var kv []string
+					if exports := e.c.GetExportsOfModule(sym); exports != nil {
+						for _, exp := range exports {
+							ed := e.plan.declarationOf(exp)
+							if ed == nil {
+								continue
+							}
+							goName := e.plan.nameOf(ed)
+							if goName == "" {
+								continue
+							}
+							kv = append(kv, strconv.Quote(exp.Name), goName)
+						}
+					}
+					return expr{
+						c: "func() *rt.Promise[rt.Value] { " + mod.InitFunc + "(); return rt.PromiseResolve[rt.Value](rt.NewObject(" + strings.Join(kv, ", ") + ")) }()",
+						t: "*rt.Promise[rt.Value]",
+					}
+				}
+			}
+		}
+		if spec := e.plan.lookupBinding(specStr); spec != nil {
+			e.useAlias(spec.Alias, spec.Package)
+			return expr{c: "rt.PromiseResolve[rt.Value](rt.NewObject())", t: "*rt.Promise[rt.Value]"}
+		}
+		return expr{c: "rt.PromiseReject[rt.Value](rt.NewError(" + strconv.Quote("dynamic import not available: "+specStr) + "))", t: "*rt.Promise[rt.Value]"}
+	}
+	pathExpr := e.coerce(e.expr(args[0]), "string", args[0])
+	return expr{c: "rt.PromiseReject[rt.Value](rt.NewError(\"dynamic import not available: \" + " + pathExpr + "))", t: "*rt.Promise[rt.Value]"}
+}
+
 func (e *Emitter) call(n *ast.Node) expr {
 	ce := n.AsCallExpression()
 	if ce.QuestionDotToken != nil && !e.plainRoot[n] {
@@ -25,6 +74,9 @@ func (e *Emitter) call(n *ast.Node) expr {
 	callee := ce.Expression
 	for ast.IsParenthesizedExpression(callee) {
 		callee = callee.Expression()
+	}
+	if callee.Kind == ast.KindImportKeyword {
+		return e.dynamicImport(args, n)
 	}
 	retType := func(sig *checker.Signature, fnType string) string {
 		if e.inChain[n] || ast.IsOptionalChain(n) {
@@ -67,7 +119,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 		if ast.IsIdentifier(object) {
 			if cls := e.plan.className(e.c.GetSymbolAtLocation(object)); cls != "" {
 				sig := e.c.GetResolvedSignature(n)
-				return expr{c: cls + "_" + e.plan.memberGoName(method) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
+				return expr{c: cls + "_" + e.memberPropGoName(callee.Name()) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
 			}
 		}
 		if object.Kind == ast.KindSuperKeyword {
@@ -77,21 +129,25 @@ func (e *Emitter) call(n *ast.Node) expr {
 			sig := e.c.GetResolvedSignature(n)
 			if base == nil {
 				if boundBase, boundField := e.boundBaseClass(cls); boundBase != nil {
-					e.useAlias(boundBase.spec.Alias, boundBase.spec.Package)
+					if boundBase.spec != nil {
+						e.useAlias(boundBase.spec.Alias, boundBase.spec.Package)
+					}
 					rtT := retType(sig, "")
-					if rtOverride, ok := boundBase.spec.RetTypes[method]; ok {
-						rtT = rtOverride
-					} else if boundBase.spec.dynSet[method] {
-						rtT = Dyn
+					if boundBase.spec != nil {
+						if rtOverride, ok := boundBase.spec.RetTypes[method]; ok {
+							rtT = rtOverride
+						} else if boundBase.spec.dynSet[method] {
+							rtT = Dyn
+						}
 					}
 					return expr{c: "this." + boundField + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}
 				}
 				e.fail(n, "super call outside a derived class")
 			}
 			if baseCount, ok := e.plan.varOverrideArity(base, method); ok {
-				return expr{c: "this." + e.plan.nameOf(base) + "." + e.plan.memberGoName(method) + "(" + e.varOverrideArguments(args, sig, baseCount, n) + ")", t: retType(sig, "")}
+				return expr{c: "this." + e.plan.nameOf(base) + "." + e.memberPropGoName(callee.Name()) + "(" + e.varOverrideArguments(args, sig, baseCount, n) + ")", t: retType(sig, "")}
 			}
-			return expr{c: "this." + e.plan.nameOf(base) + "." + e.plan.memberGoName(method) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
+			return expr{c: "this." + e.plan.nameOf(base) + "." + e.memberPropGoName(callee.Name()) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
 		}
 		if e.m.className(e.objectType(object)) != "" {
 			obj := e.expr(object)
@@ -108,7 +164,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 						target = obj.c + ".as" + e.plan.nameOf(decl) + "()"
 					}
 				}
-				return expr{c: target + "." + e.plan.memberGoName(method) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
+				return expr{c: target + "." + e.memberPropGoName(callee.Name()) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
 			}
 			target := obj.c
 			if object.Kind == ast.KindThisKeyword {
@@ -131,7 +187,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 					if clsDecl := e.plan.declarationOf(clsSym); clsDecl != nil && e.plan.extendsExpression(clsDecl) != nil && e.plan.base[clsDecl] == nil {
 						isOwn := false
 						for _, m := range clsDecl.Members() {
-							if m.Name() != nil && ast.IsIdentifier(m.Name()) && m.Name().Text() == method {
+							if m.Name() != nil && (ast.IsIdentifier(m.Name()) || ast.IsPrivateIdentifier(m.Name())) && m.Name().Text() == method {
 								isOwn = true
 								break
 							}
@@ -147,10 +203,10 @@ func (e *Emitter) call(n *ast.Node) expr {
 			}
 			if clsSym := e.objectType(object).Symbol(); clsSym != nil {
 				if baseCount, ok := e.plan.varOverrideArity(e.plan.declarationOf(clsSym), method); ok {
-					return expr{c: target + "." + e.plan.memberGoName(method) + "(" + e.varOverrideArguments(args, sig, baseCount, n) + ")", t: retType(sig, "")}
+					return expr{c: target + "." + e.memberPropGoName(callee.Name()) + "(" + e.varOverrideArguments(args, sig, baseCount, n) + ")", t: retType(sig, "")}
 				}
 			}
-			return expr{c: target + "." + e.plan.memberGoName(method) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
+			return expr{c: target + "." + e.memberPropGoName(callee.Name()) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
 		}
 		obj := e.expr(object)
 		if st := e.plan.structOf(obj.t); st != nil {
@@ -178,6 +234,131 @@ func (e *Emitter) call(n *ast.Node) expr {
 		if hasPrefix(obj.t, "*rt.Iter[") && method == "next" {
 			el := obj.t[len("*rt.Iter[") : len(obj.t)-1]
 			return expr{c: obj.c + ".Next()", t: "*rt.GenResult[" + el + "]"}
+		}
+		if hasPrefix(obj.t, "*rt.AsyncGenerator[") {
+			el := obj.t[len("*rt.AsyncGenerator[") : len(obj.t)-1]
+			switch method {
+			case "getReader":
+				return expr{c: obj.c + ".GetReader()", t: "*rt.StreamReader[" + el + "]"}
+			case "cancel":
+				return expr{c: obj.c + ".Cancel(" + e.variadicArgs(args, Dyn, n) + ")", t: "*rt.Promise[rt.Void]"}
+			default:
+				return expr{c: "rt.CallMethod(" + obj.c + ", " + strconv.Quote(method) + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+			}
+		}
+		if hasPrefix(obj.t, "*rt.WeakSet[") {
+			el := obj.t[len("*rt.WeakSet[") : len(obj.t)-1]
+			switch method {
+			case "add":
+				return expr{c: obj.c + ".Add(" + e.coerce(e.expr(args[0]), el, args[0]) + ")", t: obj.t}
+			case "has":
+				return expr{c: obj.c + ".Has(" + e.coerce(e.expr(args[0]), el, args[0]) + ")", t: "bool"}
+			case "delete":
+				return expr{c: obj.c + ".Delete(" + e.coerce(e.expr(args[0]), el, args[0]) + ")", t: "bool"}
+			}
+		}
+		if obj.t == "*node_fetch.FormData" {
+			switch method {
+			case "append", "set":
+				return expr{c: obj.c + "." + GoExportName(method) + "(" + e.coerce(e.expr(args[0]), "string", args[0]) + ", " + e.coerce(e.expr(args[1]), Dyn, args[1]) + ")"}
+			case "get":
+				return expr{c: obj.c + ".Get(" + e.coerce(e.expr(args[0]), "string", args[0]) + ")", t: Dyn}
+			case "has":
+				return expr{c: obj.c + ".Has(" + e.coerce(e.expr(args[0]), "string", args[0]) + ")", t: "bool"}
+			case "delete":
+				return expr{c: obj.c + ".Delete(" + e.coerce(e.expr(args[0]), "string", args[0]) + ")"}
+			}
+		}
+		if hasPrefix(obj.t, "func(") {
+			switch method {
+			case "bind":
+				return expr{c: obj.c, t: obj.t}
+			case "call":
+				var callArgs []*ast.Node
+				if len(args) > 1 {
+					callArgs = args[1:]
+				}
+				return expr{c: "rt.CallDynamic(" + obj.c + commaList(e.variadicArgs(callArgs, Dyn, n)) + ")", t: Dyn}
+			case "apply":
+				if len(args) > 1 {
+					return expr{c: "rt.CallDynamic(" + obj.c + ", rt.IterValues(" + e.coerce(e.expr(args[1]), Dyn, args[1]) + ")...)", t: Dyn}
+				}
+				return expr{c: "rt.CallDynamic(" + obj.c + ")", t: Dyn}
+			}
+		}
+		if hasPrefix(obj.t, "*rt.StreamReader[") {
+			el := obj.t[len("*rt.StreamReader[") : len(obj.t)-1]
+			switch method {
+			case "read":
+				return expr{c: obj.c + ".Read()", t: "*rt.Promise[*rt.GenResult[" + el + "]]"}
+			case "cancel":
+				return expr{c: obj.c + ".Cancel(" + e.variadicArgs(args, Dyn, n) + ")", t: "*rt.Promise[rt.Void]"}
+			case "releaseLock":
+				return expr{c: obj.c + ".ReleaseLock()"}
+			}
+		}
+		if obj.t == "*rt.BigInt" && method == "toString" {
+			return expr{c: obj.c + ".JSString()", t: "string"}
+		}
+		if hasPrefix(obj.t, "*rt.WeakMap[") {
+			inner := obj.t[len("*rt.WeakMap[") : len(obj.t)-1]
+			k, v, _ := strings.Cut(inner, ", ")
+			switch method {
+			case "get":
+				if nilable(v) || v == Dyn {
+					return expr{c: obj.c + ".Get(" + e.coerce(e.expr(args[0]), k, args[0]) + ")", t: v}
+				}
+				return expr{c: obj.c + ".GetValue(" + e.coerce(e.expr(args[0]), k, args[0]) + ")", t: Dyn}
+			case "set":
+				return expr{c: obj.c + ".Set(" + e.coerce(e.expr(args[0]), k, args[0]) + ", " + e.coerce(e.expr(args[1]), v, args[1]) + ")", t: obj.t}
+			case "has":
+				return expr{c: obj.c + ".Has(" + e.coerce(e.expr(args[0]), k, args[0]) + ")", t: "bool"}
+			case "delete":
+				return expr{c: obj.c + ".Delete(" + e.coerce(e.expr(args[0]), k, args[0]) + ")", t: "bool"}
+			}
+		}
+		if hasPrefix(obj.t, "*rt.FinalizationRegistry[") {
+			el := obj.t[len("*rt.FinalizationRegistry[") : len(obj.t)-1]
+			switch method {
+			case "register":
+				extra := ""
+				if len(args) > 2 {
+					extra = ", " + e.coerce(e.expr(args[2]), Dyn, args[2])
+				}
+				return expr{c: obj.c + ".Register(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ", " + e.coerce(e.expr(args[1]), el, args[1]) + extra + ")"}
+			case "unregister":
+				return expr{c: obj.c + ".Unregister(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "bool"}
+			}
+		}
+		if obj.t == "*rt.DataView" {
+			switch method {
+			case "getUint8":
+				return expr{c: obj.c + ".GetUint8(" + e.coerce(e.expr(args[0]), "float64", args[0]) + ")", t: "float64"}
+			case "getUint16", "getUint32", "getInt32":
+				extra := ""
+				if len(args) > 1 {
+					extra = ", " + e.coerce(e.expr(args[1]), "bool", args[1])
+				}
+				return expr{c: obj.c + "." + GoExportName(method) + "(" + e.coerce(e.expr(args[0]), "float64", args[0]) + extra + ")", t: "float64"}
+			case "setUint32":
+				extra := ""
+				if len(args) > 2 {
+					extra = ", " + e.coerce(e.expr(args[2]), "bool", args[2])
+				}
+				return expr{c: obj.c + ".SetUint32(" + e.coerce(e.expr(args[0]), "float64", args[0]) + ", " + e.coerce(e.expr(args[1]), "float64", args[1]) + extra + ")"}
+			case "setBigUint64":
+				extra := ""
+				if len(args) > 2 {
+					extra = ", " + e.coerce(e.expr(args[2]), "bool", args[2])
+				}
+				return expr{c: obj.c + ".SetBigUint64(" + e.coerce(e.expr(args[0]), "float64", args[0]) + ", " + e.coerce(e.expr(args[1]), "*rt.BigInt", args[1]) + extra + ")"}
+			}
+		}
+		if obj.t == "*rt.Float32Array" && method == "fill" {
+			return expr{c: obj.c + ".Fill(" + e.coerce(e.expr(args[0]), "float64", args[0]) + ")", t: "*rt.Float32Array"}
+		}
+		if obj.t == "*rt.Error" && method == "toString" {
+			return expr{c: obj.c + ".JSString()", t: "string"}
 		}
 		if obj.t == Dyn {
 			return expr{c: "rt.CallMethod(" + obj.c + ", " + strconv.Quote(method) + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
@@ -449,9 +630,6 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 			e.fail(n, "call with omitted arguments")
 		}
 	}
-	if len(args) > len(params) {
-		e.fail(n, "call with extra arguments")
-	}
 	return strings.Join(out, ", ")
 }
 
@@ -483,6 +661,11 @@ func (e *Emitter) variadicArgs(args []*ast.Node, el string, n *ast.Node) string 
 			return src.c + ".Values()"
 		case el == Dyn && hasPrefix(src.t, "*rt.OrderedSet["):
 			return "rt.ToValues(" + src.c + ".Values())"
+		case src.t == Dyn || hasPrefix(src.t, "*rt.Array[") || hasPrefix(src.t, "*rt.Iter[") || hasPrefix(src.t, "*rt.OrderedMap[") || src.t == "*rt.Bytes":
+			if el == Dyn {
+				return "rt.IterValues(" + src.c + ")"
+			}
+			return "rt.IterToSlice[" + el + "](" + src.c + ", func(_v rt.Value) " + el + " { return " + e.coerce(expr{c: "_v", t: Dyn}, el, a) + " })"
 		}
 		e.fail(a, "spread of "+src.t+" into ..."+el)
 		return ""
@@ -730,6 +913,40 @@ func (e *Emitter) globalFunction(name string, args []*ast.Node, n *ast.Node) exp
 			return expr{c: "node_fetch.Fetch(" + urlStr + ", " + e.coerce(a(1), Dyn, args[1]) + ")", t: "*rt.Promise[*node_fetch.Response]"}
 		}
 		return expr{c: "node_fetch.Fetch(" + urlStr + ")", t: "*rt.Promise[*node_fetch.Response]"}
+	case "BigInt":
+		return expr{c: "rt.BigIntFrom(" + e.coerce(a(0), Dyn, args[0]) + ")", t: "*rt.BigInt"}
+	case "atob":
+		return expr{c: "rt.Atob(" + e.coerce(a(0), "string", args[0]) + ")", t: "string"}
+	case "btoa":
+		return expr{c: "rt.Btoa(" + e.coerce(a(0), "string", args[0]) + ")", t: "string"}
+	case "decodeURIComponent":
+		return expr{c: "rt.DecodeURIComponent(" + e.coerce(a(0), "string", args[0]) + ")", t: "string"}
+	case "encodeURIComponent":
+		return expr{c: "rt.EncodeURIComponent(" + e.coerce(a(0), "string", args[0]) + ")", t: "string"}
+	case "decodeURI":
+		return expr{c: "rt.DecodeURI(" + e.coerce(a(0), "string", args[0]) + ")", t: "string"}
+	case "encodeURI":
+		return expr{c: "rt.EncodeURI(" + e.coerce(a(0), "string", args[0]) + ")", t: "string"}
+	case "Array":
+		t := e.goTypeOf(n)
+		el := Dyn
+		if hasPrefix(t, "*rt.Array[") {
+			el = t[len("*rt.Array[") : len(t)-1]
+		}
+		if len(args) == 0 {
+			return expr{c: "rt.NewArray[" + el + "]()", t: "*rt.Array[" + el + "]"}
+		}
+		if len(args) == 1 && e.m.isNumber(e.typeOf(args[0])) {
+			return expr{c: "rt.ArrayFromLen[" + el + "](" + e.coerce(a(0), "float64", args[0]) + ", nil)", t: "*rt.Array[" + el + "]"}
+		}
+		var items []string
+		for _, arg := range args {
+			items = append(items, e.coerce(e.expr(arg), el, arg))
+		}
+		return expr{c: "rt.NewArray[" + el + "](" + strings.Join(items, ", ") + ")", t: "*rt.Array[" + el + "]"}
+	case "require":
+		e.useAlias("node_module", "scriptgo/rt/node/module")
+		return expr{c: "node_module.CreateRequire(\"\").Call(" + e.coerce(a(0), "string", args[0]) + ")", t: Dyn}
 	}
 	e.fail(n, "global function "+name)
 	return expr{}
@@ -780,6 +997,8 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				return expr{c: f + "(" + e.variadicArgs(args, "float64", n) + ")", t: "float64"}, true
 			case method == "hypot":
 				return expr{c: "rt.MathHypot(" + e.variadicArgs(args, "float64", n) + ")", t: "float64"}, true
+			case method == "imul":
+				return expr{c: "rt.MathImul(" + numArg(0) + ", " + numArg(1) + ")", t: "float64"}, true
 			}
 			e.fail(n, "Math."+method)
 		case "process":
@@ -839,12 +1058,29 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				case hasPrefix(src.t, "*rt.Generator["):
 					el := src.t[len("*rt.Generator[") : len(src.t)-1]
 					base = expr{c: src.c + ".ToArray()", t: "*rt.Array[" + el + "]"}
+				case hasPrefix(src.t, "*rt.Iter["):
+					el := src.t[len("*rt.Iter[") : len(src.t)-1]
+					base = expr{c: "rt.NewArray[" + el + "](" + src.c + ".Values()...)", t: "*rt.Array[" + el + "]"}
 				case src.t == "*rt.Segments":
 					base = expr{c: "rt.NewArray[*rt.SegmentData](" + src.c + ".Items...)", t: "*rt.Array[*rt.SegmentData]"}
+				case src.t == "*rt.Bytes":
+					base = expr{c: "rt.NewArray[float64](rt.IterToSlice[float64](" + src.c + ", rt.ToNumber)...)", t: "*rt.Array[float64]"}
+				case hasPrefix(src.t, "*rt.OrderedMap["):
+					base = expr{c: "rt.NewArray[*rt.Array[rt.Value]](" + src.c + ".EntriesIter().Values()...)", t: "*rt.Array[*rt.Array[rt.Value]]"}
 				case src.t == "string":
 					base = expr{c: "rt.ArrayFromString(" + src.c + ")", t: "*rt.Array[string]"}
 				case src.t == "rt.Opt[string]":
 					base = expr{c: "rt.ArrayFromString(" + src.c + ".V)", t: "*rt.Array[string]"}
+				case src.t == Dyn:
+					el := Dyn
+					if hasPrefix(res, "*rt.Array[") && len(args) == 1 {
+						el = res[len("*rt.Array[") : len(res)-1]
+					}
+					if el == Dyn {
+						base = expr{c: "rt.NewArray[rt.Value](rt.IterValues(" + src.c + ")...)", t: "*rt.Array[rt.Value]"}
+					} else {
+						base = expr{c: "rt.NewArray[" + el + "](rt.IterToSlice[" + el + "](" + src.c + ", func(_v rt.Value) " + el + " { return " + e.coerce(expr{c: "_v", t: Dyn}, el, args[0]) + " })...)", t: "*rt.Array[" + el + "]"}
+					}
 				case e.plan.structOf(src.t) != nil:
 					st := e.plan.structOf(src.t)
 					if f, ok := st.fieldMap["length"]; ok {
@@ -910,23 +1146,29 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 					el := arr.t[len("*rt.Array[*rt.Promise[") : len(arr.t)-2]
 					return expr{c: "rt.PromiseAll[" + el + "](" + arr.c + ")", t: "*rt.Promise[*rt.Array[" + el + "]]"}, true
 				}
+				return expr{c: "rt.PromiseAllDyn(" + arr.c + ")", t: "*rt.Promise[*rt.Array[rt.Value]]"}, true
 			case "race":
 				arr := e.expr(args[0])
 				if hasPrefix(arr.t, "*rt.Array[*rt.Promise[") {
 					el := arr.t[len("*rt.Array[*rt.Promise[") : len(arr.t)-2]
 					return expr{c: "rt.PromiseRace[" + el + "](" + arr.c + ")", t: "*rt.Promise[" + el + "]"}, true
 				}
+				return expr{c: "rt.PromiseRaceDyn(" + arr.c + ")", t: "*rt.Promise[rt.Value]"}, true
 			case "allSettled":
 				arr := e.expr(args[0])
 				if hasPrefix(arr.t, "*rt.Array[*rt.Promise[") {
 					el := arr.t[len("*rt.Array[*rt.Promise[") : len(arr.t)-2]
 					return expr{c: "rt.PromiseAllSettled[" + el + "](" + arr.c + ")", t: "*rt.Promise[*rt.Array[rt.Value]]"}, true
 				}
+				return expr{c: "rt.PromiseAllSettledDyn(" + arr.c + ")", t: "*rt.Promise[*rt.Array[rt.Value]]"}, true
 			}
 			e.fail(n, "Promise."+method)
 		case "Date":
-			if method == "now" {
+			switch method {
+			case "now":
 				return expr{c: "rt.DateNow()", t: "float64"}, true
+			case "parse":
+				return expr{c: "rt.DateParse(" + strArg(0) + ")", t: "float64"}, true
 			}
 			e.fail(n, "Date."+method)
 		case "AbortSignal":
@@ -938,8 +1180,25 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				return expr{c: "rt.AbortSignalAbort()", t: "*rt.AbortSignal"}, true
 			case "timeout":
 				return expr{c: "rt.AbortSignalTimeout(" + numArg(0) + ")", t: "*rt.AbortSignal"}, true
+			case "any":
+				return expr{c: "rt.AbortSignalAny(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "*rt.AbortSignal"}, true
 			}
 			e.fail(n, "AbortSignal."+method)
+		case "URL":
+			if method == "canParse" {
+				e.useAlias("node_url", "scriptgo/rt/node/url")
+				if len(args) > 1 {
+					return expr{c: "node_url.URLCanParse(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ", " + e.coerce(e.expr(args[1]), Dyn, args[1]) + ")", t: "bool"}, true
+				}
+				return expr{c: "node_url.URLCanParse(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "bool"}, true
+			}
+		case "Atomics":
+			switch method {
+			case "store":
+				return expr{c: "rt.AtomicsStore(" + e.coerce(e.expr(args[0]), "*rt.Int32Array", args[0]) + ", " + numArg(1) + ", " + numArg(2) + ")", t: "float64"}, true
+			case "load":
+				return expr{c: "rt.AtomicsLoad(" + e.coerce(e.expr(args[0]), "*rt.Int32Array", args[0]) + ", " + numArg(1) + ")", t: "float64"}, true
+			}
 		case "JSON":
 			switch method {
 			case "parse":
@@ -996,6 +1255,38 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 						}
 					}
 					return expr{c: "rt.ObjectAssign(" + strings.Join(parts, ", ") + ")", t: Dyn}, true
+				}
+			case "fromEntries":
+				if len(args) == 1 {
+					return expr{c: "rt.ObjectFromEntries(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: Dyn}, true
+				}
+			case "hasOwn":
+				if len(args) == 2 {
+					return expr{c: "rt.ObjectHasOwn(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ", " + e.coerce(e.expr(args[1]), Dyn, args[1]) + ")", t: "bool"}, true
+				}
+			case "is":
+				if len(args) == 2 {
+					return expr{c: "rt.ObjectIs(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ", " + e.coerce(e.expr(args[1]), Dyn, args[1]) + ")", t: "bool"}, true
+				}
+			case "defineProperty":
+				if len(args) == 3 {
+					return expr{c: "rt.ObjectDefineProperty(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ", " + e.coerce(e.expr(args[1]), Dyn, args[1]) + ", " + e.coerce(e.expr(args[2]), Dyn, args[2]) + ")", t: Dyn}, true
+				}
+			case "getPrototypeOf":
+				if len(args) == 1 {
+					return expr{c: "rt.ObjectGetPrototypeOf(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: Dyn}, true
+				}
+			case "defineProperties":
+				if len(args) == 2 {
+					return expr{c: "rt.ObjectDefineProperties(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ", " + e.coerce(e.expr(args[1]), Dyn, args[1]) + ")", t: Dyn}, true
+				}
+			case "isFrozen":
+				if len(args) == 1 {
+					return expr{c: "rt.ObjectIsFrozen(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "bool"}, true
+				}
+			case "getOwnPropertyDescriptors":
+				if len(args) == 1 {
+					return expr{c: "rt.ObjectGetOwnPropertyDescriptors(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: Dyn}, true
 				}
 			}
 			e.fail(n, "Object."+method)
@@ -1069,14 +1360,25 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				extra = append(extra, strArg(1))
 			}
 			return call(map[string]string{"padStart": "rt.StrPadStart", "padEnd": "rt.StrPadEnd"}[method], "string", extra...)
+		case "normalize":
+			if len(args) > 0 {
+				return call("rt.StrNormalize", "string", strArg(0))
+			}
+			return call("rt.StrNormalize", "string")
 		case "split":
-			if len(args) > 0 && e.isRegExp(args[0]) && len(args) == 1 {
+			if len(args) == 0 {
+				return expr{c: "rt.NewArray[string](" + s + ")", t: "*rt.Array[string]"}, true
+			}
+			if e.isRegExp(args[0]) {
+				if len(args) > 1 {
+					return call("rt.StrSplitReLimit", "*rt.Array[string]", e.expr(args[0]).c, numArg(1))
+				}
 				return call("rt.StrSplitRe", "*rt.Array[string]", e.expr(args[0]).c)
 			}
-			if len(args) == 0 || !e.m.isString(e.typeOf(args[0])) {
-				e.fail(n, "split without a string separator")
+			if e.m.isString(e.typeOf(args[0])) {
+				return call("rt.StrSplit", "*rt.Array[string]", append([]string{strArg(0)}, numArgs(1)...)...)
 			}
-			return call("rt.StrSplit", "*rt.Array[string]", append([]string{strArg(0)}, numArgs(1)...)...)
+			return call("rt.StrSplitAny", "*rt.Array[string]", append([]string{e.coerce(e.expr(args[0]), Dyn, args[0])}, numArgs(1)...)...)
 		case "match":
 			if len(args) != 1 || !e.isRegExp(args[0]) {
 				e.fail(n, "match without a RegExp")
@@ -1098,16 +1400,21 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				if e.m.isString(e.typeOf(args[1])) {
 					return call("rt.StrReplaceRe", "string", re, strArg(1))
 				}
-				return call("rt.StrReplaceReFunc", "string", re, e.replacer(args[1]))
+				if hasPrefix(e.goTypeOf(args[1]), "func(") || ast.IsArrowFunction(args[1]) || ast.IsFunctionExpression(args[1]) {
+					return call("rt.StrReplaceReFunc", "string", re, e.replacer(args[1]))
+				}
+				return call("rt.StrReplaceReDyn", "string", re, e.coerce(e.expr(args[1]), Dyn, args[1]))
 			}
-			if len(args) == 2 && e.m.isString(e.typeOf(args[0])) && !e.m.isString(e.typeOf(args[1])) {
+			if len(args) == 2 && (e.m.isString(e.typeOf(args[0])) || e.m.goType(e.typeOf(args[0])) == "string") &&
+				!(e.m.isString(e.typeOf(args[1])) || e.m.goType(e.typeOf(args[1])) == "string") {
 				all := "false"
 				if method == "replaceAll" {
 					all = "true"
 				}
 				return call("rt.StrReplaceFunc", "string", strArg(0), e.replacer(args[1]), all)
 			}
-			if len(args) != 2 || !e.m.isString(e.typeOf(args[0])) || !e.m.isString(e.typeOf(args[1])) {
+			if len(args) != 2 || !(e.m.isString(e.typeOf(args[0])) || e.m.goType(e.typeOf(args[0])) == "string") ||
+				!(e.m.isString(e.typeOf(args[1])) || e.m.goType(e.typeOf(args[1])) == "string") {
 				e.fail(n, "replace with a string pattern and a function")
 			}
 			e.use("strings")
@@ -1154,6 +1461,8 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: h + ".Append(" + strArg(0) + ", " + strArg(1) + ")"}, true
 		case "delete":
 			return expr{c: h + ".Delete(" + strArg(0) + ")"}, true
+		case "entries":
+			return expr{c: h + ".Entries()", t: "*rt.Iter[*rt.Array[string]]"}, true
 		}
 	}
 	if e.m.goType(objType) == "*rt.Bytes" {
@@ -1184,6 +1493,22 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: b + ".ReadUInt32BE(" + strings.Join(numArgs(0), ", ") + ")", t: "float64"}, true
 		case "readUInt32LE", "readUint32LE":
 			return expr{c: b + ".ReadUInt32LE(" + strings.Join(numArgs(0), ", ") + ")", t: "float64"}, true
+		case "writeUInt8", "writeUint8":
+			return expr{c: b + ".WriteUInt8(" + strings.Join(numArgs(0), ", ") + ")", t: "float64"}, true
+		case "writeUInt16LE", "writeUint16LE":
+			return expr{c: b + ".WriteUInt16LE(" + strings.Join(numArgs(0), ", ") + ")", t: "float64"}, true
+		case "writeUInt16BE", "writeUint16BE":
+			return expr{c: b + ".WriteUInt16BE(" + strings.Join(numArgs(0), ", ") + ")", t: "float64"}, true
+		case "writeUInt32BE", "writeUint32BE":
+			return expr{c: b + ".WriteUInt32BE(" + strings.Join(numArgs(0), ", ") + ")", t: "float64"}, true
+		case "writeUInt32LE", "writeUint32LE":
+			return expr{c: b + ".WriteUInt32LE(" + strings.Join(numArgs(0), ", ") + ")", t: "float64"}, true
+		case "indexOf":
+			extra := []string{e.coerce(e.expr(args[0]), Dyn, args[0])}
+			extra = append(extra, numArgs(1)...)
+			return expr{c: b + ".IndexOf(" + strings.Join(extra, ", ") + ")", t: "float64"}, true
+		case "fill":
+			return expr{c: b + ".Fill(" + strings.Join(numArgs(0), ", ") + ")", t: "*rt.Bytes"}, true
 		}
 		e.fail(n, "Bytes method "+method)
 	}
@@ -1305,6 +1630,8 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: d + ".ToISOString()", t: "string"}, true
 		case "toString":
 			return expr{c: d + ".JSString()", t: "string"}, true
+		case "toLocaleString":
+			return expr{c: d + ".JSString()", t: "string"}, true
 		}
 		e.fail(n, "Date method "+method)
 	}
@@ -1322,6 +1649,10 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: "rt.NumberToStringRadix(" + num + ", " + numArg(0) + ")", t: "string"}, true
 		case "toFixed":
 			return expr{c: "rt.NumberToFixed(" + strings.Join(append([]string{num}, numArgs(0)...), ", ") + ")", t: "string"}, true
+		case "toPrecision":
+			return expr{c: "rt.NumberToPrecision(" + strings.Join(append([]string{num}, numArgs(0)...), ", ") + ")", t: "string"}, true
+		case "toLocaleString":
+			return expr{c: "rt.NumberToLocaleString(" + num + ")", t: "string"}, true
 		case "unref", "ref":
 			return expr{c: num, t: "float64"}, true
 		}
@@ -1428,6 +1759,23 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			}
 			acc := e.goTypeOf(n)
 			return expr{c: "rt.Reduce[" + elem + ", " + acc + "](" + arr + ", " + e.callback(args[0], []string{acc, elem, "float64"}, acc) + ", " + e.coerce(e.expr(args[1]), acc, args[1]) + ")", t: acc}, true
+		case "at":
+			return expr{c: e.coerce(expr{c: "rt.ArrayAt(" + arr + ", " + numArg(0) + ")", t: Dyn}, result, n), t: result}, true
+		case "flat":
+			flatCall := "rt.ArrayFlat(" + arr
+			if len(args) > 0 {
+				flatCall += ", " + numArg(0)
+			}
+			flatCall += ")"
+			return expr{c: e.coerce(expr{c: flatCall, t: "*rt.Array[rt.Value]"}, result, n), t: result}, true
+		case "entries":
+			return expr{c: "rt.ArrayEntries(" + arr + ")", t: "*rt.Iter[*rt.Array[rt.Value]]"}, true
+		case "findLast":
+			return expr{c: e.coerce(expr{c: "rt.ArrayFindLast(" + arr + ", " + arrCb(args[0], "bool") + ")", t: Dyn}, result, n), t: result}, true
+		case "lastIndexOf":
+			extra := []string{e.coerce(e.expr(args[0]), elem, args[0])}
+			extra = append(extra, numArgs(1)...)
+			return expr{c: "rt.ArrayLastIndexOf(" + arr + ", " + strings.Join(extra, ", ") + ")", t: "float64"}, true
 		}
 		e.fail(n, "array method "+method)
 	}
@@ -1471,6 +1819,8 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: m + ".KeysIter()", t: "*rt.Iter[" + k + "]"}, true
 		case "values":
 			return expr{c: m + ".ValuesIter()", t: "*rt.Iter[" + v + "]"}, true
+		case "entries":
+			return expr{c: m + ".EntriesIter()", t: "*rt.Iter[*rt.Array[rt.Value]]"}, true
 		}
 		e.fail(n, "Map method "+method)
 	}
@@ -1554,6 +1904,14 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 		}
 	}
 	if !ast.IsIdentifier(ne.Expression) {
+		ctor := e.expr(ne.Expression)
+		if ctor.t == Dyn {
+			return expr{c: "rt.CallDynamic(" + ctor.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+		}
+		if ast.IsPropertyAccessExpression(ne.Expression) {
+			obj := e.expr(ne.Expression.Expression())
+			return expr{c: "rt.CallMethod(" + obj.c + ", " + strconv.Quote(ne.Expression.Name().Text()) + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+		}
 		e.fail(n, "new of an expression")
 	}
 	if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(ne.Expression)]; ok && !ref.isNamespace {
@@ -1573,19 +1931,87 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 	name, lib := e.libIdentifier(ne.Expression)
 	if lib {
 		switch name {
+		case "URL":
+			e.useAlias("node_url", "scriptgo/rt/node/url")
+			var parts []string
+			for _, a := range args {
+				parts = append(parts, e.coerce(e.expr(a), Dyn, a))
+			}
+			return expr{c: "node_url.NewURL(" + strings.Join(parts, ", ") + ")", t: "*node_url.URL"}
+		case "URLSearchParams":
+			e.useAlias("node_url", "scriptgo/rt/node/url")
+			var parts []string
+			for _, a := range args {
+				parts = append(parts, e.coerce(e.expr(a), Dyn, a))
+			}
+			return expr{c: "node_url.NewURLSearchParams(" + strings.Join(parts, ", ") + ")", t: "*node_url.URLSearchParams"}
 		case "Headers":
 			e.useAlias("node_fetch", "scriptgo/rt/node/fetch")
 			if len(args) > 0 {
 				return expr{c: "node_fetch.NewHeaders(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "*node_fetch.Headers"}
 			}
 			return expr{c: "node_fetch.NewHeaders()", t: "*node_fetch.Headers"}
+		case "Response":
+			e.useAlias("node_fetch", "scriptgo/rt/node/fetch")
+			var parts []string
+			for _, a := range args {
+				parts = append(parts, e.coerce(e.expr(a), Dyn, a))
+			}
+			return expr{c: "node_fetch.NewResponse(" + strings.Join(parts, ", ") + ")", t: "*node_fetch.Response"}
+		case "FormData":
+			e.useAlias("node_fetch", "scriptgo/rt/node/fetch")
+			return expr{c: "node_fetch.NewFormData()", t: "*node_fetch.FormData"}
+		case "AggregateError":
+			msg := ""
+			if len(args) > 1 {
+				msg = ", " + e.coerce(e.expr(args[1]), "string", args[1])
+			}
+			return expr{c: "rt.NewAggregateError(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + msg + ")", t: "*rt.Error"}
+		case "Float32Array":
+			var parts []string
+			for _, a := range args {
+				parts = append(parts, e.coerce(e.expr(a), Dyn, a))
+			}
+			return expr{c: "rt.NewFloat32Array(" + strings.Join(parts, ", ") + ")", t: "*rt.Float32Array"}
+		case "Uint16Array":
+			var parts []string
+			for _, a := range args {
+				parts = append(parts, e.coerce(e.expr(a), Dyn, a))
+			}
+			return expr{c: "rt.NewUint16Array(" + strings.Join(parts, ", ") + ")", t: "*rt.Uint16Array"}
+		case "Blob":
+			var parts []string
+			for _, a := range args {
+				parts = append(parts, e.coerce(e.expr(a), Dyn, a))
+			}
+			return expr{c: "rt.NewBlob(" + strings.Join(parts, ", ") + ")", t: "*rt.Blob"}
+		case "WeakSet":
+			t := e.goTypeOf(n)
+			el := Dyn
+			if hasPrefix(t, "*rt.WeakSet[") {
+				el = t[len("*rt.WeakSet[") : len(t)-1]
+			}
+			return expr{c: "rt.NewWeakSet[" + el + "]()", t: "*rt.WeakSet[" + el + "]"}
 		case "AbortController":
 			return expr{c: "rt.NewAbortController()", t: "*rt.AbortController"}
-		case "Uint8Array":
-			if len(args) == 0 {
-				return expr{c: "rt.NewUint8Array()", t: "*rt.Bytes"}
+		case "Uint8Array", "ArrayBuffer":
+			var parts []string
+			for _, a := range args {
+				parts = append(parts, e.coerce(e.expr(a), Dyn, a))
 			}
-			return expr{c: "rt.NewUint8Array(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "*rt.Bytes"}
+			return expr{c: "rt.NewUint8Array(" + strings.Join(parts, ", ") + ")", t: "*rt.Bytes"}
+		case "SharedArrayBuffer":
+			return expr{c: "rt.NewSharedArrayBuffer(" + e.coerce(e.expr(args[0]), "float64", args[0]) + ")", t: "*rt.SharedArrayBuffer"}
+		case "Int32Array":
+			return expr{c: "rt.NewInt32Array(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "*rt.Int32Array"}
+		case "DataView":
+			parts := []string{e.coerce(e.expr(args[0]), Dyn, args[0])}
+			for _, a := range args[1:] {
+				parts = append(parts, e.coerce(e.expr(a), "float64", a))
+			}
+			return expr{c: "rt.NewDataView(" + strings.Join(parts, ", ") + ")", t: "*rt.DataView"}
+		case "Proxy":
+			return expr{c: "rt.NewProxy(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ", " + e.coerce(e.expr(args[1]), Dyn, args[1]) + ")", t: Dyn}
 		case "TextEncoder":
 			return expr{c: "rt.NewTextEncoder()", t: "*rt.TextEncoder"}
 		case "TextDecoder":
@@ -1606,12 +2032,39 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 			}
 			exec := e.callback(args[0], []string{"func(...rt.Value)", "func(...rt.Value)"}, "")
 			return expr{c: "rt.NewPromiseExecutor[" + inner + "](" + exec + ")", t: "*rt.Promise[" + inner + "]"}
-		case "Error", "TypeError":
+		case "Error", "TypeError", "RangeError", "SyntaxError":
 			msg := `""`
 			if len(args) > 0 {
 				msg = e.coerce(e.expr(args[0]), "string", args[0])
 			}
-			return expr{c: map[string]string{"Error": "rt.NewError", "TypeError": "rt.NewTypeError"}[name] + "(" + msg + ")", t: "*rt.Error"}
+			extra := ""
+			if len(args) > 1 {
+				extra = ", " + e.coerce(e.expr(args[1]), Dyn, args[1])
+			}
+			fn := map[string]string{
+				"Error": "rt.NewError", "TypeError": "rt.NewTypeError",
+				"RangeError": "rt.NewRangeError", "SyntaxError": "rt.NewSyntaxError",
+			}[name]
+			return expr{c: fn + "(" + msg + extra + ")", t: "*rt.Error"}
+		case "WeakMap":
+			t := e.goTypeOf(n)
+			if strings.Contains(t, Dyn) {
+				if ctx := e.contextualGoType(n); hasPrefix(ctx, "*rt.WeakMap[") {
+					t = ctx
+				}
+			}
+			typeArgs := "rt.Value, rt.Value"
+			if hasPrefix(t, "*rt.WeakMap[") {
+				typeArgs = t[len("*rt.WeakMap[") : len(t)-1]
+			}
+			return expr{c: "rt.NewWeakMap[" + typeArgs + "]()", t: "*rt.WeakMap[" + typeArgs + "]"}
+		case "FinalizationRegistry":
+			t := e.goTypeOf(n)
+			el := Dyn
+			if hasPrefix(t, "*rt.FinalizationRegistry[") {
+				el = t[len("*rt.FinalizationRegistry[") : len(t)-1]
+			}
+			return expr{c: "rt.NewFinalizationRegistry[" + el + "](" + e.callback(args[0], []string{el}, "") + ")", t: "*rt.FinalizationRegistry[" + el + "]"}
 		case "Array":
 			t := e.goTypeOf(n)
 			if strings.Contains(t, Dyn) {
@@ -1686,10 +2139,10 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 			if hasPrefix(src.t, "*rt.OrderedSet[") {
 				return expr{c: "rt.NewSet[" + el + "](" + src.c + ".Values()...)", t: t}
 			}
-			if !hasPrefix(src.t, "*rt.Array[") {
-				e.fail(n, "new Set from "+src.t)
+			if hasPrefix(src.t, "*rt.Array[") {
+				return expr{c: "rt.NewSet[" + el + "](" + src.c + ".Items...)", t: t}
 			}
-			return expr{c: "rt.NewSet[" + el + "](" + src.c + ".Items...)", t: t}
+			return expr{c: "rt.NewSet[" + el + "](rt.IterToSlice[" + el + "](" + src.c + ", func(_v rt.Value) " + el + " { return " + e.coerce(expr{c: "_v", t: Dyn}, el, args[0]) + " })...)", t: t}
 		case "Map":
 			t := e.goTypeOf(n)
 			if strings.Contains(t, Dyn) {
@@ -1718,18 +2171,26 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 				return expr{c: b.String(), t: t}
 			}
 			src := e.expr(args[0])
+			if src.t == t {
+				return expr{c: src.c + ".Clone()", t: t}
+			}
 			if hasPrefix(src.t, "*rt.Array[*rt.Array[") {
 				el := src.t[len("*rt.Array[*rt.Array[") : len(src.t)-2]
 				mVar, it := e.fresh("m"), e.fresh("e")
 				return expr{c: "func() " + t + " { " + mVar + " := rt.NewMap[" + typeArgs + "](); for _, " + it + " := range " + src.c + ".Items { " + mVar + ".Set(" + e.coerce(expr{c: it + ".At(0)", t: el}, kType, args[0]) + ", " + e.coerce(expr{c: it + ".At(1)", t: el}, vType, args[0]) + ") }; return " + mVar + " }()", t: t}
 			}
-			e.fail(n, "new Map with entries of type "+src.t)
+			mVar, it := e.fresh("m"), e.fresh("e")
+			return expr{c: "func() " + t + " { " + mVar + " := rt.NewMap[" + typeArgs + "](); for _, " + it + " := range rt.IterValues(" + src.c + ") { _p := rt.IterValues(" + it + "); if len(_p) >= 2 { " + mVar + ".Set(" + e.coerce(expr{c: "_p[0]", t: Dyn}, kType, args[0]) + ", " + e.coerce(expr{c: "_p[1]", t: Dyn}, vType, args[0]) + ") } }; return " + mVar + " }()", t: t}
 		}
 		e.fail(n, "new "+name)
 	}
 	clsSym := e.c.GetSymbolAtLocation(ne.Expression)
 	cls := e.plan.className(clsSym)
 	if cls == "" {
+		ctor := e.expr(ne.Expression)
+		if ctor.t == Dyn {
+			return expr{c: "rt.CallDynamic(" + ctor.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+		}
 		e.fail(n, "new of "+name)
 	}
 	sig := e.c.GetResolvedSignature(n)
@@ -1958,8 +2419,24 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		return expr{c: obj.c + ".Aborted", t: "bool"}
 	case obj.t == "*rt.AbortSignal" && name == "reason":
 		return expr{c: obj.c + ".Reason", t: Dyn}
-	case obj.t == "*rt.Error" && (name == "message" || name == "name"):
-		return expr{c: obj.c + "." + map[string]string{"message": "Message", "name": "Name"}[name], t: "string"}
+	case obj.t == "*rt.Error" && (name == "message" || name == "name" || name == "stack" || name == "cause" || name == "code"):
+		f := map[string]string{"message": "Message", "name": "Name", "stack": "Stack", "cause": "Cause", "code": "Code"}[name]
+		t := map[string]string{"message": "string", "name": "string", "stack": "string", "cause": Dyn, "code": Dyn}[name]
+		return expr{c: obj.c + "." + f, t: t}
+	case obj.t == "*rt.Bytes" && name == "buffer":
+		return expr{c: obj.c, t: "*rt.Bytes"}
+	case obj.t == "*rt.Bytes" && name == "byteOffset":
+		return expr{c: "0.0", t: "float64"}
+	case obj.t == "*rt.SharedArrayBuffer" && name == "byteLength":
+		return expr{c: obj.c + ".ByteLength()", t: "float64"}
+	case obj.t == "*rt.Int32Array" && name == "length":
+		return expr{c: obj.c + ".Length()", t: "float64"}
+	case obj.t == "*rt.DataView" && name == "byteLength":
+		return expr{c: "float64(" + obj.c + ".ByteLength)", t: "float64"}
+	case obj.t == "*rt.DataView" && name == "byteOffset":
+		return expr{c: "float64(" + obj.c + ".ByteOffset)", t: "float64"}
+	case obj.t == "*node_url.URLSearchParams" && name == "size":
+		return expr{c: obj.c + ".Size()", t: "float64"}
 	case obj.t == "*rt.SegmentData" && (name == "segment" || name == "index" || name == "input" || name == "isWordLike"):
 		f := map[string]string{"segment": "Segment", "index": "Index", "input": "Input", "isWordLike": "IsWordLike"}[name]
 		t := map[string]string{"segment": "string", "index": "float64", "input": "string", "isWordLike": Dyn}[name]
@@ -1983,13 +2460,18 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		}
 		return expr{c: obj.c + "." + GoExportName(name), t: t}
 	case isClassPointer(obj.t) || isClassInterface(obj.t):
+		goProp := e.memberPropGoName(n.Name())
 		s := e.c.GetSymbolAtLocation(n.Name())
 		if s != nil && s.Flags&ast.SymbolFlagsGetAccessor != 0 {
 			target := obj.c
 			if object.Kind == ast.KindThisKeyword {
 				target = e.virtualThis(n.Name())
 			}
-			return expr{c: target + ".get_" + name + "()", t: e.goTypeOf(n)}
+			getName := "get_" + name
+			if ast.IsPrivateIdentifier(n.Name()) {
+				getName = "get_" + privateGoName(n.Name().Text())
+			}
+			return expr{c: target + "." + getName + "()", t: e.goTypeOf(n)}
 		}
 		if s != nil && s.Flags&ast.SymbolFlagsMethod != 0 {
 			target := obj.c
@@ -2000,7 +2482,7 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 			if t == "" {
 				t = Dyn
 			}
-			return expr{c: target + "." + e.plan.memberGoName(name), t: t}
+			return expr{c: target + "." + goProp, t: t}
 		}
 		t := e.goTypeOf(n)
 		if s != nil && s.ValueDeclaration != nil && (ast.IsPropertyDeclaration(s.ValueDeclaration) || ast.IsParameterDeclaration(s.ValueDeclaration)) {
@@ -2012,14 +2494,14 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		if isClassInterface(obj.t) {
 			// A field is read through the declaring class's struct.
 			if decl := e.declaringClass(s); decl != nil {
-				return expr{c: obj.c + ".as" + e.plan.nameOf(decl) + "()." + e.plan.memberGoName(name), t: t}
+				return expr{c: obj.c + ".as" + e.plan.nameOf(decl) + "()." + goProp, t: t}
 			}
 			return expr{c: "rt.GetProp(" + obj.c + ", " + strconv.Quote(name) + ")", t: Dyn}
 		}
-		return expr{c: obj.c + "." + e.plan.memberGoName(name), t: t}
+		return expr{c: obj.c + "." + goProp, t: t}
 	case hasPrefix(obj.t, "*rt.Record["):
 		return expr{c: obj.c + ".Get(" + strconv.Quote(name) + ")", t: obj.t[len("*rt.Record[") : len(obj.t)-1]}
-	case obj.t == Dyn:
+	case obj.t == Dyn || e.isTypeParamName(obj.t) || hasPrefix(obj.t, "*rt.AsyncGenerator["):
 		return expr{c: "rt.GetProp(" + obj.c + ", \"" + name + "\")", t: Dyn}
 	}
 	e.fail(n, "property "+name+" of "+obj.t)
@@ -2034,7 +2516,7 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 	obj := e.expr(ea.Expression)
 	arg := ea.ArgumentExpression
 	switch {
-	case obj.t == "*rt.Bytes":
+	case obj.t == "*rt.Bytes" || obj.t == "*rt.Float32Array" || obj.t == "*rt.Int32Array" || obj.t == "*rt.Uint16Array":
 		return expr{c: obj.c + ".At(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: "float64"}
 	case hasPrefix(obj.t, "*rt.Array[") && e.inChain[n]:
 		// The end of an optional chain yields undefined past the array's end.
@@ -2049,7 +2531,7 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 		return expr{c: obj.c + ".Get(" + e.coerce(e.expr(arg), "string", arg) + ")", t: obj.t[len("*rt.Record[") : len(obj.t)-1]}
 	case obj.t == Dyn && ast.IsStringLiteral(arg):
 		return expr{c: "rt.GetProp(" + obj.c + ", \"" + arg.Text() + "\")", t: Dyn}
-	case obj.t == Dyn || e.plan.structOf(obj.t) != nil || isClassPointer(obj.t) || isClassInterface(obj.t):
+	case obj.t == Dyn || e.plan.structOf(obj.t) != nil || isClassPointer(obj.t) || isClassInterface(obj.t) || e.plan.unions[obj.t] != nil || e.isTypeParamName(obj.t):
 		return expr{c: "rt.GetIndex(" + obj.c + ", " + e.coerce(e.expr(arg), Dyn, arg) + ")", t: Dyn}
 	}
 	e.fail(n, "element access on "+obj.t)

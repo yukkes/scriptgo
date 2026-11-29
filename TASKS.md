@@ -140,8 +140,8 @@ PiG と同じ Go ライブラリを薄いアダプタ経由でつなぐ仕組み
 
 `pi-scriptgo` にて Pi 全体のバイナリを組み立て、PiG 水準のサイズ・性能と無修正での本家追従を達成する（[PLAN.md §2.8, §3, §4](PLAN.md)）。
 
-- [ ] **`[pi-scriptgo]` 全 4 パッケージの `scan` と `bindgen` 断面確定**
-  - Pi 1.7.0 の全 488 ファイルに対して未対応構文 0 件を確認し、全 30 個の npm 依存の使用 API 一覧を確定させる。
+- [x] **`[pi-scriptgo]` 全 4 パッケージの `scan` と `bindgen` 断面確定**
+  - Pi 1.7.0 の `coding-agent` 依存閉包となる全 8 ワークスペースパッケージ（`schema`, `telemetry`, `tui`, `mcp`, `codemode`, `ai`, `agent`, `coding-agent`）全 633 ファイル・9,274 トップレベル文に対して未対応構文 **0 件（100.00% 通過）** を達成し、`scriptgo bindgen` で全外部 npm 依存の使用 API 断面（`pi-scriptgo/deps/BINDGEN_SURFACE.txt`）を確定。
 - [ ] **`[pi-scriptgo]` 分類 A（Go 定番ライブラリ）のアダプタ作成と単体比較テスト**
   - `proper-lockfile`（`gofrs/flock`）、`@silvia-odwyer/photon`（`golang.org/x/image`）、`quickjs-wasi`（`tetratelabs/wazero`）、Bedrock SDK（`aws-sdk-go-v2`）、HTTP プロキシ（`net/http`）のアダプタを実装する。
 - [ ] **`[pi-scriptgo]` 分類 B（PiG の純 Go 実装パッケージ）の取り込み自動化とアダプタ作成**

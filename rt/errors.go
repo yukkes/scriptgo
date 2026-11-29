@@ -16,11 +16,81 @@ func Throw(v Value) {
 type Error struct {
 	Name    string
 	Message string
+	Stack   string
+	Cause   Value
+	Code    Value
+	extra   map[string]Value
 }
 
-// NewError is new Error(message).
-func NewError(message string) *Error {
-	return &Error{Name: "Error", Message: message}
+// NewError is new Error(message, options?).
+func NewError(message string, opts ...Value) *Error {
+	e := &Error{Name: "Error", Message: message, Cause: Undefined, Code: Undefined}
+	if len(opts) > 0 && !IsNullish(opts[0]) {
+		if HasProp(opts[0], "cause") {
+			e.Cause = GetProp(opts[0], "cause")
+		}
+	}
+	return e
+}
+
+// NewRangeError is new RangeError(message, options?).
+func NewRangeError(message string, opts ...Value) *Error {
+	e := NewError(message, opts...)
+	e.Name = "RangeError"
+	return e
+}
+
+// NewSyntaxError is new SyntaxError(message, options?).
+func NewSyntaxError(message string, opts ...Value) *Error {
+	e := NewError(message, opts...)
+	e.Name = "SyntaxError"
+	return e
+}
+
+func (e *Error) GetField(name string) (Value, bool) {
+	switch name {
+	case "name":
+		return e.Name, true
+	case "message":
+		return e.Message, true
+	case "stack":
+		return e.Stack, true
+	case "cause":
+		return e.Cause, true
+	case "code":
+		return e.Code, true
+	}
+	if e.extra != nil {
+		if v, ok := e.extra[name]; ok {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+func (e *Error) SetField(name string, v Value) bool {
+	switch name {
+	case "name":
+		e.Name = ToString(v)
+		return true
+	case "message":
+		e.Message = ToString(v)
+		return true
+	case "stack":
+		e.Stack = ToString(v)
+		return true
+	case "cause":
+		e.Cause = v
+		return true
+	case "code":
+		e.Code = v
+		return true
+	}
+	if e.extra == nil {
+		e.extra = map[string]Value{}
+	}
+	e.extra[name] = v
+	return true
 }
 
 // JSString is Error.prototype.toString.

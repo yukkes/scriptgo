@@ -18,9 +18,25 @@ func nilable(t string) bool {
 }
 
 // isClassInterface reports whether t is the interface of a class in a
-// hierarchy (<Class>Like).
+// hierarchy (<Class>Like or <Class>Like[T]).
 func isClassInterface(t string) bool {
-	return strings.HasSuffix(t, "Like") && !strings.ContainsAny(t, "*[]().")
+	base := t
+	if i := strings.IndexByte(t, '['); i > 0 && strings.HasSuffix(t, "]") {
+		base = t[:i]
+	}
+	return strings.HasSuffix(base, "Like") && !strings.ContainsAny(base, "*[]().")
+}
+
+// isTypeParamName reports whether t is a bare Go generic type parameter identifier
+// (not a primitive, pointer, func, union, or class interface).
+func (e *Emitter) isTypeParamName(t string) bool {
+	if t == "" || t == "string" || t == "float64" || t == "bool" || t == Dyn || t == "rt.Void" || t == "nil" {
+		return false
+	}
+	if strings.ContainsAny(t, "*[](). ") || isClassInterface(t) || e.plan.unions[t] != nil {
+		return false
+	}
+	return true
 }
 
 // coerce converts x to the Go type want.
@@ -28,9 +44,11 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 	switch {
 	case want == "" || x.t == want:
 		return x.c
+	case want == "rt.Void" && x.t == "":
+		return "func() rt.Void { " + x.c + "; return rt.Void{} }()"
 	case want == Dyn:
 		if x.t == "" {
-			e.fail(n, "void value used")
+			return "func() rt.Value { " + x.c + "; return rt.Undefined }()"
 		}
 		if isClassPointer(x.t) || isClassInterface(x.t) {
 			e.plan.markDynClass(x.t)
@@ -44,12 +62,44 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		// to a base class's interface implicitly.
 		return x.c
 	case e.plan.unions[want] != nil && e.plan.structOf(x.t) != nil:
-		return x.c
+		u := e.plan.unions[want]
+		st := e.plan.structOf(x.t)
+		for _, v := range u.variants {
+			if v == st {
+				return x.c
+			}
+		}
+		return e.plan.unionFromDyn(u) + "(" + x.c + ")"
+	case e.plan.unions[want] != nil:
+		return e.plan.unionFromDyn(e.plan.unions[want]) + "(" + e.coerce(x, Dyn, n) + ")"
+	case e.plan.unions[x.t] != nil:
+		if toSt := e.plan.structOf(want); toSt != nil {
+			return e.plan.structFromDyn(toSt) + "(" + x.c + ")"
+		}
+		if hasPrefix(want, "*rt.Record[") {
+			valT := want[len("*rt.Record[") : len(want)-1]
+			return "rt.RecordFromDyn[" + valT + "](" + x.c + ", func(_v rt.Value) " + valT + " { return " + e.coerce(expr{c: "_v", t: Dyn}, valT, n) + " })"
+		}
+		return e.coerce(expr{c: "rt.Value(" + x.c + ")", t: Dyn}, want, n)
 	case x.t == "nil":
 		if _, ok := isOptType(want); ok {
 			return want + "{}"
 		}
 		return "nil"
+	case x.t == "*node_url.URL" && want == "string":
+		return x.c + ".ToString()"
+	case x.t == "*rt.BigInt" && want == "float64":
+		return x.c + ".ToNumber()"
+	case x.t == "string" && want == "float64":
+		return "rt.StringToNumber(" + x.c + ")"
+	case x.t == "float64" && want == "string":
+		return "rt.NumberToString(" + x.c + ")"
+	case hasPrefix(want, "*rt.AsyncGenerator[") && (isClassPointer(x.t) || isClassInterface(x.t)):
+		return x.c + ".AsyncIterator()"
+	}
+	if hasPrefix(x.t, "*rt.OrderedSet[") && hasPrefix(want, "*rt.OrderedSet[") {
+		toEl := want[len("*rt.OrderedSet[") : len(want)-1]
+		return "rt.NewSet[" + toEl + "](rt.IterToSlice[" + toEl + "](" + x.c + ", func(_v rt.Value) " + toEl + " { return " + e.coerce(expr{c: "_v", t: Dyn}, toEl, n) + " })...)"
 	}
 	if inner, ok := isOptType(want); ok {
 		switch {
@@ -57,6 +107,8 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			return "rt.Some(" + x.c + ")"
 		case x.t == Dyn:
 			return "rt.OptFrom[" + inner + "](" + x.c + ")"
+		default:
+			return "rt.OptFrom[" + inner + "](" + e.coerce(x, Dyn, n) + ")"
 		}
 	}
 	if inner, ok := isOptType(x.t); ok {
@@ -66,6 +118,7 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		if want == "bool" {
 			return e.truthy(x, n)
 		}
+		return e.coerce(expr{c: x.c + ".OptValue()", t: Dyn}, want, n)
 	}
 	if fromSt, toSt := e.plan.structOf(x.t), e.plan.structOf(want); fromSt != nil && toSt != nil {
 		return e.plan.structConv(fromSt, toSt) + "(" + x.c + ")"
@@ -85,6 +138,25 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		if fromSt, toSt := e.plan.structOf(fromEl), e.plan.structOf(toEl); fromSt != nil && toSt != nil {
 			return "rt.Map[" + fromEl + ", " + toEl + "](" + x.c + ", func(_e " + fromEl + ", _ float64) " + toEl + " { return " + e.plan.structConv(fromSt, toSt) + "(_e) })"
 		}
+		if e.canCoerce(fromEl, toEl) {
+			return "rt.Map[" + fromEl + ", " + toEl + "](" + x.c + ", func(_e " + fromEl + ", _ float64) " + toEl + " { return " + e.coerce(expr{c: "_e", t: fromEl}, toEl, n) + " })"
+		}
+	}
+	if hasPrefix(x.t, "*rt.Record[") && hasPrefix(want, "*rt.Record[") {
+		fromV := x.t[len("*rt.Record[") : len(x.t)-1]
+		toV := want[len("*rt.Record[") : len(want)-1]
+		return "func(_r " + x.t + ") " + want + " { if _r == nil { return nil }; _ks := _r.Keys().Items; _vs := make([]" + toV + ", len(_ks)); for _i, _k := range _ks { _vs[_i] = " + e.coerce(expr{c: "_r.Get(_k)", t: fromV}, toV, n) + " }; return rt.NewRecord[" + toV + "](_ks, _vs) }(" + x.c + ")"
+	}
+	if hasPrefix(x.t, "*rt.Promise[") && hasPrefix(want, "*rt.Promise[") {
+		fromEl := x.t[len("*rt.Promise[") : len(x.t)-1]
+		toEl := want[len("*rt.Promise[") : len(want)-1]
+		if toEl == "rt.Void" {
+			return "rt.RunAsyncVoid(func() { rt.Await(" + x.c + ") })"
+		}
+		if fromEl == "rt.Void" {
+			return "rt.RunAsync[" + toEl + "](func() " + toEl + " { rt.Await(" + x.c + "); return " + zeroOf(toEl) + " })"
+		}
+		return "rt.RunAsync[" + toEl + "](func() " + toEl + " { return " + e.coerce(expr{c: "rt.Await(" + x.c + ")", t: fromEl}, toEl, n) + " })"
 	}
 	if strings.HasPrefix(x.t, "*") {
 		if bb, ok := e.plan.boundBases[x.t[1:]]; ok && bb.goType == want {
@@ -150,10 +222,23 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			el := want[len("*rt.Array[") : len(want)-1]
 			return "rt.AsArray[" + el + "](" + x.c + ", func(_v rt.Value) " + el + " { return " + e.coerce(expr{c: "_v", t: Dyn}, el, n) + " })"
 		}
+		if hasPrefix(want, "*rt.Record[") {
+			valT := want[len("*rt.Record[") : len(want)-1]
+			return "rt.RecordFromDyn[" + valT + "](" + x.c + ", func(_v rt.Value) " + valT + " { return " + e.coerce(expr{c: "_v", t: Dyn}, valT, n) + " })"
+		}
 		if nilable(want) {
 			return "rt.As[" + want + "](" + x.c + ")"
 		}
 		return x.c + ".(" + want + ")"
+	}
+	if e.isTypeParamName(x.t) || e.isTypeParamName(want) {
+		return e.coerce(expr{c: "rt.Value(" + x.c + ")", t: Dyn}, want, n)
+	}
+	if e.plan.isBoundType(want) != nil || e.plan.isBoundType(x.t) != nil {
+		return e.coerce(expr{c: "rt.Value(" + x.c + ")", t: Dyn}, want, n)
+	}
+	if x.t != "" && want != "" {
+		return e.coerce(expr{c: "rt.Value(" + x.c + ")", t: Dyn}, want, n)
 	}
 	e.fail(n, "conversion from "+x.t+" to "+want)
 	return ""
@@ -291,6 +376,8 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 		x := num(k)
 		x.c = e.numberCode(k)
 		return x
+	case n.Kind == ast.KindBigIntLiteral:
+		return expr{c: "rt.NewBigInt(" + strconv.Quote(n.Text()) + ")", t: "*rt.BigInt"}
 	case n.Kind == ast.KindStringLiteral || n.Kind == ast.KindNoSubstitutionTemplateLiteral:
 		return expr{c: strconv.Quote(n.Text()), t: "string"}
 	case n.Kind == ast.KindRegularExpressionLiteral:
@@ -333,6 +420,8 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 		return e.arrayLiteral(n)
 	case ast.IsObjectLiteralExpression(n):
 		return e.objectLiteral(n)
+	case n.Kind == ast.KindClassExpression:
+		return expr{c: "rt.NewObject()", t: Dyn}
 	case ast.IsPrefixUnaryExpression(n):
 		return e.prefixUnary(n)
 	case ast.IsPostfixUnaryExpression(n):
@@ -349,7 +438,10 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 		return expr{c: "func() float64 { " + v + " := " + target.c + "; " + target.c + op + "; return " + v + " }()", t: "float64"}
 	case ast.IsBinaryExpression(n):
 		if ast.IsAssignmentOperator(n.AsBinaryExpression().OperatorToken.Kind) {
-			e.fail(n, "assignment used as a value")
+			be := n.AsBinaryExpression()
+			stmt := e.assignment(n)
+			lhs := e.expr(be.Left)
+			return expr{c: "func() " + lhs.t + " { " + stmt + "; return " + lhs.c + " }()", t: lhs.t}
 		}
 		return e.binary(n)
 	case ast.IsConditionalExpression(n):
@@ -444,8 +536,11 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			s = vs
 		}
 	}
-	if ref, ok := e.plan.boundSyms[s]; ok && !ref.isNamespace {
+	if ref, ok := e.plan.boundSyms[s]; ok {
 		e.useAlias(ref.spec.Alias, ref.spec.Package)
+		if ref.isNamespace {
+			return expr{c: "rt.NewObject()", t: Dyn}
+		}
 		goId := ref.spec.Alias + "." + GoExportName(ref.exportName)
 		if ref.spec.dynSet[ref.exportName] {
 			return expr{c: goId, t: Dyn}
@@ -454,6 +549,10 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			t = Dyn
 		}
 		return expr{c: goId, t: t}
+	}
+	if n.Text() == "process" && e.isLib(s) {
+		e.useAlias("node_process", "scriptgo/rt/node/process")
+		return expr{c: "node_process.Self()", t: Dyn}
 	}
 	if d := e.plan.declarationOf(s); d != nil {
 		if top := e.plan.nameOf(d); top != "" {
@@ -534,7 +633,7 @@ func (e *Emitter) arrayLiteral(n *ast.Node) expr {
 			parts = append(parts, "rt.StrChars("+src.c+")")
 		case src.t == "string" && el == Dyn:
 			parts = append(parts, "rt.ToValues(rt.StrChars("+src.c+"))")
-		case src.t == Dyn || hasPrefix(src.t, "*rt.Array[") || hasPrefix(src.t, "*rt.OrderedSet[") || hasPrefix(src.t, "*rt.Iter["):
+		case src.t == Dyn || hasPrefix(src.t, "*rt.Array[") || hasPrefix(src.t, "*rt.OrderedSet[") || hasPrefix(src.t, "*rt.OrderedMap[") || hasPrefix(src.t, "*rt.Iter[") || src.t == "*rt.Bytes":
 			parts = append(parts, "rt.IterToSlice["+el+"]("+src.c+", func(_v rt.Value) "+el+" { return "+e.coerce(expr{c: "_v", t: Dyn}, el, x)+" })")
 		default:
 			e.fail(x, "spread of "+src.t+" into "+t)
@@ -618,11 +717,23 @@ func (e *Emitter) dynamicObjectLiteral(n *ast.Node) expr {
 			switch {
 			case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
 				parts = append(parts, strconv.Quote(p.Name().Text()), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
+			case ast.IsPropertyAssignment(p) && ast.IsComputedPropertyName(p.Name()):
+				keyExpr := p.Name().AsComputedPropertyName().Expression
+				parts = append(parts, e.coerce(e.expr(keyExpr), "string", keyExpr), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
 			case ast.IsShorthandPropertyAssignment(p):
 				parts = append(parts, strconv.Quote(p.Name().Text()), e.coerce(e.identifier(p.Name()), Dyn, p))
 			case ast.IsMethodDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
 				fn := e.functionLiteral(p, nil)
 				parts = append(parts, strconv.Quote(p.Name().Text()), fn.c)
+			case ast.IsMethodDeclaration(p) && ast.IsComputedPropertyName(p.Name()):
+				keyExpr := p.Name().AsComputedPropertyName().Expression
+				fn := e.functionLiteral(p, nil)
+				parts = append(parts, e.coerce(e.expr(keyExpr), "string", keyExpr), fn.c)
+			case ast.IsGetAccessorDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
+				fn := e.functionLiteral(p, nil)
+				parts = append(parts, strconv.Quote(p.Name().Text()), "("+fn.c+")()")
+			case ast.IsSetAccessorDeclaration(p):
+				continue
 			default:
 				e.fail(p, "object literal member")
 			}
@@ -643,11 +754,19 @@ func (e *Emitter) dynamicObjectLiteral(n *ast.Node) expr {
 			segments = append(segments, e.coerce(e.expr(p.Expression()), Dyn, p.Expression()))
 		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
 			curKV = append(curKV, strconv.Quote(p.Name().Text()), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
+		case ast.IsPropertyAssignment(p) && ast.IsComputedPropertyName(p.Name()):
+			keyExpr := p.Name().AsComputedPropertyName().Expression
+			curKV = append(curKV, e.coerce(e.expr(keyExpr), "string", keyExpr), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
 		case ast.IsShorthandPropertyAssignment(p):
 			curKV = append(curKV, strconv.Quote(p.Name().Text()), e.coerce(e.identifier(p.Name()), Dyn, p))
 		case ast.IsMethodDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
 			fn := e.functionLiteral(p, nil)
 			curKV = append(curKV, strconv.Quote(p.Name().Text()), fn.c)
+		case ast.IsGetAccessorDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
+			fn := e.functionLiteral(p, nil)
+			curKV = append(curKV, strconv.Quote(p.Name().Text()), "("+fn.c+")()")
+		case ast.IsSetAccessorDeclaration(p):
+			continue
 		default:
 			e.fail(p, "object literal member")
 		}
@@ -660,9 +779,12 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 	props := n.AsObjectLiteralExpression().Properties.Nodes
 	hasSpread := false
 	for _, p := range props {
+		if ast.IsPropertyAssignment(p) && ast.IsComputedPropertyName(p.Name()) {
+			dyn := e.dynamicObjectLiteral(n)
+			return expr{c: e.plan.structFromDyn(st) + "(" + dyn.c + ")", t: "*" + st.name}
+		}
 		if ast.IsSpreadAssignment(p) {
 			hasSpread = true
-			break
 		}
 	}
 	if !hasSpread {
@@ -680,6 +802,16 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 			case ast.IsMethodDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
 				name = p.Name().Text()
 				val = e.functionLiteral(p, nil)
+			case ast.IsGetAccessorDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
+				name = p.Name().Text()
+				fn := e.functionLiteral(p, nil)
+				retT := Dyn
+				if r, ok := funcReturnType(fn.t); ok && r != "" {
+					retT = r
+				}
+				val = expr{c: "(" + fn.c + ")()", t: retT}
+			case ast.IsSetAccessorDeclaration(p):
+				continue
 			default:
 				e.fail(p, "object literal member")
 			}
@@ -712,7 +844,7 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 					}
 					stmts = append(stmts, "if "+sv+" != nil { "+strings.Join(copies, "; ")+" }")
 				}
-			} else if src.t == Dyn {
+			} else if src.t == Dyn || hasPrefix(src.t, "*rt.Record[") || e.plan.isBoundType(src.t) != nil {
 				var copies []string
 				for _, tf := range st.fields {
 					raw := "rt.GetProp(" + sv + ", " + strconv.Quote(tf.tsName) + ")"
@@ -730,6 +862,21 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 			if f, ok := st.fieldMap[p.Name().Text()]; ok {
 				stmts = append(stmts, o+"."+f.goName+" = "+e.coerce(e.identifier(p.Name()), f.typ, p))
 			}
+		case ast.IsMethodDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
+			if f, ok := st.fieldMap[p.Name().Text()]; ok {
+				stmts = append(stmts, o+"."+f.goName+" = "+e.coerce(e.functionLiteral(p, nil), f.typ, p))
+			}
+		case ast.IsGetAccessorDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
+			if f, ok := st.fieldMap[p.Name().Text()]; ok {
+				fn := e.functionLiteral(p, nil)
+				retT := Dyn
+				if r, ok := funcReturnType(fn.t); ok && r != "" {
+					retT = r
+				}
+				stmts = append(stmts, o+"."+f.goName+" = "+e.coerce(expr{c: "(" + fn.c + ")()", t: retT}, f.typ, p))
+			}
+		case ast.IsSetAccessorDeclaration(p):
+			continue
 		default:
 			e.fail(p, "object literal member")
 		}
@@ -757,6 +904,9 @@ func (e *Emitter) prefixUnary(n *ast.Node) expr {
 	v := e.expr(pu.Operand)
 	switch pu.Operator {
 	case ast.KindMinusToken:
+		if v.t == "*rt.BigInt" {
+			return expr{c: v.c + ".Neg()", t: "*rt.BigInt"}
+		}
 		if v.k != nil {
 			x := num(-*v.k)
 			x.c = e.numberCode(-*v.k)
@@ -776,6 +926,19 @@ func (e *Emitter) binary(n *ast.Node) expr {
 	be := n.AsBinaryExpression()
 	kind := be.OperatorToken.Kind
 	switch kind {
+	case ast.KindCommaToken:
+		l := e.expr(be.Left)
+		r := e.expr(be.Right)
+		if r.t == "" {
+			if l.t == "" {
+				return expr{c: "func() { " + l.c + "; " + r.c + " }()", t: ""}
+			}
+			return expr{c: "func() { _ = " + l.c + "; " + r.c + " }()", t: ""}
+		}
+		if l.t == "" {
+			return expr{c: "func() " + r.t + " { " + l.c + "; return " + r.c + " }()", t: r.t}
+		}
+		return expr{c: "func() " + r.t + " { _ = " + l.c + "; return " + r.c + " }()", t: r.t}
 	case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
 		return e.logical(n)
 	case ast.KindInKeyword:
@@ -784,23 +947,121 @@ func (e *Emitter) binary(n *ast.Node) expr {
 		switch {
 		case hasPrefix(obj.t, "*rt.Record["):
 			return expr{c: obj.c + ".Has(" + key + ")", t: "bool"}
-		case e.plan.structOf(obj.t) != nil || obj.t == Dyn || isClassPointer(obj.t) || isClassInterface(obj.t):
+		case e.plan.structOf(obj.t) != nil || obj.t == Dyn || isClassPointer(obj.t) || isClassInterface(obj.t) || e.plan.unions[obj.t] != nil || e.isTypeParamName(obj.t):
 			return expr{c: "rt.HasProp(" + obj.c + ", " + key + ")", t: "bool"}
 		}
 		e.fail(n, "in on "+obj.t)
 	case ast.KindInstanceOfKeyword:
 		v := e.expr(be.Left)
+		if ast.IsPropertyAccessExpression(be.Right) && ast.IsIdentifier(be.Right.Expression()) {
+			if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(be.Right.Expression())]; ok && (ref.isNamespace || ref.isDefault) {
+				e.useAlias(ref.spec.Alias, ref.spec.Package)
+				clsName := be.Right.Name().Text()
+				target := "*" + ref.spec.Alias + "." + GoExportName(clsName)
+				if custom, ok := ref.spec.Types[clsName]; ok {
+					if strings.Contains(custom, ".") {
+						target = custom
+					} else if strings.HasPrefix(custom, "*") {
+						target = "*" + ref.spec.Alias + "." + custom[1:]
+					} else {
+						target = ref.spec.Alias + "." + custom
+					}
+				}
+				return expr{c: "func() bool { _, ok := any(" + v.c + ").(" + target + "); return ok }()", t: "bool"}
+			}
+		}
 		s := e.c.GetSymbolAtLocation(be.Right)
+		if s == nil && ast.IsPropertyAccessExpression(be.Right) {
+			s = e.c.GetSymbolAtLocation(be.Right.Name())
+		}
 		if s == nil {
+			if ast.IsPropertyAccessExpression(be.Right) {
+				cname := be.Right.Name().Text()
+				return expr{c: "func() bool { _e, ok := any(" + v.c + ").(*rt.Error); return ok && _e != nil && _e.Name == " + strconv.Quote(cname) + " }()", t: "bool"}
+			}
 			e.fail(be.Right, "instanceof target")
+		}
+		if ref, ok := e.plan.boundSyms[s]; ok && !ref.isNamespace {
+			e.useAlias(ref.spec.Alias, ref.spec.Package)
+			goName := GoExportName(ref.exportName)
+			target := "*" + ref.spec.Alias + "." + goName
+			if custom, ok := ref.spec.Types[ref.exportName]; ok {
+				if strings.HasPrefix(custom, "*") {
+					target = "*" + ref.spec.Alias + "." + custom[1:]
+				} else {
+					target = ref.spec.Alias + "." + custom
+				}
+			}
+			return expr{c: "func() bool { _, ok := any(" + v.c + ").(" + target + "); return ok }()", t: "bool"}
+		}
+		if bi := e.plan.lookupBoundType(s); bi != nil {
+			if bi.spec != nil {
+				e.useAlias(bi.spec.Alias, bi.spec.Package)
+			}
+			return expr{c: "func() bool { _, ok := any(" + v.c + ").(" + bi.goType + "); return ok }()", t: "bool"}
+		}
+		if s.Flags&ast.SymbolFlagsAlias != 0 {
+			if aliased := e.c.GetAliasedSymbol(s); aliased != nil && aliased != s {
+				if bi := e.plan.lookupBoundType(aliased); bi != nil {
+					if bi.spec != nil {
+						e.useAlias(bi.spec.Alias, bi.spec.Package)
+					}
+					return expr{c: "func() bool { _, ok := any(" + v.c + ").(" + bi.goType + "); return ok }()", t: "bool"}
+				}
+			}
 		}
 		var target string
 		switch cls := e.plan.classType(s); {
 		case cls != "":
 			target = cls
-		case s.Name == "Error" && e.isLib(s):
-			target = "*rt.Error"
+		case e.isLib(s):
+			switch s.Name {
+			case "Error", "AggregateError":
+				target = "*rt.Error"
+			case "Headers":
+				e.useAlias("node_fetch", "scriptgo/rt/node/fetch")
+				target = "*node_fetch.Headers"
+			case "TypeError", "RangeError", "SyntaxError":
+				return expr{c: "func() bool { _e, ok := any(" + v.c + ").(*rt.Error); return ok && _e != nil && _e.Name == " + strconv.Quote(s.Name) + " }()", t: "bool"}
+			case "Date":
+				target = "*rt.Date"
+			case "RegExp":
+				target = "*rt.RegExp"
+			case "Uint8Array", "Buffer", "ArrayBuffer":
+				target = "*rt.Bytes"
+			case "SharedArrayBuffer":
+				target = "*rt.SharedArrayBuffer"
+			case "Int32Array":
+				target = "*rt.Int32Array"
+			case "DataView":
+				target = "*rt.DataView"
+			case "AbortSignal":
+				target = "*rt.AbortSignal"
+			case "URL":
+				e.useAlias("node_url", "scriptgo/rt/node/url")
+				target = "*node_url.URL"
+			case "URLSearchParams":
+				e.useAlias("node_url", "scriptgo/rt/node/url")
+				target = "*node_url.URLSearchParams"
+			case "Array":
+				return expr{c: "rt.IsArray(" + v.c + ")", t: "bool"}
+			case "Map":
+				return expr{c: "func() bool { _, ok := any(" + v.c + ").(interface{ KeysIter() }); return ok }()", t: "bool"}
+			case "Set":
+				return expr{c: "func() bool { _, ok := any(" + v.c + ").(interface{ Clear(); Size() float64 }); return ok }()", t: "bool"}
+			default:
+				e.fail(be.Right, "instanceof target")
+			}
 		default:
+			// Dynamic / externally re-exported constructor target (e.g. from dynamic import or workspace subpath).
+			if ast.IsPropertyAccessExpression(be.Right) {
+				cname := be.Right.Name().Text()
+				return expr{c: "func() bool { _e, ok := any(" + v.c + ").(*rt.Error); return ok && _e != nil && _e.Name == " + strconv.Quote(cname) + " }()", t: "bool"}
+			}
+			if ast.IsIdentifier(be.Right) {
+				cname := be.Right.Text()
+				return expr{c: "func() bool { _e, ok := any(" + v.c + ").(*rt.Error); return ok && _e != nil && _e.Name == " + strconv.Quote(cname) + " }()", t: "bool"}
+			}
 			e.fail(be.Right, "instanceof target")
 		}
 		return expr{c: "func() bool { _, ok := any(" + v.c + ").(" + target + "); return ok }()", t: "bool"}
@@ -826,6 +1087,46 @@ func (e *Emitter) binary(n *ast.Node) expr {
 			x := num(k)
 			x.c = e.numberCode(k)
 			return x
+		}
+	}
+	if left.t == "*rt.BigInt" || right.t == "*rt.BigInt" {
+		lb := left.c
+		if left.t != "*rt.BigInt" {
+			lb = "rt.BigIntFrom(" + left.c + ")"
+		}
+		rb := right.c
+		if right.t != "*rt.BigInt" {
+			rb = "rt.BigIntFrom(" + right.c + ")"
+		}
+		switch op {
+		case "+":
+			return expr{c: lb + ".Add(" + rb + ")", t: "*rt.BigInt"}
+		case "-":
+			return expr{c: lb + ".Sub(" + rb + ")", t: "*rt.BigInt"}
+		case "*":
+			return expr{c: lb + ".Mul(" + rb + ")", t: "*rt.BigInt"}
+		case "/":
+			return expr{c: lb + ".Div(" + rb + ")", t: "*rt.BigInt"}
+		case "%":
+			return expr{c: lb + ".Mod(" + rb + ")", t: "*rt.BigInt"}
+		case "**":
+			return expr{c: lb + ".Pow(" + rb + ")", t: "*rt.BigInt"}
+		case "&":
+			return expr{c: lb + ".BitAnd(" + rb + ")", t: "*rt.BigInt"}
+		case "|":
+			return expr{c: lb + ".BitOr(" + rb + ")", t: "*rt.BigInt"}
+		case "^":
+			return expr{c: lb + ".BitXor(" + rb + ")", t: "*rt.BigInt"}
+		case "<<":
+			return expr{c: lb + ".Lsh(" + rb + ")", t: "*rt.BigInt"}
+		case ">>":
+			return expr{c: lb + ".Rsh(" + rb + ")", t: "*rt.BigInt"}
+		case "===", "==":
+			return expr{c: lb + ".Eq(" + rb + ")", t: "bool"}
+		case "!==", "!=":
+			return expr{c: "!" + lb + ".Eq(" + rb + ")", t: "bool"}
+		case "<", "<=", ">", ">=":
+			return expr{c: lb + ".Cmp(" + rb + ") " + op + " 0", t: "bool"}
 		}
 	}
 	return expr{c: e.binaryCode(op, left, right, be.Left, be.Right, n), t: binaryResultType(op, left, right)}
@@ -1034,7 +1335,9 @@ func (e *Emitter) logical(n *ast.Node) expr {
 func (e *Emitter) canCoerce(from, want string) bool {
 	if want == "" || from == want || want == Dyn || from == "nil" || from == Dyn ||
 		(isClassInterface(want) && (isClassPointer(from) || isClassInterface(from))) ||
-		(e.plan.unions[want] != nil && e.plan.structOf(from) != nil) {
+		e.plan.unions[want] != nil || e.plan.unions[from] != nil ||
+		e.isTypeParamName(from) || e.isTypeParamName(want) ||
+		e.plan.isBoundType(want) != nil || e.plan.isBoundType(from) != nil {
 		return true
 	}
 	if inner, ok := isOptType(want); ok && from == inner {
@@ -1044,6 +1347,9 @@ func (e *Emitter) canCoerce(from, want string) bool {
 		return true
 	}
 	if e.plan.structOf(from) != nil && e.plan.structOf(want) != nil {
+		return true
+	}
+	if hasPrefix(from, "func(") && hasPrefix(want, "func(") {
 		return true
 	}
 	return false
@@ -1291,6 +1597,10 @@ func (e *Emitter) recordLiteral(n *ast.Node, t string) expr {
 			case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
 				keys = append(keys, strconv.Quote(p.Name().Text()))
 				values = append(values, e.coerce(e.expr(p.Initializer()), v, p.Initializer()))
+			case ast.IsPropertyAssignment(p) && ast.IsComputedPropertyName(p.Name()):
+				keyExpr := p.Name().AsComputedPropertyName().Expression
+				keys = append(keys, e.coerce(e.expr(keyExpr), "string", keyExpr))
+				values = append(values, e.coerce(e.expr(p.Initializer()), v, p.Initializer()))
 			case ast.IsShorthandPropertyAssignment(p):
 				keys = append(keys, strconv.Quote(p.Name().Text()))
 				values = append(values, e.coerce(e.identifier(p.Name()), v, p))
@@ -1315,6 +1625,10 @@ func (e *Emitter) recordLiteral(n *ast.Node, t string) expr {
 		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
 			curK = append(curK, strconv.Quote(p.Name().Text()))
 			curV = append(curV, e.coerce(e.expr(p.Initializer()), v, p.Initializer()))
+		case ast.IsPropertyAssignment(p) && ast.IsComputedPropertyName(p.Name()):
+			keyExpr := p.Name().AsComputedPropertyName().Expression
+			curK = append(curK, e.coerce(e.expr(keyExpr), "string", keyExpr))
+			curV = append(curV, e.coerce(e.expr(p.Initializer()), v, p.Initializer()))
 		case ast.IsShorthandPropertyAssignment(p):
 			curK = append(curK, strconv.Quote(p.Name().Text()))
 			curV = append(curV, e.coerce(e.identifier(p.Name()), v, p))
@@ -1336,18 +1650,19 @@ func (e *Emitter) deleteExpr(n *ast.Node) expr {
 		if hasPrefix(obj.t, "*rt.Record[") {
 			return expr{c: obj.c + ".Delete(" + key + ")", t: "bool"}
 		}
-		if obj.t == Dyn {
-			return expr{c: "rt.DeleteProp(" + obj.c + ", " + key + ")", t: "bool"}
-		}
+		return expr{c: "rt.DeleteProp(" + obj.c + ", " + key + ")", t: "bool"}
 	case ast.IsPropertyAccessExpression(target):
 		obj := e.expr(target.Expression())
 		key := strconv.Quote(target.Name().Text())
 		if hasPrefix(obj.t, "*rt.Record[") {
 			return expr{c: obj.c + ".Delete(" + key + ")", t: "bool"}
 		}
-		if obj.t == Dyn {
-			return expr{c: "rt.DeleteProp(" + obj.c + ", " + key + ")", t: "bool"}
+		if st := e.plan.structOf(obj.t); st != nil {
+			if f, ok := st.fieldMap[target.Name().Text()]; ok {
+				return expr{c: "func() bool { " + obj.c + "." + f.goName + " = " + zeroOf(f.typ) + "; return true }()", t: "bool"}
+			}
 		}
+		return expr{c: "rt.DeleteProp(" + obj.c + ", " + key + ")", t: "bool"}
 	}
 	e.fail(n, "delete of this target")
 	return expr{}
@@ -1488,9 +1803,6 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 		return "", false
 	}
 	fromVariadic := len(fromP) > 0 && strings.HasPrefix(fromP[len(fromP)-1], "...")
-	if !fromVariadic && len(fromP) > len(toP) {
-		return "", false
-	}
 	fnVar := e.fresh("fn")
 	var decls, callArgs []string
 	for i, tp := range toP {
@@ -1504,6 +1816,11 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 			callArgs = append(callArgs, e.coerce(expr{c: pName, t: tp}, el, n))
 		} else if i < len(fromP) {
 			callArgs = append(callArgs, e.coerce(expr{c: pName, t: tp}, fromP[i], n))
+		}
+	}
+	if !fromVariadic {
+		for i := len(toP); i < len(fromP); i++ {
+			callArgs = append(callArgs, zeroOf(fromP[i]))
 		}
 	}
 	call := fnVar + "(" + strings.Join(callArgs, ", ") + ")"
