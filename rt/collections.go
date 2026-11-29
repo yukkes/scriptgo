@@ -1,0 +1,246 @@
+package rt
+
+import "strings"
+
+// Array is a JavaScript array of T. Arrays are reference values, so generated
+// code always holds *Array[T].
+type Array[T any] struct {
+	Items []T
+}
+
+// NewArray builds an array from its elements.
+func NewArray[T any](items ...T) *Array[T] {
+	return &Array[T]{Items: items}
+}
+
+// Length is the length property.
+func (a *Array[T]) Length() float64 { return float64(len(a.Items)) }
+
+// At reads a[i]; an index out of range yields the zero value of T, which the
+// generator only allows where T has a nullish zero value.
+func (a *Array[T]) At(i float64) T {
+	n := int(i)
+	if float64(n) != i || n < 0 || n >= len(a.Items) {
+		var zero T
+		return zero
+	}
+	return a.Items[n]
+}
+
+// Set writes a[i], growing the array as JavaScript does.
+func (a *Array[T]) Set(i float64, v T) {
+	n := int(i)
+	for len(a.Items) <= n {
+		var zero T
+		a.Items = append(a.Items, zero)
+	}
+	a.Items[n] = v
+}
+
+// Push appends values and returns the new length.
+func (a *Array[T]) Push(vs ...T) float64 {
+	a.Items = append(a.Items, vs...)
+	return a.Length()
+}
+
+// Pop removes the last element.
+func (a *Array[T]) Pop() T {
+	var zero T
+	if len(a.Items) == 0 {
+		return zero
+	}
+	v := a.Items[len(a.Items)-1]
+	a.Items = a.Items[:len(a.Items)-1]
+	return v
+}
+
+// Map is Array.prototype.map.
+func Map[T, U any](a *Array[T], f func(T, float64) U) *Array[U] {
+	out := make([]U, len(a.Items))
+	for i, v := range a.Items {
+		out[i] = f(v, float64(i))
+	}
+	return &Array[U]{Items: out}
+}
+
+// Filter is Array.prototype.filter.
+func (a *Array[T]) Filter(f func(T, float64) bool) *Array[T] {
+	out := []T{}
+	for i, v := range a.Items {
+		if f(v, float64(i)) {
+			out = append(out, v)
+		}
+	}
+	return &Array[T]{Items: out}
+}
+
+// ForEach is Array.prototype.forEach.
+func (a *Array[T]) ForEach(f func(T, float64)) {
+	for i, v := range a.Items {
+		f(v, float64(i))
+	}
+}
+
+// Some is Array.prototype.some.
+func (a *Array[T]) Some(f func(T, float64) bool) bool {
+	for i, v := range a.Items {
+		if f(v, float64(i)) {
+			return true
+		}
+	}
+	return false
+}
+
+// Every is Array.prototype.every.
+func (a *Array[T]) Every(f func(T, float64) bool) bool {
+	for i, v := range a.Items {
+		if !f(v, float64(i)) {
+			return false
+		}
+	}
+	return true
+}
+
+// Reduce is Array.prototype.reduce with an initial value.
+func Reduce[T, U any](a *Array[T], f func(U, T, float64) U, init U) U {
+	acc := init
+	for i, v := range a.Items {
+		acc = f(acc, v, float64(i))
+	}
+	return acc
+}
+
+// Slice is Array.prototype.slice.
+func (a *Array[T]) Slice(args ...float64) *Array[T] {
+	start, end := sliceBounds(len(a.Items), args)
+	out := append([]T(nil), a.Items[start:end]...)
+	return &Array[T]{Items: out}
+}
+
+// Join is Array.prototype.join.
+func (a *Array[T]) Join(sep ...string) string {
+	s := ","
+	if len(sep) > 0 {
+		s = sep[0]
+	}
+	parts := make([]string, len(a.Items))
+	for i, v := range a.Items {
+		if !IsNullish(any(v)) {
+			parts[i] = ToString(any(v))
+		}
+	}
+	return strings.Join(parts, s)
+}
+
+// JSString makes String(array) and template literals print like JavaScript.
+func (a *Array[T]) JSString() string { return a.Join() }
+
+// IndexOf is Array.prototype.indexOf.
+func (a *Array[T]) IndexOf(v T) float64 {
+	for i, x := range a.Items {
+		if StrictEquals(any(x), any(v)) {
+			return float64(i)
+		}
+	}
+	return -1
+}
+
+// Includes is Array.prototype.includes.
+func (a *Array[T]) Includes(v T) bool { return a.IndexOf(v) >= 0 }
+
+func sliceBounds(n int, args []float64) (int, int) {
+	clamp := func(x float64) int {
+		i := int(x)
+		if x < 0 {
+			i = n + int(x)
+		}
+		if i < 0 {
+			return 0
+		}
+		if i > n {
+			return n
+		}
+		return i
+	}
+	start, end := 0, n
+	if len(args) > 0 {
+		start = clamp(args[0])
+	}
+	if len(args) > 1 {
+		end = clamp(args[1])
+	}
+	if end < start {
+		end = start
+	}
+	return start, end
+}
+
+// OrderedMap is a JavaScript Map: iteration follows insertion order.
+type OrderedMap[K comparable, V any] struct {
+	index map[K]int
+	keys  []K
+	vals  []V
+	live  []bool
+	size  int
+}
+
+// NewMap builds an empty Map.
+func NewMap[K comparable, V any]() *OrderedMap[K, V] {
+	return &OrderedMap[K, V]{index: map[K]int{}}
+}
+
+// Size is the size property.
+func (m *OrderedMap[K, V]) Size() float64 { return float64(m.size) }
+
+// Get is Map.prototype.get; a missing key yields the zero value.
+func (m *OrderedMap[K, V]) Get(k K) V {
+	if i, ok := m.index[k]; ok {
+		return m.vals[i]
+	}
+	var zero V
+	return zero
+}
+
+// Has is Map.prototype.has.
+func (m *OrderedMap[K, V]) Has(k K) bool {
+	_, ok := m.index[k]
+	return ok
+}
+
+// Set is Map.prototype.set.
+func (m *OrderedMap[K, V]) Set(k K, v V) *OrderedMap[K, V] {
+	if i, ok := m.index[k]; ok {
+		m.vals[i] = v
+		return m
+	}
+	m.index[k] = len(m.keys)
+	m.keys = append(m.keys, k)
+	m.vals = append(m.vals, v)
+	m.live = append(m.live, true)
+	m.size++
+	return m
+}
+
+// Delete is Map.prototype.delete.
+func (m *OrderedMap[K, V]) Delete(k K) bool {
+	i, ok := m.index[k]
+	if !ok {
+		return false
+	}
+	delete(m.index, k)
+	m.live[i] = false
+	var zero V
+	m.vals[i] = zero
+	m.size--
+	return true
+}
+
+// Entries visits the live entries in insertion order, including entries added
+// during the visit, as a for-of over a Map does.
+func (m *OrderedMap[K, V]) Entries(f func(K, V) bool) {
+	for i := 0; i < len(m.keys); i++ {
+		if m.live[i] && !f(m.keys[i], m.vals[i]) {
+			return
+		}
+	}
+}

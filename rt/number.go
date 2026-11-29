@@ -1,0 +1,182 @@
+package rt
+
+import (
+	"math"
+	"reflect"
+	"strconv"
+	"strings"
+)
+
+// NumberToString is Number::toString with radix 10 (ECMA-262 6.1.6.1.20).
+func NumberToString(x float64) string {
+	switch {
+	case math.IsNaN(x):
+		return "NaN"
+	case x == 0:
+		return "0"
+	case math.IsInf(x, 1):
+		return "Infinity"
+	case math.IsInf(x, -1):
+		return "-Infinity"
+	case x < 0:
+		return "-" + NumberToString(-x)
+	}
+	// Shortest round-trip digits d1..dk and exponent n such that
+	// x = 0.d1..dk × 10^n.
+	e := strconv.FormatFloat(x, 'e', -1, 64) // d.ddde±XX
+	mant, exp, _ := strings.Cut(e, "e")
+	digits := strings.Replace(mant, ".", "", 1)
+	k := len(digits)
+	p, _ := strconv.Atoi(exp)
+	n := p + 1
+	switch {
+	case k <= n && n <= 21:
+		return digits + strings.Repeat("0", n-k)
+	case 0 < n && n <= 21:
+		return digits[:n] + "." + digits[n:]
+	case -6 < n && n <= 0:
+		return "0." + strings.Repeat("0", -n) + digits
+	}
+	sign := "+"
+	if n-1 < 0 {
+		sign = "-"
+	}
+	ex := strconv.Itoa(abs(n - 1))
+	if k == 1 {
+		return digits + "e" + sign + ex
+	}
+	return digits[:1] + "." + digits[1:] + "e" + sign + ex
+}
+
+func abs(i int) int {
+	if i < 0 {
+		return -i
+	}
+	return i
+}
+
+// parseNumberLiteral reads a trimmed StringNumericLiteral; anything else is NaN.
+func parseNumberLiteral(t string) float64 {
+	switch t {
+	case "Infinity", "+Infinity":
+		return math.Inf(1)
+	case "-Infinity":
+		return math.Inf(-1)
+	}
+	if len(t) > 2 && t[0] == '0' {
+		base := 0
+		switch t[1] {
+		case 'x', 'X':
+			base = 16
+		case 'o', 'O':
+			base = 8
+		case 'b', 'B':
+			base = 2
+		}
+		if base != 0 {
+			u, err := strconv.ParseUint(t[2:], base, 64)
+			if err != nil {
+				return math.NaN()
+			}
+			return float64(u)
+		}
+	}
+	for _, c := range t {
+		if !(c >= '0' && c <= '9' || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') {
+			return math.NaN()
+		}
+	}
+	f, err := strconv.ParseFloat(t, 64)
+	if err != nil {
+		if ne, ok := err.(*strconv.NumError); ok && ne.Err == strconv.ErrRange {
+			return f
+		}
+		return math.NaN()
+	}
+	return f
+}
+
+// ToInt32 is the ToInt32 abstract operation, used by the bitwise operators.
+func ToInt32(x float64) int32 {
+	if math.IsNaN(x) || math.IsInf(x, 0) {
+		return 0
+	}
+	return int32(uint32(int64(math.Trunc(math.Mod(x, 4294967296)))))
+}
+
+// ToUint32 is the ToUint32 abstract operation.
+func ToUint32(x float64) uint32 {
+	return uint32(ToInt32(x))
+}
+
+// Mod is the % operator on numbers.
+func Mod(a, b float64) float64 {
+	return math.Mod(a, b)
+}
+
+// IsInteger reports Number.isInteger.
+func IsInteger(x float64) bool {
+	return !math.IsInf(x, 0) && !math.IsNaN(x) && math.Trunc(x) == x
+}
+
+// ParseInt is the global parseInt for radix 10 or 16.
+func ParseInt(s string, radix float64) float64 {
+	t := strings.TrimSpace(s)
+	sign := 1.0
+	if strings.HasPrefix(t, "-") {
+		sign, t = -1, t[1:]
+	} else if strings.HasPrefix(t, "+") {
+		t = t[1:]
+	}
+	r := int(radix)
+	if r == 0 {
+		r = 10
+		if strings.HasPrefix(t, "0x") || strings.HasPrefix(t, "0X") {
+			r, t = 16, t[2:]
+		}
+	}
+	end := 0
+	for end < len(t) {
+		c := t[end]
+		var d int
+		switch {
+		case c >= '0' && c <= '9':
+			d = int(c - '0')
+		case c >= 'a' && c <= 'z':
+			d = int(c-'a') + 10
+		case c >= 'A' && c <= 'Z':
+			d = int(c-'A') + 10
+		default:
+			d = 99
+		}
+		if d >= r {
+			break
+		}
+		end++
+	}
+	if end == 0 {
+		return math.NaN()
+	}
+	v := 0.0
+	for _, c := range t[:end] {
+		d := strings.IndexRune("0123456789abcdefghijklmnopqrstuvwxyz", toLower(c))
+		v = v*float64(r) + float64(d)
+	}
+	return sign * v
+}
+
+func toLower(c rune) rune {
+	if c >= 'A' && c <= 'Z' {
+		return c + 32
+	}
+	return c
+}
+
+func isNilPointer(v Value) bool {
+	r := reflect.ValueOf(v)
+	switch r.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func, reflect.Interface:
+		return r.IsNil()
+	}
+	return false
+}

@@ -1,0 +1,173 @@
+package rt
+
+import (
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+)
+
+// Object is a plain JavaScript object held dynamically: own string-keyed
+// properties in insertion order.
+type Object struct {
+	keys  []string
+	props map[string]Value
+}
+
+// NewObject builds an object from alternating keys and values.
+func NewObject(kv ...Value) *Object {
+	o := &Object{props: map[string]Value{}}
+	for i := 0; i+1 < len(kv); i += 2 {
+		o.Put(kv[i].(string), kv[i+1])
+	}
+	return o
+}
+
+// Get reads a property; a missing one is undefined.
+func (o *Object) Get(k string) Value {
+	if v, ok := o.props[k]; ok {
+		return v
+	}
+	return Undefined
+}
+
+// Put writes a property.
+func (o *Object) Put(k string, v Value) {
+	if _, ok := o.props[k]; !ok {
+		o.keys = append(o.keys, k)
+	}
+	o.props[k] = v
+}
+
+// Keys is Object.keys.
+func (o *Object) Keys() *Array[string] { return NewArray(append([]string(nil), o.keys...)...) }
+
+// Inspectable is implemented by generated class structs so console.log can
+// print them as Node does: the class name, then the own fields in order.
+type Inspectable interface {
+	InspectFields() (className string, names []string, values []Value)
+}
+
+// arrayLike is satisfied by every *Array[T].
+type arrayLike interface{ inspectValues() []Value }
+
+func (a *Array[T]) inspectValues() []Value {
+	out := make([]Value, len(a.Items))
+	for i, v := range a.Items {
+		out[i] = v
+	}
+	return out
+}
+
+type mapLike interface{ inspectEntries() ([]Value, []Value) }
+
+func (m *OrderedMap[K, V]) inspectEntries() ([]Value, []Value) {
+	var ks, vs []Value
+	m.Entries(func(k K, v V) bool {
+		ks, vs = append(ks, k), append(vs, v)
+		return true
+	})
+	return ks, vs
+}
+
+// Log is console.log.
+func Log(args ...Value) {
+	parts := make([]string, len(args))
+	for i, a := range args {
+		if s, ok := a.(string); ok {
+			parts[i] = s
+		} else {
+			parts[i] = Inspect(a)
+		}
+	}
+	fmt.Fprintln(os.Stdout, strings.Join(parts, " "))
+}
+
+// ErrorLog is console.error.
+func ErrorLog(args ...Value) {
+	parts := make([]string, len(args))
+	for i, a := range args {
+		if s, ok := a.(string); ok {
+			parts[i] = s
+		} else {
+			parts[i] = Inspect(a)
+		}
+	}
+	fmt.Fprintln(os.Stderr, strings.Join(parts, " "))
+}
+
+var identifier = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
+
+// Inspect is util.inspect for the values this runtime holds, without line
+// breaking: it covers the output of short values exactly.
+func Inspect(v Value) string { return inspect(v, 0) }
+
+func inspect(v Value, depth int) string {
+	switch x := v.(type) {
+	case string:
+		if depth == 0 {
+			return x
+		}
+		return "'" + strings.ReplaceAll(x, "'", "\\'") + "'"
+	case nil, UndefinedType, NullType, bool, float64:
+		return ToString(v)
+	case Func:
+		return "[Function (anonymous)]"
+	case *Error:
+		return x.JSString()
+	case arrayLike:
+		items := x.inspectValues()
+		if len(items) == 0 {
+			return "[]"
+		}
+		if depth > 2 {
+			return "[Array]"
+		}
+		parts := make([]string, len(items))
+		for i, it := range items {
+			parts[i] = inspect(it, depth+1)
+		}
+		return "[ " + strings.Join(parts, ", ") + " ]"
+	case mapLike:
+		ks, vs := x.inspectEntries()
+		if len(ks) == 0 {
+			return "Map(0) {}"
+		}
+		parts := make([]string, len(ks))
+		for i := range ks {
+			parts[i] = inspect(ks[i], depth+1) + " => " + inspect(vs[i], depth+1)
+		}
+		return fmt.Sprintf("Map(%d) { %s }", len(ks), strings.Join(parts, ", "))
+	case *Object:
+		return inspectFields("", x.keys, func(i int) Value { return x.props[x.keys[i]] }, depth)
+	case Inspectable:
+		name, names, values := x.InspectFields()
+		return inspectFields(name, names, func(i int) Value { return values[i] }, depth)
+	}
+	return ToString(v)
+}
+
+func inspectFields(name string, keys []string, at func(int) Value, depth int) string {
+	prefix := ""
+	if name != "" {
+		prefix = name + " "
+	}
+	if len(keys) == 0 {
+		return prefix + "{}"
+	}
+	if depth > 2 {
+		if name != "" {
+			return "[" + name + "]"
+		}
+		return "[Object]"
+	}
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		key := k
+		if !identifier.MatchString(k) {
+			key = "'" + k + "'"
+		}
+		parts[i] = key + ": " + inspect(at(i), depth+1)
+	}
+	return prefix + "{ " + strings.Join(parts, ", ") + " }"
+}

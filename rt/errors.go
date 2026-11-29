@@ -1,0 +1,76 @@
+package rt
+
+import "os"
+
+// Thrown carries a JavaScript exception through a Go panic.
+type Thrown struct {
+	Value Value
+}
+
+// Throw is the throw statement.
+func Throw(v Value) {
+	panic(&Thrown{Value: v})
+}
+
+// Error is a JavaScript Error object.
+type Error struct {
+	Name    string
+	Message string
+}
+
+// NewError is new Error(message).
+func NewError(message string) *Error {
+	return &Error{Name: "Error", Message: message}
+}
+
+// JSString is Error.prototype.toString.
+func (e *Error) JSString() string {
+	if e.Message == "" {
+		return e.Name
+	}
+	return e.Name + ": " + e.Message
+}
+
+// Try runs body; a JavaScript exception thrown inside it reaches catch.
+// Go runtime panics that are not JavaScript exceptions keep propagating.
+func Try(body func(), catch func(Value), finally func()) {
+	if finally != nil {
+		defer finally()
+	}
+	if catch == nil {
+		body()
+		return
+	}
+	var caught *Thrown
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t, ok := r.(*Thrown)
+				if !ok {
+					panic(r)
+				}
+				caught = t
+			}
+		}()
+		body()
+	}()
+	if caught != nil {
+		catch(caught.Value)
+	}
+}
+
+// Run runs a program's top-level code. An uncaught JavaScript exception is
+// reported on stderr the way Node reports it, and the process exits with 1.
+func Run(body func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			t, ok := r.(*Thrown)
+			if !ok {
+				panic(r)
+			}
+			ErrorLog("Uncaught " + Inspect(t.Value))
+			os.Exit(1)
+		}
+	}()
+	body()
+}
