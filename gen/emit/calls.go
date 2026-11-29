@@ -72,19 +72,99 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 	if sig == nil {
 		e.fail(n, "unresolved call")
 	}
-	params := sig.Parameters()
-	if len(args) != len(params) {
-		e.fail(n, "call with omitted or extra arguments")
-	}
 	var out []string
-	for i, a := range args {
-		t := e.m.goType(e.c.GetTypeOfSymbol(params[i]))
-		if t == "" {
-			t = Dyn
+	params := sig.Parameters()
+	for i, param := range params {
+		decl := param.ValueDeclaration
+		if decl == nil || !ast.IsParameterDeclaration(decl) {
+			// A function value's type has no declarations to read defaults from.
+			if len(args) != len(params) {
+				e.fail(n, "call of a function value with omitted or extra arguments")
+			}
+			t := e.m.goType(e.c.GetTypeOfSymbol(param))
+			if t == "" {
+				t = Dyn
+			}
+			out = append(out, e.coerce(e.expr(args[i]), t, args[i]))
+			continue
 		}
-		out = append(out, e.coerce(e.expr(a), t, a))
+		pd := decl.AsParameterDeclaration()
+		t := e.paramType(decl)
+		if pd.DotDotDotToken != nil {
+			el := t[len("*rt.Array[") : len(t)-1]
+			for _, a := range args[min(i, len(args)):] {
+				out = append(out, e.coerce(e.expr(a), el, a))
+			}
+			return strings.Join(out, ", ")
+		}
+		if i < len(args) && !(pd.Initializer != nil && isUndefinedLiteral(args[i])) {
+			out = append(out, e.coerce(e.expr(args[i]), t, args[i]))
+			continue
+		}
+		switch {
+		case pd.Initializer != nil:
+			if !e.callerSafe(pd.Initializer) {
+				e.fail(n, "omitted argument whose default reads the callee's scope")
+			}
+			out = append(out, e.coerce(e.expr(pd.Initializer), t, pd.Initializer))
+		case pd.QuestionToken != nil:
+			out = append(out, zeroOf(t))
+		default:
+			e.fail(n, "call with omitted arguments")
+		}
+	}
+	if len(args) > len(params) {
+		e.fail(n, "call with extra arguments")
 	}
 	return strings.Join(out, ", ")
+}
+
+func isUndefinedLiteral(n *ast.Node) bool {
+	return ast.IsIdentifier(n) && n.Text() == "undefined"
+}
+
+// zeroOf is the Go value of undefined in a slot of type t.
+func zeroOf(t string) string {
+	if nilable(t) {
+		return "nil"
+	}
+	return "rt.Undefined"
+}
+
+// callerSafe reports whether a parameter default can be evaluated at the call
+// site with the same result as in the callee: it reads only literals, the
+// program's top-level declarations and library values, never the callee's
+// parameters, locals or this.
+func (e *Emitter) callerSafe(n *ast.Node) bool {
+	safe := true
+	var visit func(x *ast.Node) bool
+	visit = func(x *ast.Node) bool {
+		if !safe {
+			return true
+		}
+		switch {
+		case x.Kind == ast.KindThisKeyword || x.Kind == ast.KindSuperKeyword || ast.IsFunctionLike(x):
+			safe = false
+			return true
+		case ast.IsIdentifier(x):
+			if p := x.Parent; p != nil && ast.IsPropertyAccessExpression(p) && p.Name() == x {
+				return false
+			}
+			if x.Text() == "undefined" || x.Text() == "NaN" || x.Text() == "Infinity" {
+				return false
+			}
+			s := e.c.GetSymbolAtLocation(x)
+			d := e.plan.declarationOf(s)
+			if d == nil || (e.plan.nameOf(d) == "" && !e.isLib(s)) {
+				safe = false
+			}
+			return false
+		}
+		x.ForEachChild(visit)
+		return false
+	}
+	visit(n)
+	return safe
 }
 
 func (e *Emitter) callback(arg *ast.Node, arity int) string {

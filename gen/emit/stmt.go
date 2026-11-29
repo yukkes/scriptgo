@@ -138,7 +138,7 @@ func (e *Emitter) localFunction(n *ast.Node) {
 	name := GoName(n.Name().Text())
 	e.line("var %s func(%s)%s", name, strings.Join(sig.types, ", "), retSuffix(sig.ret))
 	e.line("%s = func(%s)%s {", name, sig.params, retSuffix(sig.ret))
-	e.functionBody(n.Body(), sig.ret)
+	e.functionBody(n.Body(), sig.ret, sig.prologue...)
 	e.line("}")
 	if e.unused(n.Name()) {
 		e.line("_ = %s", name)

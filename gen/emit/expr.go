@@ -503,8 +503,11 @@ func (e *Emitter) functionLiteral(n *ast.Node, arity int) expr {
 	e.lines, e.indent = nil, 0
 	body := n.Body()
 	if ast.IsBlock(body) {
-		e.functionBody(body, sig.ret)
+		e.functionBody(body, sig.ret, sig.prologue...)
 	} else {
+		if len(sig.prologue) > 0 {
+			e.fail(n, "rest parameter of an arrow function with an expression body")
+		}
 		e.returnType = append(e.returnType, sig.ret)
 		e.indent++
 		if sig.ret != "" {

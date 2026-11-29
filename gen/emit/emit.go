@@ -285,6 +285,9 @@ type signature struct {
 	ret    string
 	names  []string
 	types  []string
+	// prologue lines start the body: a rest parameter arrives as a Go
+	// variadic slice and becomes the array the body uses.
+	prologue []string
 }
 
 func (e *Emitter) signature(n *ast.Node) signature {
@@ -299,17 +302,22 @@ func (e *Emitter) signature(n *ast.Node) signature {
 		if !ast.IsIdentifier(p.Name()) {
 			e.fail(p, "destructured parameter")
 		}
-		if pd.DotDotDotToken != nil {
-			e.fail(p, "rest parameter")
-		}
-		if pd.QuestionToken != nil || pd.Initializer != nil {
-			e.fail(p, "optional parameter")
-		}
 		name := GoName(p.Name().Text())
-		t := e.goTypeOf(p.Name())
-		if t == "" {
-			t = Dyn
+		t := e.paramType(p)
+		if pd.DotDotDotToken != nil {
+			if !hasPrefix(t, "*rt.Array[") {
+				e.fail(p, "rest parameter of type "+t)
+			}
+			el := t[len("*rt.Array[") : len(t)-1]
+			s.names = append(s.names, name)
+			s.types = append(s.types, "..."+el)
+			parts = append(parts, name+"_rest ..."+el)
+			s.prologue = append(s.prologue, name+" := rt.NewArray["+el+"]("+name+"_rest...)")
+			continue
 		}
+		// An optional parameter keeps its type with undefined, which is a nil
+		// pointer or rt.Value. A parameter with a default has the type without
+		// undefined: every caller passes a value, the default when it omits one.
 		s.names = append(s.names, name)
 		s.types = append(s.types, t)
 		parts = append(parts, name+" "+t)
@@ -317,6 +325,14 @@ func (e *Emitter) signature(n *ast.Node) signature {
 	s.params = strings.Join(parts, ", ")
 	s.ret = e.m.goType(e.c.GetReturnTypeOfSignature(sig))
 	return s
+}
+
+// paramType is the Go type of a parameter declaration.
+func (e *Emitter) paramType(p *ast.Node) string {
+	if t := e.goTypeOf(p.Name()); t != "" {
+		return t
+	}
+	return Dyn
 }
 
 func retSuffix(ret string) string {
@@ -354,14 +370,17 @@ func (e *Emitter) functionDeclaration(n *ast.Node) {
 	sig := e.signature(n)
 	tp, _ := e.typeParams(n)
 	e.line("func %s%s(%s)%s {", e.plan.nameOf(n), tp, sig.params, retSuffix(sig.ret))
-	e.functionBody(n.Body(), sig.ret)
+	e.functionBody(n.Body(), sig.ret, sig.prologue...)
 	e.line("}")
 	e.line("")
 }
 
-func (e *Emitter) functionBody(body *ast.Node, ret string) {
+func (e *Emitter) functionBody(body *ast.Node, ret string, prologue ...string) {
 	e.returnType = append(e.returnType, ret)
 	e.indent++
+	for _, l := range prologue {
+		e.line("%s", l)
+	}
 	for _, s := range body.Statements() {
 		e.statement(s)
 	}
@@ -430,6 +449,9 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	e.line("func New%s%s(%s) *%s%s {", name, tp, sig.params, name, tpUse)
 	e.indent++
 	e.line("this := &%s%s{}", name, tpUse)
+	for _, l := range sig.prologue {
+		e.line("%s", l)
+	}
 	for _, f := range fields {
 		if f.init != nil {
 			e.line("this.%s = %s", f.name, e.coerce(e.expr(f.init), f.typ, f.init))
@@ -480,7 +502,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		} else {
 			e.line("func (this *%s%s) %s(%s)%s {", name, tpUse, method, msig.params, retSuffix(msig.ret))
 		}
-		e.functionBody(member.Body(), msig.ret)
+		e.functionBody(member.Body(), msig.ret, msig.prologue...)
 		e.line("}")
 		e.line("")
 	}
