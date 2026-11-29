@@ -388,6 +388,22 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		}
 		e.fail(n, "array method "+method)
 	}
+	if et := e.m.setElement(objType); et != nil {
+		set := e.expr(object).c
+		el := e.m.goType(et)
+		value := func() string { return e.coerce(e.expr(args[0]), el, args[0]) }
+		switch method {
+		case "add":
+			return expr{c: set + ".Add(" + value() + ")", t: e.goTypeOf(n)}, true
+		case "has":
+			return expr{c: set + ".Has(" + value() + ")", t: "bool"}, true
+		case "delete":
+			return expr{c: set + ".Delete(" + value() + ")", t: "bool"}, true
+		case "clear":
+			return expr{c: set + ".Clear()"}, true
+		}
+		e.fail(n, "Set method "+method)
+	}
 	if kt, vt := e.m.mapTypes(objType); kt != nil {
 		m := e.expr(object).c
 		k, v := e.m.goType(kt), e.m.goType(vt)
@@ -404,6 +420,8 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: m + ".Has(" + key() + ")", t: "bool"}, true
 		case "delete":
 			return expr{c: m + ".Delete(" + key() + ")", t: "bool"}, true
+		case "clear":
+			return expr{c: m + ".Clear()"}, true
 		}
 		e.fail(n, "Map method "+method)
 	}
@@ -437,6 +455,25 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 				parts = append(parts, e.coerce(e.expr(args[1]), "string", args[1]))
 			}
 			return expr{c: "rt.NewRegExp(" + strings.Join(parts, ", ") + ")", t: "*rt.RegExp"}
+		case "Set":
+			t := e.goTypeOf(n)
+			if strings.Contains(t, Dyn) {
+				if ctx := e.contextualGoType(n); hasPrefix(ctx, "*rt.OrderedSet[") {
+					t = ctx
+				}
+			}
+			if !hasPrefix(t, "*rt.OrderedSet[") {
+				e.fail(n, "new Set of type "+t)
+			}
+			el := t[len("*rt.OrderedSet[") : len(t)-1]
+			if len(args) == 0 {
+				return expr{c: "rt.NewSet[" + el + "]()", t: t}
+			}
+			src := e.expr(args[0])
+			if !hasPrefix(src.t, "*rt.Array[") {
+				e.fail(n, "new Set from "+src.t)
+			}
+			return expr{c: "rt.NewSet[" + el + "](" + src.c + ".Items...)", t: t}
 		case "Map":
 			if len(args) > 0 {
 				e.fail(n, "new Map with entries")
@@ -518,7 +555,7 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		return expr{c: "rt.StrLen(" + e.coerce(obj, "string", object) + ")", t: "float64"}
 	case name == "length" && hasPrefix(obj.t, "*rt.Array["):
 		return expr{c: obj.c + ".Length()", t: "float64"}
-	case name == "size" && hasPrefix(obj.t, "*rt.OrderedMap["):
+	case name == "size" && (hasPrefix(obj.t, "*rt.OrderedMap[") || hasPrefix(obj.t, "*rt.OrderedSet[")):
 		return expr{c: obj.c + ".Size()", t: "float64"}
 	case obj.t == "*rt.RegExp" && (name == "lastIndex" || name == "source" || name == "flags"):
 		t := map[string]string{"lastIndex": "float64", "source": "string", "flags": "string"}[name]

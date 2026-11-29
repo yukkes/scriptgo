@@ -92,6 +92,17 @@ func (m *typeMapper) mapTypes(t *checker.Type) (*checker.Type, *checker.Type) {
 }
 
 // className is the Go type name of the program class t instantiates, or "".
+func (m *typeMapper) setElement(t *checker.Type) *checker.Type {
+	s := t.Symbol()
+	if s == nil || s.Name != "Set" || !m.isLib(s) {
+		return nil
+	}
+	if args := m.c.GetTypeArguments(t); len(args) == 1 {
+		return args[0]
+	}
+	return nil
+}
+
 func (m *typeMapper) className(t *checker.Type) string {
 	s := t.Symbol()
 	if s == nil || s.Flags&ast.SymbolFlagsClass == 0 {
@@ -134,6 +145,9 @@ func (m *typeMapper) goType(t *checker.Type) string {
 	}
 	if el := m.arrayElement(t); el != nil {
 		return "*rt.Array[" + m.goType(el) + "]"
+	}
+	if el := m.setElement(t); el != nil {
+		return "*rt.OrderedSet[" + m.goType(el) + "]"
 	}
 	if k, v := m.mapTypes(t); k != nil {
 		return "*rt.OrderedMap[" + m.goType(k) + ", " + m.goType(v) + "]"

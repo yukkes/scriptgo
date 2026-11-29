@@ -224,6 +224,11 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 			}
 		}
 		e.line("for %s, %s := range %s.All() {", kv[0], kv[1], src.c)
+	case e.m.setElement(iterable) != nil:
+		if !ast.IsIdentifier(target) {
+			e.fail(target, "destructured for-of over Set")
+		}
+		e.line("for %s := range %s.All() {", GoName(target.Text()), src.c)
 	case e.m.isString(iterable):
 		if !ast.IsIdentifier(target) {
 			e.fail(target, "destructured for-of over string")

@@ -252,14 +252,36 @@ func (e *Emitter) arrayLiteral(n *ast.Node) expr {
 		e.fail(n, "array literal of type "+t)
 	}
 	el := t[len("*rt.Array[") : len(t)-1]
-	var items []string
-	for _, x := range elements {
-		if ast.IsSpreadElement(x) {
-			e.fail(n, "array spread")
+	var items, parts []string
+	spread := false
+	flush := func() {
+		if len(items) > 0 {
+			parts = append(parts, "[]"+el+"{"+strings.Join(items, ", ")+"}")
+			items = nil
 		}
-		items = append(items, e.coerce(e.expr(x), el, x))
 	}
-	return expr{c: "rt.NewArray[" + el + "](" + strings.Join(items, ", ") + ")", t: t}
+	for _, x := range elements {
+		if !ast.IsSpreadElement(x) {
+			items = append(items, e.coerce(e.expr(x), el, x))
+			continue
+		}
+		spread = true
+		flush()
+		src := e.expr(x.Expression())
+		switch {
+		case src.t == t:
+			parts = append(parts, src.c+".Items")
+		case src.t == "*rt.OrderedSet["+el+"]":
+			parts = append(parts, src.c+".Values()")
+		default:
+			e.fail(x, "spread of "+src.t+" into "+t)
+		}
+	}
+	if !spread {
+		return expr{c: "rt.NewArray[" + el + "](" + strings.Join(items, ", ") + ")", t: t}
+	}
+	flush()
+	return expr{c: "rt.Concat[" + el + "](" + strings.Join(parts, ", ") + ")", t: t}
 }
 
 func (e *Emitter) objectLiteral(n *ast.Node) expr {

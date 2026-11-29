@@ -254,3 +254,70 @@ func ArrayElem[T any](a *Array[T], i float64) Value {
 	}
 	return a.Items[n]
 }
+
+// OrderedSet is a JavaScript Set: iteration follows insertion order.
+type OrderedSet[T comparable] struct {
+	m *OrderedMap[T, struct{}]
+}
+
+// NewSet builds a Set from initial values.
+func NewSet[T comparable](values ...T) *OrderedSet[T] {
+	s := &OrderedSet[T]{m: NewMap[T, struct{}]()}
+	for _, v := range values {
+		s.m.Set(v, struct{}{})
+	}
+	return s
+}
+
+// Size is the size property.
+func (s *OrderedSet[T]) Size() float64 { return s.m.Size() }
+
+// Add is Set.prototype.add.
+func (s *OrderedSet[T]) Add(v T) *OrderedSet[T] {
+	s.m.Set(v, struct{}{})
+	return s
+}
+
+// Has is Set.prototype.has.
+func (s *OrderedSet[T]) Has(v T) bool { return s.m.Has(v) }
+
+// Delete is Set.prototype.delete.
+func (s *OrderedSet[T]) Delete(v T) bool { return s.m.Delete(v) }
+
+// Clear is Set.prototype.clear.
+func (s *OrderedSet[T]) Clear() { *s.m = *NewMap[T, struct{}]() }
+
+// All iterates the values in insertion order, as for-of over a Set does.
+func (s *OrderedSet[T]) All() func(yield func(T) bool) {
+	return func(yield func(T) bool) {
+		s.m.Entries(func(k T, _ struct{}) bool { return yield(k) })
+	}
+}
+
+// Values copies the values into a slice, for spreading.
+func (s *OrderedSet[T]) Values() []T {
+	var out []T
+	s.m.Entries(func(k T, _ struct{}) bool { out = append(out, k); return true })
+	return out
+}
+
+func (s *OrderedSet[T]) inspectSet() []Value {
+	var out []Value
+	s.m.Entries(func(k T, _ struct{}) bool { out = append(out, k); return true })
+	return out
+}
+
+// Clear is Map.prototype.clear.
+func (m *OrderedMap[K, V]) Clear() { *m = *NewMap[K, V]() }
+
+// Concat builds an array from the parts of a spread array literal.
+func Concat[T any](parts ...[]T) *Array[T] {
+	var out []T
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	if out == nil {
+		out = []T{}
+	}
+	return &Array[T]{Items: out}
+}

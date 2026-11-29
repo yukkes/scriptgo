@@ -128,6 +128,16 @@ func inspect(v Value, depth int) string {
 			parts[i] = inspect(it, depth+1)
 		}
 		return "[ " + strings.Join(parts, ", ") + " ]"
+	case interface{ inspectSet() []Value }:
+		items := x.inspectSet()
+		if len(items) == 0 {
+			return "Set(0) {}"
+		}
+		parts := make([]string, len(items))
+		for i, it := range items {
+			parts[i] = inspect(it, depth+1)
+		}
+		return fmt.Sprintf("Set(%d) { %s }", len(items), strings.Join(parts, ", "))
 	case mapLike:
 		ks, vs := x.inspectEntries()
 		if len(ks) == 0 {
