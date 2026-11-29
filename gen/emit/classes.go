@@ -14,6 +14,11 @@ type field struct {
 	computedKey                    string // Go expression for symbol/string key, when computed
 }
 
+type boundBaseRef struct {
+	goType string
+	field  string
+}
+
 func (e *Emitter) computedMemberKey(nameNode *ast.Node) (goIdent, keyExpr string, ok bool) {
 	if !ast.IsComputedPropertyName(nameNode) {
 		return "", "", false
@@ -154,6 +159,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	}
 	if boundBase != nil {
 		e.useAlias(boundBase.spec.Alias, boundBase.spec.Package)
+		e.plan.boundBases[e.plan.nameOf(n)] = boundBaseRef{goType: boundBase.goType, field: boundBaseField}
 	}
 	name := e.plan.nameOf(n)
 	hier := e.plan.inHierarchy(n)
@@ -184,7 +190,10 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		}
 		e.line("\tas%s() *%s", name, name)
 		for _, m := range n.Members() {
-			if method, sig, ok := e.instanceMethod(m); ok {
+			if method, sig, ok := e.instanceMethod(n, m); ok {
+				if base != nil && e.hasBaseMethod(base, method) {
+					continue
+				}
 				e.line("\t%s(%s)%s", method, strings.Join(sig.types, ", "), retSuffix(sig.ret))
 			}
 		}
@@ -234,6 +243,18 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	e.indent++
 	for _, l := range sig.prologue {
 		e.line("%s", l)
+	}
+	for _, d := range sig.defaults {
+		e.line("var %s %s", d.name, d.typ)
+		e.line("if %s_opt.Ok {", d.name)
+		e.indent++
+		e.line("%s = %s_opt.V", d.name, d.name)
+		e.indent--
+		e.line("} else {")
+		e.indent++
+		e.line("%s = %s", d.name, e.coerce(e.expr(d.init), d.typ, d.init))
+		e.indent--
+		e.line("}")
 	}
 	initFields := func() {
 		for _, f := range fields {
@@ -299,7 +320,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		} else {
 			e.fail(member, "computed method name")
 		}
-		msig := e.signature(member)
+		msig := e.methodSignature(n, member)
 		if ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
 			e.line("func %s_%s%s(%s)%s {", name, method, tp, msig.params, retSuffix(msig.ret))
 		} else {
@@ -333,18 +354,65 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	e.line("")
 }
 
-// instanceMethod reports a member that is an instance method or accessor,
-// with its Go method name and signature.
-func (e *Emitter) instanceMethod(m *ast.Node) (string, signature, bool) {
+// hasBaseMethod reports whether any ancestor class declares an instance method named goMethod.
+func (e *Emitter) hasBaseMethod(base *ast.Node, goMethod string) bool {
+	for b := base; b != nil; b = e.plan.base[b] {
+		for _, m := range b.Members() {
+			if mn, _, ok := e.instanceMethod(b, m); ok && mn == goMethod {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// methodSignature builds a class method signature, using trailing `...rt.Value`
+// for methods whose parameter counts differ across overrides in a class hierarchy.
+func (e *Emitter) methodSignature(cls, member *ast.Node) signature {
+	sig := e.signature(member)
+	if !ast.IsMethodDeclaration(member) || ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) || member.Name() == nil || !ast.IsIdentifier(member.Name()) {
+		return sig
+	}
+	baseCount, ok := e.plan.varOverrideArity(cls, member.Name().Text())
+	if !ok {
+		return sig
+	}
+	var newNames, newTypes, parts, extraPrologue []string
+	for i := 0; i < baseCount && i < len(sig.names); i++ {
+		newNames = append(newNames, sig.names[i])
+		newTypes = append(newTypes, sig.types[i])
+		parts = append(parts, sig.names[i]+" "+sig.types[i])
+	}
+	newNames = append(newNames, "_extra")
+	newTypes = append(newTypes, "...rt.Value")
+	parts = append(parts, "_extra ...rt.Value")
+	for i := baseCount; i < len(sig.names); i++ {
+		idx := i - baseCount
+		pn := sig.names[i]
+		pt := sig.types[i]
+		extraPrologue = append(extraPrologue, "var "+pn+" "+pt)
+		extraPrologue = append(extraPrologue, "if len(_extra) > "+strconv.Itoa(idx)+" && !rt.IsNullish(_extra["+strconv.Itoa(idx)+"]) { "+pn+" = "+e.plan.convertFieldExpr("_extra["+strconv.Itoa(idx)+"]", Dyn, pt)+" }")
+	}
+	sig.names = newNames
+	sig.types = newTypes
+	sig.params = strings.Join(parts, ", ")
+	sig.prologue = append(extraPrologue, sig.prologue...)
+	return sig
+}
+
+// instanceMethod reports a member that is an instance method (including abstract
+// methods) or accessor, with its Go method name and signature.
+func (e *Emitter) instanceMethod(cls, m *ast.Node) (string, signature, bool) {
 	isGet, isSet := ast.IsGetAccessorDeclaration(m), ast.IsSetAccessorDeclaration(m)
-	if (!ast.IsMethodDeclaration(m) && !isGet && !isSet) || m.Body() == nil || ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) {
+	isAbstract := ast.IsMethodDeclaration(m) && ast.HasSyntacticModifier(m, ast.ModifierFlagsAbstract)
+	if (!ast.IsMethodDeclaration(m) && !isGet && !isSet) || (m.Body() == nil && !isAbstract) || ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) {
 		return "", signature{}, false
 	}
 	if ast.IsIdentifier(m.Name()) {
-		return e.methodName(m), e.signature(m), true
+		return e.methodName(m), e.methodSignature(cls, m), true
 	}
 	if goIdent, _, ok := e.computedMemberKey(m.Name()); ok {
-		return goIdent, e.signature(m), true
+		return goIdent, e.methodSignature(cls, m), true
 	}
 	e.fail(m, "computed method name")
 	return "", signature{}, false

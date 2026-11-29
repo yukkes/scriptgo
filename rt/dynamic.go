@@ -14,6 +14,9 @@ func (m *OrderedMap[K, V]) All() iter.Seq2[K, V] {
 	}
 }
 
+// SymbolIterator is the well-known Symbol.iterator value.
+var SymbolIterator = SymbolFor("Symbol.iterator")
+
 // Keys iterates a Map's keys.
 func (m *OrderedMap[K, V]) Keys() iter.Seq[K] {
 	return func(yield func(K) bool) {

@@ -33,8 +33,9 @@ type Plan struct {
 	classes     map[*ast.Node]string
 	// base maps a class declaration to the program class it extends;
 	// derived marks the classes something extends.
-	base    map[*ast.Node]*ast.Node
-	derived map[*ast.Node]bool
+	base         map[*ast.Node]*ast.Node
+	derived      map[*ast.Node]bool
+	varOverrides map[*ast.Node]map[string]int // rootBase -> methodName -> minParamCount when overrides differ in arity
 	// structs, unions and converters generated across all modules.
 	usedNames     map[string]bool
 	implemented   map[*ast.Symbol]bool
@@ -58,7 +59,8 @@ type Plan struct {
 	nodeDefaults  map[string]*BindingSpec
 	boundSyms     map[*ast.Symbol]*boundImportRef
 	boundTypes    map[*ast.Symbol]*boundClassInfo
-	typesImports  map[string]string // alias -> goPkgPath used in scriptgo_types.go
+	boundBases    map[string]boundBaseRef // className -> embedded bound base
+	typesImports  map[string]string       // alias -> goPkgPath used in scriptgo_types.go
 	wsDirBindings map[string]*BindingSpec
 	wsDepInits    map[*Module][]*BindingSpec
 }
@@ -80,6 +82,7 @@ func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		classes:       map[*ast.Node]string{},
 		base:          map[*ast.Node]*ast.Node{},
 		derived:       map[*ast.Node]bool{},
+		varOverrides:  map[*ast.Node]map[string]int{},
 		usedNames:     map[string]bool{},
 		implemented:   map[*ast.Symbol]bool{},
 		structs:       map[string]*structInfo{},
@@ -96,6 +99,7 @@ func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		nodeDefaults:  defaultNodeBindings(),
 		boundSyms:     map[*ast.Symbol]*boundImportRef{},
 		boundTypes:    map[*ast.Symbol]*boundClassInfo{},
+		boundBases:    map[string]boundBaseRef{},
 		typesImports:  map[string]string{},
 		wsDirBindings: map[string]*BindingSpec{},
 		wsDepInits:    map[*Module][]*BindingSpec{},
@@ -130,7 +134,8 @@ func NewPlan(program *compiler.Program, c *checker.Checker) *Plan {
 	return p
 }
 
-// linkClasses records which program class each class extends.
+// linkClasses records which program class each class extends and detects
+// method overrides whose parameter counts differ across a hierarchy.
 func (p *Plan) linkClasses() {
 	for decl := range p.classes {
 		if b := p.extendsExpression(decl); b != nil {
@@ -140,6 +145,64 @@ func (p *Plan) linkClasses() {
 			}
 		}
 	}
+	// Collect min and max param counts per (rootBase, methodName).
+	type arity struct{ min, max int }
+	seen := map[*ast.Node]map[string]arity{}
+	for decl := range p.classes {
+		if !p.inHierarchy(decl) {
+			continue
+		}
+		root := p.rootBase(decl)
+		if seen[root] == nil {
+			seen[root] = map[string]arity{}
+		}
+		for _, m := range decl.Members() {
+			if !ast.IsMethodDeclaration(m) || ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) || m.Name() == nil || !ast.IsIdentifier(m.Name()) {
+				continue
+			}
+			mn := m.Name().Text()
+			n := len(m.Parameters())
+			if cur, ok := seen[root][mn]; ok {
+				if n < cur.min {
+					cur.min = n
+				}
+				if n > cur.max {
+					cur.max = n
+				}
+				seen[root][mn] = cur
+			} else {
+				seen[root][mn] = arity{min: n, max: n}
+			}
+		}
+	}
+	for root, ms := range seen {
+		for mn, a := range ms {
+			if a.min != a.max {
+				if p.varOverrides[root] == nil {
+					p.varOverrides[root] = map[string]int{}
+				}
+				p.varOverrides[root][mn] = a.min
+			}
+		}
+	}
+}
+
+func (p *Plan) rootBase(decl *ast.Node) *ast.Node {
+	for p.base[decl] != nil {
+		decl = p.base[decl]
+	}
+	return decl
+}
+
+func (p *Plan) varOverrideArity(decl *ast.Node, methodName string) (int, bool) {
+	if decl == nil || !p.inHierarchy(decl) {
+		return 0, false
+	}
+	if ms := p.varOverrides[p.rootBase(decl)]; ms != nil {
+		n, ok := ms[methodName]
+		return n, ok
+	}
+	return 0, false
 }
 
 // extendsExpression is the expression after `extends`, or nil.

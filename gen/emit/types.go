@@ -33,13 +33,14 @@ func GoName(name string) string {
 }
 
 type typeMapper struct {
-	c          *checker.Checker
-	plan       *Plan
-	classOf    func(*ast.Symbol) string
-	classType  func(*ast.Symbol) string
-	isLib      func(*ast.Symbol) bool
-	onBoundUse func(*BindingSpec)
-	onFetchUse func()
+	c               *checker.Checker
+	plan            *Plan
+	classOf         func(*ast.Symbol) string
+	classType       func(*ast.Symbol) string
+	isLib           func(*ast.Symbol) bool
+	onBoundUse      func(*BindingSpec)
+	onFetchUse      func()
+	eraseTypeParams bool
 }
 
 // isOptType reports whether t is "rt.Opt[T]" and returns T.
@@ -201,12 +202,19 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		return Dyn
 	}
 	if t.IsUnion() {
-		allBool := true
+		allBool, allStr, allNum := true, true, true
 		for _, p := range t.Types() {
 			allBool = allBool && m.isBoolean(p)
+			allStr = allStr && m.isString(p)
+			allNum = allNum && m.isNumber(p)
 		}
-		if allBool {
+		switch {
+		case allBool:
 			return "bool"
+		case allStr:
+			return "string"
+		case allNum:
+			return "float64"
 		}
 		if m.plan != nil {
 			if u := m.plan.resolveDiscriminatedUnion(t, m); u != "" {
@@ -260,7 +268,28 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		return "*rt.OrderedMap[" + m.goType(k) + ", " + m.goType(v) + "]"
 	}
 	if cls := m.className(t); cls != "" {
-		return m.classType(t.Symbol())
+		base := m.classType(t.Symbol())
+		if d := m.plan.declarationOf(t.Symbol()); d != nil && len(d.TypeParameters()) > 0 {
+			if t.ObjectFlags()&checker.ObjectFlagsReference != 0 {
+				if ta := m.c.GetTypeArguments(t); len(ta) > 0 {
+					args := make([]string, len(ta))
+					for i, a := range ta {
+						gt := m.goType(a)
+						if gt == "" {
+							gt = Dyn
+						}
+						args[i] = gt
+					}
+					return base + "[" + strings.Join(args, ", ") + "]"
+				}
+			}
+			args := make([]string, len(d.TypeParameters()))
+			for i, tp := range d.TypeParameters() {
+				args[i] = GoName(tp.Name().Text())
+			}
+			return base + "[" + strings.Join(args, ", ") + "]"
+		}
+		return base
 	}
 	if m.plan != nil {
 		if s := t.Symbol(); s != nil {
@@ -318,16 +347,31 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		}
 	}
 	if t.Flags()&checker.TypeFlagsTypeParameter != 0 && t.Symbol() != nil {
+		if m.eraseTypeParams {
+			if c := m.c.GetBaseConstraintOfType(t); c != nil && c != t {
+				return m.goType(c)
+			}
+			return Dyn
+		}
 		return GoName(t.Symbol().Name)
 	}
 	sigs := m.c.GetSignaturesOfType(t, checker.SignatureKindCall)
 	if len(sigs) == 1 && len(m.c.GetPropertiesOfType(t)) == 0 {
 		sig := sigs[0]
+		savedErase := m.eraseTypeParams
+		if len(sig.TypeParameters()) > 0 {
+			m.eraseTypeParams = true
+		}
 		var params []string
 		for _, p := range sig.Parameters() {
-			params = append(params, m.goType(m.c.GetTypeOfSymbol(p)))
+			pt := m.goType(m.c.GetTypeOfSymbol(p))
+			if pt == "" {
+				pt = Dyn
+			}
+			params = append(params, pt)
 		}
 		ret := m.goType(m.c.GetReturnTypeOfSignature(sig))
+		m.eraseTypeParams = savedErase
 		if ret != "" {
 			ret = " " + ret
 		}

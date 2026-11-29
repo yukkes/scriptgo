@@ -73,7 +73,7 @@ func WriteFileSync(path string, data rt.Value) {
 	rt.Must0(os.WriteFile(path, raw, 0o644))
 }
 
-func AppendFileSync(path string, data rt.Value) {
+func AppendFileSync(path string, data rt.Value, _ ...rt.Value) {
 	var raw []byte
 	switch x := data.(type) {
 	case string:
@@ -109,16 +109,63 @@ func MkdirSync(path string, opts ...rt.Value) {
 	}
 }
 
-func ReaddirSync(path string) *rt.Array[string] {
+// Dirent is a Node.js fs.Dirent returned by readdirSync(p, { withFileTypes: true }).
+type Dirent struct {
+	Name   string
+	isDir  bool
+	isFile bool
+	isLink bool
+}
+
+func (d *Dirent) IsDirectory() bool    { return d.isDir }
+func (d *Dirent) IsFile() bool         { return d.isFile }
+func (d *Dirent) IsSymbolicLink() bool { return d.isLink }
+func (d *Dirent) GetField(name string) (rt.Value, bool) {
+	if name == "name" {
+		return d.Name, true
+	}
+	return nil, false
+}
+func (d *Dirent) SetField(string, rt.Value) bool { return false }
+func (d *Dirent) HasMethod(name string) bool {
+	return name == "isDirectory" || name == "isFile" || name == "isSymbolicLink"
+}
+func (d *Dirent) CallMethod(name string, _ ...rt.Value) (rt.Value, bool) {
+	switch name {
+	case "isDirectory":
+		return d.isDir, true
+	case "isFile":
+		return d.isFile, true
+	case "isSymbolicLink":
+		return d.isLink, true
+	}
+	return nil, false
+}
+
+func ReaddirSync(path string, opts ...rt.Value) rt.Value {
 	entries, err := os.ReadDir(path)
 	if err != nil {
 		rt.Throw(rt.NewError(err.Error()))
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	withTypes := len(opts) > 0 && !rt.IsNullish(opts[0]) && rt.Truthy(rt.GetProp(opts[0], "withFileTypes"))
+	if withTypes {
+		out := make([]rt.Value, len(entries))
+		for i, e := range entries {
+			mode := e.Type()
+			out[i] = &Dirent{
+				Name:   e.Name(),
+				isDir:  e.IsDir(),
+				isFile: mode.IsRegular(),
+				isLink: mode&os.ModeSymlink != 0,
+			}
+		}
+		return rt.NewArray(out...)
 	}
 	out := make([]string, len(entries))
 	for i, e := range entries {
 		out[i] = e.Name()
 	}
-	sort.Strings(out)
 	return rt.FromSlice(out)
 }
 

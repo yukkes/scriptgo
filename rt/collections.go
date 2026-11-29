@@ -1,6 +1,7 @@
 package rt
 
 import (
+	"reflect"
 	"sort"
 	"strings"
 )
@@ -334,9 +335,29 @@ func sliceBounds(n int, args []float64) (int, int) {
 	return start, end
 }
 
+type funcKey struct{ ptr uintptr }
+
+func mapKey(k any) any {
+	if k == nil {
+		return nil
+	}
+	switch k.(type) {
+	case string, float64, bool, int:
+		return k
+	}
+	rv := reflect.ValueOf(k)
+	switch rv.Kind() {
+	case reflect.Func:
+		return funcKey{ptr: rv.Pointer()}
+	case reflect.Slice, reflect.Map:
+		return funcKey{ptr: rv.Pointer()}
+	}
+	return k
+}
+
 // OrderedMap is a JavaScript Map: iteration follows insertion order.
-type OrderedMap[K comparable, V any] struct {
-	index map[K]int
+type OrderedMap[K any, V any] struct {
+	index map[any]int
 	keys  []K
 	vals  []V
 	live  []bool
@@ -344,8 +365,8 @@ type OrderedMap[K comparable, V any] struct {
 }
 
 // NewMap builds an empty Map.
-func NewMap[K comparable, V any]() *OrderedMap[K, V] {
-	return &OrderedMap[K, V]{index: map[K]int{}}
+func NewMap[K any, V any]() *OrderedMap[K, V] {
+	return &OrderedMap[K, V]{index: map[any]int{}}
 }
 
 // Size is the size property.
@@ -353,7 +374,7 @@ func (m *OrderedMap[K, V]) Size() float64 { return float64(m.size) }
 
 // Get is Map.prototype.get; a missing key yields the zero value.
 func (m *OrderedMap[K, V]) Get(k K) V {
-	if i, ok := m.index[k]; ok {
+	if i, ok := m.index[mapKey(k)]; ok {
 		return m.vals[i]
 	}
 	var zero V
@@ -363,7 +384,7 @@ func (m *OrderedMap[K, V]) Get(k K) V {
 // GetValue is Map.prototype.get returning Value, so missing keys yield undefined
 // even when V is a primitive type such as float64 or string.
 func (m *OrderedMap[K, V]) GetValue(k K) Value {
-	if i, ok := m.index[k]; ok {
+	if i, ok := m.index[mapKey(k)]; ok {
 		return m.vals[i]
 	}
 	return Undefined
@@ -385,17 +406,18 @@ func (m *OrderedMap[K, V]) ValuesArray() *Array[V] {
 
 // Has is Map.prototype.has.
 func (m *OrderedMap[K, V]) Has(k K) bool {
-	_, ok := m.index[k]
+	_, ok := m.index[mapKey(k)]
 	return ok
 }
 
 // Set is Map.prototype.set.
 func (m *OrderedMap[K, V]) Set(k K, v V) *OrderedMap[K, V] {
-	if i, ok := m.index[k]; ok {
+	mk := mapKey(k)
+	if i, ok := m.index[mk]; ok {
 		m.vals[i] = v
 		return m
 	}
-	m.index[k] = len(m.keys)
+	m.index[mk] = len(m.keys)
 	m.keys = append(m.keys, k)
 	m.vals = append(m.vals, v)
 	m.live = append(m.live, true)
@@ -405,11 +427,12 @@ func (m *OrderedMap[K, V]) Set(k K, v V) *OrderedMap[K, V] {
 
 // Delete is Map.prototype.delete.
 func (m *OrderedMap[K, V]) Delete(k K) bool {
-	i, ok := m.index[k]
+	mk := mapKey(k)
+	i, ok := m.index[mk]
 	if !ok {
 		return false
 	}
-	delete(m.index, k)
+	delete(m.index, mk)
 	m.live[i] = false
 	var zero V
 	m.vals[i] = zero
@@ -438,12 +461,12 @@ func ArrayElem[T any](a *Array[T], i float64) Value {
 }
 
 // OrderedSet is a JavaScript Set: iteration follows insertion order.
-type OrderedSet[T comparable] struct {
+type OrderedSet[T any] struct {
 	m *OrderedMap[T, struct{}]
 }
 
 // NewSet builds a Set from initial values.
-func NewSet[T comparable](values ...T) *OrderedSet[T] {
+func NewSet[T any](values ...T) *OrderedSet[T] {
 	s := &OrderedSet[T]{m: NewMap[T, struct{}]()}
 	for _, v := range values {
 		s.m.Set(v, struct{}{})

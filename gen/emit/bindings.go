@@ -184,7 +184,7 @@ func defaultNodeBindings() map[string]*BindingSpec {
 		"fs": {
 			Package: "scriptgo/rt/node/fs",
 			Types:   map[string]string{"Stats": "*Stats"},
-			Dynamic: []string{"readFileSync"},
+			Dynamic: []string{"readFileSync", "readdirSync"},
 		},
 		"fs/promises": {
 			Package:  "scriptgo/rt/node/fspromises",

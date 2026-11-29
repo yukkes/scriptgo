@@ -69,11 +69,18 @@ func ExecSync(command string, opts ...rt.Value) rt.Value {
 	return rt.BytesFromSlice(out, true)
 }
 
+// ChildStream wraps a child process stdio stream with EventEmitter + SetEncoding.
+type ChildStream struct {
+	*nodeevents.EventEmitter
+}
+
+func (s *ChildStream) SetEncoding(_ string) *ChildStream { return s }
+
 // ChildProcess represents a spawned child process returned by spawn().
 type ChildProcess struct {
 	*nodeevents.EventEmitter
-	Stdout *nodeevents.EventEmitter
-	Stderr *nodeevents.EventEmitter
+	Stdout *ChildStream
+	Stderr *ChildStream
 	cmd    *exec.Cmd
 	Pid    float64
 	Killed bool
@@ -92,8 +99,8 @@ func Spawn(file string, args *rt.Array[string], opts ...rt.Value) *ChildProcess 
 	applyOpts(cmd, opts...)
 	cp := &ChildProcess{
 		EventEmitter: nodeevents.NewEventEmitter(),
-		Stdout:       nodeevents.NewEventEmitter(),
-		Stderr:       nodeevents.NewEventEmitter(),
+		Stdout:       &ChildStream{EventEmitter: nodeevents.NewEventEmitter()},
+		Stderr:       &ChildStream{EventEmitter: nodeevents.NewEventEmitter()},
 		cmd:          cmd,
 	}
 	stdoutPipe, err1 := cmd.StdoutPipe()

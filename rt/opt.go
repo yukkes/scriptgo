@@ -30,6 +30,9 @@ func (o Opt[T]) OptValue() Value {
 	return o.V
 }
 
+// ToValue aliases OptValue for convenient conversion to dynamic Value.
+func (o Opt[T]) ToValue() Value { return o.OptValue() }
+
 // OptFrom extracts an Opt[T] from a dynamic Value.
 func OptFrom[T any](v Value) Opt[T] {
 	if IsNullish(v) {

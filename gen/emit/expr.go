@@ -79,8 +79,16 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		if fromEl == Dyn {
 			return "rt.Map[rt.Value, " + toEl + "](" + x.c + ", func(_e rt.Value, _ float64) " + toEl + " { return " + e.coerce(expr{c: "_e", t: Dyn}, toEl, n) + " })"
 		}
+		if toEl == Dyn {
+			return "rt.NewArray[rt.Value](rt.ToValues(" + x.c + ".Items)...)"
+		}
 		if fromSt, toSt := e.plan.structOf(fromEl), e.plan.structOf(toEl); fromSt != nil && toSt != nil {
 			return "rt.Map[" + fromEl + ", " + toEl + "](" + x.c + ", func(_e " + fromEl + ", _ float64) " + toEl + " { return " + e.plan.structConv(fromSt, toSt) + "(_e) })"
+		}
+	}
+	if strings.HasPrefix(x.t, "*") {
+		if bb, ok := e.plan.boundBases[x.t[1:]]; ok && bb.goType == want {
+			return x.c + "." + bb.field
 		}
 	}
 	if hasPrefix(x.t, "func(") && hasPrefix(want, "func(") {
@@ -252,6 +260,9 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 			return e.recordLiteral(n.Expression(), want)
 		}
 		inner := e.expr(n.Expression())
+		if ast.IsAsExpression(n) && want == Dyn && inner.t != Dyn {
+			return expr{c: "rt.Value(" + e.coerce(inner, Dyn, n.Expression()) + ")", t: Dyn}
+		}
 		if inner.t == Dyn && want != "" && want != Dyn {
 			return expr{c: e.coerce(inner, want, n), t: want}
 		}
@@ -348,6 +359,8 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 		return e.deleteExpr(n)
 	case n.Kind == ast.KindTypeOfExpression:
 		return expr{c: "rt.TypeOf(" + e.expr(n.Expression()).c + ")", t: "string"}
+	case n.Kind == ast.KindMetaProperty:
+		return expr{c: "rt.NewObject(\"url\", " + strconv.Quote("file://"+e.sf.FileName()) + ")", t: Dyn}
 	case n.Kind == ast.KindVoidExpression:
 		return expr{c: "func() rt.Value { " + e.simpleStatement(n.Expression()) + "; return rt.Undefined }()", t: Dyn}
 	case n.Kind == ast.KindYieldExpression:
@@ -407,6 +420,11 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	t := e.goTypeOf(n)
 	name := GoName(n.Text())
 	s := e.c.GetSymbolAtLocation(n)
+	if n.Parent != nil && ast.IsShorthandPropertyAssignment(n.Parent) {
+		if vs := e.c.GetShorthandAssignmentValueSymbol(n.Parent); vs != nil {
+			s = vs
+		}
+	}
 	if ref, ok := e.plan.boundSyms[s]; ok && !ref.isNamespace {
 		e.useAlias(ref.spec.Alias, ref.spec.Package)
 		goId := ref.spec.Alias + "." + GoExportName(ref.exportName)
@@ -426,7 +444,7 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		}
 	}
 	if d := e.plan.declarationOf(s); d != nil {
-		if (ast.IsVariableDeclaration(d) || ast.IsParameterDeclaration(d)) && ast.IsIdentifier(d.Name()) {
+		if (ast.IsVariableDeclaration(d) || ast.IsParameterDeclaration(d) || ast.IsBindingElement(d)) && ast.IsIdentifier(d.Name()) {
 			// The Go variable keeps its declared type; narrowing does not change it.
 			declT := e.m.goType(e.c.GetTypeAtLocation(d.Name()))
 			if declT == "" {
@@ -1008,6 +1026,11 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 	if ast.IsFunctionExpression(n) && containsThis(n.Body()) {
 		e.fail(n, "function expression using this")
 	}
+	savedErase := e.m.eraseTypeParams
+	if len(n.TypeParameters()) > 0 {
+		e.m.eraseTypeParams = true
+		defer func() { e.m.eraseTypeParams = savedErase }()
+	}
 	isAsync := ast.HasSyntacticModifier(n, ast.ModifierFlagsAsync)
 	sig := e.signature(n)
 	if len(wantRet) > 0 {
@@ -1423,15 +1446,25 @@ func parseGoFuncSig(t string) (params []string, ret string, ok bool) {
 func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 	fromP, fromR, ok1 := parseGoFuncSig(x.t)
 	toP, toR, ok2 := parseGoFuncSig(want)
-	if !ok1 || !ok2 || len(fromP) > len(toP) {
+	if !ok1 || !ok2 {
+		return "", false
+	}
+	fromVariadic := len(fromP) > 0 && strings.HasPrefix(fromP[len(fromP)-1], "...")
+	if !fromVariadic && len(fromP) > len(toP) {
 		return "", false
 	}
 	fnVar := e.fresh("fn")
 	var decls, callArgs []string
 	for i, tp := range toP {
+		if strings.HasPrefix(tp, "...") {
+			return "", false
+		}
 		pName := "_p" + strconv.Itoa(i)
 		decls = append(decls, pName+" "+tp)
-		if i < len(fromP) {
+		if fromVariadic && i >= len(fromP)-1 {
+			el := fromP[len(fromP)-1][3:]
+			callArgs = append(callArgs, e.coerce(expr{c: pName, t: tp}, el, n))
+		} else if i < len(fromP) {
 			callArgs = append(callArgs, e.coerce(expr{c: pName, t: tp}, fromP[i], n))
 		}
 	}

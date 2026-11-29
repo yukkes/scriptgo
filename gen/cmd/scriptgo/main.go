@@ -61,6 +61,9 @@ func newProgram(files []string) *compiler.Program {
 		NoEmit:                     core.TSTrue,
 		SkipLibCheck:               core.TSTrue,
 	}
+	if _, err := os.Stat(filepath.Join(cwd, "node_modules", "@types", "node")); err == nil {
+		opts.Types = []string{"node"}
+	}
 	paths := tspath.ComparePathsOptions{CurrentDirectory: cwd, UseCaseSensitiveFileNames: true}
 	config := tsoptions.NewParsedCommandLine(opts, files, paths)
 	return compiler.NewProgram(compiler.ProgramOptions{Host: host, Config: config})
@@ -211,7 +214,7 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 				}
 				return nil
 			}
-			if strings.HasSuffix(path, ".ts") && !strings.HasSuffix(path, ".d.ts") {
+			if strings.HasSuffix(path, ".ts") && !strings.HasSuffix(path, ".d.ts") && !strings.HasSuffix(path, ".test.ts") {
 				abs, _ := filepath.Abs(path)
 				allFiles = append(allFiles, abs)
 			}

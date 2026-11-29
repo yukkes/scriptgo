@@ -67,9 +67,36 @@ func (e *Emitter) statement(n *ast.Node) {
 	}
 }
 
+func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
+	for _, s := range stmts {
+		if !ast.IsVariableStatement(s) {
+			continue
+		}
+		for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+			if !ast.IsIdentifier(d.Name()) || d.Initializer() == nil {
+				continue
+			}
+			init := d.Initializer()
+			if !(ast.IsArrowFunction(init) || ast.IsFunctionExpression(init)) {
+				continue
+			}
+			sym := e.c.GetSymbolAtLocation(d.Name())
+			if sym != nil && e.topLevel[sym] {
+				continue
+			}
+			name := GoName(d.Name().Text())
+			t := e.declaredType(d)
+			e.line("var %s %s", name, t)
+			e.predeclared[d] = true
+		}
+	}
+}
+
 func (e *Emitter) block(n *ast.Node) {
 	e.indent++
-	for _, s := range n.Statements() {
+	stmts := n.Statements()
+	e.predeclareClosures(stmts)
+	for _, s := range stmts {
 		e.statement(s)
 	}
 	e.indent--
@@ -103,7 +130,10 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 		}
 		if init := d.Initializer(); init != nil {
 			v := e.coerce(e.expr(init), t, init)
-			if top {
+			if top || e.predeclared[d] {
+				e.line("%s = %s", name, v)
+			} else if ast.IsArrowFunction(init) || ast.IsFunctionExpression(init) {
+				e.line("var %s %s", name, t)
 				e.line("%s = %s", name, v)
 			} else {
 				e.line("var %s %s = %s", name, t, v)
@@ -717,7 +747,9 @@ func (e *Emitter) assignment(x *ast.Node) string {
 	}
 	return e.store(be.Left, func(cur string) string {
 		right := e.expr(be.Right)
-		return e.binaryCode(op, expr{c: cur, t: e.lvalueType(be.Left)}, right, be.Left, be.Right, x)
+		lvT := e.lvalueType(be.Left)
+		res := e.binaryCode(op, expr{c: cur, t: lvT}, right, be.Left, be.Right, x)
+		return e.coerce(expr{c: res, t: binaryResultType(op, expr{t: lvT}, right)}, lvT, x)
 	})
 }
 

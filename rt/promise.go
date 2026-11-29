@@ -29,9 +29,13 @@ func NewPromise[T any]() *Promise[T] {
 }
 
 // NewPromiseExecutor is `new Promise((resolve, reject) => ...)`.
-func NewPromiseExecutor[T any](executor func(resolve func(Value), reject func(Value))) *Promise[T] {
+func NewPromiseExecutor[T any](executor func(resolve func(...Value), reject func(...Value))) *Promise[T] {
 	p := NewPromise[T]()
-	resolve := func(v Value) {
+	resolve := func(args ...Value) {
+		var v Value = Undefined
+		if len(args) > 0 {
+			v = args[0]
+		}
 		if pa, ok := v.(promiseAny); ok {
 			pa.onSettledAny(func() {
 				defer func() {
@@ -70,7 +74,14 @@ func NewPromiseExecutor[T any](executor func(resolve func(Value), reject func(Va
 				panic(r)
 			}
 		}()
-		executor(resolve, p.Reject)
+		reject := func(args ...Value) {
+			var reason Value = Undefined
+			if len(args) > 0 {
+				reason = args[0]
+			}
+			p.Reject(reason)
+		}
+		executor(resolve, reject)
 	}()
 	return p
 }

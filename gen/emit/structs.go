@@ -195,6 +195,9 @@ func (p *Plan) populateStruct(st *structInfo, props []*ast.Symbol, m *typeMapper
 }
 
 func (p *Plan) buildFields(props []*ast.Symbol, m *typeMapper) []structField {
+	savedErase := m.eraseTypeParams
+	m.eraseTypeParams = true
+	defer func() { m.eraseTypeParams = savedErase }()
 	used := map[string]int{}
 	fields := make([]structField, 0, len(props))
 	for _, prop := range props {
@@ -209,11 +212,17 @@ func (p *Plan) buildFields(props []*ast.Symbol, m *typeMapper) []structField {
 		}
 		gn := fieldGoName(prop.Name)
 		if p.Exported {
-			gn = GoExportName(prop.Name)
+			gn = GoExportName(gn)
 		}
-		if used[gn] > 0 {
-			gn = fmt.Sprintf("%s_%d", gn, used[gn])
+		base := gn
+		if used[base] > 0 {
+			gn = fmt.Sprintf("%s_%d", base, used[base])
+			for used[gn] > 0 {
+				used[base]++
+				gn = fmt.Sprintf("%s_%d", base, used[base])
+			}
 		}
+		used[base]++
 		used[gn]++
 		fields = append(fields, structField{
 			tsName:   prop.Name,
@@ -311,6 +320,38 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 	}
 	if fromSt, toSt := p.structOf(fromType), p.structOf(toType); fromSt != nil && toSt != nil {
 		return p.structConv(fromSt, toSt) + "(" + src + ")"
+	}
+	if strings.HasPrefix(fromType, "*rt.Array[") && strings.HasPrefix(toType, "*rt.Array[") {
+		fromEl := fromType[len("*rt.Array[") : len(fromType)-1]
+		toEl := toType[len("*rt.Array[") : len(toType)-1]
+		if toEl == Dyn {
+			return "rt.NewArray[rt.Value](rt.ToValues(" + src + ".Items)...)"
+		}
+		return "rt.Map[" + fromEl + ", " + toEl + "](" + src + ", func(_e " + fromEl + ", _ float64) " + toEl + " { return " + p.convertFieldExpr("_e", fromEl, toEl) + " })"
+	}
+	if strings.HasPrefix(fromType, "func(") && strings.HasPrefix(toType, "func(") {
+		fromP, fromR, ok1 := parseGoFuncSig(fromType)
+		toP, toR, ok2 := parseGoFuncSig(toType)
+		if ok1 && ok2 && len(fromP) <= len(toP) {
+			var decls, callArgs []string
+			for i, tp := range toP {
+				pn := fmt.Sprintf("_p%d", i)
+				decls = append(decls, pn+" "+tp)
+				if i < len(fromP) {
+					callArgs = append(callArgs, p.convertFieldExpr(pn, tp, fromP[i]))
+				}
+			}
+			call := "_fn(" + strings.Join(callArgs, ", ") + ")"
+			var body string
+			if toR == "" {
+				body = call
+			} else if fromR == "" {
+				body = call + "; return " + zeroOf(toR)
+			} else {
+				body = "return " + p.convertFieldExpr(call, fromR, toR)
+			}
+			return "func(_fn " + fromType + ") " + toType + " { if _fn == nil { return nil }; return func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " } }(" + src + ")"
+		}
 	}
 	if fromType == Dyn {
 		if toSt := p.structOf(toType); toSt != nil {
@@ -420,9 +461,20 @@ func (p *Plan) EmitTypesFile() string {
 
 	// Emit GetField/SetField ONLY for program classes that can enter rt.Value.
 	for _, clsName := range p.dynClassOrder {
-		fields, ok := p.classFields[clsName]
+		rawFields, ok := p.classFields[clsName]
 		if !ok {
 			continue
+		}
+		// Deduplicate fields by tsName, keeping the most derived (last) declaration.
+		lastIdx := map[string]int{}
+		for i, f := range rawFields {
+			lastIdx[f.tsName] = i
+		}
+		var fields []structField
+		for i, f := range rawFields {
+			if lastIdx[f.tsName] == i {
+				fields = append(fields, f)
+			}
 		}
 		b.WriteString(fmt.Sprintf("func (s *%s) GetField(name string) (rt.Value, bool) {\n\tswitch name {\n", clsName))
 		for _, f := range fields {

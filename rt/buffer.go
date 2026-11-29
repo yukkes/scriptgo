@@ -3,6 +3,7 @@ package rt
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -232,6 +233,61 @@ func (b *Bytes) Equals(other *Bytes) bool {
 		return false
 	}
 	return bytes.Equal(b.Data, other.Data)
+}
+
+func (b *Bytes) ReadUInt8(offset ...float64) float64 {
+	i := 0
+	if len(offset) > 0 {
+		i = int(offset[0])
+	}
+	if i < 0 || i >= len(b.Data) {
+		Throw(NewError("Index out of range"))
+	}
+	return float64(b.Data[i])
+}
+
+func (b *Bytes) ReadUInt16BE(offset ...float64) float64 {
+	i := 0
+	if len(offset) > 0 {
+		i = int(offset[0])
+	}
+	if i < 0 || i+2 > len(b.Data) {
+		Throw(NewError("Index out of range"))
+	}
+	return float64(binary.BigEndian.Uint16(b.Data[i : i+2]))
+}
+
+func (b *Bytes) ReadUInt16LE(offset ...float64) float64 {
+	i := 0
+	if len(offset) > 0 {
+		i = int(offset[0])
+	}
+	if i < 0 || i+2 > len(b.Data) {
+		Throw(NewError("Index out of range"))
+	}
+	return float64(binary.LittleEndian.Uint16(b.Data[i : i+2]))
+}
+
+func (b *Bytes) ReadUInt32BE(offset ...float64) float64 {
+	i := 0
+	if len(offset) > 0 {
+		i = int(offset[0])
+	}
+	if i < 0 || i+4 > len(b.Data) {
+		Throw(NewError("Index out of range"))
+	}
+	return float64(binary.BigEndian.Uint32(b.Data[i : i+4]))
+}
+
+func (b *Bytes) ReadUInt32LE(offset ...float64) float64 {
+	i := 0
+	if len(offset) > 0 {
+		i = int(offset[0])
+	}
+	if i < 0 || i+4 > len(b.Data) {
+		Throw(NewError("Index out of range"))
+	}
+	return float64(binary.LittleEndian.Uint32(b.Data[i : i+4]))
 }
 
 // ToString encodes the bytes using utf8 (default), hex, base64, base64url, latin1, or ascii.
