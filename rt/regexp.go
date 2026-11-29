@@ -411,31 +411,6 @@ func StrSplitRe(s string, r *RegExp) *Array[string] {
 	return NewArray(out...)
 }
 
-// GetIndex reads v[i] on a dynamic value with a numeric index.
-func GetIndex(v Value, i float64) Value {
-	switch x := v.(type) {
-	case *MatchArray:
-		n := int(i)
-		if float64(n) == i && n >= 0 && n < len(x.Items) {
-			return x.Items[n]
-		}
-		return Undefined
-	case arrayLike:
-		items := x.inspectValues()
-		n := int(i)
-		if float64(n) == i && n >= 0 && n < len(items) {
-			return items[n]
-		}
-		return Undefined
-	case string:
-		if i >= 0 && i < StrLen(x) {
-			return StrCharAt(x, i)
-		}
-		return Undefined
-	}
-	return GetProp(v, NumberToString(i))
-}
-
 // ReplaceArg is argument i of a replace callback: the match and its groups,
 // then the offset, then the input.
 func ReplaceArg(groups []Value, offset float64, input string, i int) Value {

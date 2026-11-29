@@ -56,8 +56,8 @@
   - `Number.isFinite` / `isNaN` / `isSafeInteger` / `parseInt` / `parseFloat`、`toFixed`、`toString(radix)`、グローバル `isFinite` / `parseFloat`、`Math.random` / `sign`、`Object.keys` / `values` / `entries` / `assign` / `freeze`、`Symbol` / `Symbol.for`、`structuredClone` に対応。
 - [x] **`Intl.Segmenter` 組み込み**（`rt/segmenter.go`, `gen/emit/`, `examples/builtins.ts`）
   - グラフェム（ZWJ 絵文字・国旗・結合文字含む）・単語・文分割と `.containing()` を実装し、`examples/builtins.ts` が Node と一致する。
-- [ ] **`tui` パッケージの構文ブロッカー 0 件の確認**
-  - 完了条件: `scriptgo scan` を Pi の `tui` 全 47 ファイルに実行し、未束縛の外部 `import` 以外の `blockedUnits` が **0** になる。
+- [x] **`tui` パッケージの構文ブロッカー 0 件の確認**
+  - 完了条件達成: `scriptgo scan` を Pi 1.7.0 の `tui` 全 47 ファイル（858 トップレベル文）に実行し、未束縛の外部 npm 依存（`get-east-asian-width`, `marked`, `marked-cjk-friendly` の 4 件）以外の `blockedUnits` が **0** であることを確認。
 
 ---
 

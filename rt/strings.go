@@ -260,6 +260,41 @@ func StrTrimStart(s string) string { return strings.TrimLeftFunc(s, unicode.IsSp
 // StrTrimEnd is String.prototype.trimEnd.
 func StrTrimEnd(s string) string { return strings.TrimRightFunc(s, unicode.IsSpace) }
 
+// StrLocaleCompare implements String.prototype.localeCompare.
+func StrLocaleCompare(a, b string) float64 {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+// StrChars splits a string into Unicode code point strings (for [...str] / for-of).
+func StrChars(s string) []string {
+	var out []string
+	for _, r := range s {
+		out = append(out, string(r))
+	}
+	return out
+}
+
+// StringRaw is String.raw(template, ...substitutions).
+func StringRaw(raw *Array[string], vals ...Value) string {
+	if raw == nil || len(raw.Items) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, part := range raw.Items {
+		b.WriteString(part)
+		if i < len(vals) {
+			b.WriteString(ToString(vals[i]))
+		}
+	}
+	return b.String()
+}
+
 // StrReplaceFunc is String.prototype.replace / replaceAll with a string pattern and callback.
 func StrReplaceFunc(s, pattern string, f func(groups []Value, offset float64, input string) string, all bool) string {
 	if pattern == "" {

@@ -1,6 +1,7 @@
 package emit
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
@@ -10,6 +11,82 @@ type field struct {
 	name, tsName, tsParamName, typ string
 	init                           *ast.Node
 	param                          bool
+	computedKey                    string // Go expression for symbol/string key, when computed
+}
+
+func (e *Emitter) computedMemberKey(nameNode *ast.Node) (goIdent, keyExpr string, ok bool) {
+	if !ast.IsComputedPropertyName(nameNode) {
+		return "", "", false
+	}
+	ex := nameNode.AsComputedPropertyName().Expression
+	if ast.IsIdentifier(ex) {
+		return "sym_" + ex.Text(), e.identifier(ex).c, true
+	}
+	if ast.IsStringLiteral(ex) {
+		return e.plan.memberGoName(ex.Text()), strconv.Quote(ex.Text()), true
+	}
+	return "", "", false
+}
+
+// staticFields lists static property declarations of a class.
+func (e *Emitter) staticFields(n *ast.Node) []field {
+	var out []field
+	for _, member := range n.Members() {
+		if !ast.IsPropertyDeclaration(member) || !ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
+			continue
+		}
+		if !ast.IsIdentifier(member.Name()) {
+			e.fail(member, "computed static field")
+		}
+		out = append(out, field{
+			name:   e.plan.memberGoName(member.Name().Text()),
+			tsName: member.Name().Text(),
+			typ:    e.paramType(member),
+			init:   member.Initializer(),
+		})
+	}
+	return out
+}
+
+// boundBaseClass resolves `class X extends BoundClass` (e.g. EventEmitter).
+func (e *Emitter) boundBaseClass(n *ast.Node) (*boundClassInfo, string) {
+	ext := e.plan.extendsExpression(n)
+	if ext == nil || e.plan.base[n] != nil {
+		return nil, ""
+	}
+	var bi *boundClassInfo
+	if ast.IsIdentifier(ext) {
+		sym := e.c.GetSymbolAtLocation(ext)
+		if ref, ok := e.plan.boundSyms[sym]; ok && !ref.isNamespace {
+			goName := GoExportName(ref.exportName)
+			goType := "*" + ref.spec.Alias + "." + goName
+			if custom, ok := ref.spec.Types[ref.exportName]; ok {
+				if strings.Contains(custom, ".") {
+					goType = custom
+				} else if strings.HasPrefix(custom, "*") {
+					goType = "*" + ref.spec.Alias + "." + custom[1:]
+				} else {
+					goType = ref.spec.Alias + "." + custom
+				}
+			}
+			bi = &boundClassInfo{spec: ref.spec, goType: goType, newFunc: ref.spec.Alias + ".New" + goName}
+		} else if sym != nil {
+			bi = e.plan.lookupBoundType(sym)
+		}
+	}
+	if bi == nil {
+		if t := e.c.GetTypeAtLocation(ext); t != nil && t.Symbol() != nil {
+			bi = e.plan.lookupBoundType(t.Symbol())
+		}
+	}
+	if bi == nil {
+		return nil, ""
+	}
+	bare := strings.TrimPrefix(bi.goType, "*")
+	if dot := strings.LastIndexByte(bare, '.'); dot >= 0 {
+		return bi, bare[dot+1:]
+	}
+	return bi, bare
 }
 
 // fields lists a class's own fields in the order JavaScript defines them:
@@ -21,12 +98,15 @@ func (e *Emitter) fields(n *ast.Node) (fields []field, ctor *ast.Node) {
 		switch {
 		case ast.IsPropertyDeclaration(member):
 			if ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
-				e.fail(member, "static field")
+				continue
 			}
-			if !ast.IsIdentifier(member.Name()) {
+			if ast.IsIdentifier(member.Name()) {
+				fields = append(fields, field{name: e.plan.memberGoName(member.Name().Text()), tsName: member.Name().Text(), typ: e.paramType(member), init: member.Initializer()})
+			} else if goIdent, keyExpr, ok := e.computedMemberKey(member.Name()); ok {
+				fields = append(fields, field{name: goIdent, tsName: goIdent, typ: e.paramType(member), init: member.Initializer(), computedKey: keyExpr})
+			} else {
 				e.fail(member, "computed or private field name")
 			}
-			fields = append(fields, field{name: e.plan.memberGoName(member.Name().Text()), tsName: member.Name().Text(), typ: e.paramType(member), init: member.Initializer()})
 		case ast.IsConstructorDeclaration(member):
 			if member.Body() == nil {
 				continue
@@ -68,16 +148,32 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	if e.plan.nameOf(n) == "" {
 		e.fail(n, "anonymous class")
 	}
-	if e.plan.extendsExpression(n) != nil && e.plan.base[n] == nil {
+	boundBase, boundBaseField := e.boundBaseClass(n)
+	if e.plan.extendsExpression(n) != nil && e.plan.base[n] == nil && boundBase == nil {
 		e.fail(n, "class extending a library class")
+	}
+	if boundBase != nil {
+		e.useAlias(boundBase.spec.Alias, boundBase.spec.Package)
 	}
 	name := e.plan.nameOf(n)
 	hier := e.plan.inHierarchy(n)
 	base := e.plan.base[n]
 	fields, ctor := e.fields(n)
+	sfields := e.staticFields(n)
 	tp, tpUse := e.typeParams(n)
 	if hier && tp != "" {
 		e.fail(n, "generic class in a hierarchy")
+	}
+
+	for _, sf := range sfields {
+		if sf.init != nil {
+			e.line("var %s_%s %s = %s", name, sf.name, sf.typ, e.coerce(e.expr(sf.init), sf.typ, sf.init))
+		} else {
+			e.line("var %s_%s %s", name, sf.name, sf.typ)
+		}
+	}
+	if len(sfields) > 0 {
+		e.line("")
 	}
 
 	if hier {
@@ -99,6 +195,8 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	switch {
 	case base != nil:
 		e.line("\t%s", e.plan.nameOf(base))
+	case boundBase != nil:
+		e.line("\t%s", boundBase.goType)
 	case hier:
 		// The most derived object: methods called on this dispatch through it.
 		e.line("\tself %sLike", name)
@@ -151,11 +249,14 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		// The implicit constructor passes its arguments on to the base.
 		e.line("this.%s.init_%s(%s)", e.plan.nameOf(base), e.plan.nameOf(base), callArgs(sig))
 		initFields()
+	case ctor == nil && boundBase != nil:
+		e.line("this.%s = %s()", boundBaseField, boundBase.newFunc)
+		initFields()
 	case ctor == nil:
 		initFields()
 	default:
 		e.returnType = append(e.returnType, "")
-		if base == nil {
+		if base == nil && boundBase == nil {
 			initFields()
 		}
 		for _, s := range ctor.Body().Statements() {
@@ -164,8 +265,13 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 			}
 			if isSuperCall(s) {
 				call := s.Expression()
-				e.line("this.%s.init_%s(%s)", e.plan.nameOf(base), e.plan.nameOf(base),
-					e.arguments(call.Arguments(), e.c.GetResolvedSignature(call), call))
+				if boundBase != nil {
+					e.line("this.%s = %s(%s)", boundBaseField, boundBase.newFunc,
+						e.boundArguments(call.Arguments(), e.c.GetResolvedSignature(call), call))
+				} else {
+					e.line("this.%s.init_%s(%s)", e.plan.nameOf(base), e.plan.nameOf(base),
+						e.arguments(call.Arguments(), e.c.GetResolvedSignature(call), call))
+				}
 				initFields()
 				continue
 			}
@@ -182,14 +288,18 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		if !ast.IsMethodDeclaration(member) && !isGet && !isSet {
 			continue
 		}
-		if !ast.IsIdentifier(member.Name()) {
-			e.fail(member, "computed method name")
-		}
 		if member.Body() == nil {
 			continue
 		}
+		method := ""
+		if ast.IsIdentifier(member.Name()) {
+			method = e.methodName(member)
+		} else if goIdent, _, ok := e.computedMemberKey(member.Name()); ok {
+			method = goIdent
+		} else {
+			e.fail(member, "computed method name")
+		}
 		msig := e.signature(member)
-		method := e.methodName(member)
 		if ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
 			e.line("func %s_%s%s(%s)%s {", name, method, tp, msig.params, retSuffix(msig.ret))
 		} else {
@@ -230,10 +340,14 @@ func (e *Emitter) instanceMethod(m *ast.Node) (string, signature, bool) {
 	if (!ast.IsMethodDeclaration(m) && !isGet && !isSet) || m.Body() == nil || ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) {
 		return "", signature{}, false
 	}
-	if !ast.IsIdentifier(m.Name()) {
-		e.fail(m, "computed method name")
+	if ast.IsIdentifier(m.Name()) {
+		return e.methodName(m), e.signature(m), true
 	}
-	return e.methodName(m), e.signature(m), true
+	if goIdent, _, ok := e.computedMemberKey(m.Name()); ok {
+		return goIdent, e.signature(m), true
+	}
+	e.fail(m, "computed method name")
+	return "", signature{}, false
 }
 
 func (e *Emitter) methodName(m *ast.Node) string {

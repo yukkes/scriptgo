@@ -29,8 +29,26 @@ import (
 	"github.com/microsoft/typescript-go/shim/scriptgo/emit"
 )
 
-func newProgram(files []string) *compiler.Program {
+func projectDir(files []string) string {
+	if len(files) > 0 {
+		dir := filepath.Dir(files[0])
+		for {
+			if _, err := os.Stat(filepath.Join(dir, "node_modules")); err == nil {
+				return dir
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
 	cwd, _ := os.Getwd()
+	return cwd
+}
+
+func newProgram(files []string) *compiler.Program {
+	cwd := projectDir(files)
 	fs := bundled.WrapFS(osvfs.FS())
 	host := compiler.NewCompilerHost(cwd, fs, bundled.LibPath(), nil, nil)
 	opts := &core.CompilerOptions{

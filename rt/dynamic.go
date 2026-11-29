@@ -3,6 +3,7 @@ package rt
 import (
 	"iter"
 	"math"
+	"strings"
 	"sync"
 )
 
@@ -32,6 +33,271 @@ func (m *OrderedMap[K, V]) Values() iter.Seq[V] {
 type Fields interface {
 	GetField(name string) (Value, bool)
 	SetField(name string, v Value) bool
+}
+
+// Methods is implemented by generated class structs that enter rt.Value so
+// dynamic method calls (e.g. via TS interfaces with optional methods) dispatch
+// via a compile-time switch without reflect.MethodByName.
+type Methods interface {
+	CallMethod(name string, args ...Value) (Value, bool)
+	HasMethod(name string) bool
+}
+
+// indexedValue is implemented by *Array[T] and *Record[V] for dynamic indexing.
+type indexedValue interface {
+	getIndexDyn(k Value) Value
+	setIndexDyn(k Value, val Value)
+}
+
+// iterLike is implemented by iterables (*Array[T], *OrderedSet[T], *Segments, *Iter[T]).
+type iterLike interface {
+	iterValuesDyn() []Value
+}
+
+// GetIndex reads v[k] on a dynamic value.
+func GetIndex(v Value, k Value) Value {
+	if IsNullish(v) {
+		Throw(NewTypeError("Cannot read properties of " + ToString(v)))
+	}
+	if ma, ok := v.(*MatchArray); ok {
+		if f, ok := k.(float64); ok {
+			n := int(f)
+			if float64(n) == f && n >= 0 && n < len(ma.Items) {
+				return ma.Items[n]
+			}
+			return Undefined
+		}
+	}
+	if x, ok := v.(indexedValue); ok {
+		return x.getIndexDyn(k)
+	}
+	if s, ok := v.(string); ok {
+		if n, ok := k.(float64); ok {
+			if n >= 0 && n < StrLen(s) {
+				return StrCharAt(s, n)
+			}
+			return Undefined
+		}
+	}
+	if b, ok := v.(*Bytes); ok {
+		if n, ok := k.(float64); ok {
+			return b.At(n)
+		}
+	}
+	if m, ok := v.(Methods); ok && m.HasMethod(ToString(k)) {
+		name := ToString(k)
+		return func(args ...Value) Value {
+			res, _ := m.CallMethod(name, args...)
+			return res
+		}
+	}
+	return GetProp(v, ToString(k))
+}
+
+// SetIndex writes v[k] = val on a dynamic value.
+func SetIndex(v Value, k Value, val Value) {
+	if IsNullish(v) {
+		Throw(NewTypeError("Cannot set properties of " + ToString(v)))
+	}
+	if x, ok := v.(indexedValue); ok {
+		x.setIndexDyn(k, val)
+		return
+	}
+	if b, ok := v.(*Bytes); ok {
+		if n, ok := k.(float64); ok {
+			b.Set(n, ToNumber(val))
+			return
+		}
+	}
+	SetProp(v, ToString(k), val)
+}
+
+// HasMethod reports whether v has a callable method named name.
+func HasMethod(v Value, name string) bool {
+	if IsNullish(v) {
+		return false
+	}
+	if m, ok := v.(Methods); ok && m.HasMethod(name) {
+		return true
+	}
+	if f := GetProp(v, name); !IsNullish(f) {
+		return true
+	}
+	return false
+}
+
+// CallMethod invokes v[name](args...) on a dynamic value without reflect.MethodByName.
+func CallMethod(v Value, name string, args ...Value) Value {
+	if IsNullish(v) {
+		Throw(NewTypeError("Cannot read properties of " + ToString(v) + " (reading '" + name + "')"))
+	}
+	if m, ok := v.(Methods); ok {
+		if res, found := m.CallMethod(name, args...); found {
+			return res
+		}
+	}
+	switch x := v.(type) {
+	case string:
+		switch name {
+		case "toLowerCase":
+			return strings.ToLower(x)
+		case "toUpperCase":
+			return strings.ToUpper(x)
+		case "trim":
+			return StrTrim(x)
+		case "trimStart":
+			return StrTrimStart(x)
+		case "trimEnd":
+			return StrTrimEnd(x)
+		case "includes":
+			if len(args) > 0 {
+				return strings.Contains(x, ToString(args[0]))
+			}
+		case "startsWith":
+			if len(args) > 0 {
+				return strings.HasPrefix(x, ToString(args[0]))
+			}
+		case "endsWith":
+			if len(args) > 0 {
+				return strings.HasSuffix(x, ToString(args[0]))
+			}
+		case "slice":
+			if len(args) >= 2 {
+				return StrSlice(x, ToNumber(args[0]), ToNumber(args[1]))
+			}
+			if len(args) == 1 {
+				return StrSlice(x, ToNumber(args[0]))
+			}
+			return x
+		case "replace":
+			if len(args) >= 2 {
+				if re, ok := args[0].(*RegExp); ok {
+					return StrReplaceRe(x, re, ToString(args[1]))
+				}
+				return strings.Replace(x, ToString(args[0]), ToString(args[1]), 1)
+			}
+		case "split":
+			if len(args) >= 1 {
+				if re, ok := args[0].(*RegExp); ok {
+					return StrSplitRe(x, re)
+				}
+				return StrSplit(x, ToString(args[0]))
+			}
+		case "toString":
+			return x
+		}
+	case *Bytes:
+		switch name {
+		case "toString":
+			if len(args) > 0 {
+				return x.ToString(ToString(args[0]))
+			}
+			return x.ToString()
+		}
+	case interface{ Has(string) bool }:
+		if name == "has" && len(args) > 0 {
+			return x.Has(ToString(args[0]))
+		}
+	case interface{ Next() Value }:
+		if name == "next" {
+			return x.Next()
+		}
+	}
+	if name == "toString" {
+		return ToString(v)
+	}
+	if fn := GetProp(v, name); !IsNullish(fn) {
+		return CallDynamic(fn, args...)
+	}
+	Throw(NewTypeError(ToString(v) + "." + name + " is not a function"))
+	return Undefined
+}
+
+// CallDynamic invokes a dynamic function value.
+func CallDynamic(fn Value, args ...Value) Value {
+	switch f := fn.(type) {
+	case func(...Value) Value:
+		return f(args...)
+	case func(...Value):
+		f(args...)
+		return Undefined
+	case func() Value:
+		return f()
+	case func():
+		f()
+		return Undefined
+	case func(Value) Value:
+		var a Value = Undefined
+		if len(args) > 0 {
+			a = args[0]
+		}
+		return f(a)
+	case func(Value):
+		var a Value = Undefined
+		if len(args) > 0 {
+			a = args[0]
+		}
+		f(a)
+		return Undefined
+	case func(string) Value:
+		var a string
+		if len(args) > 0 {
+			a = ToString(args[0])
+		}
+		return f(a)
+	case func(string) string:
+		var a string
+		if len(args) > 0 {
+			a = ToString(args[0])
+		}
+		return f(a)
+	case func(string) bool:
+		var a string
+		if len(args) > 0 {
+			a = ToString(args[0])
+		}
+		return f(a)
+	case func(float64) Value:
+		var a float64
+		if len(args) > 0 {
+			a = ToNumber(args[0])
+		}
+		return f(a)
+	}
+	Throw(NewTypeError("value is not a function"))
+	return Undefined
+}
+
+// IterValues collects elements of any JS iterable into a []Value slice.
+func IterValues(v Value) []Value {
+	if IsNullish(v) {
+		return nil
+	}
+	if it, ok := v.(iterLike); ok {
+		return it.iterValuesDyn()
+	}
+	switch x := v.(type) {
+	case string:
+		chars := StrChars(x)
+		out := make([]Value, len(chars))
+		for i, c := range chars {
+			out[i] = c
+		}
+		return out
+	case *Segments:
+		out := make([]Value, len(x.Items))
+		for i, s := range x.Items {
+			out[i] = s
+		}
+		return out
+	case *Bytes:
+		out := make([]Value, len(x.Data))
+		for i, b := range x.Data {
+			out[i] = float64(b)
+		}
+		return out
+	}
+	return nil
 }
 
 // GetProp reads v[name] on a dynamic value.

@@ -52,10 +52,14 @@ func CreateHmac(alg string, key rt.Value) *Hash {
 	return &Hash{h: hmac.New(newHasher(alg), kb)}
 }
 
-func (h *Hash) Update(data rt.Value) *Hash {
+func (h *Hash) Update(data rt.Value, encoding ...string) *Hash {
 	switch x := data.(type) {
 	case string:
-		_, _ = h.h.Write([]byte(x))
+		if len(encoding) > 0 && (encoding[0] == "base64" || encoding[0] == "hex") {
+			_, _ = h.h.Write(rt.BufferFrom(x, encoding[0]).Data)
+		} else {
+			_, _ = h.h.Write([]byte(x))
+		}
 	case *rt.Bytes:
 		_, _ = h.h.Write(x.Data)
 	default:

@@ -302,3 +302,21 @@ func isNilPointer(v Value) bool {
 	}
 	return false
 }
+
+// MathHypot is Math.hypot(...values).
+func MathHypot(vals ...float64) float64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	if len(vals) == 2 {
+		return math.Hypot(vals[0], vals[1])
+	}
+	var sum float64
+	for _, v := range vals {
+		if math.IsInf(v, 0) {
+			return math.Inf(1)
+		}
+		sum += v * v
+	}
+	return math.Sqrt(sum)
+}

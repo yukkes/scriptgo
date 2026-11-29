@@ -41,7 +41,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 		}
 		return e.goTypeOf(n)
 	}
-	if ast.IsPropertyAccessExpression(callee) {
+	if _, preset := e.preset[callee]; !preset && ast.IsPropertyAccessExpression(callee) {
 		if callee.AsPropertyAccessExpression().QuestionDotToken != nil && !e.plainRoot[callee] {
 			e.fail(callee, "optional chaining")
 		}
@@ -79,9 +79,61 @@ func (e *Emitter) call(n *ast.Node) expr {
 			if object.Kind == ast.KindThisKeyword {
 				target = e.virtualThis(callee.Name())
 			}
+			// Method inherited from a bound base class (e.g. StdinBuffer extends EventEmitter).
+			isBoundMethod := false
+			if sig != nil && sig.Declaration() != nil {
+				if f := ast.GetSourceFileOfNode(sig.Declaration()); e.plan.byFile[f] == nil {
+					isBoundMethod = true
+				}
+			}
+			if !isBoundMethod {
+				if sym := e.c.GetSymbolAtLocation(callee.Name()); sym != nil && len(sym.Declarations) > 0 {
+					if f := ast.GetSourceFileOfNode(sym.Declarations[0]); e.plan.byFile[f] == nil {
+						isBoundMethod = true
+					}
+				}
+			}
+			if !isBoundMethod {
+				if clsSym := e.objectType(object).Symbol(); clsSym != nil {
+					if clsDecl := e.plan.declarationOf(clsSym); clsDecl != nil && e.plan.extendsExpression(clsDecl) != nil && e.plan.base[clsDecl] == nil {
+						isOwn := false
+						for _, m := range clsDecl.Members() {
+							if m.Name() != nil && ast.IsIdentifier(m.Name()) && m.Name().Text() == method {
+								isOwn = true
+								break
+							}
+						}
+						if !isOwn {
+							isBoundMethod = true
+						}
+					}
+				}
+			}
+			if isBoundMethod {
+				return expr{c: target + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: retType(sig, "")}
+			}
 			return expr{c: target + "." + e.plan.memberGoName(method) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
 		}
-		e.fail(n, "method call "+method+" on "+e.goTypeOf(object))
+		obj := e.expr(object)
+		if st := e.plan.structOf(obj.t); st != nil {
+			if f, ok := st.fieldMap[method]; ok {
+				if hasPrefix(f.typ, "func(") {
+					sig := e.c.GetResolvedSignature(n)
+					return expr{c: obj.c + "." + f.goName + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, f.typ)}
+				}
+				if f.typ == Dyn {
+					return expr{c: "rt.CallDynamic(" + obj.c + "." + f.goName + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+				}
+			}
+		}
+		if hasPrefix(obj.t, "*rt.Iter[") && method == "next" {
+			el := obj.t[len("*rt.Iter[") : len(obj.t)-1]
+			return expr{c: obj.c + ".Next()", t: "*rt.GenResult[" + el + "]"}
+		}
+		if obj.t == Dyn {
+			return expr{c: "rt.CallMethod(" + obj.c + ", " + strconv.Quote(method) + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+		}
+		e.fail(n, "method call "+method+" on "+obj.t)
 	}
 	if ast.IsIdentifier(callee) {
 		if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(callee)]; ok && !ref.isNamespace {
@@ -100,7 +152,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 		}
 		target := e.expr(callee)
 		if target.t == Dyn {
-			e.fail(n, "call of a dynamic value")
+			return expr{c: "rt.CallDynamic(" + target.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 		}
 		sig := e.c.GetResolvedSignature(n)
 		return expr{c: target.c + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, target.t)}
@@ -111,10 +163,17 @@ func (e *Emitter) call(n *ast.Node) expr {
 		return expr{c: target.c + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, target.t)}
 	}
 	if target.t == Dyn {
-		e.fail(n, "call of a dynamic value")
+		return expr{c: "rt.CallDynamic(" + target.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 	}
 	e.fail(n, "call of "+callee.Kind.String())
 	return expr{}
+}
+
+func commaList(s string) string {
+	if s == "" {
+		return ""
+	}
+	return ", " + s
 }
 
 func funcReturnType(t string) (string, bool) {
@@ -264,7 +323,15 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 			continue
 		}
 		pd := decl.AsParameterDeclaration()
-		t := e.paramType(decl)
+		t := e.m.goType(e.c.GetTypeOfSymbol(param))
+		if t == "" {
+			t = e.paramType(decl)
+		} else if pd.QuestionToken != nil && pd.Initializer == nil && pd.DotDotDotToken == nil {
+			// Preserve rt.Opt[T] for optional primitive params.
+			if pt := e.paramType(decl); strings.HasPrefix(pt, "rt.Opt[") && !strings.HasPrefix(t, "rt.Opt[") {
+				t = pt
+			}
+		}
 		if pd.DotDotDotToken != nil {
 			el := t[len("*rt.Array[") : len(t)-1]
 			rest := e.variadicArgs(args[min(i, len(args)):], el, n)
@@ -277,15 +344,20 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 			e.fail(args[i], "spread argument")
 		}
 		if i < len(args) && !(pd.Initializer != nil && isUndefinedLiteral(args[i])) {
-			out = append(out, e.coerce(e.expr(args[i]), t, args[i]))
+			val := e.coerce(e.expr(args[i]), t, args[i])
+			if pd.Initializer != nil && !e.callerSafe(pd.Initializer) {
+				val = "rt.Some(" + val + ")"
+			}
+			out = append(out, val)
 			continue
 		}
 		switch {
 		case pd.Initializer != nil:
 			if !e.callerSafe(pd.Initializer) {
-				e.fail(n, "omitted argument whose default reads the callee's scope")
+				out = append(out, "rt.None["+t+"]()")
+			} else {
+				out = append(out, e.coerce(e.expr(pd.Initializer), t, pd.Initializer))
 			}
-			out = append(out, e.coerce(e.expr(pd.Initializer), t, pd.Initializer))
 		case pd.QuestionToken != nil:
 			out = append(out, zeroOf(t))
 		default:
@@ -390,8 +462,11 @@ func (e *Emitter) callerSafe(n *ast.Node) bool {
 				return false
 			}
 			s := e.c.GetSymbolAtLocation(x)
+			if e.isLib(s) {
+				return false
+			}
 			d := e.plan.declarationOf(s)
-			if d == nil || (e.plan.nameOf(d) == "" && !e.isLib(s)) {
+			if d == nil || e.plan.nameOf(d) == "" {
 				safe = false
 			}
 			return false
@@ -482,7 +557,14 @@ func (e *Emitter) globalFunction(name string, args []*ast.Node, n *ast.Node) exp
 		if len(args) == 0 {
 			return expr{c: "0.0", t: "float64"}
 		}
-		return expr{c: e.coerce(a(0), "float64", args[0]), t: "float64"}
+		v := a(0)
+		if v.t == "string" {
+			return expr{c: "rt.StringToNumber(" + v.c + ")", t: "float64"}
+		}
+		if v.t == "bool" || v.t == Dyn {
+			return expr{c: "rt.ToNumber(" + v.c + ")", t: "float64"}
+		}
+		return expr{c: e.coerce(v, "float64", args[0]), t: "float64"}
 	case "Boolean":
 		if len(args) == 0 {
 			return expr{c: "false", t: "bool"}
@@ -519,6 +601,14 @@ func (e *Emitter) globalFunction(name string, args []*ast.Node, n *ast.Node) exp
 		return expr{c: "rt.SetTimeout(" + fn + ")", t: "float64"}
 	case "clearTimeout":
 		return expr{c: "rt.ClearTimeout(" + e.coerce(a(0), "float64", args[0]) + ")"}
+	case "setInterval":
+		fn := e.callback(args[0], nil, "")
+		if len(args) > 1 {
+			return expr{c: "rt.SetInterval(" + fn + ", " + e.coerce(a(1), "float64", args[1]) + ")", t: "float64"}
+		}
+		return expr{c: "rt.SetInterval(" + fn + ")", t: "float64"}
+	case "clearInterval":
+		return expr{c: "rt.ClearInterval(" + e.coerce(a(0), "float64", args[0]) + ")"}
 	case "setImmediate":
 		return expr{c: "rt.SetImmediate(" + e.callback(args[0], nil, "") + ")", t: "float64"}
 	case "clearImmediate":
@@ -572,11 +662,21 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			case method == "pow":
 				e.use("math")
 				return expr{c: "math.Pow(" + numArg(0) + ", " + numArg(1) + ")", t: "float64"}, true
+			case method == "atan2":
+				e.use("math")
+				return expr{c: "math.Atan2(" + numArg(0) + ", " + numArg(1) + ")", t: "float64"}, true
 			case method == "max" || method == "min":
 				f := map[string]string{"max": "rt.MathMax", "min": "rt.MathMin"}[method]
 				return expr{c: f + "(" + e.variadicArgs(args, "float64", n) + ")", t: "float64"}, true
+			case method == "hypot":
+				return expr{c: "rt.MathHypot(" + e.variadicArgs(args, "float64", n) + ")", t: "float64"}, true
 			}
 			e.fail(n, "Math."+method)
+		case "process":
+			e.useAlias("node_process", "scriptgo/rt/node/process")
+			sig := e.c.GetResolvedSignature(n)
+			rtT := e.goTypeOf(n)
+			return expr{c: "node_process." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}, true
 		case "Number":
 			switch method {
 			case "isInteger":
@@ -627,6 +727,22 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 					base = expr{c: "rt.NewArray[*rt.SegmentData](" + src.c + ".Items...)", t: "*rt.Array[*rt.SegmentData]"}
 				case src.t == "string":
 					base = expr{c: "rt.ArrayFromString(" + src.c + ")", t: "*rt.Array[string]"}
+				case src.t == "rt.Opt[string]":
+					base = expr{c: "rt.ArrayFromString(" + src.c + ".V)", t: "*rt.Array[string]"}
+				case e.plan.structOf(src.t) != nil:
+					st := e.plan.structOf(src.t)
+					if f, ok := st.fieldMap["length"]; ok {
+						outEl := Dyn
+						if hasPrefix(res, "*rt.Array[") {
+							outEl = res[len("*rt.Array[") : len(res)-1]
+						}
+						lenExpr := e.coerce(expr{c: src.c + "." + f.goName, t: f.typ}, "float64", args[0])
+						if len(args) > 1 {
+							return expr{c: "rt.ArrayFromLen[" + outEl + "](" + lenExpr + ", " + e.callback(args[1], []string{Dyn, "float64"}, outEl) + ")", t: "*rt.Array[" + outEl + "]"}, true
+						}
+						return expr{c: "rt.ArrayFromLen[" + outEl + "](" + lenExpr + ", nil)", t: "*rt.Array[" + outEl + "]"}, true
+					}
+					e.fail(n, "Array.from of "+src.t)
 				default:
 					e.fail(n, "Array.from of "+src.t)
 				}
@@ -692,6 +808,11 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				}
 			}
 			e.fail(n, "Promise."+method)
+		case "Date":
+			if method == "now" {
+				return expr{c: "rt.DateNow()", t: "float64"}, true
+			}
+			e.fail(n, "Date."+method)
 		case "AbortSignal":
 			switch method {
 			case "abort":
@@ -819,6 +940,8 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return call("rt.StrCodePointAt", Dyn, numArg(0))
 		case "isWellFormed":
 			return call("rt.StrIsWellFormed", "bool")
+		case "localeCompare":
+			return call("rt.StrLocaleCompare", "float64", strArg(0))
 		case "repeat":
 			return call("rt.StrRepeat", "string", numArg(0))
 		case "padStart", "padEnd":
@@ -957,6 +1080,8 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: sigObj + ".ThrowIfAborted()"}, true
 		case "addEventListener":
 			return expr{c: sigObj + ".AddEventListener(" + strArg(0) + ", " + e.callback(args[1], nil, "") + ")"}, true
+		case "removeEventListener":
+			return expr{c: sigObj + ".RemoveEventListener(" + strArg(0) + ", " + e.callback(args[1], nil, "") + ")"}, true
 		}
 	}
 	if pe := e.m.promiseElement(objType); pe != nil {
@@ -1022,6 +1147,38 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		}
 		e.fail(n, "RegExp method "+method)
 	}
+	if e.m.goType(objType) == "*rt.Date" {
+		d := e.expr(object).c
+		switch method {
+		case "getTime":
+			return expr{c: d + ".GetTime()", t: "float64"}, true
+		case "getFullYear":
+			return expr{c: d + ".GetFullYear()", t: "float64"}, true
+		case "getMonth":
+			return expr{c: d + ".GetMonth()", t: "float64"}, true
+		case "getDate":
+			return expr{c: d + ".GetDate()", t: "float64"}, true
+		case "getDay":
+			return expr{c: d + ".GetDay()", t: "float64"}, true
+		case "getHours":
+			return expr{c: d + ".GetHours()", t: "float64"}, true
+		case "getMinutes":
+			return expr{c: d + ".GetMinutes()", t: "float64"}, true
+		case "getSeconds":
+			return expr{c: d + ".GetSeconds()", t: "float64"}, true
+		case "getMilliseconds":
+			return expr{c: d + ".GetMilliseconds()", t: "float64"}, true
+		case "toISOString":
+			return expr{c: d + ".ToISOString()", t: "string"}, true
+		case "toString":
+			return expr{c: d + ".JSString()", t: "string"}, true
+		}
+		e.fail(n, "Date method "+method)
+	}
+	if wrT := e.m.goType(objType); hasPrefix(wrT, "*rt.WeakRef[") && method == "deref" {
+		el := wrT[len("*rt.WeakRef[") : len(wrT)-1]
+		return expr{c: e.expr(object).c + ".Deref()", t: el}, true
+	}
 	if e.m.isNumber(objType) {
 		num := e.coerce(e.expr(object), "float64", object)
 		switch method {
@@ -1032,11 +1189,13 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: "rt.NumberToStringRadix(" + num + ", " + numArg(0) + ")", t: "string"}, true
 		case "toFixed":
 			return expr{c: "rt.NumberToFixed(" + strings.Join(append([]string{num}, numArgs(0)...), ", ") + ")", t: "string"}, true
+		case "unref", "ref":
+			return expr{c: num, t: "float64"}, true
 		}
 	}
-	if el := e.m.arrayElement(objType); el != nil {
+	if arrGoT := e.m.goType(objType); hasPrefix(arrGoT, "*rt.Array[") {
 		arr := e.expr(object).c
-		elem := e.m.goType(el)
+		elem := arrGoT[len("*rt.Array[") : len(arrGoT)-1]
 		result := e.goTypeOf(n)
 		switch method {
 		case "push":
@@ -1136,7 +1295,7 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		case "clear":
 			return expr{c: set + ".Clear()"}, true
 		case "values", "keys":
-			return expr{c: "rt.NewArray[" + el + "](" + set + ".Values()...)", t: "*rt.Array[" + el + "]"}, true
+			return expr{c: set + ".ValuesIter()", t: "*rt.Iter[" + el + "]"}, true
 		}
 		e.fail(n, "Set method "+method)
 	}
@@ -1159,9 +1318,9 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		case "clear":
 			return expr{c: m + ".Clear()"}, true
 		case "keys":
-			return expr{c: m + ".KeysArray()", t: "*rt.Array[" + k + "]"}, true
+			return expr{c: m + ".KeysIter()", t: "*rt.Iter[" + k + "]"}, true
 		case "values":
-			return expr{c: m + ".ValuesArray()", t: "*rt.Array[" + v + "]"}, true
+			return expr{c: m + ".ValuesIter()", t: "*rt.Iter[" + v + "]"}, true
 		}
 		e.fail(n, "Map method "+method)
 	}
@@ -1303,11 +1462,52 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 				msg = e.coerce(e.expr(args[0]), "string", args[0])
 			}
 			return expr{c: map[string]string{"Error": "rt.NewError", "TypeError": "rt.NewTypeError"}[name] + "(" + msg + ")", t: "*rt.Error"}
+		case "Array":
+			t := e.goTypeOf(n)
+			if strings.Contains(t, Dyn) {
+				if ctx := e.contextualGoType(n); hasPrefix(ctx, "*rt.Array[") {
+					t = ctx
+				}
+			}
+			el := Dyn
+			if hasPrefix(t, "*rt.Array[") {
+				el = t[len("*rt.Array[") : len(t)-1]
+			}
+			if len(args) == 0 {
+				return expr{c: "rt.NewArray[" + el + "]()", t: "*rt.Array[" + el + "]"}
+			}
+			if len(args) == 1 && e.m.isNumber(e.typeOf(args[0])) {
+				return expr{c: "rt.ArrayFromLen[" + el + "](" + e.coerce(e.expr(args[0]), "float64", args[0]) + ", nil)", t: "*rt.Array[" + el + "]"}
+			}
+			var items []string
+			for _, a := range args {
+				items = append(items, e.coerce(e.expr(a), el, a))
+			}
+			return expr{c: "rt.NewArray[" + el + "](" + strings.Join(items, ", ") + ")", t: "*rt.Array[" + el + "]"}
+		case "Date":
+			var parts []string
+			for _, a := range args {
+				parts = append(parts, e.coerce(e.expr(a), Dyn, a))
+			}
+			return expr{c: "rt.NewDate(" + strings.Join(parts, ", ") + ")", t: "*rt.Date"}
+		case "WeakRef":
+			t := e.goTypeOf(n)
+			el := Dyn
+			if hasPrefix(t, "*rt.WeakRef[") {
+				el = t[len("*rt.WeakRef[") : len(t)-1]
+			}
+			return expr{c: "rt.NewWeakRef[" + el + "](" + e.coerce(e.expr(args[0]), el, args[0]) + ")", t: "*rt.WeakRef[" + el + "]"}
 		case "RegExp":
-			if len(args) == 0 || len(args) > 2 || e.isRegExp(args[0]) {
+			if len(args) == 0 || len(args) > 2 {
 				e.fail(n, "new RegExp of this form")
 			}
-			parts := []string{e.coerce(e.expr(args[0]), "string", args[0])}
+			var pat string
+			if e.isRegExp(args[0]) {
+				pat = e.expr(args[0]).c + ".Source"
+			} else {
+				pat = e.coerce(e.expr(args[0]), "string", args[0])
+			}
+			parts := []string{pat}
 			if len(args) == 2 {
 				parts = append(parts, e.coerce(e.expr(args[1]), "string", args[1]))
 			}
@@ -1327,6 +1527,15 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 				return expr{c: "rt.NewSet[" + el + "]()", t: t}
 			}
 			src := e.expr(args[0])
+			if src.t == "string" && el == "string" {
+				return expr{c: "rt.NewSetFromString(" + src.c + ")", t: t}
+			}
+			if hasPrefix(src.t, "*rt.Iter[") {
+				return expr{c: "rt.NewSet[" + el + "](" + src.c + ".Values()...)", t: t}
+			}
+			if hasPrefix(src.t, "*rt.OrderedSet[") {
+				return expr{c: "rt.NewSet[" + el + "](" + src.c + ".Values()...)", t: t}
+			}
 			if !hasPrefix(src.t, "*rt.Array[") {
 				e.fail(n, "new Set from "+src.t)
 			}
@@ -1439,15 +1648,56 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	name := n.Name().Text()
 	object := pa.Expression
 	if id, lib := e.libIdentifier(object); lib && id == "Math" {
-		c := map[string]string{"PI": "math.Pi", "E": "math.E"}[name]
-		if c == "" {
-			e.fail(n, "Math."+name)
+		if c := map[string]string{"PI": "math.Pi", "E": "math.E"}[name]; c != "" {
+			e.use("math")
+			return expr{c: c, t: "float64"}
 		}
-		e.use("math")
-		return expr{c: c, t: "float64"}
+		unary := map[string]string{"floor": "math.Floor", "ceil": "math.Ceil", "abs": "math.Abs", "sqrt": "math.Sqrt",
+			"trunc": "math.Trunc", "log": "math.Log", "exp": "math.Exp", "sin": "math.Sin", "cos": "math.Cos",
+			"log2": "math.Log2", "log10": "math.Log10", "cbrt": "math.Cbrt"}
+		if fn := unary[name]; fn != "" {
+			e.use("math")
+			return expr{c: fn, t: "func(float64) float64"}
+		}
+		if name == "round" {
+			return expr{c: "rt.MathRound", t: "func(float64) float64"}
+		}
+		if name == "sign" {
+			return expr{c: "rt.MathSign", t: "func(float64) float64"}
+		}
+		e.fail(n, "Math."+name)
+	}
+	if id, lib := e.libIdentifier(object); lib && id == "process" {
+		e.useAlias("node_process", "scriptgo/rt/node/process")
+		switch name {
+		case "env":
+			return expr{c: "node_process.Env", t: "*rt.Record[string]"}
+		case "argv":
+			return expr{c: "node_process.Argv", t: "*rt.Array[string]"}
+		case "pid":
+			return expr{c: "node_process.Pid", t: "float64"}
+		case "platform":
+			return expr{c: "node_process.Platform", t: "string"}
+		case "arch":
+			return expr{c: "node_process.Arch", t: "string"}
+		case "version":
+			return expr{c: "node_process.Version", t: "string"}
+		case "stdout":
+			return expr{c: "node_process.Stdout", t: "*node_process.StreamWriter"}
+		case "stderr":
+			return expr{c: "node_process.Stderr", t: "*node_process.StreamWriter"}
+		}
+		return expr{c: "node_process." + GoExportName(name), t: e.goTypeOf(n)}
 	}
 	if ast.IsIdentifier(object) {
 		if s := e.c.GetSymbolAtLocation(object); s != nil && s.Flags&ast.SymbolFlagsClass != 0 && !e.isLib(s) {
+			if cls := e.plan.className(s); cls != "" {
+				t := e.goTypeOf(n)
+				if t == "" {
+					t = Dyn
+				}
+				return expr{c: cls + "_" + e.plan.memberGoName(name), t: t}
+			}
 			e.fail(n, "static property")
 		}
 	}
@@ -1525,7 +1775,15 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 			return expr{c: target + ".get_" + name + "()", t: e.goTypeOf(n)}
 		}
 		if s != nil && s.Flags&ast.SymbolFlagsMethod != 0 {
-			e.fail(n, "method used as a value")
+			target := obj.c
+			if object.Kind == ast.KindThisKeyword {
+				target = e.virtualThis(n.Name())
+			}
+			t := e.goTypeOf(n)
+			if t == "" {
+				t = Dyn
+			}
+			return expr{c: target + "." + e.plan.memberGoName(name), t: t}
 		}
 		t := e.goTypeOf(n)
 		if s != nil && s.ValueDeclaration != nil && (ast.IsPropertyDeclaration(s.ValueDeclaration) || ast.IsParameterDeclaration(s.ValueDeclaration)) {
@@ -1571,8 +1829,8 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 		return expr{c: obj.c + ".Get(" + e.coerce(e.expr(arg), "string", arg) + ")", t: obj.t[len("*rt.Record[") : len(obj.t)-1]}
 	case obj.t == Dyn && ast.IsStringLiteral(arg):
 		return expr{c: "rt.GetProp(" + obj.c + ", \"" + arg.Text() + "\")", t: Dyn}
-	case obj.t == Dyn && e.m.isNumber(e.typeOf(arg)):
-		return expr{c: "rt.GetIndex(" + obj.c + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: Dyn}
+	case obj.t == Dyn || e.plan.structOf(obj.t) != nil || isClassPointer(obj.t) || isClassInterface(obj.t):
+		return expr{c: "rt.GetIndex(" + obj.c + ", " + e.coerce(e.expr(arg), Dyn, arg) + ")", t: Dyn}
 	}
 	e.fail(n, "element access on "+obj.t)
 	return expr{}

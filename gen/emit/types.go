@@ -276,6 +276,17 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		switch s.Name {
 		case "Error":
 			return "*rt.Error"
+		case "Date":
+			return "*rt.Date"
+		case "WeakRef":
+			if ta := m.c.GetTypeArguments(t); len(ta) == 1 {
+				el := m.goType(ta[0])
+				if el == "" {
+					el = Dyn
+				}
+				return "*rt.WeakRef[" + el + "]"
+			}
+			return "*rt.WeakRef[rt.Value]"
 		case "RegExp":
 			return "*rt.RegExp"
 		case "Segmenter":

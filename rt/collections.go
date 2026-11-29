@@ -19,6 +19,22 @@ func NewArray[T any](items ...T) *Array[T] {
 // Length is the length property.
 func (a *Array[T]) Length() float64 { return float64(len(a.Items)) }
 
+// SetLength truncates or extends the array to n elements (arr.length = n).
+func (a *Array[T]) SetLength(n float64) {
+	k := int(n)
+	if k < 0 {
+		return
+	}
+	if k <= len(a.Items) {
+		a.Items = a.Items[:k]
+		return
+	}
+	for len(a.Items) < k {
+		var zero T
+		a.Items = append(a.Items, zero)
+	}
+}
+
 // At reads a[i]; an index out of range yields the zero value of T, which the
 // generator only allows where T has a nullish zero value.
 func (a *Array[T]) At(i float64) T {
@@ -493,6 +509,77 @@ func ToValues[T any](xs []T) []Value {
 	out := make([]Value, len(xs))
 	for i, x := range xs {
 		out[i] = x
+	}
+	return out
+}
+
+func (a *Array[T]) getIndexDyn(k Value) Value {
+	return ArrayElem(a, ToNumber(k))
+}
+
+func (a *Array[T]) setIndexDyn(k Value, val Value) {
+	if v, ok := val.(T); ok {
+		a.Set(ToNumber(k), v)
+	}
+}
+
+func (a *Array[T]) iterValuesDyn() []Value {
+	return ToValues(a.Items)
+}
+
+func (s *OrderedSet[T]) iterValuesDyn() []Value {
+	return s.inspectSet()
+}
+
+// NewSetFromString creates a Set of single-character strings from s (new Set("abc")).
+func NewSetFromString(s string) *OrderedSet[string] {
+	return NewSet(StrChars(s)...)
+}
+
+// ArrayFromLen implements Array.from({ length: n }, mapFn?).
+func ArrayFromLen[T any](length float64, mapFn func(Value, float64) T) *Array[T] {
+	n := int(length)
+	if n < 0 {
+		n = 0
+	}
+	out := make([]T, n)
+	if mapFn != nil {
+		for i := 0; i < n; i++ {
+			out[i] = mapFn(Undefined, float64(i))
+		}
+	}
+	return &Array[T]{Items: out}
+}
+
+// Iter is a stateful JavaScript iterator returned by Map.keys() / Map.values() / Set.values().
+type Iter[T any] struct {
+	Items []T
+	pos   int
+}
+
+func (it *Iter[T]) Next() *GenResult[T] {
+	if it.pos >= len(it.Items) {
+		var zero T
+		return &GenResult[T]{Value: zero, Done: true}
+	}
+	v := it.Items[it.pos]
+	it.pos++
+	return &GenResult[T]{Value: v, Done: false}
+}
+
+func (it *Iter[T]) Values() []T            { return it.Items[it.pos:] }
+func (it *Iter[T]) iterValuesDyn() []Value { return ToValues(it.Items[it.pos:]) }
+
+func (m *OrderedMap[K, V]) KeysIter() *Iter[K]   { return &Iter[K]{Items: m.KeysArray().Items} }
+func (m *OrderedMap[K, V]) ValuesIter() *Iter[V] { return &Iter[V]{Items: m.ValuesArray().Items} }
+func (s *OrderedSet[T]) ValuesIter() *Iter[T]    { return &Iter[T]{Items: s.Values()} }
+
+// IterToSlice collects elements of an arbitrary JS iterable and converts each via conv.
+func IterToSlice[T any](v Value, conv func(Value) T) []T {
+	raw := IterValues(v)
+	out := make([]T, len(raw))
+	for i, x := range raw {
+		out[i] = conv(x)
 	}
 	return out
 }

@@ -70,6 +70,53 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 	if fromSt, toSt := e.plan.structOf(x.t), e.plan.structOf(want); fromSt != nil && toSt != nil {
 		return e.plan.structConv(fromSt, toSt) + "(" + x.c + ")"
 	}
+	if hasPrefix(x.t, "*rt.Array[") && hasPrefix(want, "*rt.Array[") {
+		fromEl := x.t[len("*rt.Array[") : len(x.t)-1]
+		toEl := want[len("*rt.Array[") : len(want)-1]
+		if x.c == "rt.NewArray["+fromEl+"]()" {
+			return "rt.NewArray[" + toEl + "]()"
+		}
+		if fromEl == Dyn {
+			return "rt.Map[rt.Value, " + toEl + "](" + x.c + ", func(_e rt.Value, _ float64) " + toEl + " { return " + e.coerce(expr{c: "_e", t: Dyn}, toEl, n) + " })"
+		}
+		if fromSt, toSt := e.plan.structOf(fromEl), e.plan.structOf(toEl); fromSt != nil && toSt != nil {
+			return "rt.Map[" + fromEl + ", " + toEl + "](" + x.c + ", func(_e " + fromEl + ", _ float64) " + toEl + " { return " + e.plan.structConv(fromSt, toSt) + "(_e) })"
+		}
+	}
+	if hasPrefix(x.t, "func(") && hasPrefix(want, "func(") {
+		if adapted, ok := e.adaptFunc(x, want, n); ok {
+			return adapted
+		}
+	}
+	if fromSt := e.plan.structOf(x.t); fromSt != nil && want == "*rt.SegmentData" {
+		v := e.fresh("v")
+		var fields []string
+		if f, ok := fromSt.fieldMap["segment"]; ok {
+			fields = append(fields, "Segment: "+e.coerce(expr{c: v + "." + f.goName, t: f.typ}, "string", n))
+		}
+		if f, ok := fromSt.fieldMap["index"]; ok {
+			fields = append(fields, "Index: "+e.coerce(expr{c: v + "." + f.goName, t: f.typ}, "float64", n))
+		}
+		if f, ok := fromSt.fieldMap["input"]; ok {
+			fields = append(fields, "Input: "+e.coerce(expr{c: v + "." + f.goName, t: f.typ}, "string", n))
+		}
+		return "func(" + v + " *" + fromSt.name + ") *rt.SegmentData { if " + v + " == nil { return nil }; return &rt.SegmentData{" + strings.Join(fields, ", ") + "} }(" + x.c + ")"
+	}
+	if fromSt := e.plan.structOf(x.t); fromSt != nil && hasPrefix(want, "*rt.Record[") {
+		valT := want[len("*rt.Record[") : len(want)-1]
+		v := e.fresh("v")
+		var ks, vs []string
+		for _, f := range fromSt.fields {
+			ks = append(ks, strconv.Quote(f.tsName))
+			vs = append(vs, e.coerce(expr{c: v + "." + f.goName, t: f.typ}, valT, n))
+		}
+		return "func(" + v + " *" + fromSt.name + ") " + want + " { return rt.NewRecord[" + valT + "]([]string{" + strings.Join(ks, ", ") + "}, []" + valT + "{" + strings.Join(vs, ", ") + "}) }(" + x.c + ")"
+	}
+	if hasPrefix(x.t, "*rt.Record[") {
+		if toSt := e.plan.structOf(want); toSt != nil {
+			return e.plan.structFromDyn(toSt) + "(" + x.c + ")"
+		}
+	}
 	if x.t == "*rt.Promise["+want+"]" {
 		return "rt.Await(" + x.c + ")"
 	}
@@ -94,7 +141,23 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 	return ""
 }
 
-func (e *Emitter) condition(n *ast.Node) string { return e.truthy(e.expr(n), n) }
+func (e *Emitter) condition(n *ast.Node) string {
+	switch {
+	case ast.IsParenthesizedExpression(n):
+		return e.condition(n.Expression())
+	case ast.IsPrefixUnaryExpression(n) && n.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken:
+		return "!(" + e.condition(n.AsPrefixUnaryExpression().Operand) + ")"
+	case ast.IsBinaryExpression(n):
+		be := n.AsBinaryExpression()
+		switch be.OperatorToken.Kind {
+		case ast.KindAmpersandAmpersandToken:
+			return "(" + e.condition(be.Left) + " && " + e.condition(be.Right) + ")"
+		case ast.KindBarBarToken:
+			return "(" + e.condition(be.Left) + " || " + e.condition(be.Right) + ")"
+		}
+	}
+	return e.truthy(e.expr(n), n)
+}
 
 func (e *Emitter) truthy(v expr, n *ast.Node) string {
 	switch {
@@ -243,7 +306,17 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 	case ast.IsPrefixUnaryExpression(n):
 		return e.prefixUnary(n)
 	case ast.IsPostfixUnaryExpression(n):
-		e.fail(n, "update expression used as a value")
+		pu := n.AsPostfixUnaryExpression()
+		op := "++"
+		if pu.Operator == ast.KindMinusMinusToken {
+			op = "--"
+		}
+		target := e.expr(pu.Operand)
+		if target.t != "float64" {
+			e.fail(n, "update expression on "+target.t)
+		}
+		v := e.fresh("v")
+		return expr{c: "func() float64 { " + v + " := " + target.c + "; " + target.c + op + "; return " + v + " }()", t: "float64"}
 	case ast.IsBinaryExpression(n):
 		if ast.IsAssignmentOperator(n.AsBinaryExpression().OperatorToken.Kind) {
 			e.fail(n, "assignment used as a value")
@@ -275,6 +348,8 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 		return e.deleteExpr(n)
 	case n.Kind == ast.KindTypeOfExpression:
 		return expr{c: "rt.TypeOf(" + e.expr(n.Expression()).c + ")", t: "string"}
+	case n.Kind == ast.KindVoidExpression:
+		return expr{c: "func() rt.Value { " + e.simpleStatement(n.Expression()) + "; return rt.Undefined }()", t: Dyn}
 	case n.Kind == ast.KindYieldExpression:
 		ye := n.AsYieldExpression()
 		el := e.genYieldType
@@ -410,12 +485,20 @@ func (e *Emitter) arrayLiteral(n *ast.Node) expr {
 			parts = append(parts, src.c+".Items")
 		case src.t == "*rt.OrderedSet["+el+"]":
 			parts = append(parts, src.c+".Values()")
+		case src.t == "*rt.Iter["+el+"]":
+			parts = append(parts, src.c+".Values()")
 		case src.t == "*rt.Generator["+el+"]":
 			parts = append(parts, src.c+".ToArray().Items")
 		case src.t == "*rt.Segments" && el == "*rt.SegmentData":
 			parts = append(parts, src.c+".Items")
 		case src.t == "*rt.Segments" && el == Dyn:
 			parts = append(parts, "rt.ToValues("+src.c+".Items)")
+		case src.t == "string" && el == "string":
+			parts = append(parts, "rt.StrChars("+src.c+")")
+		case src.t == "string" && el == Dyn:
+			parts = append(parts, "rt.ToValues(rt.StrChars("+src.c+"))")
+		case src.t == Dyn || hasPrefix(src.t, "*rt.Array[") || hasPrefix(src.t, "*rt.OrderedSet[") || hasPrefix(src.t, "*rt.Iter["):
+			parts = append(parts, "rt.IterToSlice["+el+"]("+src.c+", func(_v rt.Value) "+el+" { return "+e.coerce(expr{c: "_v", t: Dyn}, el, x)+" })")
 		default:
 			e.fail(x, "spread of "+src.t+" into "+t)
 		}
@@ -482,6 +565,9 @@ func (e *Emitter) dynamicObjectLiteral(n *ast.Node) expr {
 				parts = append(parts, strconv.Quote(p.Name().Text()), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
 			case ast.IsShorthandPropertyAssignment(p):
 				parts = append(parts, strconv.Quote(p.Name().Text()), e.coerce(e.identifier(p.Name()), Dyn, p))
+			case ast.IsMethodDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
+				fn := e.functionLiteral(p, nil)
+				parts = append(parts, strconv.Quote(p.Name().Text()), fn.c)
 			default:
 				e.fail(p, "object literal member")
 			}
@@ -504,6 +590,9 @@ func (e *Emitter) dynamicObjectLiteral(n *ast.Node) expr {
 			curKV = append(curKV, strconv.Quote(p.Name().Text()), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
 		case ast.IsShorthandPropertyAssignment(p):
 			curKV = append(curKV, strconv.Quote(p.Name().Text()), e.coerce(e.identifier(p.Name()), Dyn, p))
+		case ast.IsMethodDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
+			fn := e.functionLiteral(p, nil)
+			curKV = append(curKV, strconv.Quote(p.Name().Text()), fn.c)
 		default:
 			e.fail(p, "object literal member")
 		}
@@ -533,6 +622,9 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 			case ast.IsShorthandPropertyAssignment(p):
 				name = p.Name().Text()
 				val = e.identifier(p.Name())
+			case ast.IsMethodDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
+				name = p.Name().Text()
+				val = e.functionLiteral(p, nil)
 			default:
 				e.fail(p, "object literal member")
 			}
@@ -593,10 +685,22 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 
 func (e *Emitter) prefixUnary(n *ast.Node) expr {
 	pu := n.AsPrefixUnaryExpression()
+	if pu.Operator == ast.KindExclamationToken {
+		return expr{c: "!(" + e.condition(pu.Operand) + ")", t: "bool"}
+	}
+	if pu.Operator == ast.KindPlusPlusToken || pu.Operator == ast.KindMinusMinusToken {
+		op := "++"
+		if pu.Operator == ast.KindMinusMinusToken {
+			op = "--"
+		}
+		target := e.expr(pu.Operand)
+		if target.t != "float64" {
+			e.fail(n, "update expression on "+target.t)
+		}
+		return expr{c: "func() float64 { " + target.c + op + "; return " + target.c + " }()", t: "float64"}
+	}
 	v := e.expr(pu.Operand)
 	switch pu.Operator {
-	case ast.KindExclamationToken:
-		return expr{c: "!" + e.truthy(v, pu.Operand), t: "bool"}
 	case ast.KindMinusToken:
 		if v.k != nil {
 			x := num(-*v.k)
@@ -925,9 +1029,6 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 	if ast.IsBlock(body) {
 		e.emitFuncBody(n, body, sig)
 	} else {
-		if len(sig.prologue) > 0 || len(sig.patterns) > 0 {
-			e.fail(n, "rest or destructured parameter of an arrow function with an expression body")
-		}
 		savedTry := e.tryStack
 		e.tryStack = nil
 		if isAsync {
@@ -936,6 +1037,12 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 				inner = sig.ret[len("*rt.Promise[") : len(sig.ret)-1]
 			}
 			e.indent++
+			for _, l := range sig.prologue {
+				e.line("%s", l)
+			}
+			for _, p := range sig.patterns {
+				e.destructure(p.pattern, p.arg, true)
+			}
 			if inner == "rt.Void" {
 				e.returnType = append(e.returnType, "")
 				e.line("return rt.RunAsyncVoid(func() {")
@@ -956,8 +1063,14 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 		} else {
 			e.returnType = append(e.returnType, sig.ret)
 			e.indent++
+			for _, l := range sig.prologue {
+				e.line("%s", l)
+			}
+			for _, p := range sig.patterns {
+				e.destructure(p.pattern, p.arg, true)
+			}
 			if sig.ret == "bool" {
-				e.line("return %s", e.truthy(e.expr(body), body))
+				e.line("return %s", e.condition(body))
 			} else if sig.ret != "" {
 				e.line("return %s", e.coerce(e.expr(body), sig.ret, body))
 			} else {
@@ -1043,12 +1156,17 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 	delete(e.inChain, n)
 	if test == "" {
 		// The object cannot be undefined: the chain reads as a plain access.
+		if inner.t == "" {
+			return expr{c: "func() { " + v + " := " + obj.c + "; " + inner.c + " }()", t: ""}
+		}
 		return expr{c: "func() " + orDyn(inner.t) + " { " + v + " := " + obj.c + "; return " + inner.c + " }()", t: orDyn(inner.t)}
 	}
-	t := orDyn(e.goTypeOf(n))
-	body := "return " + e.coerce(inner, t, n)
+	var t, body string
 	if inner.t == "" {
 		t, body = "", inner.c
+	} else {
+		t = orDyn(e.goTypeOf(n))
+		body = "return " + e.coerce(inner, t, n)
 	}
 	ret := ""
 	if t != "" {
@@ -1176,20 +1294,53 @@ func (e *Emitter) deleteExpr(n *ast.Node) expr {
 
 func (e *Emitter) taggedTemplate(n *ast.Node) expr {
 	tt := n.AsTaggedTemplateExpression()
-	var parts []string
+	var parts, rawParts []string
 	var exprArgs []*ast.Node
 	if tt.Template.Kind == ast.KindNoSubstitutionTemplateLiteral {
 		parts = append(parts, strconv.Quote(tt.Template.Text()))
+		raw := tt.Template.AsNoSubstitutionTemplateLiteral().RawText
+		if raw == "" {
+			raw = tt.Template.Text()
+		}
+		rawParts = append(rawParts, strconv.Quote(raw))
 	} else if ast.IsTemplateExpression(tt.Template) {
 		te := tt.Template.AsTemplateExpression()
 		parts = append(parts, strconv.Quote(te.Head.Text()))
+		rawH := te.Head.AsTemplateHead().RawText
+		if rawH == "" {
+			rawH = te.Head.Text()
+		}
+		rawParts = append(rawParts, strconv.Quote(rawH))
 		for _, span := range te.TemplateSpans.Nodes {
 			sp := span.AsTemplateSpan()
 			exprArgs = append(exprArgs, sp.Expression)
 			parts = append(parts, strconv.Quote(sp.Literal.Text()))
+			var rawL string
+			if sp.Literal.Kind == ast.KindTemplateMiddle {
+				rawL = sp.Literal.AsTemplateMiddle().RawText
+			} else if sp.Literal.Kind == ast.KindTemplateTail {
+				rawL = sp.Literal.AsTemplateTail().RawText
+			}
+			if rawL == "" {
+				rawL = sp.Literal.Text()
+			}
+			rawParts = append(rawParts, strconv.Quote(rawL))
 		}
 	} else {
 		e.fail(n, "tagged template")
+	}
+	if ast.IsPropertyAccessExpression(tt.Tag) && tt.Tag.Name().Text() == "raw" {
+		if id, lib := e.libIdentifier(tt.Tag.Expression()); lib && id == "String" {
+			var vals []string
+			for _, a := range exprArgs {
+				vals = append(vals, e.coerce(e.expr(a), Dyn, a))
+			}
+			tmpl := "rt.NewArray[string](" + strings.Join(rawParts, ", ") + ")"
+			if len(vals) > 0 {
+				return expr{c: "rt.StringRaw(" + tmpl + ", " + strings.Join(vals, ", ") + ")", t: "string"}
+			}
+			return expr{c: "rt.StringRaw(" + tmpl + ")", t: "string"}
+		}
 	}
 	tag := e.expr(tt.Tag)
 	if !hasPrefix(tag.t, "func(") {
@@ -1220,4 +1371,78 @@ func (e *Emitter) taggedTemplate(n *ast.Node) expr {
 		}
 	}
 	return expr{c: tag.c + "(" + strings.Join(callArgs, ", ") + ")", t: e.goTypeOf(n)}
+}
+
+func parseGoFuncSig(t string) (params []string, ret string, ok bool) {
+	if !strings.HasPrefix(t, "func(") {
+		return nil, "", false
+	}
+	depth := 0
+	end := -1
+	for i := 4; i < len(t); i++ {
+		switch t[i] {
+		case '(', '[':
+			depth++
+		case ')', ']':
+			depth--
+			if depth == 0 && t[i] == ')' {
+				end = i
+			}
+		}
+		if end >= 0 {
+			break
+		}
+	}
+	if end < 0 {
+		return nil, "", false
+	}
+	inner := strings.TrimSpace(t[5:end])
+	ret = strings.TrimSpace(t[end+1:])
+	if inner == "" {
+		return nil, ret, true
+	}
+	start := 0
+	depth = 0
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '(', '[':
+			depth++
+		case ')', ']':
+			depth--
+		case ',':
+			if depth == 0 {
+				params = append(params, strings.TrimSpace(inner[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	params = append(params, strings.TrimSpace(inner[start:]))
+	return params, ret, true
+}
+
+func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
+	fromP, fromR, ok1 := parseGoFuncSig(x.t)
+	toP, toR, ok2 := parseGoFuncSig(want)
+	if !ok1 || !ok2 || len(fromP) > len(toP) {
+		return "", false
+	}
+	fnVar := e.fresh("fn")
+	var decls, callArgs []string
+	for i, tp := range toP {
+		pName := "_p" + strconv.Itoa(i)
+		decls = append(decls, pName+" "+tp)
+		if i < len(fromP) {
+			callArgs = append(callArgs, e.coerce(expr{c: pName, t: tp}, fromP[i], n))
+		}
+	}
+	call := fnVar + "(" + strings.Join(callArgs, ", ") + ")"
+	var body string
+	if toR == "" {
+		body = call
+	} else if fromR == "" {
+		body = call + "; return " + zeroOf(toR)
+	} else {
+		body = "return " + e.coerce(expr{c: call, t: fromR}, toR, n)
+	}
+	return "func(" + fnVar + " " + x.t + ") " + want + " { return func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " } }(" + x.c + ")", true
 }

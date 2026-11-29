@@ -1,6 +1,9 @@
 package rt
 
-import "context"
+import (
+	"context"
+	"reflect"
+)
 
 // AbortSignal is a JavaScript AbortSignal bridged to a Go context.Context.
 type AbortSignal struct {
@@ -75,6 +78,20 @@ func (s *AbortSignal) AddEventListener(event string, fn func()) {
 		return
 	}
 	s.listeners = append(s.listeners, fn)
+}
+
+// RemoveEventListener unregisters an "abort" listener.
+func (s *AbortSignal) RemoveEventListener(event string, fn func()) {
+	if event != "abort" || fn == nil {
+		return
+	}
+	target := reflect.ValueOf(fn).Pointer()
+	for i, l := range s.listeners {
+		if reflect.ValueOf(l).Pointer() == target {
+			s.listeners = append(s.listeners[:i], s.listeners[i+1:]...)
+			return
+		}
+	}
 }
 
 // AbortSignalAbort is AbortSignal.abort(reason?).

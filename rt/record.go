@@ -107,3 +107,13 @@ func (r *Record[V]) inspectRecord() ([]string, []Value) {
 // JSString is the object's String() form.
 func (r *Record[V]) JSString() string { return "[object Object]" }
 
+func (r *Record[V]) getIndexDyn(k Value) Value {
+	return r.Elem(ToString(k))
+}
+
+func (r *Record[V]) setIndexDyn(k Value, val Value) {
+	if v, ok := val.(V); ok {
+		r.Set(ToString(k), v)
+	}
+}
+

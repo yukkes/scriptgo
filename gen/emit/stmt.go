@@ -326,13 +326,40 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 			e.fail(target, "destructured for-of over Set")
 		}
 		e.line("for %s := range %s.All() {", GoName(target.Text()), src.c)
-	case e.m.isString(iterable):
-		if !ast.IsIdentifier(target) {
-			e.fail(target, "destructured for-of over string")
+	case hasPrefix(src.t, "*rt.Iter["):
+		el := src.t[len("*rt.Iter[") : len(src.t)-1]
+		if ast.IsIdentifier(target) {
+			e.line("for _, %s := range %s.Values() {", GoName(target.Text()), src.c)
+		} else {
+			v := e.fresh("it")
+			e.line("for _, %s := range %s.Values() {", v, src.c)
+			e.indent++
+			e.destructure(target, expr{c: v, t: el}, true)
+			e.indent--
 		}
-		r := e.fresh("r")
-		e.line("for _, %s := range %s {", r, src.c)
-		e.line("\t%s := string(%s)", GoName(target.Text()), r)
+	case src.t == Dyn || e.m.isString(iterable) || hasPrefix(src.t, "*rt.Segments"):
+		if e.m.isString(iterable) && src.t == "string" {
+			if !ast.IsIdentifier(target) {
+				e.fail(target, "destructured for-of over string")
+			}
+			r := e.fresh("r")
+			e.line("for _, %s := range %s {", r, src.c)
+			e.line("\t%s := string(%s)", GoName(target.Text()), r)
+		} else {
+			elemT := e.goTypeOf(target)
+			if elemT == "" {
+				elemT = Dyn
+			}
+			v := e.fresh("it")
+			e.line("for _, %s := range rt.IterValues(%s) {", v, src.c)
+			if ast.IsIdentifier(target) {
+				e.line("\tvar %s %s = %s", GoName(target.Text()), elemT, e.coerce(expr{c: v, t: Dyn}, elemT, target))
+			} else {
+				e.indent++
+				e.destructure(target, expr{c: e.coerce(expr{c: v, t: Dyn}, elemT, target), t: elemT}, true)
+				e.indent--
+			}
+		}
 	default:
 		e.fail(fo.Expression, "for-of over this iterable")
 	}
@@ -553,7 +580,8 @@ func (e *Emitter) switchStatement(n *ast.Node) {
 	e.line("switch %s {", subject.c)
 	e.enterLoop(false)
 	var pending []string
-	for _, clause := range ss.CaseBlock.AsCaseBlock().Clauses.Nodes {
+	clauses := ss.CaseBlock.AsCaseBlock().Clauses.Nodes
+	for ci, clause := range clauses {
 		isDefault := clause.Kind == ast.KindDefaultClause
 		cl := clause.AsCaseOrDefaultClause()
 		if !isDefault {
@@ -567,10 +595,7 @@ func (e *Emitter) switchStatement(n *ast.Node) {
 			continue
 		}
 		last := stmts[len(stmts)-1]
-		ends := last.Kind == ast.KindBreakStatement || ast.IsReturnStatement(last) || ast.IsThrowStatement(last) || last.Kind == ast.KindContinueStatement
-		if !ends {
-			e.fail(clause, "case falling through")
-		}
+		ends := stmtEndsCase(last)
 		if last.Kind == ast.KindBreakStatement {
 			stmts = stmts[:len(stmts)-1]
 		}
@@ -590,10 +615,24 @@ func (e *Emitter) switchStatement(n *ast.Node) {
 			}
 			e.statement(s)
 		}
+		if !ends && ci+1 < len(clauses) {
+			e.line("fallthrough")
+		}
 		e.indent--
 	}
 	e.leaveLoop(false)
 	e.line("}")
+}
+
+func stmtEndsCase(n *ast.Node) bool {
+	switch n.Kind {
+	case ast.KindBreakStatement, ast.KindReturnStatement, ast.KindThrowStatement, ast.KindContinueStatement:
+		return true
+	case ast.KindBlock:
+		stmts := n.Statements()
+		return len(stmts) > 0 && stmtEndsCase(stmts[len(stmts)-1])
+	}
+	return false
 }
 
 // simpleStatement translates an expression used as a statement: assignments
@@ -624,6 +663,9 @@ func (e *Emitter) simpleStatement(x *ast.Node) string {
 	if x.Kind == ast.KindDeleteExpression {
 		return e.deleteExpr(x).c
 	}
+	if x.Kind == ast.KindVoidExpression {
+		return e.simpleStatement(x.Expression())
+	}
 	v := e.expr(x)
 	if v.t == "" {
 		return v.c
@@ -643,6 +685,31 @@ func (e *Emitter) assignment(x *ast.Node) string {
 		}
 		target := e.lvalueType(be.Left)
 		return e.store(be.Left, func(string) string { return e.coerce(e.expr(be.Right), target, be.Right) })
+	}
+	if kind == ast.KindQuestionQuestionEqualsToken || kind == ast.KindBarBarEqualsToken || kind == ast.KindAmpersandAmpersandEqualsToken {
+		target := e.lvalueType(be.Left)
+		return e.store(be.Left, func(cur string) string {
+			v := e.fresh("v")
+			var test string
+			switch kind {
+			case ast.KindQuestionQuestionEqualsToken:
+				if _, ok := isOptType(target); ok {
+					test = "!" + v + ".Ok"
+				} else if nilable(target) || e.plan.unions[target] != nil {
+					test = v + " == nil"
+				} else if target == Dyn {
+					test = "rt.IsNullish(" + v + ")"
+				} else {
+					test = "false"
+				}
+			case ast.KindBarBarEqualsToken:
+				test = "!(" + e.truthy(expr{c: v, t: target}, be.Left) + ")"
+			case ast.KindAmpersandAmpersandEqualsToken:
+				test = e.truthy(expr{c: v, t: target}, be.Left)
+			}
+			rhs := e.coerce(e.expr(be.Right), target, be.Right)
+			return "func() " + target + " { " + v + " := " + cur + "; if " + test + " { return " + rhs + " }; return " + v + " }()"
+		})
 	}
 	op := compoundOperator(kind)
 	if op == "" {
@@ -673,6 +740,14 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 		name := GoName(target.Text())
 		return name + " = " + value(name)
 	case ast.IsPropertyAccessExpression(target):
+		if ast.IsIdentifier(target.Expression()) {
+			if s := e.c.GetSymbolAtLocation(target.Expression()); s != nil && s.Flags&ast.SymbolFlagsClass != 0 && !e.isLib(s) {
+				if cls := e.plan.className(s); cls != "" {
+					f := cls + "_" + e.plan.memberGoName(target.Name().Text())
+					return f + " = " + value(f)
+				}
+			}
+		}
 		obj := e.expr(target.Expression())
 		prop := target.Name().Text()
 		if st := e.plan.structOf(obj.t); st != nil {
@@ -704,6 +779,9 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 			key := strconv.Quote(prop)
 			return obj.c + ".Set(" + key + ", " + value(obj.c+".Get("+key+")") + ")"
 		}
+		if strings.HasPrefix(obj.t, "*rt.Array[") && prop == "length" {
+			return obj.c + ".SetLength(" + value(obj.c+".Length()") + ")"
+		}
 		if obj.t == "*rt.RegExp" && prop == "lastIndex" {
 			return obj.c + ".LastIndex = " + value(obj.c+".LastIndex")
 		}
@@ -727,6 +805,11 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 			arg := target.AsElementAccessExpression().ArgumentExpression
 			index := e.coerce(e.expr(arg), "float64", arg)
 			return obj.c + ".Set(" + index + ", " + value(obj.c+".At("+index+")") + ")"
+		}
+		if obj.t == Dyn || e.plan.structOf(obj.t) != nil || isClassPointer(obj.t) || isClassInterface(obj.t) {
+			arg := target.AsElementAccessExpression().ArgumentExpression
+			key := e.coerce(e.expr(arg), Dyn, arg)
+			return "rt.SetIndex(" + obj.c + ", " + key + ", " + value("rt.GetIndex("+obj.c+", "+key+")") + ")"
 		}
 		e.fail(target, "element assignment on "+obj.t)
 	}

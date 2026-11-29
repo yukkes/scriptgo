@@ -360,6 +360,14 @@ type signature struct {
 	prologue []string
 	// patterns are the destructured parameters, bound first in the body.
 	patterns []paramPattern
+	// defaults are parameters whose default expression depends on callee scope.
+	defaults []paramDefault
+}
+
+type paramDefault struct {
+	name string
+	typ  string
+	init *ast.Node
 }
 
 type paramPattern struct {
@@ -403,8 +411,16 @@ func (e *Emitter) signature(n *ast.Node) signature {
 			continue
 		}
 		// An optional parameter keeps its type with undefined, which is a nil
-		// pointer or rt.Value. A parameter with a default has the type without
-		// undefined: every caller passes a value, the default when it omits one.
+		// pointer or rt.Value. A parameter with a caller-safe default has the
+		// type without undefined; a callee-scoped default arrives as rt.Opt[T].
+		if pd.Initializer != nil && !e.callerSafe(pd.Initializer) {
+			optT := "rt.Opt[" + t + "]"
+			s.names = append(s.names, name+"_opt")
+			s.types = append(s.types, optT)
+			parts = append(parts, name+"_opt "+optT)
+			s.defaults = append(s.defaults, paramDefault{name: name, typ: t, init: pd.Initializer})
+			continue
+		}
 		s.names = append(s.names, name)
 		s.types = append(s.types, t)
 		parts = append(parts, name+" "+t)
@@ -532,6 +548,18 @@ func (e *Emitter) functionBody(body *ast.Node, sig signature) {
 	}
 	for _, p := range sig.patterns {
 		e.destructure(p.pattern, p.arg, true)
+	}
+	for _, d := range sig.defaults {
+		e.line("var %s %s", d.name, d.typ)
+		e.line("if %s_opt.Ok {", d.name)
+		e.indent++
+		e.line("%s = %s_opt.V", d.name, d.name)
+		e.indent--
+		e.line("} else {")
+		e.indent++
+		e.line("%s = %s", d.name, e.coerce(e.expr(d.init), d.typ, d.init))
+		e.indent--
+		e.line("}")
 	}
 	for _, s := range body.Statements() {
 		e.statement(s)

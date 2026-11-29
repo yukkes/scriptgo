@@ -99,6 +99,36 @@ func ClearTimeout(id float64) {
 	}
 }
 
+// SetInterval is setInterval(fn, delayMs).
+func SetInterval(fn func(), delayMs ...float64) float64 {
+	ms := 1.0
+	if len(delayMs) > 0 && delayMs[0] > 0 {
+		ms = delayMs[0]
+	}
+	loop.nextID++
+	id := loop.nextID
+	var schedule func()
+	var entry *timerEntry
+	schedule = func() {
+		entry = &timerEntry{
+			id:  id,
+			due: time.Now().Add(time.Duration(ms * float64(time.Millisecond))),
+			fn: func() {
+				fn()
+				if !entry.canceled {
+					schedule()
+				}
+			},
+		}
+		loop.timers = append(loop.timers, entry)
+	}
+	schedule()
+	return id
+}
+
+// ClearInterval is clearInterval(id).
+func ClearInterval(id float64) { ClearTimeout(id) }
+
 // SetImmediate is setImmediate(fn).
 func SetImmediate(fn func()) float64 {
 	loop.nextID++
