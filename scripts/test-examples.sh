@@ -3,7 +3,8 @@
 # compares stdout, stderr and the exit code.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
-export PATH=$HOME/.local/go-sdk/go/bin:$PATH GOTOOLCHAIN=local
+export PATH=$HOME/.local/go-sdk-1.26/go/bin:$PATH GOTOOLCHAIN=local
+(cd "$root" && go build -o .work/bin/scriptgo ./gen/cmd/scriptgo) || exit 1
 node=${NODE:-node}
 work=$root/.work/examples
 mkdir -p "$work"
@@ -13,7 +14,7 @@ for src in "$root"/examples/*.ts; do
   out=$work/$name
   rm -rf "$out" && mkdir -p "$out"
   "$node" --experimental-transform-types --no-warnings "$src" >"$out/node.stdout" 2>"$out/node.stderr"; echo $? >"$out/node.code"
-  if ! "$node" "$root/gen/src/main.ts" build "$src" -o "$root/.work/out/$name" 2>"$out/gen.log"; then
+  if ! "$root/.work/bin/scriptgo" build "$src" -o "$root/.work/out/$name" 2>"$out/gen.log"; then
     echo "FAIL $name (generate)"; sed 's/^/    /' "$out/gen.log" | head -20; fail=$((fail + 1)); continue
   fi
   if ! (cd "$root" && go build -o "$out/bin" "./.work/out/$name") 2>"$out/build.log"; then

@@ -100,7 +100,7 @@ PiG は Pi v1.7.0 を固定している（`.upstream/pin`、コミット `fb0fe8
 
 ```
 本家のタグ（TS ソース）＋ lockfile の依存の .d.ts
-   │  型チェッカー（tsgo）で読み込む
+   │  typescript-go v7.0.2 を同じプロセスで動かして読み込む
    ▼
 TS の構文木 ＋ 型の情報
    │  scriptgo の生成器（新規）
@@ -296,9 +296,11 @@ Pi が使う 25 モジュールと `fetch` を実装する。pi-scriptc の `scr
    - goja を内蔵して、JS として動かす
    - PiG と同じく、拡張を Node の子プロセスで動かす。拡張を使うときだけ Node が要る
    - 対応しない
-2. **生成器の実装言語と型チェッカーとのつなぎ方**: 次の 2 つから選ぶ。
-   - TS で書き、tsgo の API を RPC で呼ぶ。scriptc は、このやり方で読み込みの時間の大半を RPC の待ちに使っている（§1.2）
-   - Go で書き、typescript-go のパッケージを直接使う。RPC はなくなるが、typescript-go の内部のパッケージに依存することになる
+2. **生成器の実装言語と型チェッカーとのつなぎ方**: 決定済み（2026-11-29）。生成器は Go で書き、typescript-go を同じプロセスで使う。
+   - Pi は型チェックに TypeScript 7.0.2 を使っている。生成器も同じ版の型チェッカーを使うため、typescript-go を `typescript/v7.0.2` のタグで `third_party/typescript-go` にサブモジュールとして置く。
+   - typescript-go の `internal/` のパッケージを import するため、生成器のモジュールのパスを `github.com/microsoft/typescript-go/shim/scriptgo` にしている。oxc-project/tsgolint の shim モジュールと同じやり方である。
+   - typescript-go は Go 1.26 を要求するので、ビルドには Go 1.26 を使う。
+   - RPC を使わないので、scriptc で読み込みの時間の大半を占めた RPC の待ち（§1.2）は生じない。代わりに、Pi が TypeScript を上げるたびに、内部の API の変化に合わせる必要がある。
 3. **ts2go との関係**: ts2go（goja を土台にして JS の意味を再現する案）と scriptgo のどちらを本命にするか。フェーズ 0 の結果で決める。
 4. **SDK の扱い**: `openai`、`@anthropic-ai/sdk`、`@google/genai` の SDK の API を、PiG の各プロバイダの実装から組み立てられるか（§2.6 の要確認）。
 

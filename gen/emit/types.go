@@ -1,0 +1,163 @@
+package emit
+
+import (
+	"strings"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/checker"
+)
+
+// Dyn is the Go type of a value the generator holds dynamically.
+const Dyn = "rt.Value"
+
+var goReserved = map[string]bool{}
+
+func init() {
+	for _, w := range strings.Fields(`break case chan const continue default defer else fallthrough for
+		func go goto if import interface map package range return select struct switch type var
+		any append bool cap close copy delete error false float64 int iota len make max min new nil
+		panic print println real recover string true rt math strings main init`) {
+		goReserved[w] = true
+	}
+}
+
+// GoName is the Go identifier for a TypeScript name: `$` is not allowed in
+// Go, and Go keywords and the predeclared names the output uses get a
+// trailing underscore.
+func GoName(name string) string {
+	safe := strings.ReplaceAll(name, "$", "_S_")
+	if goReserved[safe] {
+		return safe + "_"
+	}
+	return safe
+}
+
+type typeMapper struct {
+	c          *checker.Checker
+	classNames map[string]bool
+	isLib      func(*ast.Symbol) bool
+}
+
+func (m *typeMapper) isNumber(t *checker.Type) bool  { return t.Flags()&checker.TypeFlagsNumberLike != 0 }
+func (m *typeMapper) isString(t *checker.Type) bool  { return t.Flags()&checker.TypeFlagsStringLike != 0 }
+func (m *typeMapper) isBoolean(t *checker.Type) bool { return t.Flags()&checker.TypeFlagsBooleanLike != 0 }
+
+// withoutNullish drops undefined and null from a union and reports whether
+// either was present.
+func (m *typeMapper) withoutNullish(t *checker.Type) (*checker.Type, bool) {
+	if !t.IsUnion() {
+		return t, false
+	}
+	var kept []*checker.Type
+	for _, p := range t.Types() {
+		if p.Flags()&checker.TypeFlagsNullable == 0 {
+			kept = append(kept, p)
+		}
+	}
+	nullish := len(kept) != len(t.Types())
+	if len(kept) == 1 {
+		return kept[0], nullish
+	}
+	if len(kept) > 1 {
+		allBool := true
+		for _, p := range kept {
+			allBool = allBool && m.isBoolean(p)
+		}
+		if allBool {
+			return m.c.GetBooleanType(), nullish
+		}
+	}
+	return t, nullish
+}
+
+func (m *typeMapper) arrayElement(t *checker.Type) *checker.Type {
+	if m.c.IsArrayType(t) {
+		if args := m.c.GetTypeArguments(t); len(args) > 0 {
+			return args[0]
+		}
+	}
+	return nil
+}
+
+func (m *typeMapper) mapTypes(t *checker.Type) (*checker.Type, *checker.Type) {
+	s := t.Symbol()
+	if s == nil || s.Name != "Map" || !m.isLib(s) {
+		return nil, nil
+	}
+	args := m.c.GetTypeArguments(t)
+	if len(args) != 2 {
+		return nil, nil
+	}
+	return args[0], args[1]
+}
+
+func (m *typeMapper) className(t *checker.Type) string {
+	s := t.Symbol()
+	if s == nil || s.Flags&ast.SymbolFlagsClass == 0 || !m.classNames[s.Name] {
+		return ""
+	}
+	return s.Name
+}
+
+// goType maps a checker type to Go. "" means no value (void).
+func (m *typeMapper) goType(t *checker.Type) string {
+	if t == nil {
+		return Dyn
+	}
+	switch {
+	case t.Flags()&checker.TypeFlagsVoid != 0:
+		return ""
+	case m.isNumber(t):
+		return "float64"
+	case m.isString(t):
+		return "string"
+	case m.isBoolean(t):
+		return "bool"
+	}
+	if stripped, _ := m.withoutNullish(t); stripped != t {
+		// T | undefined is representable only when T's Go zero value is nil.
+		inner := m.goType(stripped)
+		if strings.HasPrefix(inner, "*") || strings.HasPrefix(inner, "func(") {
+			return inner
+		}
+		return Dyn
+	}
+	if t.IsUnion() {
+		allBool := true
+		for _, p := range t.Types() {
+			allBool = allBool && m.isBoolean(p)
+		}
+		if allBool {
+			return "bool"
+		}
+	}
+	if el := m.arrayElement(t); el != nil {
+		return "*rt.Array[" + m.goType(el) + "]"
+	}
+	if k, v := m.mapTypes(t); k != nil {
+		return "*rt.OrderedMap[" + m.goType(k) + ", " + m.goType(v) + "]"
+	}
+	if cls := m.className(t); cls != "" {
+		return "*" + GoName(cls)
+	}
+	if s := t.Symbol(); s != nil && s.Name == "Error" && m.isLib(s) {
+		return "*rt.Error"
+	}
+	if t.Flags()&checker.TypeFlagsTypeParameter != 0 && t.Symbol() != nil {
+		return GoName(t.Symbol().Name)
+	}
+	sigs := m.c.GetSignaturesOfType(t, checker.SignatureKindCall)
+	if len(sigs) == 1 && len(m.c.GetPropertiesOfType(t)) == 0 {
+		sig := sigs[0]
+		var params []string
+		for _, p := range sig.Parameters() {
+			params = append(params, m.goType(m.c.GetTypeOfSymbol(p)))
+		}
+		ret := m.goType(m.c.GetReturnTypeOfSignature(sig))
+		if ret != "" {
+			ret = " " + ret
+		}
+		return "func(" + strings.Join(params, ", ") + ")" + ret
+	}
+	return Dyn
+}

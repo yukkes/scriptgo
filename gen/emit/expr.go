@@ -1,0 +1,536 @@
+package emit
+
+import (
+	"math"
+	"strconv"
+	"strings"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/checker"
+	"github.com/microsoft/typescript-go/internal/jsnum"
+	"github.com/microsoft/typescript-go/internal/scanner"
+)
+
+func hasPrefix(s, p string) bool { return strings.HasPrefix(s, p) }
+
+func nilable(t string) bool { return hasPrefix(t, "*") || hasPrefix(t, "func(") }
+
+// coerce converts x to the Go type want.
+func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
+	switch {
+	case want == "" || x.t == want:
+		return x.c
+	case want == Dyn:
+		if x.t == "" {
+			e.fail(n, "void value used")
+		}
+		return x.c
+	case x.t == "nil":
+		return "nil"
+	case x.t == Dyn:
+		switch want {
+		case "float64":
+			return "rt.ToNumber(" + x.c + ")"
+		case "string":
+			return "rt.ToString(" + x.c + ")"
+		case "bool":
+			return "rt.Truthy(" + x.c + ")"
+		}
+		return x.c + ".(" + want + ")"
+	}
+	e.fail(n, "conversion from "+x.t+" to "+want)
+	return ""
+}
+
+func (e *Emitter) condition(n *ast.Node) string { return e.truthy(e.expr(n), n) }
+
+func (e *Emitter) truthy(v expr, n *ast.Node) string {
+	switch {
+	case v.t == "bool":
+		return v.c
+	case v.t == "float64":
+		return "(" + v.c + " != 0 && " + v.c + " == " + v.c + ")"
+	case v.t == "string":
+		return "(" + v.c + ` != "")`
+	case nilable(v.t):
+		return "(" + v.c + " != nil)"
+	case v.t == Dyn:
+		return "rt.Truthy(" + v.c + ")"
+	}
+	e.fail(n, "truthiness of "+v.t)
+	return ""
+}
+
+func (e *Emitter) toStringCode(v expr) string {
+	switch v.t {
+	case "string":
+		return v.c
+	case "float64":
+		return "rt.NumberToString(" + v.c + ")"
+	}
+	return "rt.ToString(" + v.c + ")"
+}
+
+func (e *Emitter) numberCode(k float64) string {
+	switch {
+	case math.IsNaN(k):
+		e.use("math")
+		return "math.NaN()"
+	case math.IsInf(k, 1):
+		e.use("math")
+		return "math.Inf(1)"
+	case math.IsInf(k, -1):
+		e.use("math")
+		return "math.Inf(-1)"
+	case k == 0 && math.Signbit(k):
+		e.use("math")
+		return "math.Copysign(0, -1)"
+	}
+	s := jsnum.Number(k).String()
+	if !strings.ContainsAny(s, ".e") {
+		s += ".0"
+	}
+	return s
+}
+
+func num(k float64) expr { return expr{t: "float64", k: &k} }
+
+func (e *Emitter) expr(n *ast.Node) expr {
+	switch {
+	case ast.IsParenthesizedExpression(n):
+		inner := e.expr(n.Expression())
+		return expr{c: "(" + inner.c + ")", t: inner.t, k: inner.k}
+	case ast.IsAsExpression(n) || ast.IsNonNullExpression(n) || ast.IsSatisfiesExpression(n) || ast.IsTypeAssertion(n):
+		inner := e.expr(n.Expression())
+		want := e.goTypeOf(n)
+		if inner.t == Dyn && want != "" && want != Dyn {
+			return expr{c: e.coerce(inner, want, n), t: want}
+		}
+		return inner
+	case n.Kind == ast.KindNumericLiteral:
+		k := float64(jsnum.FromString(strings.ReplaceAll(n.Text(), "_", "")))
+		x := num(k)
+		x.c = e.numberCode(k)
+		return x
+	case n.Kind == ast.KindStringLiteral || n.Kind == ast.KindNoSubstitutionTemplateLiteral:
+		return expr{c: strconv.Quote(n.Text()), t: "string"}
+	case n.Kind == ast.KindTrueKeyword:
+		return expr{c: "true", t: "bool"}
+	case n.Kind == ast.KindFalseKeyword:
+		return expr{c: "false", t: "bool"}
+	case n.Kind == ast.KindNullKeyword:
+		return expr{c: "rt.Null", t: Dyn}
+	case n.Kind == ast.KindThisKeyword:
+		return expr{c: "this", t: e.goTypeOf(n)}
+	case ast.IsIdentifier(n):
+		return e.identifier(n)
+	case ast.IsTemplateExpression(n):
+		te := n.AsTemplateExpression()
+		var parts []string
+		if h := te.Head.Text(); h != "" {
+			parts = append(parts, strconv.Quote(h))
+		}
+		for _, span := range te.TemplateSpans.Nodes {
+			sp := span.AsTemplateSpan()
+			parts = append(parts, e.toStringCode(e.expr(sp.Expression)))
+			if lit := sp.Literal.Text(); lit != "" {
+				parts = append(parts, strconv.Quote(lit))
+			}
+		}
+		if len(parts) == 0 {
+			return expr{c: `""`, t: "string"}
+		}
+		return expr{c: strings.Join(parts, " + "), t: "string"}
+	case ast.IsArrayLiteralExpression(n):
+		return e.arrayLiteral(n)
+	case ast.IsObjectLiteralExpression(n):
+		return e.objectLiteral(n)
+	case ast.IsPrefixUnaryExpression(n):
+		return e.prefixUnary(n)
+	case ast.IsPostfixUnaryExpression(n):
+		e.fail(n, "update expression used as a value")
+	case ast.IsBinaryExpression(n):
+		if ast.IsAssignmentOperator(n.AsBinaryExpression().OperatorToken.Kind) {
+			e.fail(n, "assignment used as a value")
+		}
+		return e.binary(n)
+	case ast.IsConditionalExpression(n):
+		ce := n.AsConditionalExpression()
+		t := e.goTypeOf(n)
+		if t == "" {
+			t = Dyn
+		}
+		cond := e.condition(ce.Condition)
+		a := e.coerce(e.expr(ce.WhenTrue), t, ce.WhenTrue)
+		b := e.coerce(e.expr(ce.WhenFalse), t, ce.WhenFalse)
+		return expr{c: "func() " + t + " { if " + cond + " { return " + a + " }; return " + b + " }()", t: t}
+	case ast.IsCallExpression(n):
+		return e.call(n)
+	case ast.IsNewExpression(n):
+		return e.newExpression(n)
+	case ast.IsPropertyAccessExpression(n):
+		return e.propertyAccess(n)
+	case ast.IsElementAccessExpression(n):
+		return e.elementAccess(n)
+	case ast.IsArrowFunction(n) || ast.IsFunctionExpression(n):
+		return e.functionLiteral(n, -1)
+	case n.Kind == ast.KindTypeOfExpression:
+		return expr{c: "rt.TypeOf(" + e.expr(n.Expression()).c + ")", t: "string"}
+	case n.Kind == ast.KindAwaitExpression:
+		e.fail(n, "await")
+	}
+	e.fail(n, n.Kind.String())
+	return expr{}
+}
+
+func (e *Emitter) identifier(n *ast.Node) expr {
+	switch n.Text() {
+	case "undefined":
+		if want := e.contextualGoType(n); nilable(want) {
+			return expr{c: "nil", t: want}
+		}
+		return expr{c: "rt.Undefined", t: Dyn}
+	case "NaN":
+		return expr{c: e.numberCode(math.NaN()), t: "float64"}
+	case "Infinity":
+		return expr{c: e.numberCode(math.Inf(1)), t: "float64"}
+	}
+	t := e.goTypeOf(n)
+	if s := e.c.GetSymbolAtLocation(n); s != nil && s.ValueDeclaration != nil {
+		d := s.ValueDeclaration
+		if (ast.IsVariableDeclaration(d) || ast.IsParameterDeclaration(d)) && ast.IsIdentifier(d.Name()) {
+			// The Go variable keeps its declared type; narrowing does not change it.
+			t = e.m.goType(e.c.GetTypeAtLocation(d.Name()))
+			if t == "" {
+				t = Dyn
+			}
+			if d.Parent != nil && ast.IsCatchClause(d.Parent) {
+				t = Dyn
+			}
+		}
+		if ast.IsFunctionDeclaration(d) {
+			t = e.m.goType(e.c.GetTypeOfSymbolAtLocation(s, n))
+		}
+	}
+	return expr{c: GoName(n.Text()), t: t}
+}
+
+func (e *Emitter) contextualGoType(n *ast.Node) string {
+	if ctx := e.c.GetContextualType(n, checker.ContextFlagsNone); ctx != nil {
+		return e.m.goType(ctx)
+	}
+	return Dyn
+}
+
+func (e *Emitter) arrayLiteral(n *ast.Node) expr {
+	elements := n.AsArrayLiteralExpression().Elements.Nodes
+	t := e.goTypeOf(n)
+	if len(elements) == 0 || t == "*rt.Array["+Dyn+"]" {
+		if ctx := e.contextualGoType(n); hasPrefix(ctx, "*rt.Array[") {
+			t = ctx
+		}
+	}
+	if !hasPrefix(t, "*rt.Array[") {
+		e.fail(n, "array literal of type "+t)
+	}
+	el := t[len("*rt.Array[") : len(t)-1]
+	var items []string
+	for _, x := range elements {
+		if ast.IsSpreadElement(x) {
+			e.fail(n, "array spread")
+		}
+		items = append(items, e.coerce(e.expr(x), el, x))
+	}
+	return expr{c: "rt.NewArray[" + el + "](" + strings.Join(items, ", ") + ")", t: t}
+}
+
+func (e *Emitter) objectLiteral(n *ast.Node) expr {
+	var parts []string
+	for _, p := range n.AsObjectLiteralExpression().Properties.Nodes {
+		switch {
+		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
+			parts = append(parts, strconv.Quote(p.Name().Text()), e.expr(p.Initializer()).c)
+		case ast.IsShorthandPropertyAssignment(p):
+			parts = append(parts, strconv.Quote(p.Name().Text()), GoName(p.Name().Text()))
+		default:
+			e.fail(p, "object literal member")
+		}
+	}
+	return expr{c: "rt.NewObject(" + strings.Join(parts, ", ") + ")", t: Dyn}
+}
+
+func (e *Emitter) prefixUnary(n *ast.Node) expr {
+	pu := n.AsPrefixUnaryExpression()
+	v := e.expr(pu.Operand)
+	switch pu.Operator {
+	case ast.KindExclamationToken:
+		return expr{c: "!" + e.truthy(v, pu.Operand), t: "bool"}
+	case ast.KindMinusToken:
+		if v.k != nil {
+			x := num(-*v.k)
+			x.c = e.numberCode(-*v.k)
+			return x
+		}
+		return expr{c: "-" + e.coerce(v, "float64", pu.Operand), t: "float64"}
+	case ast.KindPlusToken:
+		return expr{c: e.coerce(v, "float64", pu.Operand), t: "float64"}
+	case ast.KindTildeToken:
+		return expr{c: "float64(^rt.ToInt32(" + e.coerce(v, "float64", pu.Operand) + "))", t: "float64"}
+	}
+	e.fail(n, "prefix "+pu.Operator.String())
+	return expr{}
+}
+
+func (e *Emitter) binary(n *ast.Node) expr {
+	be := n.AsBinaryExpression()
+	kind := be.OperatorToken.Kind
+	switch kind {
+	case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+		return e.logical(n)
+	case ast.KindInstanceOfKeyword:
+		v := e.expr(be.Left)
+		s := e.c.GetSymbolAtLocation(be.Right)
+		if s == nil {
+			e.fail(be.Right, "instanceof target")
+		}
+		target := "*" + GoName(s.Name)
+		if s.Name == "Error" {
+			target = "*rt.Error"
+		}
+		return expr{c: "func() bool { _, ok := any(" + v.c + ").(" + target + "); return ok }()", t: "bool"}
+	}
+	left, right := e.expr(be.Left), e.expr(be.Right)
+	op := scanner.TokenToString(kind)
+	if left.k != nil && right.k != nil {
+		if k, ok := foldNumber(op, *left.k, *right.k); ok {
+			x := num(k)
+			x.c = e.numberCode(k)
+			return x
+		}
+	}
+	return expr{c: e.binaryCode(op, left, right, be.Left, be.Right, n), t: binaryResultType(op, left, right)}
+}
+
+func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) string {
+	numc := func(v expr, x *ast.Node) string { return e.coerce(v, "float64", x) }
+	switch op {
+	case "+":
+		if left.t == "float64" && right.t == "float64" {
+			return left.c + " + " + right.c
+		}
+		if left.t == "string" || right.t == "string" {
+			return e.toStringCode(left) + " + " + e.toStringCode(right)
+		}
+		return "rt.Add(" + left.c + ", " + right.c + ")"
+	case "-", "*", "/":
+		return numc(left, ln) + " " + op + " " + numc(right, rn)
+	case "%":
+		return "rt.Mod(" + numc(left, ln) + ", " + numc(right, rn) + ")"
+	case "**":
+		e.use("math")
+		return "math.Pow(" + numc(left, ln) + ", " + numc(right, rn) + ")"
+	case "<", ">", "<=", ">=":
+		if left.t == "string" && right.t == "string" {
+			return left.c + " " + op + " " + right.c
+		}
+		return numc(left, ln) + " " + op + " " + numc(right, rn)
+	case "===", "!==", "==", "!=":
+		negate, loose := op[0] == '!', len(op) == 2
+		isNullishLit := func(x *ast.Node) bool {
+			return x.Kind == ast.KindNullKeyword || (ast.IsIdentifier(x) && x.Text() == "undefined")
+		}
+		var other *expr
+		if isNullishLit(rn) {
+			other = &left
+		} else if isNullishLit(ln) {
+			other = &right
+		}
+		eq, ne := "==", "!="
+		if negate {
+			eq, ne = ne, eq
+		}
+		_ = ne
+		if other != nil && nilable(other.t) {
+			return other.c + " " + eq + " nil"
+		}
+		bang := ""
+		if negate {
+			bang = "!"
+		}
+		if other != nil && loose {
+			return bang + "rt.IsNullish(" + other.c + ")"
+		}
+		if left.t == right.t && left.t != Dyn && left.t != "" {
+			return left.c + " " + eq + " " + right.c
+		}
+		f := "rt.StrictEquals"
+		if loose {
+			f = "rt.LooseEquals"
+		}
+		return bang + f + "(" + left.c + ", " + right.c + ")"
+	case "&", "|", "^":
+		return "float64(rt.ToInt32(" + numc(left, ln) + ") " + op + " rt.ToInt32(" + numc(right, rn) + "))"
+	case "<<", ">>":
+		return "float64(rt.ToInt32(" + numc(left, ln) + ") " + op + " (rt.ToUint32(" + numc(right, rn) + ") & 31))"
+	case ">>>":
+		return "float64(rt.ToUint32(" + numc(left, ln) + ") >> (rt.ToUint32(" + numc(right, rn) + ") & 31))"
+	}
+	e.fail(n, "operator "+op)
+	return ""
+}
+
+func binaryResultType(op string, left, right expr) string {
+	switch op {
+	case "<", ">", "<=", ">=", "===", "!==", "==", "!=":
+		return "bool"
+	case "+":
+		if left.t == "float64" && right.t == "float64" {
+			return "float64"
+		}
+		if left.t == "string" || right.t == "string" {
+			return "string"
+		}
+		return Dyn
+	}
+	return "float64"
+}
+
+func foldNumber(op string, a, b float64) (float64, bool) {
+	x, y := jsnum.Number(a), jsnum.Number(b)
+	switch op {
+	case "+":
+		return a + b, true
+	case "-":
+		return a - b, true
+	case "*":
+		return a * b, true
+	case "/":
+		return a / b, true
+	case "%":
+		return float64(x.Remainder(y)), true
+	case "**":
+		return float64(x.Exponentiate(y)), true
+	case "&":
+		return float64(x.BitwiseAND(y)), true
+	case "|":
+		return float64(x.BitwiseOR(y)), true
+	case "^":
+		return float64(x.BitwiseXOR(y)), true
+	case "<<":
+		return float64(x.LeftShift(y)), true
+	case ">>":
+		return float64(x.SignedRightShift(y)), true
+	case ">>>":
+		return float64(x.UnsignedRightShift(y)), true
+	}
+	return 0, false
+}
+
+func (e *Emitter) logical(n *ast.Node) expr {
+	be := n.AsBinaryExpression()
+	kind := be.OperatorToken.Kind
+	left := e.expr(be.Left)
+	t := e.goTypeOf(n)
+	if t == "" {
+		t = Dyn
+	}
+	if kind != ast.KindQuestionQuestionToken && t == "bool" && left.t == "bool" {
+		right := e.coerce(e.expr(be.Right), "bool", be.Right)
+		op := "||"
+		if kind == ast.KindAmpersandAmpersandToken {
+			op = "&&"
+		}
+		return expr{c: left.c + " " + op + " " + right, t: "bool"}
+	}
+	v := e.fresh("v")
+	lv := expr{c: v, t: left.t}
+	var test string
+	switch kind {
+	case ast.KindQuestionQuestionToken:
+		switch {
+		case nilable(left.t):
+			test = v + " != nil"
+		case left.t == Dyn:
+			test = "!rt.IsNullish(" + v + ")"
+		default:
+			test = "true"
+		}
+	case ast.KindBarBarToken:
+		test = e.truthy(lv, be.Left)
+	default:
+		test = "!" + e.truthy(lv, be.Left)
+	}
+	keep := e.coerce(lv, t, be.Left)
+	right := e.coerce(e.expr(be.Right), t, be.Right)
+	return expr{c: "func() " + t + " { if " + v + " := " + left.c + "; " + test + " { return " + keep + " }; return " + right + " }()", t: t}
+}
+
+// functionLiteral translates an arrow function or function expression.
+// arity, when not -1, pads the parameters with unused float64 indexes:
+// array method callbacks always receive (value, index).
+func (e *Emitter) functionLiteral(n *ast.Node, arity int) expr {
+	if ast.HasSyntacticModifier(n, ast.ModifierFlagsAsync) {
+		e.fail(n, "async function")
+	}
+	if ast.IsFunctionExpression(n) && containsThis(n.Body()) {
+		e.fail(n, "function expression using this")
+	}
+	sig := e.signature(n)
+	params, types := sig.params, append([]string(nil), sig.types...)
+	if arity >= 0 {
+		for i := len(sig.names); i < arity; i++ {
+			if params != "" {
+				params += ", "
+			}
+			params += "_ float64"
+			types = append(types, "float64")
+		}
+	}
+	saved, indent := e.lines, e.indent
+	e.lines, e.indent = nil, 0
+	body := n.Body()
+	if ast.IsBlock(body) {
+		e.functionBody(body, sig.ret)
+	} else {
+		e.returnType = append(e.returnType, sig.ret)
+		e.indent++
+		if sig.ret != "" {
+			e.line("return %s", e.coerce(e.expr(body), sig.ret, body))
+		} else {
+			e.line("%s", e.simpleStatement(body))
+		}
+		e.indent--
+		e.returnType = e.returnType[:len(e.returnType)-1]
+	}
+	inner := e.lines
+	e.lines, e.indent = saved, indent
+	pad := strings.Repeat("\t", indent)
+	var b strings.Builder
+	b.WriteString("func(" + params + ")" + retSuffix(sig.ret) + " {\n")
+	for _, l := range inner {
+		b.WriteString(pad + l + "\n")
+	}
+	b.WriteString(pad + "}")
+	return expr{c: b.String(), t: "func(" + strings.Join(types, ", ") + ")" + retSuffix(sig.ret)}
+}
+
+func containsThis(root *ast.Node) bool {
+	found := false
+	var visit func(n *ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if found {
+			return true
+		}
+		if n.Kind == ast.KindThisKeyword {
+			found = true
+			return true
+		}
+		if ast.IsFunctionDeclaration(n) || ast.IsFunctionExpression(n) {
+			return false
+		}
+		n.ForEachChild(visit)
+		return false
+	}
+	root.ForEachChild(visit)
+	return found
+}

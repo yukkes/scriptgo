@@ -1,0 +1,462 @@
+// Package emit writes one Go file for one TypeScript source file. The output
+// keeps the source's shape: a TS function is one Go function, a class is a
+// struct with methods, and names stay as written. A construct the emitter does
+// not handle is recorded in Unsupported with its position; the emitter never
+// falls back silently.
+package emit
+
+import (
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/checker"
+	"github.com/microsoft/typescript-go/internal/compiler"
+	"github.com/microsoft/typescript-go/internal/scanner"
+)
+
+// Unsupported is a construct the emitter could not translate.
+type Unsupported struct {
+	Kind string
+	File string
+	Line int
+	Text string
+}
+
+// expr is a translated expression.
+type expr struct {
+	c string // Go source
+	t string // Go type; "" for no value
+	// k holds the value of a numeric constant. The emitter folds constant
+	// arithmetic itself: Go would fold it exactly instead of rounding each
+	// step to float64 as JavaScript does.
+	k *float64
+}
+
+type unhandled struct{}
+
+// Emitter translates one source file.
+type Emitter struct {
+	Unsupported []Unsupported
+
+	program    *compiler.Program
+	c          *checker.Checker
+	sf         *ast.SourceFile
+	m          *typeMapper
+	lines      []string
+	pkgLines   []string
+	indent     int
+	imports    map[string]bool
+	refs       map[*ast.Symbol]int
+	topLevel   map[*ast.Symbol]bool
+	returnType []string
+	tmp        int
+}
+
+// New prepares an emitter for sf.
+func New(program *compiler.Program, c *checker.Checker, sf *ast.SourceFile, classNames map[string]bool) *Emitter {
+	e := &Emitter{
+		program:  program,
+		c:        c,
+		sf:       sf,
+		imports:  map[string]bool{"scriptgo/rt": true},
+		refs:     map[*ast.Symbol]int{},
+		topLevel: map[*ast.Symbol]bool{},
+	}
+	e.m = &typeMapper{c: c, classNames: classNames, isLib: e.isLib}
+	e.countReferences(sf.AsNode())
+	return e
+}
+
+// isLib reports whether every declaration of s is in a default library or in
+// an @types package: the names the runtime implements.
+func (e *Emitter) isLib(s *ast.Symbol) bool {
+	if s == nil || len(s.Declarations) == 0 {
+		return false
+	}
+	for _, d := range s.Declarations {
+		f := ast.GetSourceFileOfNode(d)
+		if !e.program.IsSourceFileDefaultLibrary(f.Path()) && !strings.Contains(f.FileName(), "/node_modules/@types/") {
+			return false
+		}
+	}
+	return true
+}
+
+// ---- output helpers ---------------------------------------------------
+
+func (e *Emitter) line(format string, args ...any) {
+	s := format
+	if len(args) > 0 {
+		s = fmt.Sprintf(format, args...)
+	}
+	e.lines = append(e.lines, strings.Repeat("\t", e.indent)+s)
+}
+
+func (e *Emitter) lineNumber(n *ast.Node) int {
+	return scanner.GetECMALineOfPosition(e.sf, scanner.GetTokenPosOfNode(n, e.sf, false)) + 1
+}
+
+func (e *Emitter) fail(n *ast.Node, kind string) {
+	text := scanner.GetSourceTextOfNodeFromSourceFile(e.sf, n, false)
+	text, _, _ = strings.Cut(text, "\n")
+	if len(text) > 100 {
+		text = text[:100]
+	}
+	e.Unsupported = append(e.Unsupported, Unsupported{Kind: kind, File: e.sf.FileName(), Line: e.lineNumber(n), Text: text})
+	panic(unhandled{})
+}
+
+func (e *Emitter) typeOf(n *ast.Node) *checker.Type { return e.c.GetTypeAtLocation(n) }
+
+func (e *Emitter) goTypeOf(n *ast.Node) string { return e.m.goType(e.typeOf(n)) }
+
+func (e *Emitter) fresh(prefix string) string {
+	e.tmp++
+	return fmt.Sprintf("%s%d", prefix, e.tmp)
+}
+
+func (e *Emitter) use(pkg string) { e.imports[pkg] = true }
+
+func (e *Emitter) countReferences(root *ast.Node) {
+	var visit func(n *ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if ast.IsIdentifier(n) {
+			p := n.Parent
+			isDeclName := p != nil && (ast.IsVariableDeclaration(p) || ast.IsParameterDeclaration(p)) && p.Name() == n
+			if !isDeclName {
+				if s := e.c.GetSymbolAtLocation(n); s != nil {
+					e.refs[s]++
+				}
+			}
+		}
+		n.ForEachChild(visit)
+		return false
+	}
+	visit(root)
+}
+
+func (e *Emitter) unused(name *ast.Node) bool {
+	s := e.c.GetSymbolAtLocation(name)
+	return s != nil && e.refs[s] == 0
+}
+
+// ---- file -------------------------------------------------------------
+
+// EmitFile returns the Go source for the file.
+func (e *Emitter) EmitFile() string {
+	var main []*ast.Node
+	for _, s := range e.sf.Statements.Nodes {
+		switch {
+		case ast.IsFunctionDeclaration(s):
+			e.guard(s, func() { e.functionDeclaration(s) })
+		case ast.IsClassDeclaration(s):
+			e.guard(s, func() { e.classDeclaration(s) })
+		case ast.IsInterfaceDeclaration(s) || ast.IsTypeAliasDeclaration(s):
+		case ast.IsVariableStatement(s):
+			for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+				if !ast.IsIdentifier(d.Name()) {
+					continue
+				}
+				if sym := e.c.GetSymbolAtLocation(d.Name()); sym != nil {
+					e.topLevel[sym] = true
+				}
+				e.pkgLines = append(e.pkgLines, fmt.Sprintf("var %s %s", GoName(d.Name().Text()), e.declaredType(d)))
+			}
+			main = append(main, s)
+		default:
+			main = append(main, s)
+		}
+	}
+	body := e.lines
+	e.lines = nil
+	e.line("func main() {")
+	e.line("\trt.Run(func() {")
+	e.indent += 2
+	for _, s := range main {
+		e.guard(s, func() { e.statement(s) })
+	}
+	e.indent -= 2
+	e.line("\t})")
+	e.line("}")
+	var imports []string
+	for i := range e.imports {
+		imports = append(imports, "\t\""+i+"\"")
+	}
+	sort.Strings(imports)
+	out := []string{"// Code generated by scriptgo. DO NOT EDIT.", "", "package main", "", "import ("}
+	out = append(out, imports...)
+	out = append(out, ")", "")
+	out = append(out, e.pkgLines...)
+	out = append(out, "")
+	out = append(out, body...)
+	out = append(out, e.lines...)
+	return strings.Join(out, "\n") + "\n"
+}
+
+// guard translates one top-level unit; an unsupported construct replaces the
+// unit's output with a panic that names the position.
+func (e *Emitter) guard(n *ast.Node, f func()) {
+	// A nested function literal swaps the line buffer while it emits; restore
+	// the buffer this unit started with, not whichever one is current.
+	lines, mark, indent, ret := e.lines, len(e.lines), e.indent, len(e.returnType)
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(unhandled); !ok {
+				panic(r)
+			}
+			e.lines, e.indent, e.returnType = lines[:mark], indent, e.returnType[:ret]
+			e.line("panic(\"scriptgo: unsupported at %s:%d\")", filepath.Base(e.sf.FileName()), e.lineNumber(n))
+		}
+	}()
+	f()
+}
+
+func (e *Emitter) declaredType(d *ast.Node) string {
+	if t := e.m.goType(e.c.GetTypeAtLocation(d.Name())); t != "" {
+		return t
+	}
+	return Dyn
+}
+
+// ---- declarations -----------------------------------------------------
+
+type signature struct {
+	params string
+	ret    string
+	names  []string
+	types  []string
+}
+
+func (e *Emitter) signature(n *ast.Node) signature {
+	sig := e.c.GetSignatureFromDeclaration(n)
+	if sig == nil {
+		e.fail(n, "signature")
+	}
+	var s signature
+	var parts []string
+	for _, p := range n.Parameters() {
+		pd := p.AsParameterDeclaration()
+		if !ast.IsIdentifier(p.Name()) {
+			e.fail(p, "destructured parameter")
+		}
+		if pd.DotDotDotToken != nil {
+			e.fail(p, "rest parameter")
+		}
+		if pd.QuestionToken != nil || pd.Initializer != nil {
+			e.fail(p, "optional parameter")
+		}
+		name := GoName(p.Name().Text())
+		t := e.goTypeOf(p.Name())
+		if t == "" {
+			t = Dyn
+		}
+		s.names = append(s.names, name)
+		s.types = append(s.types, t)
+		parts = append(parts, name+" "+t)
+	}
+	s.params = strings.Join(parts, ", ")
+	s.ret = e.m.goType(e.c.GetReturnTypeOfSignature(sig))
+	return s
+}
+
+func retSuffix(ret string) string {
+	if ret == "" {
+		return ""
+	}
+	return " " + ret
+}
+
+func (e *Emitter) typeParams(n *ast.Node) (decl, use string) {
+	tps := n.TypeParameters()
+	if len(tps) == 0 {
+		return "", ""
+	}
+	var d, u []string
+	for _, tp := range tps {
+		name := GoName(tp.Name().Text())
+		d = append(d, name+" any")
+		u = append(u, name)
+	}
+	return "[" + strings.Join(d, ", ") + "]", "[" + strings.Join(u, ", ") + "]"
+}
+
+func (e *Emitter) functionDeclaration(n *ast.Node) {
+	fd := n.AsFunctionDeclaration()
+	if n.Name() == nil || n.Body() == nil {
+		e.fail(n, "function without name or body")
+	}
+	if fd.AsteriskToken != nil {
+		e.fail(n, "generator function")
+	}
+	if ast.HasSyntacticModifier(n, ast.ModifierFlagsAsync) {
+		e.fail(n, "async function")
+	}
+	sig := e.signature(n)
+	tp, _ := e.typeParams(n)
+	e.line("func %s%s(%s)%s {", GoName(n.Name().Text()), tp, sig.params, retSuffix(sig.ret))
+	e.functionBody(n.Body(), sig.ret)
+	e.line("}")
+	e.line("")
+}
+
+func (e *Emitter) functionBody(body *ast.Node, ret string) {
+	e.returnType = append(e.returnType, ret)
+	e.indent++
+	for _, s := range body.Statements() {
+		e.statement(s)
+	}
+	if ret != "" && !endsWithReturn(body) {
+		e.line(`panic("scriptgo: missing return")`)
+	}
+	e.indent--
+	e.returnType = e.returnType[:len(e.returnType)-1]
+}
+
+type field struct {
+	name, typ string
+	init      *ast.Node
+	param     bool
+}
+
+func (e *Emitter) classDeclaration(n *ast.Node) {
+	cd := n.AsClassDeclaration()
+	if n.Name() == nil {
+		e.fail(n, "anonymous class")
+	}
+	if cd.HeritageClauses != nil {
+		for _, h := range cd.HeritageClauses.Nodes {
+			if h.AsHeritageClause().Token == ast.KindExtendsKeyword {
+				e.fail(n, "class inheritance")
+			}
+		}
+	}
+	name := GoName(n.Name().Text())
+	var fields []field
+	var ctor *ast.Node
+	for _, member := range n.Members() {
+		switch {
+		case ast.IsPropertyDeclaration(member):
+			if ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
+				e.fail(member, "static field")
+			}
+			if !ast.IsIdentifier(member.Name()) {
+				e.fail(member, "computed or private field name")
+			}
+			t := e.goTypeOf(member.Name())
+			if t == "" {
+				t = Dyn
+			}
+			fields = append(fields, field{name: GoName(member.Name().Text()), typ: t, init: member.Initializer()})
+		case ast.IsConstructorDeclaration(member):
+			ctor = member
+			for _, p := range member.Parameters() {
+				if ast.IsParameterPropertyDeclaration(p, member) && ast.IsIdentifier(p.Name()) {
+					fields = append(fields, field{name: GoName(p.Name().Text()), typ: e.goTypeOf(p.Name()), param: true})
+				}
+			}
+		}
+	}
+	tp, tpUse := e.typeParams(n)
+	e.line("type %s%s struct {", name, tp)
+	for _, f := range fields {
+		e.line("\t%s %s", f.name, f.typ)
+	}
+	e.line("}")
+	e.line("")
+	sig := signature{}
+	if ctor != nil {
+		sig = e.signature(ctor)
+	}
+	e.line("func New%s%s(%s) *%s%s {", name, tp, sig.params, name, tpUse)
+	e.indent++
+	e.line("this := &%s%s{}", name, tpUse)
+	for _, f := range fields {
+		if f.init != nil {
+			e.line("this.%s = %s", f.name, e.coerce(e.expr(f.init), f.typ, f.init))
+		} else if f.param {
+			e.line("this.%s = %s", f.name, f.name)
+		}
+	}
+	if ctor != nil && ctor.Body() != nil {
+		e.returnType = append(e.returnType, "")
+		for _, s := range ctor.Body().Statements() {
+			if ast.IsReturnStatement(s) {
+				e.fail(s, "return in constructor")
+			}
+			e.statement(s)
+		}
+		e.returnType = e.returnType[:len(e.returnType)-1]
+	}
+	e.line("return this")
+	e.indent--
+	e.line("}")
+	e.line("")
+	for _, member := range n.Members() {
+		isGet, isSet := ast.IsGetAccessorDeclaration(member), ast.IsSetAccessorDeclaration(member)
+		if !ast.IsMethodDeclaration(member) && !isGet && !isSet {
+			continue
+		}
+		if !ast.IsIdentifier(member.Name()) {
+			e.fail(member, "computed method name")
+		}
+		if member.Body() == nil {
+			continue
+		}
+		if ast.IsMethodDeclaration(member) && member.AsMethodDeclaration().AsteriskToken != nil {
+			e.fail(member, "generator method")
+		}
+		if ast.HasSyntacticModifier(member, ast.ModifierFlagsAsync) {
+			e.fail(member, "async method")
+		}
+		msig := e.signature(member)
+		method := GoName(member.Name().Text())
+		if isGet {
+			method = "get_" + member.Name().Text()
+		} else if isSet {
+			method = "set_" + member.Name().Text()
+		}
+		if ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
+			e.line("func %s_%s%s(%s)%s {", name, method, tp, msig.params, retSuffix(msig.ret))
+		} else {
+			e.line("func (this *%s%s) %s(%s)%s {", name, tpUse, method, msig.params, retSuffix(msig.ret))
+		}
+		e.functionBody(member.Body(), msig.ret)
+		e.line("}")
+		e.line("")
+	}
+	// console.log prints an instance as `Name { field: value }`.
+	var names, values []string
+	for _, f := range fields {
+		names = append(names, `"`+f.name+`"`)
+		values = append(values, "this."+f.name)
+	}
+	e.line("func (this *%s%s) InspectFields() (string, []string, []rt.Value) {", name, tpUse)
+	e.line("\treturn %q, []string{%s}, []rt.Value{%s}", n.Name().Text(), strings.Join(names, ", "), strings.Join(values, ", "))
+	e.line("}")
+	e.line("")
+}
+
+func endsWithReturn(body *ast.Node) bool {
+	stmts := body.Statements()
+	if len(stmts) == 0 {
+		return false
+	}
+	last := stmts[len(stmts)-1]
+	if ast.IsReturnStatement(last) || ast.IsThrowStatement(last) {
+		return true
+	}
+	if ast.IsIfStatement(last) && last.AsIfStatement().ElseStatement != nil {
+		branch := func(s *ast.Node) bool {
+			if ast.IsBlock(s) {
+				return endsWithReturn(s)
+			}
+			return ast.IsReturnStatement(s) || ast.IsThrowStatement(s)
+		}
+		is := last.AsIfStatement()
+		return branch(is.ThenStatement) && branch(is.ElseStatement)
+	}
+	return false
+}

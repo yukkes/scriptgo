@@ -1,0 +1,469 @@
+package emit
+
+import (
+	"strings"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/checker"
+)
+
+func (e *Emitter) statement(n *ast.Node) {
+	switch {
+	case ast.IsVariableStatement(n):
+		e.variableStatement(n)
+	case ast.IsExpressionStatement(n):
+		e.line("%s", e.simpleStatement(n.Expression()))
+	case ast.IsReturnStatement(n):
+		ret := ""
+		if len(e.returnType) > 0 {
+			ret = e.returnType[len(e.returnType)-1]
+		}
+		x := n.Expression()
+		switch {
+		case x == nil:
+			e.line("return")
+		case ret == "":
+			e.line("%s", e.simpleStatement(x))
+			e.line("return")
+		default:
+			e.line("return %s", e.coerce(e.expr(x), ret, x))
+		}
+	case ast.IsIfStatement(n):
+		e.ifStatement(n, "")
+	case ast.IsBlock(n):
+		e.line("{")
+		e.block(n)
+		e.line("}")
+	case ast.IsForStatement(n):
+		e.forStatement(n)
+	case ast.IsForOfStatement(n):
+		e.forOfStatement(n)
+	case n.Kind == ast.KindWhileStatement:
+		e.line("for %s {", e.condition(n.Expression()))
+		e.body(n.AsWhileStatement().Statement)
+		e.line("}")
+	case n.Kind == ast.KindDoStatement:
+		first := e.fresh("first")
+		e.line("for %s := true; %s || %s; %s = false {", first, first, e.condition(n.Expression()), first)
+		e.body(n.AsDoStatement().Statement)
+		e.line("}")
+	case n.Kind == ast.KindBreakStatement:
+		if n.AsBreakStatement().Label != nil {
+			e.fail(n, "labeled break")
+		}
+		e.line("break")
+	case n.Kind == ast.KindContinueStatement:
+		if n.AsContinueStatement().Label != nil {
+			e.fail(n, "labeled continue")
+		}
+		e.line("continue")
+	case ast.IsThrowStatement(n):
+		e.line("rt.Throw(%s)", e.expr(n.Expression()).c)
+	case ast.IsTryStatement(n):
+		e.tryStatement(n)
+	case ast.IsSwitchStatement(n):
+		e.switchStatement(n)
+	case ast.IsFunctionDeclaration(n):
+		e.localFunction(n)
+	case n.Kind == ast.KindEmptyStatement, ast.IsInterfaceDeclaration(n), ast.IsTypeAliasDeclaration(n):
+	case ast.IsImportDeclaration(n):
+		e.fail(n, "import")
+	case ast.IsExportDeclaration(n) || ast.IsExportAssignment(n):
+		e.fail(n, "export statement")
+	default:
+		e.fail(n, n.Kind.String())
+	}
+}
+
+func (e *Emitter) block(n *ast.Node) {
+	e.indent++
+	for _, s := range n.Statements() {
+		e.statement(s)
+	}
+	e.indent--
+}
+
+func (e *Emitter) body(n *ast.Node) {
+	if ast.IsBlock(n) {
+		e.block(n)
+		return
+	}
+	e.indent++
+	e.statement(n)
+	e.indent--
+}
+
+func (e *Emitter) variableStatement(n *ast.Node) {
+	for _, d := range n.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+		if !ast.IsIdentifier(d.Name()) {
+			e.fail(d, "destructuring declaration")
+		}
+		name := GoName(d.Name().Text())
+		t := e.declaredType(d)
+		sym := e.c.GetSymbolAtLocation(d.Name())
+		top := sym != nil && e.topLevel[sym]
+		if init := d.Initializer(); init != nil {
+			v := e.coerce(e.expr(init), t, init)
+			if top {
+				e.line("%s = %s", name, v)
+			} else {
+				e.line("var %s %s = %s", name, t, v)
+			}
+		} else if !top {
+			e.line("var %s %s", name, t)
+			if t == Dyn {
+				e.line("%s = rt.Undefined", name)
+			}
+		}
+		if !top && e.unused(d.Name()) {
+			e.line("_ = %s", name)
+		}
+	}
+}
+
+func (e *Emitter) localFunction(n *ast.Node) {
+	if n.Name() == nil || n.Body() == nil {
+		e.fail(n, "function without name or body")
+	}
+	if len(n.TypeParameters()) > 0 {
+		e.fail(n, "generic local function")
+	}
+	if ast.HasSyntacticModifier(n, ast.ModifierFlagsAsync) {
+		e.fail(n, "async function")
+	}
+	sig := e.signature(n)
+	name := GoName(n.Name().Text())
+	e.line("var %s func(%s)%s", name, strings.Join(sig.types, ", "), retSuffix(sig.ret))
+	e.line("%s = func(%s)%s {", name, sig.params, retSuffix(sig.ret))
+	e.functionBody(n.Body(), sig.ret)
+	e.line("}")
+	if e.unused(n.Name()) {
+		e.line("_ = %s", name)
+	}
+}
+
+func (e *Emitter) ifStatement(n *ast.Node, prefix string) {
+	is := n.AsIfStatement()
+	e.line("%sif %s {", prefix, e.condition(is.Expression))
+	e.body(is.ThenStatement)
+	switch other := is.ElseStatement; {
+	case other == nil:
+		e.line("}")
+	case ast.IsIfStatement(other):
+		e.ifStatement(other, "} else ")
+	default:
+		e.line("} else {")
+		e.body(other)
+		e.line("}")
+	}
+}
+
+func (e *Emitter) forStatement(n *ast.Node) {
+	fs := n.AsForStatement()
+	init := ""
+	if fs.Initializer != nil {
+		if ast.IsVariableDeclarationList(fs.Initializer) {
+			decls := fs.Initializer.AsVariableDeclarationList().Declarations.Nodes
+			if len(decls) != 1 || !ast.IsIdentifier(decls[0].Name()) || decls[0].Initializer() == nil {
+				e.fail(fs.Initializer, "for initializer")
+			}
+			d := decls[0]
+			t := e.declaredType(d)
+			init = GoName(d.Name().Text()) + " := " + t + "(" + e.coerce(e.expr(d.Initializer()), t, d.Initializer()) + ")"
+		} else {
+			init = e.simpleStatement(fs.Initializer)
+		}
+	}
+	cond, post := "", ""
+	if fs.Condition != nil {
+		cond = e.condition(fs.Condition)
+	}
+	if fs.Incrementor != nil {
+		post = e.simpleStatement(fs.Incrementor)
+	}
+	e.line("for %s; %s; %s {", init, cond, post)
+	e.body(fs.Statement)
+	e.line("}")
+}
+
+func (e *Emitter) forOfStatement(n *ast.Node) {
+	fo := n.AsForInOrOfStatement()
+	if fo.AwaitModifier != nil {
+		e.fail(n, "for await")
+	}
+	if !ast.IsVariableDeclarationList(fo.Initializer) || len(fo.Initializer.AsVariableDeclarationList().Declarations.Nodes) != 1 {
+		e.fail(n, "for-of target")
+	}
+	target := fo.Initializer.AsVariableDeclarationList().Declarations.Nodes[0].Name()
+	iterable := e.typeOf(fo.Expression)
+	src := e.expr(fo.Expression)
+	switch {
+	case e.m.arrayElement(iterable) != nil:
+		if !ast.IsIdentifier(target) {
+			e.fail(target, "destructured for-of over array")
+		}
+		items, i := e.fresh("items"), e.fresh("i")
+		e.line("for %s, %s := %s, 0; %s < len(%s.Items); %s++ {", items, i, src.c, i, items, i)
+		e.line("\t%s := %s.Items[%s]", GoName(target.Text()), items, i)
+		if e.unused(target) {
+			e.line("\t_ = %s", GoName(target.Text()))
+		}
+	case isMapType(e, iterable):
+		if !ast.IsArrayBindingPattern(target) || len(target.AsBindingPattern().Elements.Nodes) != 2 {
+			e.fail(target, "for-of over Map")
+		}
+		var kv []string
+		for _, el := range target.AsBindingPattern().Elements.Nodes {
+			if ast.IsBindingElement(el) && el.Name() != nil && ast.IsIdentifier(el.Name()) {
+				kv = append(kv, GoName(el.Name().Text()))
+			} else {
+				kv = append(kv, "_")
+			}
+		}
+		e.line("for %s, %s := range %s.All() {", kv[0], kv[1], src.c)
+	case e.m.isString(iterable):
+		if !ast.IsIdentifier(target) {
+			e.fail(target, "destructured for-of over string")
+		}
+		r := e.fresh("r")
+		e.line("for _, %s := range %s {", r, src.c)
+		e.line("\t%s := string(%s)", GoName(target.Text()), r)
+	default:
+		e.fail(fo.Expression, "for-of over this iterable")
+	}
+	e.body(fo.Statement)
+	e.line("}")
+}
+
+func isMapType(e *Emitter, t *checker.Type) bool {
+	k, _ := e.m.mapTypes(t)
+	return k != nil
+}
+
+func (e *Emitter) tryStatement(n *ast.Node) {
+	ts := n.AsTryStatement()
+	if containsJump(ts.TryBlock) || (ts.CatchClause != nil && containsJump(ts.CatchClause.AsCatchClause().Block)) ||
+		(ts.FinallyBlock != nil && containsJump(ts.FinallyBlock)) {
+		e.fail(n, "return, break or continue inside try")
+	}
+	e.line("rt.Try(func() {")
+	e.block(ts.TryBlock)
+	if ts.CatchClause != nil {
+		cc := ts.CatchClause.AsCatchClause()
+		name := "_"
+		if cc.VariableDeclaration != nil && ast.IsIdentifier(cc.VariableDeclaration.Name()) {
+			name = GoName(cc.VariableDeclaration.Name().Text())
+		}
+		e.line("}, func(%s rt.Value) {", name)
+		e.block(cc.Block)
+	} else {
+		e.line("}, nil, func() {")
+	}
+	switch {
+	case ts.FinallyBlock != nil:
+		if ts.CatchClause != nil {
+			e.line("}, func() {")
+		}
+		e.block(ts.FinallyBlock)
+		e.line("})")
+	default:
+		e.line("}, nil)")
+	}
+}
+
+func (e *Emitter) switchStatement(n *ast.Node) {
+	ss := n.AsSwitchStatement()
+	subject := e.expr(ss.Expression)
+	e.line("switch %s {", subject.c)
+	var pending []string
+	for _, clause := range ss.CaseBlock.AsCaseBlock().Clauses.Nodes {
+		isDefault := clause.Kind == ast.KindDefaultClause
+		cl := clause.AsCaseOrDefaultClause()
+		if !isDefault {
+			pending = append(pending, e.coerce(e.expr(cl.Expression), subject.t, cl.Expression))
+		}
+		stmts := cl.Statements.Nodes
+		if len(stmts) == 0 {
+			if isDefault {
+				e.fail(clause, "default clause falling through")
+			}
+			continue
+		}
+		last := stmts[len(stmts)-1]
+		ends := last.Kind == ast.KindBreakStatement || ast.IsReturnStatement(last) || ast.IsThrowStatement(last) || last.Kind == ast.KindContinueStatement
+		if !ends {
+			e.fail(clause, "case falling through")
+		}
+		if last.Kind == ast.KindBreakStatement {
+			stmts = stmts[:len(stmts)-1]
+		}
+		switch {
+		case isDefault && len(pending) > 0:
+			e.fail(clause, "case grouped with default")
+		case isDefault:
+			e.line("default:")
+		default:
+			e.line("case %s:", strings.Join(pending, ", "))
+		}
+		pending = nil
+		e.indent++
+		for _, s := range stmts {
+			if s.Kind == ast.KindBreakStatement {
+				e.fail(s, "break inside case")
+			}
+			e.statement(s)
+		}
+		e.indent--
+	}
+	e.line("}")
+}
+
+// simpleStatement translates an expression used as a statement: assignments
+// and updates become Go statements, anything else is evaluated for effect.
+func (e *Emitter) simpleStatement(x *ast.Node) string {
+	if ast.IsParenthesizedExpression(x) {
+		return e.simpleStatement(x.Expression())
+	}
+	if ast.IsBinaryExpression(x) && ast.IsAssignmentOperator(x.AsBinaryExpression().OperatorToken.Kind) {
+		return e.assignment(x)
+	}
+	if ast.IsPrefixUnaryExpression(x) || ast.IsPostfixUnaryExpression(x) {
+		var op ast.Kind
+		var operand *ast.Node
+		if ast.IsPrefixUnaryExpression(x) {
+			op, operand = x.AsPrefixUnaryExpression().Operator, x.AsPrefixUnaryExpression().Operand
+		} else {
+			op, operand = x.AsPostfixUnaryExpression().Operator, x.AsPostfixUnaryExpression().Operand
+		}
+		if op == ast.KindPlusPlusToken || op == ast.KindMinusMinusToken {
+			delta := "+"
+			if op == ast.KindMinusMinusToken {
+				delta = "-"
+			}
+			return e.store(operand, func(cur string) string { return cur + " " + delta + " 1" })
+		}
+	}
+	v := e.expr(x)
+	if (ast.IsCallExpression(x) || ast.IsNewExpression(x)) && !strings.HasPrefix(v.c, "func() ") {
+		return v.c
+	}
+	return "_ = " + v.c
+}
+
+func (e *Emitter) assignment(x *ast.Node) string {
+	be := x.AsBinaryExpression()
+	kind := be.OperatorToken.Kind
+	if kind == ast.KindEqualsToken {
+		if ast.IsArrayLiteralExpression(be.Left) || ast.IsObjectLiteralExpression(be.Left) {
+			e.fail(x, "destructuring assignment")
+		}
+		target := e.lvalueType(be.Left)
+		return e.store(be.Left, func(string) string { return e.coerce(e.expr(be.Right), target, be.Right) })
+	}
+	op := compoundOperator(kind)
+	if op == "" {
+		e.fail(x, "compound assignment "+kind.String())
+	}
+	return e.store(be.Left, func(cur string) string {
+		right := e.expr(be.Right)
+		return e.binaryCode(op, expr{c: cur, t: e.lvalueType(be.Left)}, right, be.Left, be.Right, x)
+	})
+}
+
+func (e *Emitter) lvalueType(target *ast.Node) string {
+	if ast.IsElementAccessExpression(target) {
+		if el := e.m.arrayElement(e.typeOf(target.Expression())); el != nil {
+			return e.m.goType(el)
+		}
+	}
+	if t := e.goTypeOf(target); t != "" {
+		return t
+	}
+	return Dyn
+}
+
+// store writes value(current) into target.
+func (e *Emitter) store(target *ast.Node, value func(current string) string) string {
+	switch {
+	case ast.IsIdentifier(target):
+		name := GoName(target.Text())
+		return name + " = " + value(name)
+	case ast.IsPropertyAccessExpression(target):
+		obj := e.expr(target.Expression())
+		prop := target.Name().Text()
+		if isClassPointer(obj.t) {
+			if s := e.c.GetSymbolAtLocation(target.Name()); s != nil && s.Flags&ast.SymbolFlagsSetAccessor != 0 {
+				return obj.c + ".set_" + prop + "(" + value(obj.c+".get_"+prop+"()") + ")"
+			}
+			f := obj.c + "." + GoName(prop)
+			return f + " = " + value(f)
+		}
+		if obj.t == Dyn {
+			return "rt.SetProp(" + obj.c + ", \"" + prop + "\", " + value("rt.GetProp("+obj.c+", \""+prop+"\")") + ")"
+		}
+		e.fail(target, "property assignment on "+obj.t)
+	case ast.IsElementAccessExpression(target):
+		obj := e.expr(target.Expression())
+		if strings.HasPrefix(obj.t, "*rt.Array[") {
+			arg := target.AsElementAccessExpression().ArgumentExpression
+			index := e.coerce(e.expr(arg), "float64", arg)
+			return obj.c + ".Set(" + index + ", " + value(obj.c+".At("+index+")") + ")"
+		}
+		e.fail(target, "element assignment on "+obj.t)
+	}
+	e.fail(target, "assignment target")
+	return ""
+}
+
+func isClassPointer(t string) bool {
+	return strings.HasPrefix(t, "*") && !strings.HasPrefix(t, "*rt.")
+}
+
+func compoundOperator(k ast.Kind) string {
+	switch k {
+	case ast.KindPlusEqualsToken:
+		return "+"
+	case ast.KindMinusEqualsToken:
+		return "-"
+	case ast.KindAsteriskEqualsToken:
+		return "*"
+	case ast.KindSlashEqualsToken:
+		return "/"
+	case ast.KindPercentEqualsToken:
+		return "%"
+	case ast.KindAmpersandEqualsToken:
+		return "&"
+	case ast.KindBarEqualsToken:
+		return "|"
+	case ast.KindCaretEqualsToken:
+		return "^"
+	case ast.KindLessThanLessThanEqualsToken:
+		return "<<"
+	case ast.KindGreaterThanGreaterThanEqualsToken:
+		return ">>"
+	}
+	return ""
+}
+
+func containsJump(root *ast.Node) bool {
+	found := false
+	var visit func(n *ast.Node, loops int)
+	visit = func(n *ast.Node, loops int) {
+		if found || ast.IsFunctionLike(n) {
+			return
+		}
+		if ast.IsReturnStatement(n) {
+			found = true
+		}
+		if (n.Kind == ast.KindBreakStatement || n.Kind == ast.KindContinueStatement) && loops == 0 {
+			found = true
+		}
+		inner := loops
+		if ast.IsIterationStatement(n, false) || ast.IsSwitchStatement(n) {
+			inner++
+		}
+		n.ForEachChild(func(c *ast.Node) bool { visit(c, inner); return false })
+	}
+	root.ForEachChild(func(c *ast.Node) bool { visit(c, 0); return false })
+	return found
+}

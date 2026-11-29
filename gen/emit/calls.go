@@ -1,0 +1,408 @@
+package emit
+
+import (
+	"strings"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/checker"
+)
+
+func (e *Emitter) libIdentifier(n *ast.Node) (string, bool) {
+	if !ast.IsIdentifier(n) {
+		return "", false
+	}
+	s := e.c.GetSymbolAtLocation(n)
+	return n.Text(), e.isLib(s)
+}
+
+func (e *Emitter) call(n *ast.Node) expr {
+	ce := n.AsCallExpression()
+	if ce.QuestionDotToken != nil {
+		e.fail(n, "optional call")
+	}
+	args := ce.Arguments.Nodes
+	for _, a := range args {
+		if ast.IsSpreadElement(a) {
+			e.fail(n, "spread argument")
+		}
+	}
+	callee := ce.Expression
+	if ast.IsPropertyAccessExpression(callee) {
+		if callee.AsPropertyAccessExpression().QuestionDotToken != nil {
+			e.fail(callee, "optional chaining")
+		}
+		if x, ok := e.builtinCall(callee, args, n); ok {
+			return x
+		}
+		method := callee.Name().Text()
+		object := callee.Expression()
+		if ast.IsIdentifier(object) {
+			if s := e.c.GetSymbolAtLocation(object); s != nil && s.Flags&ast.SymbolFlagsClass != 0 {
+				sig := e.c.GetResolvedSignature(n)
+				return expr{c: GoName(s.Name) + "_" + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
+			}
+		}
+		if e.m.className(e.typeOf(object)) != "" {
+			obj := e.expr(object)
+			sig := e.c.GetResolvedSignature(n)
+			return expr{c: obj.c + "." + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
+		}
+		e.fail(n, "method call "+method+" on "+e.goTypeOf(object))
+	}
+	if ast.IsIdentifier(callee) {
+		if name, lib := e.libIdentifier(callee); lib {
+			return e.globalFunction(name, args, n)
+		}
+		target := e.expr(callee)
+		if target.t == Dyn {
+			e.fail(n, "call of a dynamic value")
+		}
+		sig := e.c.GetResolvedSignature(n)
+		return expr{c: target.c + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
+	}
+	e.fail(n, "call of "+callee.Kind.String())
+	return expr{}
+}
+
+func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Node) string {
+	if sig == nil {
+		e.fail(n, "unresolved call")
+	}
+	params := sig.Parameters()
+	if len(args) != len(params) {
+		e.fail(n, "call with omitted or extra arguments")
+	}
+	var out []string
+	for i, a := range args {
+		t := e.m.goType(e.c.GetTypeOfSymbol(params[i]))
+		if t == "" {
+			t = Dyn
+		}
+		out = append(out, e.coerce(e.expr(a), t, a))
+	}
+	return strings.Join(out, ", ")
+}
+
+func (e *Emitter) callback(arg *ast.Node, arity int) string {
+	if ast.IsArrowFunction(arg) || ast.IsFunctionExpression(arg) {
+		return e.functionLiteral(arg, arity).c
+	}
+	e.fail(arg, "callback that is not a function literal")
+	return ""
+}
+
+func (e *Emitter) globalFunction(name string, args []*ast.Node, n *ast.Node) expr {
+	a := func(i int) expr { return e.expr(args[i]) }
+	switch name {
+	case "String":
+		return expr{c: e.toStringCode(a(0)), t: "string"}
+	case "Number":
+		return expr{c: e.coerce(a(0), "float64", args[0]), t: "float64"}
+	case "Boolean":
+		return expr{c: e.truthy(a(0), args[0]), t: "bool"}
+	case "parseInt":
+		radix := "10"
+		if len(args) > 1 {
+			radix = e.coerce(a(1), "float64", args[1])
+		}
+		return expr{c: "rt.ParseInt(" + e.coerce(a(0), "string", args[0]) + ", " + radix + ")", t: "float64"}
+	case "parseFloat":
+		return expr{c: "rt.StringToNumber(" + e.coerce(a(0), "string", args[0]) + ")", t: "float64"}
+	case "isNaN":
+		e.use("math")
+		return expr{c: "math.IsNaN(" + e.coerce(a(0), "float64", args[0]) + ")", t: "bool"}
+	}
+	e.fail(n, "global function "+name)
+	return expr{}
+}
+
+func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (expr, bool) {
+	method := callee.Name().Text()
+	object := callee.Expression()
+	numArg := func(i int) string { return e.coerce(e.expr(args[i]), "float64", args[i]) }
+	strArg := func(i int) string { return e.coerce(e.expr(args[i]), "string", args[i]) }
+	numArgs := func(from int) []string {
+		var out []string
+		for i := from; i < len(args); i++ {
+			out = append(out, numArg(i))
+		}
+		return out
+	}
+	if name, lib := e.libIdentifier(object); lib {
+		switch name {
+		case "console":
+			f := map[string]string{"log": "rt.Log", "info": "rt.Log", "error": "rt.ErrorLog", "warn": "rt.ErrorLog"}[method]
+			if f == "" {
+				e.fail(n, "console."+method)
+			}
+			var parts []string
+			for _, a := range args {
+				parts = append(parts, e.expr(a).c)
+			}
+			return expr{c: f + "(" + strings.Join(parts, ", ") + ")"}, true
+		case "Math":
+			unary := map[string]string{"floor": "math.Floor", "ceil": "math.Ceil", "abs": "math.Abs", "sqrt": "math.Sqrt",
+				"trunc": "math.Trunc", "log": "math.Log", "exp": "math.Exp", "sin": "math.Sin", "cos": "math.Cos",
+				"log2": "math.Log2", "log10": "math.Log10", "cbrt": "math.Cbrt"}
+			switch {
+			case unary[method] != "":
+				e.use("math")
+				return expr{c: unary[method] + "(" + numArg(0) + ")", t: "float64"}, true
+			case method == "round":
+				return expr{c: "rt.MathRound(" + numArg(0) + ")", t: "float64"}, true
+			case method == "pow":
+				e.use("math")
+				return expr{c: "math.Pow(" + numArg(0) + ", " + numArg(1) + ")", t: "float64"}, true
+			case method == "max" || method == "min":
+				f := map[string]string{"max": "rt.MathMax", "min": "rt.MathMin"}[method]
+				return expr{c: f + "(" + strings.Join(numArgs(0), ", ") + ")", t: "float64"}, true
+			}
+			e.fail(n, "Math."+method)
+		case "Number":
+			if method == "isInteger" {
+				return expr{c: "rt.IsInteger(" + numArg(0) + ")", t: "bool"}, true
+			}
+		}
+	}
+	objType := e.typeOf(object)
+	if e.m.isString(objType) {
+		s := e.coerce(e.expr(object), "string", object)
+		call := func(f, t string, extra ...string) (expr, bool) {
+			return expr{c: f + "(" + strings.Join(append([]string{s}, extra...), ", ") + ")", t: t}, true
+		}
+		switch method {
+		case "toUpperCase":
+			e.use("strings")
+			return call("strings.ToUpper", "string")
+		case "toLowerCase":
+			e.use("strings")
+			return call("strings.ToLower", "string")
+		case "trim":
+			return call("rt.StrTrim", "string")
+		case "includes":
+			e.use("strings")
+			return call("strings.Contains", "bool", strArg(0))
+		case "startsWith":
+			e.use("strings")
+			return call("strings.HasPrefix", "bool", strArg(0))
+		case "endsWith":
+			e.use("strings")
+			return call("strings.HasSuffix", "bool", strArg(0))
+		case "indexOf":
+			return call("rt.StrIndexOf", "float64", strArg(0))
+		case "slice":
+			return call("rt.StrSlice", "string", numArgs(0)...)
+		case "substring":
+			return call("rt.StrSubstring", "string", numArgs(0)...)
+		case "charAt":
+			return call("rt.StrCharAt", "string", numArg(0))
+		case "charCodeAt":
+			return call("rt.StrCharCodeAt", "float64", numArg(0))
+		case "repeat":
+			return call("rt.StrRepeat", "string", numArg(0))
+		case "padStart", "padEnd":
+			extra := []string{numArg(0)}
+			if len(args) > 1 {
+				extra = append(extra, strArg(1))
+			}
+			return call(map[string]string{"padStart": "rt.StrPadStart", "padEnd": "rt.StrPadEnd"}[method], "string", extra...)
+		case "split":
+			if len(args) == 0 || !e.m.isString(e.typeOf(args[0])) {
+				e.fail(n, "split without a string separator")
+			}
+			return call("rt.StrSplit", "*rt.Array[string]", strArg(0))
+		case "replace", "replaceAll":
+			if len(args) != 2 || !e.m.isString(e.typeOf(args[0])) || !e.m.isString(e.typeOf(args[1])) {
+				e.fail(n, "replace with a pattern or a function")
+			}
+			e.use("strings")
+			if method == "replace" {
+				return call("strings.Replace", "string", strArg(0), strArg(1), "1")
+			}
+			return call("strings.ReplaceAll", "string", strArg(0), strArg(1))
+		case "toString":
+			return expr{c: s, t: "string"}, true
+		}
+		e.fail(n, "string method "+method)
+	}
+	if e.m.isNumber(objType) && method == "toString" && len(args) == 0 {
+		return expr{c: "rt.NumberToString(" + e.coerce(e.expr(object), "float64", object) + ")", t: "string"}, true
+	}
+	if el := e.m.arrayElement(objType); el != nil {
+		arr := e.expr(object).c
+		elem := e.m.goType(el)
+		result := e.goTypeOf(n)
+		switch method {
+		case "push":
+			var vs []string
+			for _, a := range args {
+				vs = append(vs, e.coerce(e.expr(a), elem, a))
+			}
+			return expr{c: arr + ".Push(" + strings.Join(vs, ", ") + ")", t: "float64"}, true
+		case "pop":
+			return expr{c: arr + ".Pop()", t: elem}, true
+		case "join":
+			sep := ""
+			if len(args) > 0 {
+				sep = strArg(0)
+			}
+			return expr{c: arr + ".Join(" + sep + ")", t: "string"}, true
+		case "indexOf":
+			return expr{c: arr + ".IndexOf(" + e.coerce(e.expr(args[0]), elem, args[0]) + ")", t: "float64"}, true
+		case "includes":
+			return expr{c: arr + ".Includes(" + e.coerce(e.expr(args[0]), elem, args[0]) + ")", t: "bool"}, true
+		case "slice":
+			return expr{c: arr + ".Slice(" + strings.Join(numArgs(0), ", ") + ")", t: result}, true
+		case "map":
+			out := result[len("*rt.Array[") : len(result)-1]
+			return expr{c: "rt.Map[" + elem + ", " + out + "](" + arr + ", " + e.callback(args[0], 2) + ")", t: result}, true
+		case "filter":
+			return expr{c: arr + ".Filter(" + e.callback(args[0], 2) + ")", t: result}, true
+		case "forEach":
+			return expr{c: arr + ".ForEach(" + e.callback(args[0], 2) + ")"}, true
+		case "some":
+			return expr{c: arr + ".Some(" + e.callback(args[0], 2) + ")", t: "bool"}, true
+		case "every":
+			return expr{c: arr + ".Every(" + e.callback(args[0], 2) + ")", t: "bool"}, true
+		case "reduce":
+			if len(args) < 2 {
+				e.fail(n, "reduce without an initial value")
+			}
+			acc := e.goTypeOf(n)
+			return expr{c: "rt.Reduce[" + elem + ", " + acc + "](" + arr + ", " + e.callback(args[0], 3) + ", " + e.coerce(e.expr(args[1]), acc, args[1]) + ")", t: acc}, true
+		}
+		e.fail(n, "array method "+method)
+	}
+	if kt, vt := e.m.mapTypes(objType); kt != nil {
+		m := e.expr(object).c
+		k, v := e.m.goType(kt), e.m.goType(vt)
+		key := func() string { return e.coerce(e.expr(args[0]), k, args[0]) }
+		switch method {
+		case "get":
+			if !nilable(v) && v != Dyn {
+				e.fail(n, "Map.get of a primitive value")
+			}
+			return expr{c: m + ".Get(" + key() + ")", t: v}, true
+		case "set":
+			return expr{c: m + ".Set(" + key() + ", " + e.coerce(e.expr(args[1]), v, args[1]) + ")", t: e.goTypeOf(n)}, true
+		case "has":
+			return expr{c: m + ".Has(" + key() + ")", t: "bool"}, true
+		case "delete":
+			return expr{c: m + ".Delete(" + key() + ")", t: "bool"}, true
+		}
+		e.fail(n, "Map method "+method)
+	}
+	return expr{}, false
+}
+
+func (e *Emitter) newExpression(n *ast.Node) expr {
+	ne := n.AsNewExpression()
+	var args []*ast.Node
+	if ne.Arguments != nil {
+		args = ne.Arguments.Nodes
+	}
+	if !ast.IsIdentifier(ne.Expression) {
+		e.fail(n, "new of an expression")
+	}
+	name, lib := e.libIdentifier(ne.Expression)
+	if lib {
+		switch name {
+		case "Error", "TypeError":
+			msg := `""`
+			if len(args) > 0 {
+				msg = e.coerce(e.expr(args[0]), "string", args[0])
+			}
+			return expr{c: map[string]string{"Error": "rt.NewError", "TypeError": "rt.NewTypeError"}[name] + "(" + msg + ")", t: "*rt.Error"}
+		case "Map":
+			if len(args) > 0 {
+				e.fail(n, "new Map with entries")
+			}
+			t := e.goTypeOf(n)
+			if strings.Contains(t, Dyn) {
+				t = e.contextualGoType(n)
+			}
+			if !hasPrefix(t, "*rt.OrderedMap[") {
+				e.fail(n, "new Map of type "+t)
+			}
+			return expr{c: "rt.NewMap[" + t[len("*rt.OrderedMap["):len(t)-1] + "]()", t: t}
+		}
+		e.fail(n, "new "+name)
+	}
+	sig := e.c.GetResolvedSignature(n)
+	t := e.goTypeOf(n)
+	typeArgs := ""
+	if i := strings.Index(t, "["); i >= 0 {
+		typeArgs = t[i:]
+	}
+	return expr{c: "New" + GoName(name) + typeArgs + "(" + e.arguments(args, sig, n) + ")", t: t}
+}
+
+func (e *Emitter) propertyAccess(n *ast.Node) expr {
+	pa := n.AsPropertyAccessExpression()
+	if pa.QuestionDotToken != nil {
+		e.fail(n, "optional chaining")
+	}
+	name := n.Name().Text()
+	object := pa.Expression
+	if id, lib := e.libIdentifier(object); lib && id == "Math" {
+		c := map[string]string{"PI": "math.Pi", "E": "math.E"}[name]
+		if c == "" {
+			e.fail(n, "Math."+name)
+		}
+		e.use("math")
+		return expr{c: c, t: "float64"}
+	}
+	if ast.IsIdentifier(object) {
+		if s := e.c.GetSymbolAtLocation(object); s != nil && s.Flags&ast.SymbolFlagsClass != 0 && !e.isLib(s) {
+			e.fail(n, "static property")
+		}
+	}
+	objType := e.typeOf(object)
+	obj := e.expr(object)
+	switch {
+	case name == "length" && (e.m.isString(objType) || obj.t == "string"):
+		return expr{c: "rt.StrLen(" + e.coerce(obj, "string", object) + ")", t: "float64"}
+	case name == "length" && hasPrefix(obj.t, "*rt.Array["):
+		return expr{c: obj.c + ".Length()", t: "float64"}
+	case name == "size" && hasPrefix(obj.t, "*rt.OrderedMap["):
+		return expr{c: obj.c + ".Size()", t: "float64"}
+	case obj.t == "*rt.Error" && (name == "message" || name == "name"):
+		return expr{c: obj.c + "." + map[string]string{"message": "Message", "name": "Name"}[name], t: "string"}
+	case isClassPointer(obj.t):
+		s := e.c.GetSymbolAtLocation(n.Name())
+		if s != nil && s.Flags&ast.SymbolFlagsGetAccessor != 0 {
+			return expr{c: obj.c + ".get_" + name + "()", t: e.goTypeOf(n)}
+		}
+		t := e.goTypeOf(n)
+		if s != nil && s.ValueDeclaration != nil && (ast.IsPropertyDeclaration(s.ValueDeclaration) || ast.IsParameterDeclaration(s.ValueDeclaration)) {
+			t = e.m.goType(e.c.GetTypeAtLocation(s.ValueDeclaration.Name()))
+		}
+		if t == "" {
+			t = Dyn
+		}
+		return expr{c: obj.c + "." + GoName(name), t: t}
+	case obj.t == Dyn:
+		return expr{c: "rt.GetProp(" + obj.c + ", \"" + name + "\")", t: Dyn}
+	}
+	e.fail(n, "property "+name+" of "+obj.t)
+	return expr{}
+}
+
+func (e *Emitter) elementAccess(n *ast.Node) expr {
+	ea := n.AsElementAccessExpression()
+	if ea.QuestionDotToken != nil {
+		e.fail(n, "optional chaining")
+	}
+	obj := e.expr(ea.Expression)
+	arg := ea.ArgumentExpression
+	switch {
+	case hasPrefix(obj.t, "*rt.Array["):
+		return expr{c: obj.c + ".At(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: obj.t[len("*rt.Array[") : len(obj.t)-1]}
+	case e.m.isString(e.typeOf(ea.Expression)):
+		return expr{c: "rt.StrCharAt(" + e.coerce(obj, "string", ea.Expression) + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: "string"}
+	case obj.t == Dyn && ast.IsStringLiteral(arg):
+		return expr{c: "rt.GetProp(" + obj.c + ", \"" + arg.Text() + "\")", t: Dyn}
+	}
+	e.fail(n, "element access on "+obj.t)
+	return expr{}
+}
