@@ -49,6 +49,9 @@ func (e *Emitter) call(n *ast.Node) expr {
 			sig := e.c.GetResolvedSignature(n)
 			return expr{c: fn.c + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, fn.t)}
 		}
+		if x, ok := e.boundCall(callee, args, n, retType); ok {
+			return x
+		}
 		if x, ok := e.builtinCall(callee, args, n); ok {
 			return x
 		}
@@ -81,6 +84,15 @@ func (e *Emitter) call(n *ast.Node) expr {
 		e.fail(n, "method call "+method+" on "+e.goTypeOf(object))
 	}
 	if ast.IsIdentifier(callee) {
+		if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(callee)]; ok && !ref.isNamespace {
+			e.useAlias(ref.spec.Alias, ref.spec.Package)
+			sig := e.c.GetResolvedSignature(n)
+			rtT := retType(sig, "")
+			if ref.spec.dynSet[ref.exportName] {
+				rtT = Dyn
+			}
+			return expr{c: ref.spec.Alias + "." + GoExportName(ref.exportName) + "(" + e.arguments(args, sig, n) + ")", t: rtT}
+		}
 		if name, lib := e.libIdentifier(callee); lib {
 			return e.globalFunction(name, args, n)
 		}
@@ -120,6 +132,37 @@ func funcReturnType(t string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// boundCall handles calls on a bound package namespace (`ns.fn(...)`) or
+// methods on an instance of a bound package type (`obj.method(...)`).
+func (e *Emitter) boundCall(callee *ast.Node, args []*ast.Node, n *ast.Node, retType func(*checker.Signature, string) string) (expr, bool) {
+	object := callee.Expression()
+	method := callee.Name().Text()
+	if ast.IsIdentifier(object) {
+		if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(object)]; ok && (ref.isNamespace || ref.isDefault) {
+			e.useAlias(ref.spec.Alias, ref.spec.Package)
+			sig := e.c.GetResolvedSignature(n)
+			rtT := retType(sig, "")
+			if ref.spec.dynSet[method] {
+				rtT = Dyn
+			}
+			return expr{c: ref.spec.Alias + "." + GoExportName(method) + "(" + e.arguments(args, sig, n) + ")", t: rtT}, true
+		}
+	}
+	objType := e.objectType(object)
+	goObjT := e.m.goType(objType)
+	if spec := e.plan.isBoundType(goObjT); spec != nil {
+		e.useAlias(spec.Alias, spec.Package)
+		obj := e.expr(object)
+		sig := e.c.GetResolvedSignature(n)
+		rtT := retType(sig, "")
+		if spec.dynSet[method] {
+			rtT = Dyn
+		}
+		return expr{c: obj.c + "." + GoExportName(method) + "(" + e.arguments(args, sig, n) + ")", t: rtT}, true
+	}
+	return expr{}, false
 }
 
 func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Node) string {
@@ -837,6 +880,23 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 		args = ne.Arguments.Nodes
 	}
 	if ast.IsPropertyAccessExpression(ne.Expression) {
+		if ast.IsIdentifier(ne.Expression.Expression()) {
+			if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(ne.Expression.Expression())]; ok && (ref.isNamespace || ref.isDefault) {
+				e.useAlias(ref.spec.Alias, ref.spec.Package)
+				clsName := ne.Expression.Name().Text()
+				goName := GoExportName(clsName)
+				sig := e.c.GetResolvedSignature(n)
+				goType := "*" + ref.spec.Alias + "." + goName
+				if custom, ok := ref.spec.Types[clsName]; ok {
+					if strings.HasPrefix(custom, "*") {
+						goType = "*" + ref.spec.Alias + "." + custom[1:]
+					} else {
+						goType = ref.spec.Alias + "." + custom
+					}
+				}
+				return expr{c: ref.spec.Alias + ".New" + goName + "(" + e.arguments(args, sig, n) + ")", t: goType}
+			}
+		}
 		if id, lib := e.libIdentifier(ne.Expression.Expression()); lib && id == "Intl" && ne.Expression.Name().Text() == "Segmenter" {
 			locale := `""`
 			if len(args) > 0 && !isUndefinedLiteral(args[0]) {
@@ -859,6 +919,20 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 	}
 	if !ast.IsIdentifier(ne.Expression) {
 		e.fail(n, "new of an expression")
+	}
+	if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(ne.Expression)]; ok && !ref.isNamespace {
+		e.useAlias(ref.spec.Alias, ref.spec.Package)
+		goName := GoExportName(ref.exportName)
+		sig := e.c.GetResolvedSignature(n)
+		goType := "*" + ref.spec.Alias + "." + goName
+		if custom, ok := ref.spec.Types[ref.exportName]; ok {
+			if strings.HasPrefix(custom, "*") {
+				goType = "*" + ref.spec.Alias + "." + custom[1:]
+			} else {
+				goType = ref.spec.Alias + "." + custom
+			}
+		}
+		return expr{c: ref.spec.Alias + ".New" + goName + "(" + e.arguments(args, sig, n) + ")", t: goType}
 	}
 	name, lib := e.libIdentifier(ne.Expression)
 	if lib {
@@ -965,6 +1039,9 @@ func (e *Emitter) namespaceMember(n *ast.Node) (expr, bool) {
 	if d == nil || (!ast.IsSourceFile(d) && d.Kind != ast.KindNamespaceExport) {
 		return expr{}, false
 	}
+	if ast.IsSourceFile(d) && e.plan.byFile[d.AsSourceFile()] == nil {
+		return expr{}, false
+	}
 	member := e.plan.declarationOf(e.c.GetSymbolAtLocation(n.Name()))
 	name := e.plan.nameOf(member)
 	if name == "" {
@@ -984,6 +1061,17 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	}
 	if x, ok := e.namespaceMember(n); ok {
 		return x
+	}
+	if ast.IsIdentifier(pa.Expression) {
+		if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(pa.Expression)]; ok && (ref.isNamespace || ref.isDefault) {
+			e.useAlias(ref.spec.Alias, ref.spec.Package)
+			prop := n.Name().Text()
+			t := e.goTypeOf(n)
+			if ref.spec.dynSet[prop] || t == "" {
+				t = Dyn
+			}
+			return expr{c: ref.spec.Alias + "." + GoExportName(prop), t: t}
+		}
 	}
 	name := n.Name().Text()
 	object := pa.Expression
@@ -1030,6 +1118,12 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 			return expr{c: obj.c + "." + f.goName, t: f.typ}
 		}
 		return expr{c: "rt.GetProp(" + obj.c + ", " + strconv.Quote(name) + ")", t: Dyn}
+	case e.plan.isBoundType(obj.t) != nil:
+		t := e.goTypeOf(n)
+		if t == "" {
+			t = Dyn
+		}
+		return expr{c: obj.c + "." + GoExportName(name), t: t}
 	case isClassPointer(obj.t) || isClassInterface(obj.t):
 		s := e.c.GetSymbolAtLocation(n.Name())
 		if s != nil && s.Flags&ast.SymbolFlagsGetAccessor != 0 {

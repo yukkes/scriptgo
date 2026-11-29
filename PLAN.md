@@ -16,7 +16,7 @@ Pi Coding Agent（以下 Pi）の本体コードをパッチなしで自動変�
 1. **本体は機械的に自動変換し、外部ライブラリは Go の実装を使う。**
    - アプリケーション本体の TS コードは、パッチなしで構文木と型情報から機械的に Go へ変換する。本体の変換に人の手や AI は使わない。
    - npm の外部依存は TS から無理に変換せず、PiG が採用しているのと同じ Go ライブラリ（定番の Go パッケージ、標準ライブラリ、移植済みの純 Go パッケージ）を薄いアダプタ経由で束縛して使う（§2.8）。
-2. **コンパイラ自体は汎用に保つ。** 特定のプログラムに合わせた特別扱い（パッケージ名や型の決め打ち）を生成器とランタイムに入れない。プログラム固有の依存対応は設定ファイル（`scriptgo.json`）とアダプタパッケージで外から与える。
+2. **コンパイラ自体は汎用に保つ（開発段階の暫定分離ルール付き）。** 特定のプログラムに合わせた特別扱い（パッケージ名や型の決め打ち）を生成器とランタイムの本体に入れない。プログラム固有の依存対応は設定ファイル（`scriptgo.json`）とアダプタパッケージで外から与える（§2.8）。開発段階で Pi 固有の暫定対応を入れる必要が生じた場合は、本体ロジックに混ぜず専用ファイル／フックに隔離し、後から `pi-scriptgo` 側へ切り離せる構造を保つ。
 3. **素直な Go を生成する。** 人が TS を Go に移植したとき（PiG）の形に近づけ、関数を増やす変換をしない。
    - TS の関数 1 つを、Go の関数 1 つにする。
    - TS のクラスを、Go の構造体・インターフェースとメソッドにする。
@@ -207,7 +207,7 @@ PiG と同じライブラリ群を用いるにあたり、Pi の npm 依存は�
 |---|---|---|---|
 | **A. Go の定番・標準ライブラリが対応** | `proper-lockfile`、`@silvia-odwyer/photon`、`quickjs-wasi`、`@aws-sdk/client-bedrock-runtime`、`undici` / プロキシ | `github.com/gofrs/flock`、`golang.org/x/image`、`github.com/tetratelabs/wazero`、`aws-sdk-go-v2`、`net/http` | `go.mod` で直接依存し、使用 API 断面だけの薄いアダプタを書く |
 | **B. PiG が純 Go で実装している部品** | `yaml`、`minimatch`、`brace-expansion`、`diff`、`semver`、`ignore`、`cross-spawn`、`marked`、`highlight.js`、`lovely-mermaid`、`get-east-asian-width`、`chalk`、`typebox`（検証部）、`partial-json` | PiG（MIT ライセンス）の対応 Go パッケージ（または同等の Go ライブラリ） | PiG のコミットと SHA-256 を記録して機械的に取り込み、薄いアダプタでつなぐ |
-| **C. LLM プロバイダ SDK** | `openai`、`@anthropic-ai/sdk`、`@google/genai` | 公式 Go SDK（`openai-go`、`anthropic-sdk-go`、`google.golang.org/genai`）または PiG と同じ `net/http` + SSE 実装 | Pi の `ai` パッケージが実際に呼ぶストリーミング生成メソッドの断面だけを `bindgen` で特定し、アダプタで実装する |
+| **C. LLM プロバイダ SDK** | `openai`、`@anthropic-ai/sdk`、`@google/genai` | **公式 Go SDK は使わず、PiG と同じ `net/http`＋共通 SSE パーサで薄く自作** | Pi の `ai` パッケージが実際に呼ぶ狭い断面（POST＋SSE ストリーム生成）だけを `bindgen` で特定し、JSON を透過的に送受信する薄い HTTP/SSE アダプタを書く（§6 の 1） |
 | **D. 実行時の JS 拡張読み込み** | `jiti` | PiG と同じ Node 子プロセス実行（または `goja` 組み込み） | 拡張機能を使うときだけホストブリッジ越しに動かし、本体バイナリの肥大化を防ぐ |
 
 ### 2.9 typescript-go とのつなぎ方
@@ -291,15 +291,17 @@ PiG と同じライブラリ群を用いるにあたり、Pi の npm 依存は�
 
 ---
 
-## 6. 未決定の論点
+## 6. 設計判断と未決定の論点
 
-1. **LLM プロバイダ SDK（`openai`、`@anthropic-ai/sdk`、`@google/genai`）のアダプタ実装方式**:
-   アダプタの裏側を各社の公式 Go SDK に寄せるか、PiG と同じく `net/http` + SSE パーサで直接実装するか。まずは `scriptgo bindgen` で Pi の `ai` パッケージが SDK から呼んでいる実際のメソッド・オプション断面を洗い出して決める。
-2. **プリミティブの省略可能型（`number | undefined` 等）の表現**:
-   ジェネリックな値型 `rt.Opt[T]` にするか、ポインタ `*float64` にするか。ヒープ割り当て回数と生成コードの読みやすさを `tui` で比べて決める。
-3. **実行時拡張（`jiti`）の扱い**:
+1. **LLM プロバイダ SDK（`openai`、`@anthropic-ai/sdk`、`@google/genai`）の実装方式 → 決定済み（公式 Go SDK は使わず `net/http`＋SSE で自作）**:
+   - **理由 1（バイナリサイズ）**: 3 社の公式 Go SDK は自動生成された大量の型・メソッド・シリアライザを含み、リンクするだけでマシンコード・`.gopclntab`・型情報が十数〜数十 MB 膨らみやすい。PiG が 25.8 MB のマシンコードに収まっている大きな要因は、これらを入れず `net/http` で直接通信している点にある。
+   - **理由 2（透過性と本家追従性）**: Pi 本体の `packages/ai` がすでにリクエスト JSON の構築・ツール定義・拡張パラメータ（`thinking`、`cache_control`、OpenRouter 等の互換エンドポイント独自フィールド）を TS 側で組み立てている。公式 Go SDK を挟むと厳密な Go 型への詰め替えで未知フィールドが落ちたり SDK 更新に振り回されたりするが、`net/http`＋共通 SSE パーサで薄く自作すれば、TS が渡したリクエストオブジェクトをそのまま JSON 送信して SSE イベントを返すだけで済み、新パラメータにも自動で追従できる。
+   - **例外（AWS Bedrock）**: `@aws-sdk/client-bedrock-runtime` は SigV4 署名・AWS 認証チェーン・EventStream バイナリフレーミングを要するため、ここだけは PiG と同じく `aws-sdk-go-v2` の最小サブパッケージを使う。
+2. **プリミティブの省略可能型（`number | undefined` 等）の表現 → 決定済み（`rt.Opt[T]`）**:
+   ヒープ割り当てを避ける値型 `rt.Opt[T]`（`{ V T; Ok bool }`）を採用済み。
+3. **実行時拡張（`jiti`）の扱い（未決定）**:
    PiG と同じく拡張利用時のみ Node 子プロセスを起動する方式を第一候補とし、単一バイナリ完結が必須な場面で `goja` 組み込みをオプションにするか検討する。
-4. **対になっていない UTF-16 サロゲートの扱い**:
+4. **対になっていない UTF-16 サロゲートの扱い（未決定）**:
    現状は Go の `string`（UTF-8）で保持して Go ライブラリとのゼロコピー受け渡しを優先している。Pi 本体またはテストで不正サロゲートを保持する必要が生じた場合のみ、WTF-8 等の補助表現を検討する。
 
 ---

@@ -86,14 +86,14 @@ Pi 本体で多用されるオブジェクト型・spread・判別共用体を G
 
 PiG と同じ Go ライブラリを薄いアダプタ経由でつなぐ仕組み（[PLAN.md §2.8](PLAN.md)）を作り、`tui` パッケージでバイナリサイズと動作を実証する。
 
-- [ ] **`scriptgo.json` の設計と読み込み実装**（`gen/cmd/scriptgo/`, `gen/emit/program.go`）
-  - npm パッケージ名 → Go パッケージパスの対応表、および必要に応じた型オーバーライド設定を読み込む。
-- [ ] **束縛パッケージのコード生成**（`gen/emit/calls.go`, `gen/emit/expr.go`, `gen/emit/types.go`）
-  - 束縛されたパッケージからの named / default / namespace import を Go の import とパッケージ修飾呼び出しに変換し、アダプタ側の静的な Go 型をそのまま呼び出し側へ伝播させる。
-- [ ] **`scriptgo bindgen` と `--check` モードの実装**（`gen/cmd/scriptgo/`）
-  - プログラム本体が各 npm パッケージから実際に使っている関数・クラス・プロパティと期待シグネチャだけを抽出し、アダプタの Go スタブ生成および不足シンボルの差分検査を行う。
-- [ ] **アダプタ用ランタイムヘルパーの整備**（`rt/`）
-  - `rt.Must[T](val T, err error) T`（`error` を JS 例外に変換）、`[]T` と `*rt.Array[T]` のゼロコピーラッパなどを追加する。
+- [x] **`scriptgo.json` の設計と読み込み実装**（`gen/emit/bindings.go`, `gen/cmd/scriptgo/main.go`）
+  - npm パッケージ名 → Go パッケージパスの対応表（短縮文字列・詳細オブジェクト形式）、型オーバーライド、`dynamic` 指定を読み込み、エントリ横の自動検出と `-c` 指定に対応。
+- [x] **束縛パッケージのコード生成**（`gen/emit/bindings.go`, `gen/emit/calls.go`, `gen/emit/expr.go`, `gen/emit/types.go`, `examples/bindings/`）
+  - named / default / namespace import を Go のエイリアス付き import とパッケージ修飾呼び出し・`New<Class>`・メソッド呼び出しへ変換し、静的な Go 型をそのまま伝播（`examples/bindings/` が Node 24 と一致）。
+- [x] **`scriptgo bindgen` と `--check` モードの実装**（`gen/emit/bindings.go`, `gen/cmd/scriptgo/main.go`）
+  - 本体が実際に使用する関数・クラス・定数と Go シグネチャ断面を抽出し、`-o` で Go スタブ生成、`--check` で `go/parser` による不足シンボル検査を実装。
+- [x] **アダプタ用ランタイムヘルパーの整備**（`rt/adapter.go`）
+  - `rt.Must[T]` / `rt.Must0`、`rt.FromSlice` / `rt.ToSlice` を実装。
 - [ ] **`[pi-scriptgo]` リポジトリの初期セットアップと `tui` 依存アダプタの作成**
   - PiG と同じ Go 実装（`widthx` / `get-east-asian-width`、`marked` + `marked-cjk-friendly`、`highlight.js`、`chalk` 等）を取り込み、`bindgen` で抽出した使用断面に対するアダプタと Node 対比の単体テストを作る。
 - [ ] **`[pi-scriptgo]` マイルストーン 1 検証: `tui` パッケージのビルドとサイズ計測**
@@ -149,8 +149,8 @@ PiG と同じ Go ライブラリを薄いアダプタ経由でつなぐ仕組み
   - `proper-lockfile`（`gofrs/flock`）、`@silvia-odwyer/photon`（`golang.org/x/image`）、`quickjs-wasi`（`tetratelabs/wazero`）、Bedrock SDK（`aws-sdk-go-v2`）、HTTP プロキシ（`net/http`）のアダプタを実装する。
 - [ ] **`[pi-scriptgo]` 分類 B（PiG の純 Go 実装パッケージ）の取り込み自動化とアダプタ作成**
   - コミットハッシュ・LICENSE・各ファイルの SHA-256（`SOURCE`）を記録して PiG から機械的に同期するスクリプトを作り、`yaml`、`minimatch`、`diff`、`semver`、`ignore`、`cross-spawn`、`hosted-git-info`、`lovely-mermaid`、`typebox`（検証部 + スキーマ構築アダプタ）、`partial-json` を束縛して Node 版との比較テストを通す。
-- [ ] **`[pi-scriptgo]` 分類 C（LLM プロバイダ SDK）のアダプタ実装**
-  - `openai`、`@anthropic-ai/sdk`、`@google/genai` について、`bindgen` で抽出した `ai` パッケージの使用断面に対し、公式 Go SDK または PiG 準拠の `net/http` + SSE 実装でアダプタを作成し、モック SSE サーバーで Node 版とイベント列を比較する。
+- [ ] **`[pi-scriptgo]` 分類 C（LLM プロバイダ SDK）の自作 HTTP/SSE アダプタ実装**
+  - `openai`、`@anthropic-ai/sdk`、`@google/genai` について、公式 Go SDK は使わず PiG と同じ `net/http`＋共通 SSE パーサで `bindgen` 抽出断面（POST＋SSE ストリーム）だけを薄く自作し、モック SSE サーバーで Node 版とイベント列を比較する。
 - [ ] **`[pi-scriptgo]` 分類 D（`jiti` 実行時拡張）のホストブリッジ実装**
   - PiG と同じ Node 子プロセスブリッジ（またはオプションの組み込み実行）を実装する。
 - [ ] **`[pi-scriptgo]` マイルストーン 2 検証: Pi 全体の E2E テストと性能・サイズ計測**

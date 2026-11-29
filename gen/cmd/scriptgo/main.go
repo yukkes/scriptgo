@@ -1,7 +1,8 @@
 // Command scriptgo translates TypeScript to Go.
 //
-//	scriptgo build <entry.ts> -o <dir>   write one Go file per module into <dir>
-//	scriptgo scan [-v] <file.ts>...      report the constructs the emitter does not handle
+//	scriptgo build [-c scriptgo.json] <entry.ts> -o <dir>   write one Go file per module into <dir>
+//	scriptgo scan [-v] [-c scriptgo.json] <file.ts>...      report constructs the emitter does not handle
+//	scriptgo bindgen [-c scriptgo.json] [--check] [-o dir] <file.ts>...
 //
 // It type-checks the input with typescript-go in this process: the same
 // checker as TypeScript 7, with no checker server to talk to.
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/bundled"
@@ -54,7 +56,51 @@ func absAll(files []string) []string {
 	return out
 }
 
-func build(entry, out string) int {
+func loadConfig(explicit string, firstFile string) (*emit.Config, error) {
+	if explicit != "" {
+		return emit.LoadConfig(explicit)
+	}
+	if firstFile != "" {
+		abs, _ := filepath.Abs(firstFile)
+		cand := filepath.Join(filepath.Dir(abs), "scriptgo.json")
+		if _, err := os.Stat(cand); err == nil {
+			return emit.LoadConfig(cand)
+		}
+	}
+	return nil, nil
+}
+
+func build(args []string) int {
+	var cfgPath, entry, out string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-c":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "scriptgo: -c requires a path")
+				return 1
+			}
+			i++
+			cfgPath = args[i]
+		case "-o":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "scriptgo: -o requires a directory")
+				return 1
+			}
+			i++
+			out = args[i]
+		default:
+			entry = args[i]
+		}
+	}
+	if entry == "" || out == "" {
+		fmt.Fprintln(os.Stderr, "usage: scriptgo build [-c scriptgo.json] <entry.ts> -o <dir>")
+		return 1
+	}
+	cfg, err := loadConfig(cfgPath, entry)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "scriptgo:", err)
+		return 1
+	}
 	files := absAll([]string{entry})
 	program := newProgram(files)
 	ctx := context.Background()
@@ -65,6 +111,9 @@ func build(entry, out string) int {
 	c, release := program.GetTypeChecker(ctx)
 	defer release()
 	plan := emit.NewPlan(program, c)
+	if cfg != nil {
+		plan.SetConfig(cfg)
+	}
 	var diags []*ast.Diagnostic
 	for _, m := range plan.Modules {
 		diags = append(diags, program.GetSyntacticDiagnostics(ctx, m.File)...)
@@ -120,10 +169,31 @@ func build(entry, out string) int {
 	return 0
 }
 
-func scan(files []string) int {
-	verbose := len(files) > 0 && files[0] == "-v"
-	if verbose {
-		files = files[1:]
+func scan(args []string) int {
+	verbose := false
+	var cfgPath string
+	var files []string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-v":
+			verbose = true
+		case "-c":
+			if i+1 < len(args) {
+				i++
+				cfgPath = args[i]
+			}
+		default:
+			files = append(files, args[i])
+		}
+	}
+	if len(files) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: scriptgo scan [-v] [-c scriptgo.json] <file.ts>...")
+		return 1
+	}
+	cfg, err := loadConfig(cfgPath, files[0])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "scriptgo:", err)
+		return 1
 	}
 	files = absAll(files)
 	program := newProgram(files)
@@ -131,6 +201,9 @@ func scan(files []string) int {
 	c, release := program.GetTypeChecker(ctx)
 	defer release()
 	plan := emit.NewPlan(program, c)
+	if cfg != nil {
+		plan.SetConfig(cfg)
+	}
 	wanted := map[string]bool{}
 	for _, f := range files {
 		wanted[f] = true
@@ -187,14 +260,113 @@ func scan(files []string) int {
 	return 0
 }
 
+func bindgen(args []string) int {
+	check := false
+	var cfgPath, outDir string
+	var files []string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--check":
+			check = true
+		case "-c":
+			if i+1 < len(args) {
+				i++
+				cfgPath = args[i]
+			}
+		case "-o":
+			if i+1 < len(args) {
+				i++
+				outDir = args[i]
+			}
+		default:
+			files = append(files, args[i])
+		}
+	}
+	if len(files) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: scriptgo bindgen [-c scriptgo.json] [--check] [-o dir] <file.ts>...")
+		return 1
+	}
+	cfg, err := loadConfig(cfgPath, files[0])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "scriptgo:", err)
+		return 1
+	}
+	files = absAll(files)
+	program := newProgram(files)
+	ctx := context.Background()
+	c, release := program.GetTypeChecker(ctx)
+	defer release()
+	surfaces := emit.ExtractBindings(program, c, cfg)
+
+	if outDir != "" {
+		for _, surf := range surfaces {
+			pkgName := strings.TrimPrefix(filepath.Base(surf.Package), "@")
+			pkgName = strings.ReplaceAll(pkgName, "-", "")
+			dir := filepath.Join(outDir, pkgName)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			stub := []byte(emit.EmitBindingStub(surf, pkgName))
+			if formatted, err := format.Source(stub); err == nil {
+				stub = formatted
+			}
+			if err := os.WriteFile(filepath.Join(dir, "binding.go"), stub, 0o644); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+		}
+	}
+
+	if check {
+		var missing []string
+		for _, surf := range surfaces {
+			if cfg == nil || cfg.Bindings[surf.Package] == nil {
+				missing = append(missing, fmt.Sprintf("%s: no binding configured in scriptgo.json", surf.Package))
+				continue
+			}
+			b := cfg.Bindings[surf.Package]
+			dir := b.Dir
+			if dir != "" && !filepath.IsAbs(dir) && cfg.BaseDir != "" {
+				dir = filepath.Join(cfg.BaseDir, dir)
+			}
+			if dir == "" {
+				continue
+			}
+			m, err := emit.CheckBindingDir(surf, dir)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "scriptgo:", err)
+				return 1
+			}
+			missing = append(missing, m...)
+		}
+		if len(missing) > 0 {
+			for _, msg := range missing {
+				fmt.Fprintln(os.Stderr, "missing binding:", msg)
+			}
+			return 4
+		}
+		fmt.Println("ok: all bindings verified")
+		return 0
+	}
+
+	out, _ := json.MarshalIndent(surfaces, "", "  ")
+	fmt.Println(string(out))
+	return 0
+}
+
 func main() {
 	args := os.Args[1:]
-	switch {
-	case len(args) >= 4 && args[0] == "build" && args[2] == "-o":
-		os.Exit(build(args[1], args[3]))
-	case len(args) >= 2 && args[0] == "scan":
-		os.Exit(scan(args[1:]))
+	if len(args) >= 1 {
+		switch args[0] {
+		case "build":
+			os.Exit(build(args[1:]))
+		case "scan":
+			os.Exit(scan(args[1:]))
+		case "bindgen":
+			os.Exit(bindgen(args[1:]))
+		}
 	}
-	fmt.Fprintln(os.Stderr, "usage: scriptgo build <entry.ts> -o <dir> | scriptgo scan <file.ts>...")
+	fmt.Fprintln(os.Stderr, "usage: scriptgo build [-c scriptgo.json] <entry.ts> -o <dir> | scriptgo scan [-v] <file.ts>... | scriptgo bindgen [-c scriptgo.json] [--check] [-o dir] <file.ts>...")
 	os.Exit(1)
 }

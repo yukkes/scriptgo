@@ -596,6 +596,10 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 				return fieldRef + " = " + value(fieldRef)
 			}
 		}
+		if e.plan.isBoundType(obj.t) != nil {
+			fieldRef := obj.c + "." + GoExportName(prop)
+			return fieldRef + " = " + value(fieldRef)
+		}
 		if isClassPointer(obj.t) || isClassInterface(obj.t) {
 			s := e.c.GetSymbolAtLocation(target.Name())
 			if s != nil && s.Flags&ast.SymbolFlagsSetAccessor != 0 {

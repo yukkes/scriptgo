@@ -33,11 +33,12 @@ func GoName(name string) string {
 }
 
 type typeMapper struct {
-	c         *checker.Checker
-	plan      *Plan
-	classOf   func(*ast.Symbol) string
-	classType func(*ast.Symbol) string
-	isLib     func(*ast.Symbol) bool
+	c          *checker.Checker
+	plan       *Plan
+	classOf    func(*ast.Symbol) string
+	classType  func(*ast.Symbol) string
+	isLib      func(*ast.Symbol) bool
+	onBoundUse func(*BindingSpec)
 }
 
 // isOptType reports whether t is "rt.Opt[T]" and returns T.
@@ -213,6 +214,16 @@ func (m *typeMapper) goType(t *checker.Type) string {
 	}
 	if cls := m.className(t); cls != "" {
 		return m.classType(t.Symbol())
+	}
+	if m.plan != nil {
+		if s := t.Symbol(); s != nil {
+			if bi, ok := m.plan.boundTypes[s]; ok {
+				if m.onBoundUse != nil {
+					m.onBoundUse(bi.spec)
+				}
+				return bi.goType
+			}
+		}
 	}
 	if s := t.Symbol(); s != nil && m.isLib(s) {
 		switch s.Name {

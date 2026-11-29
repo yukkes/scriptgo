@@ -1,0 +1,8 @@
+{
+  "bindings": {
+    "mini-glob": {
+      "package": "scriptgo/examples/bindings/goadapter",
+      "dir": "goadapter"
+    }
+  }
+}

@@ -298,6 +298,17 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	t := e.goTypeOf(n)
 	name := GoName(n.Text())
 	s := e.c.GetSymbolAtLocation(n)
+	if ref, ok := e.plan.boundSyms[s]; ok && !ref.isNamespace {
+		e.useAlias(ref.spec.Alias, ref.spec.Package)
+		goId := ref.spec.Alias + "." + GoExportName(ref.exportName)
+		if ref.spec.dynSet[ref.exportName] {
+			return expr{c: goId, t: Dyn}
+		}
+		if t == "" {
+			t = Dyn
+		}
+		return expr{c: goId, t: t}
+	}
 	if d := e.plan.declarationOf(s); d != nil {
 		if top := e.plan.nameOf(d); top != "" {
 			name = top

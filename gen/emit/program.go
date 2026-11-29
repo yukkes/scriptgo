@@ -52,6 +52,17 @@ type Plan struct {
 	classFields   map[string][]structField
 	dynClasses    map[string]bool
 	dynClassOrder []string
+	config        *Config
+	boundSyms     map[*ast.Symbol]*boundImportRef
+	boundTypes    map[*ast.Symbol]*boundClassInfo
+	typesImports  map[string]string // alias -> goPkgPath used in scriptgo_types.go
+}
+
+// SetConfig attaches a scriptgo.json configuration to the plan and indexes
+// bound package imports.
+func (p *Plan) SetConfig(cfg *Config) {
+	p.config = cfg
+	p.collectBoundImports()
 }
 
 // NewPlan collects the program's own source files: every file that is not a
@@ -78,6 +89,9 @@ func NewPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		convBodies:    map[string]string{},
 		classFields:   map[string][]structField{},
 		dynClasses:    map[string]bool{},
+		boundSyms:     map[*ast.Symbol]*boundImportRef{},
+		boundTypes:    map[*ast.Symbol]*boundClassInfo{},
+		typesImports:  map[string]string{},
 	}
 	stems := map[string]int{}
 	for _, sf := range program.GetSourceFiles() {
