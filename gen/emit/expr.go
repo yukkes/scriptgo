@@ -13,7 +13,15 @@ import (
 
 func hasPrefix(s, p string) bool { return strings.HasPrefix(s, p) }
 
-func nilable(t string) bool { return hasPrefix(t, "*") || hasPrefix(t, "func(") }
+func nilable(t string) bool {
+	return hasPrefix(t, "*") || hasPrefix(t, "func(") || isClassInterface(t)
+}
+
+// isClassInterface reports whether t is the interface of a class in a
+// hierarchy (<Class>Like).
+func isClassInterface(t string) bool {
+	return strings.HasSuffix(t, "Like") && !strings.ContainsAny(t, "*[]().")
+}
 
 // coerce converts x to the Go type want.
 func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
@@ -24,6 +32,10 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		if x.t == "" {
 			e.fail(n, "void value used")
 		}
+		return x.c
+	case isClassInterface(want) && (isClassPointer(x.t) || isClassInterface(x.t)):
+		// Go converts a class struct pointer, or a derived class's interface,
+		// to a base class's interface implicitly.
 		return x.c
 	case x.t == "nil":
 		return "nil"
@@ -131,6 +143,11 @@ func (e *Emitter) expr(n *ast.Node) expr {
 	case n.Kind == ast.KindNullKeyword:
 		return expr{c: "rt.Null", t: Dyn}
 	case n.Kind == ast.KindThisKeyword:
+		// In a class's own methods, this is the struct pointer the method
+		// receives, even when the class is held through its interface.
+		if cls := enclosingClass(n); cls != nil && e.plan.classes[cls] != "" && len(cls.TypeParameters()) == 0 {
+			return expr{c: "this", t: "*" + e.plan.classes[cls]}
+		}
 		return expr{c: "this", t: e.goTypeOf(n)}
 	case ast.IsIdentifier(n):
 		return e.identifier(n)
@@ -334,9 +351,9 @@ func (e *Emitter) binary(n *ast.Node) expr {
 			e.fail(be.Right, "instanceof target")
 		}
 		var target string
-		switch cls := e.plan.className(s); {
+		switch cls := e.plan.classType(s); {
 		case cls != "":
-			target = "*" + cls
+			target = cls
 		case s.Name == "Error" && e.isLib(s):
 			target = "*rt.Error"
 		default:

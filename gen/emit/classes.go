@@ -1,0 +1,271 @@
+package emit
+
+import (
+	"strings"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+)
+
+type field struct {
+	name, typ string
+	init      *ast.Node
+	param     bool
+}
+
+// fields lists a class's own fields in the order JavaScript defines them:
+// the constructor's parameter properties first, then the property
+// declarations, as TypeScript emits them with class-field semantics.
+func (e *Emitter) fields(n *ast.Node) (fields []field, ctor *ast.Node) {
+	var params []field
+	for _, member := range n.Members() {
+		switch {
+		case ast.IsPropertyDeclaration(member):
+			if ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
+				e.fail(member, "static field")
+			}
+			if !ast.IsIdentifier(member.Name()) {
+				e.fail(member, "computed or private field name")
+			}
+			fields = append(fields, field{name: GoName(member.Name().Text()), typ: e.paramType(member), init: member.Initializer()})
+		case ast.IsConstructorDeclaration(member):
+			if member.Body() == nil {
+				continue
+			}
+			ctor = member
+			for _, p := range member.Parameters() {
+				if ast.IsParameterPropertyDeclaration(p, member) && ast.IsIdentifier(p.Name()) {
+					params = append(params, field{name: GoName(p.Name().Text()), typ: e.paramType(p), param: true})
+				}
+			}
+		}
+	}
+	return append(params, fields...), ctor
+}
+
+// allFields lists the fields of a class and its bases, base fields first:
+// the order console.log prints them in.
+func (e *Emitter) allFields(n *ast.Node) []field {
+	var out []field
+	if base := e.plan.base[n]; base != nil {
+		out = e.allFields(base)
+	}
+	own, _ := e.fields(n)
+	return append(out, own...)
+}
+
+// constructorOf finds the constructor that runs for `new` of a class: its
+// own, or the nearest base's when it declares none.
+func (e *Emitter) constructorOf(n *ast.Node) *ast.Node {
+	for c := n; c != nil; c = e.plan.base[c] {
+		if _, ctor := e.fields(c); ctor != nil {
+			return ctor
+		}
+	}
+	return nil
+}
+
+func (e *Emitter) classDeclaration(n *ast.Node) {
+	if n.Name() == nil {
+		e.fail(n, "anonymous class")
+	}
+	if e.plan.extendsExpression(n) != nil && e.plan.base[n] == nil {
+		e.fail(n, "class extending a library class")
+	}
+	name := e.plan.nameOf(n)
+	hier := e.plan.inHierarchy(n)
+	base := e.plan.base[n]
+	fields, ctor := e.fields(n)
+	tp, tpUse := e.typeParams(n)
+	if hier && tp != "" {
+		e.fail(n, "generic class in a hierarchy")
+	}
+
+	if hier {
+		// The interface every value of the class is held through.
+		e.line("type %sLike interface {", name)
+		if base != nil {
+			e.line("\t%sLike", e.plan.nameOf(base))
+		}
+		e.line("\tas%s() *%s", name, name)
+		for _, m := range n.Members() {
+			if method, sig, ok := e.instanceMethod(m); ok {
+				e.line("\t%s(%s)%s", method, strings.Join(sig.types, ", "), retSuffix(sig.ret))
+			}
+		}
+		e.line("}")
+		e.line("")
+	}
+	e.line("type %s%s struct {", name, tp)
+	switch {
+	case base != nil:
+		e.line("\t%s", e.plan.nameOf(base))
+	case hier:
+		// The most derived object: methods called on this dispatch through it.
+		e.line("\tself %sLike", name)
+	}
+	for _, f := range fields {
+		e.line("\t%s %s", f.name, f.typ)
+	}
+	e.line("}")
+	e.line("")
+	if hier {
+		e.line("func (this *%s) as%s() *%s { return this }", name, name, name)
+		e.line("")
+	}
+
+	// Construction: New allocates and runs the init function, which runs the
+	// base's init at super(...) and then this class's field initializers.
+	runs := e.constructorOf(n)
+	sig := signature{}
+	if runs != nil {
+		sig = e.signature(runs)
+	}
+	e.line("func New%s%s(%s) *%s%s {", name, tp, sig.params, name, tpUse)
+	e.indent++
+	e.line("this := &%s%s{}", name, tpUse)
+	if hier {
+		e.line("this.self = this")
+	}
+	e.line("this.init_%s(%s)", name, callArgs(sig))
+	e.line("return this")
+	e.indent--
+	e.line("}")
+	e.line("")
+
+	e.line("func (this *%s%s) init_%s(%s) {", name, tpUse, name, sig.params)
+	e.indent++
+	for _, l := range sig.prologue {
+		e.line("%s", l)
+	}
+	initFields := func() {
+		for _, f := range fields {
+			if f.init != nil {
+				e.line("this.%s = %s", f.name, e.coerce(e.expr(f.init), f.typ, f.init))
+			} else if f.param {
+				e.line("this.%s = %s", f.name, f.name)
+			}
+		}
+	}
+	switch {
+	case ctor == nil && base != nil:
+		// The implicit constructor passes its arguments on to the base.
+		e.line("this.%s.init_%s(%s)", e.plan.nameOf(base), e.plan.nameOf(base), callArgs(sig))
+		initFields()
+	case ctor == nil:
+		initFields()
+	default:
+		e.returnType = append(e.returnType, "")
+		if base == nil {
+			initFields()
+		}
+		for _, s := range ctor.Body().Statements() {
+			if ast.IsReturnStatement(s) {
+				e.fail(s, "return in constructor")
+			}
+			if isSuperCall(s) {
+				call := s.Expression()
+				e.line("this.%s.init_%s(%s)", e.plan.nameOf(base), e.plan.nameOf(base),
+					e.arguments(call.Arguments(), e.c.GetResolvedSignature(call), call))
+				initFields()
+				continue
+			}
+			e.statement(s)
+		}
+		e.returnType = e.returnType[:len(e.returnType)-1]
+	}
+	e.indent--
+	e.line("}")
+	e.line("")
+
+	for _, member := range n.Members() {
+		isGet, isSet := ast.IsGetAccessorDeclaration(member), ast.IsSetAccessorDeclaration(member)
+		if !ast.IsMethodDeclaration(member) && !isGet && !isSet {
+			continue
+		}
+		if !ast.IsIdentifier(member.Name()) {
+			e.fail(member, "computed method name")
+		}
+		if member.Body() == nil {
+			continue
+		}
+		if ast.IsMethodDeclaration(member) && member.AsMethodDeclaration().AsteriskToken != nil {
+			e.fail(member, "generator method")
+		}
+		if ast.HasSyntacticModifier(member, ast.ModifierFlagsAsync) {
+			e.fail(member, "async method")
+		}
+		msig := e.signature(member)
+		method := methodName(member)
+		if ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
+			e.line("func %s_%s%s(%s)%s {", name, method, tp, msig.params, retSuffix(msig.ret))
+		} else {
+			e.line("func (this *%s%s) %s(%s)%s {", name, tpUse, method, msig.params, retSuffix(msig.ret))
+		}
+		e.functionBody(member.Body(), msig.ret, msig.prologue...)
+		e.line("}")
+		e.line("")
+	}
+
+	// console.log prints an instance as `Name { field: value }`, base fields
+	// first.
+	var names, values []string
+	for _, f := range e.allFields(n) {
+		names = append(names, `"`+f.name+`"`)
+		values = append(values, "this."+f.name)
+	}
+	e.line("func (this *%s%s) InspectFields() (string, []string, []rt.Value) {", name, tpUse)
+	e.line("\treturn %q, []string{%s}, []rt.Value{%s}", n.Name().Text(), strings.Join(names, ", "), strings.Join(values, ", "))
+	e.line("}")
+	e.line("")
+}
+
+// instanceMethod reports a member that is an instance method or accessor,
+// with its Go method name and signature.
+func (e *Emitter) instanceMethod(m *ast.Node) (string, signature, bool) {
+	isGet, isSet := ast.IsGetAccessorDeclaration(m), ast.IsSetAccessorDeclaration(m)
+	if (!ast.IsMethodDeclaration(m) && !isGet && !isSet) || m.Body() == nil || ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) {
+		return "", signature{}, false
+	}
+	if !ast.IsIdentifier(m.Name()) {
+		e.fail(m, "computed method name")
+	}
+	return methodName(m), e.signature(m), true
+}
+
+func methodName(m *ast.Node) string {
+	switch {
+	case ast.IsGetAccessorDeclaration(m):
+		return "get_" + m.Name().Text()
+	case ast.IsSetAccessorDeclaration(m):
+		return "set_" + m.Name().Text()
+	}
+	return GoName(m.Name().Text())
+}
+
+func callArgs(sig signature) string {
+	args := make([]string, len(sig.names))
+	for i, name := range sig.names {
+		args[i] = name
+		if strings.HasPrefix(sig.types[i], "...") {
+			args[i] = name + "_rest..."
+		}
+	}
+	return strings.Join(args, ", ")
+}
+
+func isSuperCall(s *ast.Node) bool {
+	if !ast.IsExpressionStatement(s) {
+		return false
+	}
+	x := s.Expression()
+	return ast.IsCallExpression(x) && x.Expression().Kind == ast.KindSuperKeyword
+}
+
+// declaringClass is the class declaration that declares a member symbol.
+func (e *Emitter) declaringClass(s *ast.Symbol) *ast.Node {
+	d := e.plan.declarationOf(s)
+	for d != nil && !ast.IsClassDeclaration(d) {
+		d = d.Parent
+	}
+	return d
+}

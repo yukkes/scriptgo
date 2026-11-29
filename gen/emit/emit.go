@@ -77,7 +77,7 @@ func New(plan *Plan, m *Module) *Emitter {
 		plainRoot: map[*ast.Node]bool{},
 		inChain:   map[*ast.Node]bool{},
 	}
-	e.m = &typeMapper{c: plan.c, classOf: plan.className, isLib: e.isLib}
+	e.m = &typeMapper{c: plan.c, classOf: plan.className, classType: plan.classType, isLib: e.isLib}
 	e.countReferences(m.File.AsNode())
 	return e
 }
@@ -404,133 +404,6 @@ func (e *Emitter) functionBody(body *ast.Node, ret string, prologue ...string) {
 	}
 	e.indent--
 	e.returnType = e.returnType[:len(e.returnType)-1]
-}
-
-type field struct {
-	name, typ string
-	init      *ast.Node
-	param     bool
-}
-
-func (e *Emitter) classDeclaration(n *ast.Node) {
-	cd := n.AsClassDeclaration()
-	if n.Name() == nil {
-		e.fail(n, "anonymous class")
-	}
-	if cd.HeritageClauses != nil {
-		for _, h := range cd.HeritageClauses.Nodes {
-			if h.AsHeritageClause().Token == ast.KindExtendsKeyword {
-				e.fail(n, "class inheritance")
-			}
-		}
-	}
-	name := e.plan.nameOf(n)
-	var fields []field
-	var ctor *ast.Node
-	for _, member := range n.Members() {
-		switch {
-		case ast.IsPropertyDeclaration(member):
-			if ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
-				e.fail(member, "static field")
-			}
-			if !ast.IsIdentifier(member.Name()) {
-				e.fail(member, "computed or private field name")
-			}
-			t := e.goTypeOf(member.Name())
-			if t == "" {
-				t = Dyn
-			}
-			fields = append(fields, field{name: GoName(member.Name().Text()), typ: t, init: member.Initializer()})
-		case ast.IsConstructorDeclaration(member):
-			ctor = member
-			for _, p := range member.Parameters() {
-				if ast.IsParameterPropertyDeclaration(p, member) && ast.IsIdentifier(p.Name()) {
-					fields = append(fields, field{name: GoName(p.Name().Text()), typ: e.goTypeOf(p.Name()), param: true})
-				}
-			}
-		}
-	}
-	tp, tpUse := e.typeParams(n)
-	e.line("type %s%s struct {", name, tp)
-	for _, f := range fields {
-		e.line("\t%s %s", f.name, f.typ)
-	}
-	e.line("}")
-	e.line("")
-	sig := signature{}
-	if ctor != nil {
-		sig = e.signature(ctor)
-	}
-	e.line("func New%s%s(%s) *%s%s {", name, tp, sig.params, name, tpUse)
-	e.indent++
-	e.line("this := &%s%s{}", name, tpUse)
-	for _, l := range sig.prologue {
-		e.line("%s", l)
-	}
-	for _, f := range fields {
-		if f.init != nil {
-			e.line("this.%s = %s", f.name, e.coerce(e.expr(f.init), f.typ, f.init))
-		} else if f.param {
-			e.line("this.%s = %s", f.name, f.name)
-		}
-	}
-	if ctor != nil && ctor.Body() != nil {
-		e.returnType = append(e.returnType, "")
-		for _, s := range ctor.Body().Statements() {
-			if ast.IsReturnStatement(s) {
-				e.fail(s, "return in constructor")
-			}
-			e.statement(s)
-		}
-		e.returnType = e.returnType[:len(e.returnType)-1]
-	}
-	e.line("return this")
-	e.indent--
-	e.line("}")
-	e.line("")
-	for _, member := range n.Members() {
-		isGet, isSet := ast.IsGetAccessorDeclaration(member), ast.IsSetAccessorDeclaration(member)
-		if !ast.IsMethodDeclaration(member) && !isGet && !isSet {
-			continue
-		}
-		if !ast.IsIdentifier(member.Name()) {
-			e.fail(member, "computed method name")
-		}
-		if member.Body() == nil {
-			continue
-		}
-		if ast.IsMethodDeclaration(member) && member.AsMethodDeclaration().AsteriskToken != nil {
-			e.fail(member, "generator method")
-		}
-		if ast.HasSyntacticModifier(member, ast.ModifierFlagsAsync) {
-			e.fail(member, "async method")
-		}
-		msig := e.signature(member)
-		method := GoName(member.Name().Text())
-		if isGet {
-			method = "get_" + member.Name().Text()
-		} else if isSet {
-			method = "set_" + member.Name().Text()
-		}
-		if ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
-			e.line("func %s_%s%s(%s)%s {", name, method, tp, msig.params, retSuffix(msig.ret))
-		} else {
-			e.line("func (this *%s%s) %s(%s)%s {", name, tpUse, method, msig.params, retSuffix(msig.ret))
-		}
-		e.functionBody(member.Body(), msig.ret, msig.prologue...)
-		e.line("}")
-		e.line("")
-	}
-	// console.log prints an instance as `Name { field: value }`.
-	var names, values []string
-	for _, f := range fields {
-		names = append(names, `"`+f.name+`"`)
-		values = append(values, "this."+f.name)
-	}
-	e.line("func (this *%s%s) InspectFields() (string, []string, []rt.Value) {", name, tpUse)
-	e.line("\treturn %q, []string{%s}, []rt.Value{%s}", n.Name().Text(), strings.Join(names, ", "), strings.Join(values, ", "))
-	e.line("}")
-	e.line("")
 }
 
 func endsWithReturn(body *ast.Node) bool {

@@ -29,12 +29,16 @@ type Plan struct {
 	byFile  map[*ast.SourceFile]*Module
 	names   map[*ast.Node]string
 	classes map[*ast.Node]string
+	// base maps a class declaration to the program class it extends;
+	// derived marks the classes something extends.
+	base    map[*ast.Node]*ast.Node
+	derived map[*ast.Node]bool
 }
 
 // NewPlan collects the program's own source files: every file that is not a
 // default library, a declaration file, or a file under node_modules.
 func NewPlan(program *compiler.Program, c *checker.Checker) *Plan {
-	p := &Plan{program: program, c: c, byFile: map[*ast.SourceFile]*Module{}, names: map[*ast.Node]string{}, classes: map[*ast.Node]string{}}
+	p := &Plan{program: program, c: c, byFile: map[*ast.SourceFile]*Module{}, names: map[*ast.Node]string{}, classes: map[*ast.Node]string{}, base: map[*ast.Node]*ast.Node{}, derived: map[*ast.Node]bool{}}
 	stems := map[string]int{}
 	for _, sf := range program.GetSourceFiles() {
 		if sf.IsDeclarationFile || program.IsSourceFileDefaultLibrary(sf.Path()) || strings.Contains(sf.FileName(), "/node_modules/") {
@@ -53,7 +57,56 @@ func NewPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		p.byFile[sf] = m
 	}
 	p.assignNames()
+	p.linkClasses()
 	return p
+}
+
+// linkClasses records which program class each class extends.
+func (p *Plan) linkClasses() {
+	for decl := range p.classes {
+		if b := p.extendsExpression(decl); b != nil {
+			if base := p.declarationOf(p.c.GetSymbolAtLocation(b)); base != nil && p.classes[base] != "" {
+				p.base[decl] = base
+				p.derived[base] = true
+			}
+		}
+	}
+}
+
+// extendsExpression is the expression after `extends`, or nil.
+func (p *Plan) extendsExpression(decl *ast.Node) *ast.Node {
+	clauses := decl.AsClassDeclaration().HeritageClauses
+	if clauses == nil {
+		return nil
+	}
+	for _, h := range clauses.Nodes {
+		hc := h.AsHeritageClause()
+		if hc.Token == ast.KindExtendsKeyword && len(hc.Types.Nodes) > 0 {
+			return hc.Types.Nodes[0].Expression()
+		}
+	}
+	return nil
+}
+
+// inHierarchy reports whether a class extends a program class or is
+// extended by one. Such a class is held through its interface, so a method
+// called on it dispatches to the most derived override.
+func (p *Plan) inHierarchy(decl *ast.Node) bool {
+	return p.base[decl] != nil || p.derived[decl]
+}
+
+// classType is the Go type of a value of the class a symbol declares: a
+// pointer to its struct, or its interface when the class is in a hierarchy.
+func (p *Plan) classType(s *ast.Symbol) string {
+	decl := p.declarationOf(s)
+	name := p.classes[decl]
+	switch {
+	case name == "":
+		return ""
+	case p.inHierarchy(decl):
+		return name + "Like"
+	}
+	return "*" + name
 }
 
 func stemOf(path string) string {

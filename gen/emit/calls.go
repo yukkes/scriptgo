@@ -47,10 +47,23 @@ func (e *Emitter) call(n *ast.Node) expr {
 				return expr{c: cls + "_" + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
 			}
 		}
+		if object.Kind == ast.KindSuperKeyword {
+			// super.m() runs the base class's implementation.
+			base := e.plan.base[enclosingClass(n)]
+			if base == nil {
+				e.fail(n, "super call outside a derived class")
+			}
+			sig := e.c.GetResolvedSignature(n)
+			return expr{c: "this." + e.plan.nameOf(base) + "." + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
+		}
 		if e.m.className(e.objectType(object)) != "" {
 			obj := e.expr(object)
 			sig := e.c.GetResolvedSignature(n)
-			return expr{c: obj.c + "." + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
+			target := obj.c
+			if object.Kind == ast.KindThisKeyword {
+				target = e.virtualThis(callee.Name())
+			}
+			return expr{c: target + "." + GoName(method) + "(" + e.arguments(args, sig, n) + ")", t: e.goTypeOf(n)}
 		}
 		e.fail(n, "method call "+method+" on "+e.goTypeOf(object))
 	}
@@ -562,10 +575,17 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		return expr{c: obj.c + "." + map[string]string{"lastIndex": "LastIndex", "source": "Source", "flags": "Flags"}[name], t: t}
 	case obj.t == "*rt.Error" && (name == "message" || name == "name"):
 		return expr{c: obj.c + "." + map[string]string{"message": "Message", "name": "Name"}[name], t: "string"}
-	case isClassPointer(obj.t):
+	case isClassPointer(obj.t) || isClassInterface(obj.t):
 		s := e.c.GetSymbolAtLocation(n.Name())
 		if s != nil && s.Flags&ast.SymbolFlagsGetAccessor != 0 {
-			return expr{c: obj.c + ".get_" + name + "()", t: e.goTypeOf(n)}
+			target := obj.c
+			if object.Kind == ast.KindThisKeyword {
+				target = e.virtualThis(n.Name())
+			}
+			return expr{c: target + ".get_" + name + "()", t: e.goTypeOf(n)}
+		}
+		if s != nil && s.Flags&ast.SymbolFlagsMethod != 0 {
+			e.fail(n, "method used as a value")
 		}
 		t := e.goTypeOf(n)
 		if s != nil && s.ValueDeclaration != nil && (ast.IsPropertyDeclaration(s.ValueDeclaration) || ast.IsParameterDeclaration(s.ValueDeclaration)) {
@@ -573,6 +593,10 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		}
 		if t == "" {
 			t = Dyn
+		}
+		if isClassInterface(obj.t) {
+			// A field is read through the declaring class's struct.
+			return expr{c: obj.c + ".as" + e.plan.nameOf(e.declaringClass(s)) + "()." + GoName(name), t: t}
 		}
 		return expr{c: obj.c + "." + GoName(name), t: t}
 	case obj.t == Dyn:
@@ -627,4 +651,28 @@ func (e *Emitter) replacer(cb *ast.Node) string {
 		call = "rt.ToString(" + call + ")"
 	}
 	return "func(groups []rt.Value, offset float64, input string) string { return " + call + " }"
+}
+
+// virtualThis is the receiver for a method or accessor called on this: in a
+// class hierarchy the call goes through self, the most derived object, so an
+// override in a subclass runs.
+func (e *Emitter) virtualThis(member *ast.Node) string {
+	cls := enclosingClass(member)
+	if cls == nil || !e.plan.inHierarchy(cls) {
+		return "this"
+	}
+	decl := e.declaringClass(e.c.GetSymbolAtLocation(member))
+	if decl == nil || e.plan.base[decl] == nil {
+		return "this.self"
+	}
+	return "this.self.(" + e.plan.nameOf(decl) + "Like)"
+}
+
+func enclosingClass(n *ast.Node) *ast.Node {
+	for p := n.Parent; p != nil; p = p.Parent {
+		if ast.IsClassDeclaration(p) {
+			return p
+		}
+	}
+	return nil
 }

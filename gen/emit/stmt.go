@@ -399,11 +399,19 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 	case ast.IsPropertyAccessExpression(target):
 		obj := e.expr(target.Expression())
 		prop := target.Name().Text()
-		if isClassPointer(obj.t) {
-			if s := e.c.GetSymbolAtLocation(target.Name()); s != nil && s.Flags&ast.SymbolFlagsSetAccessor != 0 {
-				return obj.c + ".set_" + prop + "(" + value(obj.c+".get_"+prop+"()") + ")"
+		if isClassPointer(obj.t) || isClassInterface(obj.t) {
+			s := e.c.GetSymbolAtLocation(target.Name())
+			if s != nil && s.Flags&ast.SymbolFlagsSetAccessor != 0 {
+				recv := obj.c
+				if target.Expression().Kind == ast.KindThisKeyword {
+					recv = e.virtualThis(target.Name())
+				}
+				return recv + ".set_" + prop + "(" + value(recv+".get_"+prop+"()") + ")"
 			}
 			f := obj.c + "." + GoName(prop)
+			if isClassInterface(obj.t) {
+				f = obj.c + ".as" + e.plan.nameOf(e.declaringClass(s)) + "()." + GoName(prop)
+			}
 			return f + " = " + value(f)
 		}
 		if obj.t == "*rt.RegExp" && prop == "lastIndex" {

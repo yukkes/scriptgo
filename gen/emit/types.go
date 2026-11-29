@@ -33,9 +33,10 @@ func GoName(name string) string {
 }
 
 type typeMapper struct {
-	c       *checker.Checker
-	classOf func(*ast.Symbol) string
-	isLib   func(*ast.Symbol) bool
+	c         *checker.Checker
+	classOf   func(*ast.Symbol) string
+	classType func(*ast.Symbol) string
+	isLib     func(*ast.Symbol) bool
 }
 
 func (m *typeMapper) isNumber(t *checker.Type) bool  { return t.Flags()&checker.TypeFlagsNumberLike != 0 }
@@ -153,7 +154,7 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		return "*rt.OrderedMap[" + m.goType(k) + ", " + m.goType(v) + "]"
 	}
 	if cls := m.className(t); cls != "" {
-		return "*" + cls
+		return m.classType(t.Symbol())
 	}
 	if s := t.Symbol(); s != nil && m.isLib(s) {
 		switch s.Name {
