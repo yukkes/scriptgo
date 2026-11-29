@@ -1,0 +1,94 @@
+package rt
+
+import "context"
+
+// AbortSignal is a JavaScript AbortSignal bridged to a Go context.Context.
+type AbortSignal struct {
+	Aborted   bool
+	Reason    Value
+	ctx       context.Context
+	cancel    context.CancelFunc
+	listeners []func()
+}
+
+// AbortController is a JavaScript AbortController.
+type AbortController struct {
+	Signal *AbortSignal
+}
+
+// NewAbortController creates an AbortController backed by a cancellable Go context.
+func NewAbortController() *AbortController {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &AbortController{
+		Signal: &AbortSignal{
+			Reason: Undefined,
+			ctx:    ctx,
+			cancel: cancel,
+		},
+	}
+}
+
+// Abort marks the signal aborted, cancels the underlying Go context, and
+// invokes any registered "abort" listeners.
+func (c *AbortController) Abort(reason ...Value) {
+	s := c.Signal
+	if s.Aborted {
+		return
+	}
+	s.Aborted = true
+	if len(reason) > 0 && !IsUndefined(reason[0]) {
+		s.Reason = reason[0]
+	} else {
+		s.Reason = &Error{Name: "AbortError", Message: "This operation was aborted"}
+	}
+	if s.cancel != nil {
+		s.cancel()
+	}
+	ls := s.listeners
+	s.listeners = nil
+	for _, fn := range ls {
+		fn()
+	}
+}
+
+// Context returns the Go context.Context cancelled when this signal aborts.
+func (s *AbortSignal) Context() context.Context {
+	if s == nil || s.ctx == nil {
+		return context.Background()
+	}
+	return s.ctx
+}
+
+// ThrowIfAborted is AbortSignal.prototype.throwIfAborted().
+func (s *AbortSignal) ThrowIfAborted() {
+	if s != nil && s.Aborted {
+		Throw(s.Reason)
+	}
+}
+
+// AddEventListener registers an "abort" listener.
+func (s *AbortSignal) AddEventListener(event string, fn func()) {
+	if event != "abort" || fn == nil {
+		return
+	}
+	if s.Aborted {
+		return
+	}
+	s.listeners = append(s.listeners, fn)
+}
+
+// AbortSignalAbort is AbortSignal.abort(reason?).
+func AbortSignalAbort(reason ...Value) *AbortSignal {
+	c := NewAbortController()
+	c.Abort(reason...)
+	return c.Signal
+}
+
+// AbortSignalTimeout is AbortSignal.timeout(ms).
+func AbortSignalTimeout(ms float64) *AbortSignal {
+	c := NewAbortController()
+	SetTimeout(func() {
+		c.Abort(&Error{Name: "TimeoutError", Message: "The operation was aborted due to timeout"})
+	}, ms)
+	return c.Signal
+}

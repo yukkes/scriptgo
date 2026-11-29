@@ -191,9 +191,6 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		if ast.IsMethodDeclaration(member) && member.AsMethodDeclaration().AsteriskToken != nil {
 			e.fail(member, "generator method")
 		}
-		if ast.HasSyntacticModifier(member, ast.ModifierFlagsAsync) {
-			e.fail(member, "async method")
-		}
 		msig := e.signature(member)
 		method := methodName(member)
 		if ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
@@ -201,7 +198,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		} else {
 			e.line("func (this *%s%s) %s(%s)%s {", name, tpUse, method, msig.params, retSuffix(msig.ret))
 		}
-		e.functionBody(member.Body(), msig)
+		e.emitFuncBody(member, member.Body(), msig)
 		e.line("}")
 		e.line("")
 	}

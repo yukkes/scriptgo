@@ -127,14 +127,11 @@ func (e *Emitter) localFunction(n *ast.Node) {
 	if len(n.TypeParameters()) > 0 {
 		e.fail(n, "generic local function")
 	}
-	if ast.HasSyntacticModifier(n, ast.ModifierFlagsAsync) {
-		e.fail(n, "async function")
-	}
 	sig := e.signature(n)
 	name := GoName(n.Name().Text())
 	e.line("var %s func(%s)%s", name, strings.Join(sig.types, ", "), retSuffix(sig.ret))
 	e.line("%s = func(%s)%s {", name, sig.params, retSuffix(sig.ret))
-	e.functionBody(n.Body(), sig)
+	e.emitFuncBody(n, n.Body(), sig)
 	e.line("}")
 	if e.unused(n.Name()) {
 		e.line("_ = %s", name)
@@ -543,7 +540,10 @@ func (e *Emitter) simpleStatement(x *ast.Node) string {
 		return e.deleteExpr(x).c
 	}
 	v := e.expr(x)
-	if (ast.IsCallExpression(x) || ast.IsNewExpression(x)) && !strings.HasPrefix(v.c, "func() ") {
+	if v.t == "" {
+		return v.c
+	}
+	if (ast.IsCallExpression(x) || ast.IsNewExpression(x) || x.Kind == ast.KindAwaitExpression) && !strings.HasPrefix(v.c, "func() ") {
 		return v.c
 	}
 	return "_ = " + v.c

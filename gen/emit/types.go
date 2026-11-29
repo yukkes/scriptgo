@@ -117,6 +117,17 @@ func (m *typeMapper) setElement(t *checker.Type) *checker.Type {
 	return nil
 }
 
+func (m *typeMapper) promiseElement(t *checker.Type) *checker.Type {
+	s := t.Symbol()
+	if s == nil || s.Name != "Promise" || !m.isLib(s) {
+		return nil
+	}
+	if args := m.c.GetTypeArguments(t); len(args) == 1 {
+		return args[0]
+	}
+	return nil
+}
+
 // recordValue is V for a type made only of a string index signature, such
 // as Record<string, V>; nil for any other type.
 func (m *typeMapper) recordValue(t *checker.Type) *checker.Type {
@@ -206,6 +217,13 @@ func (m *typeMapper) goType(t *checker.Type) string {
 	if v := m.recordValue(t); v != nil {
 		return "*rt.Record[" + m.goType(v) + "]"
 	}
+	if el := m.promiseElement(t); el != nil {
+		inner := m.goType(el)
+		if inner == "" {
+			inner = "rt.Void"
+		}
+		return "*rt.Promise[" + inner + "]"
+	}
 	if el := m.setElement(t); el != nil {
 		return "*rt.OrderedSet[" + m.goType(el) + "]"
 	}
@@ -237,6 +255,10 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			return "*rt.Segments"
 		case "SegmentData":
 			return "*rt.SegmentData"
+		case "AbortController":
+			return "*rt.AbortController"
+		case "AbortSignal":
+			return "*rt.AbortSignal"
 		}
 	}
 	if t.Flags()&checker.TypeFlagsTypeParameter != 0 && t.Symbol() != nil {

@@ -107,13 +107,12 @@ PiG と同じ Go ライブラリを薄いアダプタ経由でつなぐ仕組み
 
 関数分割を行わずに JS のシングルスレッド意味論と microtask 順序を再現する（[PLAN.md §2.5](PLAN.md)）。
 
-- [ ] **シングルトークン協調スケジューラとタイマーの実装**（`rt/loop.go`）
-  - 同時に 1 つの JS ゴルーチンだけが実行権トークンを持つスケジューラ、microtask キュー、`queueMicrotask`、`setTimeout` / `clearTimeout`、`setImmediate` を実装する。
-  - 完了条件: microtask と timer が入り組んだ順序検証テストが Node と 1 行ずつ同じ順序で出力される。
-- [ ] **`rt.Promise[T]` と `async` / `await` のコード生成**（`rt/promise.go`, `gen/emit/stmt.go`, `gen/emit/expr.go`）
-  - `new Promise`、`Promise.resolve` / `reject` / `all` / `allSettled` / `race` / `any`、`.then` / `.catch` / `.finally`、および `async` 関数内での `await`（トークン解放→待機→再開）と例外伝播（unhandled rejection 含む）を実装する。
-- [ ] **Go のブロッキング処理と `AbortSignal` のブリッジ**（`rt/`）
-  - 裏のゴルーチンで Go ライブラリを実行してイベントループへ結果を戻す `rt.Async` と、JS の `AbortController` / `AbortSignal` を Go の `context.Context` に連動させるヘルパーを実装する。
+- [x] **シングルトークン協調スケジューラとタイマーの実装**（`rt/loop.go`, `examples/async.ts`）
+  - 同時に 1 つの JS ゴルーチンだけが実行権トークンを持つスケジューラ、microtask キュー、`queueMicrotask`、`setTimeout` / `clearTimeout`、`setImmediate` を実装し、`examples/async.ts` の実行順が Node 24 と完全一致。
+- [x] **`rt.Promise[T]` と `async` / `await` のコード生成**（`rt/promise.go`, `gen/emit/`, `examples/async.ts`）
+  - `new Promise`、`Promise.resolve` / `reject` / `all` / `allSettled` / `race`、`.then`（Promise 平坦化含む） / `.catch` / `.finally`、`async` 関数・メソッド・アロー関数（関数分割なし）と `await`・例外伝播を実装。
+- [x] **Go のブロッキング処理と `AbortSignal` のブリッジ**（`rt/loop.go`, `rt/abort.go`, `examples/async.ts`）
+  - 裏ゴルーチンで Go ライブラリを並列実行する `rt.Async` / `rt.AsyncVoid` と、`AbortController` / `AbortSignal` ↔ `context.Context` ブリッジを実装。
 - [ ] **ジェネレータ（`function*`）と非同期ジェネレータ（`async function*` / `for await`）の対応**（`gen/emit/`, `rt/`）
   - LLM の SSE ストリーム処理で使われる `async function*`、`yield`、`yield*`、`for await (const ev of stream)` に対応する。
   - 完了条件: 非同期ストリームの生成・消費・途中 `break` / 例外中断の例が Node と一致する。

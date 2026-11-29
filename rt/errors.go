@@ -103,8 +103,9 @@ func TryJump(body func(), catch func(Value), finally func() bool) {
 	}
 }
 
-// Run runs a program's top-level code. An uncaught JavaScript exception is
-// reported on stderr the way Node reports it, and the process exits with 1.
+// Run runs a program's top-level code and drains the cooperative event loop
+// until all microtasks, timers and pending async I/O complete. An uncaught
+// JavaScript exception is reported on stderr and exits with 1.
 func Run(body func()) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -117,4 +118,5 @@ func Run(body func()) {
 		}
 	}()
 	body()
+	loop.drain()
 }

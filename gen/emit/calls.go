@@ -335,7 +335,7 @@ func (e *Emitter) callback(arg *ast.Node, paramTypes []string, retType string) s
 		arg = arg.Expression()
 	}
 	if ast.IsArrowFunction(arg) || ast.IsFunctionExpression(arg) {
-		return e.functionLiteral(arg, len(paramTypes), retType).c
+		return e.functionLiteral(arg, paramTypes, retType).c
 	}
 	if name, lib := e.libIdentifier(arg); lib {
 		v := e.fresh("v")
@@ -436,6 +436,20 @@ func (e *Emitter) globalFunction(name string, args []*ast.Node, n *ast.Node) exp
 	case "structuredClone":
 		v := a(0)
 		return expr{c: "rt.StructuredClone(" + v.c + ")", t: v.t}
+	case "queueMicrotask":
+		return expr{c: "rt.QueueMicrotask(" + e.callback(args[0], nil, "") + ")"}
+	case "setTimeout":
+		fn := e.callback(args[0], nil, "")
+		if len(args) > 1 {
+			return expr{c: "rt.SetTimeout(" + fn + ", " + e.coerce(a(1), "float64", args[1]) + ")", t: "float64"}
+		}
+		return expr{c: "rt.SetTimeout(" + fn + ")", t: "float64"}
+	case "clearTimeout":
+		return expr{c: "rt.ClearTimeout(" + e.coerce(a(0), "float64", args[0]) + ")"}
+	case "setImmediate":
+		return expr{c: "rt.SetImmediate(" + e.callback(args[0], nil, "") + ")", t: "float64"}
+	case "clearImmediate":
+		return expr{c: "rt.ClearImmediate(" + e.coerce(a(0), "float64", args[0]) + ")"}
 	}
 	e.fail(n, "global function "+name)
 	return expr{}
@@ -546,6 +560,66 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				return expr{c: "rt.SymbolFor(" + strArg(0) + ")", t: Dyn}, true
 			}
 			e.fail(n, "Symbol."+method)
+		case "Promise":
+			res := e.goTypeOf(n)
+			switch method {
+			case "resolve":
+				if len(args) == 0 {
+					return expr{c: "rt.PromiseResolveVoid()", t: "*rt.Promise[rt.Void]"}, true
+				}
+				v := e.expr(args[0])
+				inner := v.t
+				if hasPrefix(res, "*rt.Promise[") {
+					inner = res[len("*rt.Promise[") : len(res)-1]
+				}
+				if inner == "rt.Void" {
+					return expr{c: "rt.PromiseResolveVoid()", t: "*rt.Promise[rt.Void]"}, true
+				}
+				return expr{c: "rt.PromiseResolve[" + inner + "](" + e.coerce(v, inner, args[0]) + ")", t: "*rt.Promise[" + inner + "]"}, true
+			case "reject":
+				inner := Dyn
+				if hasPrefix(res, "*rt.Promise[") {
+					inner = res[len("*rt.Promise[") : len(res)-1]
+				}
+				if ctx := e.contextualGoType(n); hasPrefix(ctx, "*rt.Promise[") {
+					inner = ctx[len("*rt.Promise[") : len(ctx)-1]
+				}
+				reason := "rt.Undefined"
+				if len(args) > 0 {
+					reason = e.coerce(e.expr(args[0]), Dyn, args[0])
+				}
+				return expr{c: "rt.PromiseReject[" + inner + "](" + reason + ")", t: "*rt.Promise[" + inner + "]"}, true
+			case "all":
+				arr := e.expr(args[0])
+				if hasPrefix(arr.t, "*rt.Array[*rt.Promise[") {
+					el := arr.t[len("*rt.Array[*rt.Promise[") : len(arr.t)-2]
+					return expr{c: "rt.PromiseAll[" + el + "](" + arr.c + ")", t: "*rt.Promise[*rt.Array[" + el + "]]"}, true
+				}
+			case "race":
+				arr := e.expr(args[0])
+				if hasPrefix(arr.t, "*rt.Array[*rt.Promise[") {
+					el := arr.t[len("*rt.Array[*rt.Promise[") : len(arr.t)-2]
+					return expr{c: "rt.PromiseRace[" + el + "](" + arr.c + ")", t: "*rt.Promise[" + el + "]"}, true
+				}
+			case "allSettled":
+				arr := e.expr(args[0])
+				if hasPrefix(arr.t, "*rt.Array[*rt.Promise[") {
+					el := arr.t[len("*rt.Array[*rt.Promise[") : len(arr.t)-2]
+					return expr{c: "rt.PromiseAllSettled[" + el + "](" + arr.c + ")", t: "*rt.Promise[*rt.Array[rt.Value]]"}, true
+				}
+			}
+			e.fail(n, "Promise."+method)
+		case "AbortSignal":
+			switch method {
+			case "abort":
+				if len(args) > 0 {
+					return expr{c: "rt.AbortSignalAbort(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "*rt.AbortSignal"}, true
+				}
+				return expr{c: "rt.AbortSignalAbort()", t: "*rt.AbortSignal"}, true
+			case "timeout":
+				return expr{c: "rt.AbortSignalTimeout(" + numArg(0) + ")", t: "*rt.AbortSignal"}, true
+			}
+			e.fail(n, "AbortSignal."+method)
 		case "Object":
 			switch method {
 			case "keys":
@@ -706,6 +780,64 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: s, t: "string"}, true
 		}
 		e.fail(n, "string method "+method)
+	}
+	if e.m.goType(objType) == "*rt.AbortController" && method == "abort" {
+		if len(args) > 0 {
+			return expr{c: e.expr(object).c + ".Abort(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")"}, true
+		}
+		return expr{c: e.expr(object).c + ".Abort()"}, true
+	}
+	if e.m.goType(objType) == "*rt.AbortSignal" {
+		sigObj := e.expr(object).c
+		switch method {
+		case "throwIfAborted":
+			return expr{c: sigObj + ".ThrowIfAborted()"}, true
+		case "addEventListener":
+			return expr{c: sigObj + ".AddEventListener(" + strArg(0) + ", " + e.callback(args[1], nil, "") + ")"}, true
+		}
+	}
+	if pe := e.m.promiseElement(objType); pe != nil {
+		p := e.expr(object).c
+		inT := e.m.goType(pe)
+		if inT == "" {
+			inT = "rt.Void"
+		}
+		res := e.goTypeOf(n)
+		outT := Dyn
+		if hasPrefix(res, "*rt.Promise[") {
+			outT = res[len("*rt.Promise[") : len(res)-1]
+		}
+		switch method {
+		case "then":
+			if len(args) == 0 {
+				return expr{c: p, t: "*rt.Promise[" + inT + "]"}, true
+			}
+			var cbRet string
+			if sigs := e.c.GetSignaturesOfType(e.typeOf(args[0]), checker.SignatureKindCall); len(sigs) > 0 {
+				cbRet = e.m.goType(e.c.GetReturnTypeOfSignature(sigs[0]))
+			}
+			if outT == "rt.Void" && cbRet == "" {
+				cb := e.callback(args[0], []string{inT}, "")
+				if len(args) > 1 {
+					return expr{c: "rt.ThenVoid[" + inT + "](" + p + ", " + cb + ", " + e.callback(args[1], []string{Dyn}, "") + ")", t: "*rt.Promise[rt.Void]"}, true
+				}
+				return expr{c: "rt.ThenVoid[" + inT + "](" + p + ", " + cb + ")", t: "*rt.Promise[rt.Void]"}, true
+			}
+			if hasPrefix(cbRet, "*rt.Promise[") {
+				cb := e.callback(args[0], []string{inT}, "*rt.Promise["+outT+"]")
+				return expr{c: "rt.ThenPromise[" + inT + ", " + outT + "](" + p + ", " + cb + ")", t: "*rt.Promise[" + outT + "]"}, true
+			}
+			cb := e.callback(args[0], []string{inT}, outT)
+			if len(args) > 1 {
+				return expr{c: "rt.Then[" + inT + ", " + outT + "](" + p + ", " + cb + ", " + e.callback(args[1], []string{Dyn}, outT) + ")", t: "*rt.Promise[" + outT + "]"}, true
+			}
+			return expr{c: "rt.Then[" + inT + ", " + outT + "](" + p + ", " + cb + ")", t: "*rt.Promise[" + outT + "]"}, true
+		case "catch":
+			return expr{c: "rt.Catch[" + inT + "](" + p + ", " + e.callback(args[0], []string{Dyn}, inT) + ")", t: "*rt.Promise[" + inT + "]"}, true
+		case "finally":
+			return expr{c: "rt.Finally[" + inT + "](" + p + ", " + e.callback(args[0], nil, "") + ")", t: "*rt.Promise[" + inT + "]"}, true
+		}
+		e.fail(n, "Promise method "+method)
 	}
 	if e.m.goType(objType) == "*rt.Segmenter" && method == "segment" {
 		return expr{c: e.expr(object).c + ".Segment(" + strArg(0) + ")", t: "*rt.Segments"}, true
@@ -937,6 +1069,21 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 	name, lib := e.libIdentifier(ne.Expression)
 	if lib {
 		switch name {
+		case "AbortController":
+			return expr{c: "rt.NewAbortController()", t: "*rt.AbortController"}
+		case "Promise":
+			t := e.goTypeOf(n)
+			if strings.Contains(t, Dyn) {
+				if ctx := e.contextualGoType(n); hasPrefix(ctx, "*rt.Promise[") {
+					t = ctx
+				}
+			}
+			inner := Dyn
+			if hasPrefix(t, "*rt.Promise[") {
+				inner = t[len("*rt.Promise[") : len(t)-1]
+			}
+			exec := e.callback(args[0], []string{"func(rt.Value)", "func(rt.Value)"}, "")
+			return expr{c: "rt.NewPromiseExecutor[" + inner + "](" + exec + ")", t: "*rt.Promise[" + inner + "]"}
 		case "Error", "TypeError":
 			msg := `""`
 			if len(args) > 0 {
@@ -1100,6 +1247,12 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	case obj.t == "*rt.RegExp" && (name == "lastIndex" || name == "source" || name == "flags"):
 		t := map[string]string{"lastIndex": "float64", "source": "string", "flags": "string"}[name]
 		return expr{c: obj.c + "." + map[string]string{"lastIndex": "LastIndex", "source": "Source", "flags": "Flags"}[name], t: t}
+	case obj.t == "*rt.AbortController" && name == "signal":
+		return expr{c: obj.c + ".Signal", t: "*rt.AbortSignal"}
+	case obj.t == "*rt.AbortSignal" && name == "aborted":
+		return expr{c: obj.c + ".Aborted", t: "bool"}
+	case obj.t == "*rt.AbortSignal" && name == "reason":
+		return expr{c: obj.c + ".Reason", t: Dyn}
 	case obj.t == "*rt.Error" && (name == "message" || name == "name"):
 		return expr{c: obj.c + "." + map[string]string{"message": "Message", "name": "Name"}[name], t: "string"}
 	case obj.t == "*rt.SegmentData" && (name == "segment" || name == "index" || name == "input" || name == "isWordLike"):
@@ -1197,7 +1350,7 @@ func (e *Emitter) replacer(cb *ast.Node) string {
 	var fnCode, retType string
 	var paramTypes []string
 	if ast.IsArrowFunction(cb) || ast.IsFunctionExpression(cb) {
-		fn := e.functionLiteral(cb, -1)
+		fn := e.functionLiteral(cb, nil)
 		sig := e.signature(cb)
 		fnCode, paramTypes, retType = "("+fn.c+")", sig.types, sig.ret
 	} else {

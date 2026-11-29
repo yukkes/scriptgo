@@ -436,15 +436,35 @@ func (e *Emitter) functionDeclaration(n *ast.Node) {
 	if fd.AsteriskToken != nil {
 		e.fail(n, "generator function")
 	}
-	if ast.HasSyntacticModifier(n, ast.ModifierFlagsAsync) {
-		e.fail(n, "async function")
-	}
 	sig := e.signature(n)
 	tp, _ := e.typeParams(n)
 	e.line("func %s%s(%s)%s {", e.plan.nameOf(n), tp, sig.params, retSuffix(sig.ret))
-	e.functionBody(n.Body(), sig)
+	e.emitFuncBody(n, n.Body(), sig)
 	e.line("}")
 	e.line("")
+}
+
+func (e *Emitter) emitFuncBody(n, body *ast.Node, sig signature) {
+	if !ast.HasSyntacticModifier(n, ast.ModifierFlagsAsync) {
+		e.functionBody(body, sig)
+		return
+	}
+	innerSig := sig
+	inner := Dyn
+	if strings.HasPrefix(sig.ret, "*rt.Promise[") && strings.HasSuffix(sig.ret, "]") {
+		inner = sig.ret[len("*rt.Promise[") : len(sig.ret)-1]
+	}
+	e.indent++
+	if inner == "rt.Void" {
+		innerSig.ret = ""
+		e.line("return rt.RunAsyncVoid(func() {")
+	} else {
+		innerSig.ret = inner
+		e.line("return rt.RunAsync[%s](func() %s {", inner, inner)
+	}
+	e.functionBody(body, innerSig)
+	e.line("})")
+	e.indent--
 }
 
 func (e *Emitter) functionBody(body *ast.Node, sig signature) {
@@ -476,7 +496,7 @@ func endsWithReturn(body *ast.Node) bool {
 		return false
 	}
 	last := stmts[len(stmts)-1]
-	if ast.IsReturnStatement(last) || ast.IsThrowStatement(last) {
+	if ast.IsReturnStatement(last) {
 		return true
 	}
 	if ast.IsIfStatement(last) && last.AsIfStatement().ElseStatement != nil {
@@ -484,7 +504,7 @@ func endsWithReturn(body *ast.Node) bool {
 			if ast.IsBlock(s) {
 				return endsWithReturn(s)
 			}
-			return ast.IsReturnStatement(s) || ast.IsThrowStatement(s)
+			return ast.IsReturnStatement(s)
 		}
 		is := last.AsIfStatement()
 		return branch(is.ThenStatement) && branch(is.ElseStatement)

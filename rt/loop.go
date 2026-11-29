@@ -1,0 +1,267 @@
+package rt
+
+import (
+	"os"
+	"sort"
+	"time"
+)
+
+// Void is the Go value type for Promise<void>.
+type Void = struct{}
+
+type timerEntry struct {
+	id       float64
+	due      time.Time
+	fn       func()
+	canceled bool
+}
+
+type immEntry struct {
+	id       float64
+	fn       func()
+	canceled bool
+}
+
+type eventLoop struct {
+	doneStack  []chan struct{}
+	microtasks []func()
+	immediates []*immEntry
+	timers     []*timerEntry
+	nextID     float64
+	pendingIO  int
+	ioDone     chan func()
+	unhandled  []*unhandledEntry
+}
+
+type unhandledEntry struct {
+	reason  Value
+	handled *bool
+}
+
+var loop = &eventLoop{
+	ioDone: make(chan func(), 256),
+}
+
+// pushTurn pushes a completion channel onto the cooperative turn stack.
+func (l *eventLoop) pushTurn() chan struct{} {
+	ch := make(chan struct{})
+	l.doneStack = append(l.doneStack, ch)
+	return ch
+}
+
+// finishTurn pops and closes the current turn's completion channel, handing
+// execution back to the caller or event loop.
+func (l *eventLoop) finishTurn() {
+	n := len(l.doneStack)
+	if n == 0 {
+		return
+	}
+	ch := l.doneStack[n-1]
+	l.doneStack = l.doneStack[:n-1]
+	close(ch)
+}
+
+// resumeGoroutine hands the single JS execution token to a suspended goroutine
+// and waits until it either suspends again or completes.
+func (l *eventLoop) resumeGoroutine(wake chan struct{}) {
+	done := l.pushTurn()
+	wake <- struct{}{}
+	<-done
+}
+
+// QueueMicrotask is the global queueMicrotask(fn).
+func QueueMicrotask(fn func()) {
+	loop.microtasks = append(loop.microtasks, fn)
+}
+
+// SetTimeout is setTimeout(fn, delayMs).
+func SetTimeout(fn func(), delayMs ...float64) float64 {
+	ms := 0.0
+	if len(delayMs) > 0 && delayMs[0] > 0 {
+		ms = delayMs[0]
+	}
+	loop.nextID++
+	id := loop.nextID
+	loop.timers = append(loop.timers, &timerEntry{
+		id:  id,
+		due: time.Now().Add(time.Duration(ms * float64(time.Millisecond))),
+		fn:  fn,
+	})
+	return id
+}
+
+// ClearTimeout is clearTimeout(id).
+func ClearTimeout(id float64) {
+	for _, t := range loop.timers {
+		if t.id == id {
+			t.canceled = true
+		}
+	}
+}
+
+// SetImmediate is setImmediate(fn).
+func SetImmediate(fn func()) float64 {
+	loop.nextID++
+	id := loop.nextID
+	loop.immediates = append(loop.immediates, &immEntry{id: id, fn: fn})
+	return id
+}
+
+// ClearImmediate is clearImmediate(id).
+func ClearImmediate(id float64) {
+	for _, im := range loop.immediates {
+		if im.id == id {
+			im.canceled = true
+		}
+	}
+}
+
+func (l *eventLoop) drainMicrotasks() {
+	for len(l.microtasks) > 0 {
+		fn := l.microtasks[0]
+		l.microtasks = l.microtasks[1:]
+		fn()
+	}
+	if len(l.unhandled) > 0 {
+		pending := l.unhandled
+		l.unhandled = nil
+		for _, u := range pending {
+			if !*u.handled {
+				ErrorLog("UnhandledPromiseRejection:", Inspect(u.reason))
+				os.Exit(1)
+			}
+		}
+	}
+}
+
+func (l *eventLoop) compactTimers() {
+	out := l.timers[:0]
+	for _, t := range l.timers {
+		if !t.canceled {
+			out = append(out, t)
+		}
+	}
+	l.timers = out
+}
+
+func (l *eventLoop) drain() {
+	for {
+		l.drainMicrotasks()
+
+		if len(l.immediates) > 0 {
+			im := l.immediates[0]
+			l.immediates = l.immediates[1:]
+			if !im.canceled {
+				im.fn()
+			}
+			continue
+		}
+
+		l.compactTimers()
+		if len(l.timers) > 0 {
+			sort.SliceStable(l.timers, func(i, j int) bool {
+				if l.timers[i].due.Equal(l.timers[j].due) {
+					return l.timers[i].id < l.timers[j].id
+				}
+				return l.timers[i].due.Before(l.timers[j].due)
+			})
+			now := time.Now()
+			if !l.timers[0].due.After(now) {
+				t := l.timers[0]
+				l.timers = l.timers[1:]
+				if !t.canceled {
+					t.fn()
+				}
+				continue
+			}
+		}
+
+		// Non-blocking check for any completed background I/O.
+		select {
+		case cb := <-l.ioDone:
+			cb()
+			continue
+		default:
+		}
+
+		if len(l.timers) == 0 && l.pendingIO == 0 {
+			return
+		}
+
+		if len(l.timers) > 0 {
+			wait := time.Until(l.timers[0].due)
+			if wait < 0 {
+				wait = 0
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case cb := <-l.ioDone:
+				timer.Stop()
+				cb()
+			case <-timer.C:
+			}
+		} else {
+			cb := <-l.ioDone
+			cb()
+		}
+	}
+}
+
+// RunAsync executes an async function body cooperatively on a goroutine,
+// running synchronously up to its first await before returning its Promise.
+func RunAsync[T any](body func() T) *Promise[T] {
+	p := NewPromise[T]()
+	done := loop.pushTurn()
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if t, ok := r.(*Thrown); ok {
+					p.Reject(t.Value)
+					loop.finishTurn()
+					return
+				}
+				loop.finishTurn()
+				panic(r)
+			}
+			loop.finishTurn()
+		}()
+		v := body()
+		p.Resolve(v)
+	}()
+	<-done
+	return p
+}
+
+// RunAsyncVoid executes an async void function body cooperatively.
+func RunAsyncVoid(body func()) *Promise[Void] {
+	return RunAsync(func() Void {
+		body()
+		return Void{}
+	})
+}
+
+// Async runs a blocking Go function off the JS thread in parallel and settles
+// the returned Promise back on the cooperative event loop.
+func Async[T any](fn func() (T, error)) *Promise[T] {
+	p := NewPromise[T]()
+	loop.pendingIO++
+	go func() {
+		v, err := fn()
+		loop.ioDone <- func() {
+			loop.pendingIO--
+			if err != nil {
+				p.Reject(NewError(err.Error()))
+			} else {
+				p.Resolve(v)
+			}
+		}
+	}()
+	return p
+}
+
+// AsyncVoid runs a blocking Go function returning only an error off the JS thread.
+func AsyncVoid(fn func() error) *Promise[Void] {
+	return Async(func() (Void, error) {
+		return Void{}, fn()
+	})
+}

@@ -70,6 +70,9 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 	if fromSt, toSt := e.plan.structOf(x.t), e.plan.structOf(want); fromSt != nil && toSt != nil {
 		return e.plan.structConv(fromSt, toSt) + "(" + x.c + ")"
 	}
+	if x.t == "*rt.Promise["+want+"]" {
+		return "rt.Await(" + x.c + ")"
+	}
 	if x.t == Dyn {
 		if toSt := e.plan.structOf(want); toSt != nil {
 			return e.plan.structFromDyn(toSt) + "(" + x.c + ")"
@@ -265,7 +268,7 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 	case ast.IsElementAccessExpression(n):
 		return e.elementAccess(n)
 	case ast.IsArrowFunction(n) || ast.IsFunctionExpression(n):
-		return e.functionLiteral(n, -1)
+		return e.functionLiteral(n, nil)
 	case ast.IsTaggedTemplateExpression(n):
 		return e.taggedTemplate(n)
 	case n.Kind == ast.KindDeleteExpression:
@@ -273,7 +276,20 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 	case n.Kind == ast.KindTypeOfExpression:
 		return expr{c: "rt.TypeOf(" + e.expr(n.Expression()).c + ")", t: "string"}
 	case n.Kind == ast.KindAwaitExpression:
-		e.fail(n, "await")
+		v := e.expr(n.Expression())
+		if hasPrefix(v.t, "*rt.Promise[") {
+			inner := v.t[len("*rt.Promise[") : len(v.t)-1]
+			if inner == "rt.Void" {
+				return expr{c: "rt.Await(" + v.c + ")", t: ""}
+			}
+			return expr{c: "rt.Await(" + v.c + ")", t: inner}
+		}
+		t := e.goTypeOf(n)
+		raw := expr{c: "rt.AwaitValue(" + e.coerce(v, Dyn, n.Expression()) + ")", t: Dyn}
+		if t != "" && t != Dyn {
+			return expr{c: e.coerce(raw, t, n), t: t}
+		}
+		return raw
 	}
 	e.fail(n, n.Kind.String())
 	return expr{}
@@ -862,52 +878,75 @@ func isEmptyArrayLiteral(n *ast.Node) bool {
 }
 
 // functionLiteral translates an arrow function or function expression.
-// arity, when not -1, pads the parameters with unused float64 indexes:
-// array method callbacks always receive (value, index).
-func (e *Emitter) functionLiteral(n *ast.Node, arity int, wantRet ...string) expr {
-	if ast.HasSyntacticModifier(n, ast.ModifierFlagsAsync) {
-		e.fail(n, "async function")
-	}
+// padTypes, when non-nil, pads missing parameters with the expected Go types
+// (e.g. index float64 for array callbacks or reject func(rt.Value) for Promise).
+func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...string) expr {
 	if ast.IsFunctionExpression(n) && containsThis(n.Body()) {
 		e.fail(n, "function expression using this")
 	}
+	isAsync := ast.HasSyntacticModifier(n, ast.ModifierFlagsAsync)
 	sig := e.signature(n)
-	if len(wantRet) > 0 && wantRet[0] != "" {
+	if len(wantRet) > 0 {
 		sig.ret = wantRet[0]
 	}
 	params, types := sig.params, append([]string(nil), sig.types...)
-	if arity >= 0 {
-		for i := len(sig.names); i < arity; i++ {
+	if padTypes != nil {
+		for i := len(sig.names); i < len(padTypes); i++ {
 			if params != "" {
 				params += ", "
 			}
-			params += "_ float64"
-			types = append(types, "float64")
+			params += "_ " + padTypes[i]
+			types = append(types, padTypes[i])
 		}
 	}
 	saved, indent := e.lines, e.indent
 	e.lines, e.indent = nil, 0
 	body := n.Body()
 	if ast.IsBlock(body) {
-		e.functionBody(body, sig)
+		e.emitFuncBody(n, body, sig)
 	} else {
 		if len(sig.prologue) > 0 || len(sig.patterns) > 0 {
 			e.fail(n, "rest or destructured parameter of an arrow function with an expression body")
 		}
-		e.returnType = append(e.returnType, sig.ret)
 		savedTry := e.tryStack
 		e.tryStack = nil
-		e.indent++
-		if sig.ret == "bool" {
-			e.line("return %s", e.truthy(e.expr(body), body))
-		} else if sig.ret != "" {
-			e.line("return %s", e.coerce(e.expr(body), sig.ret, body))
+		if isAsync {
+			inner := Dyn
+			if hasPrefix(sig.ret, "*rt.Promise[") && strings.HasSuffix(sig.ret, "]") {
+				inner = sig.ret[len("*rt.Promise[") : len(sig.ret)-1]
+			}
+			e.indent++
+			if inner == "rt.Void" {
+				e.returnType = append(e.returnType, "")
+				e.line("return rt.RunAsyncVoid(func() {")
+				e.indent++
+				e.line("%s", e.simpleStatement(body))
+				e.indent--
+				e.line("})")
+			} else {
+				e.returnType = append(e.returnType, inner)
+				e.line("return rt.RunAsync[%s](func() %s {", inner, inner)
+				e.indent++
+				e.line("return %s", e.coerce(e.expr(body), inner, body))
+				e.indent--
+				e.line("})")
+			}
+			e.indent--
+			e.returnType = e.returnType[:len(e.returnType)-1]
 		} else {
-			e.line("%s", e.simpleStatement(body))
+			e.returnType = append(e.returnType, sig.ret)
+			e.indent++
+			if sig.ret == "bool" {
+				e.line("return %s", e.truthy(e.expr(body), body))
+			} else if sig.ret != "" {
+				e.line("return %s", e.coerce(e.expr(body), sig.ret, body))
+			} else {
+				e.line("%s", e.simpleStatement(body))
+			}
+			e.indent--
+			e.returnType = e.returnType[:len(e.returnType)-1]
 		}
-		e.indent--
 		e.tryStack = savedTry
-		e.returnType = e.returnType[:len(e.returnType)-1]
 	}
 	inner := e.lines
 	e.lines, e.indent = saved, indent
