@@ -26,11 +26,13 @@ type Config struct {
 
 // WorkspacePkg describes one npm workspace package to emit as its own Go package.
 type WorkspacePkg struct {
-	Name      string `json:"name"`      // npm package name, e.g. "@pi/tui"
-	Dir       string `json:"dir"`       // TS source root relative to scriptgo.json
-	GoPackage string `json:"goPackage"` // Go import path, e.g. "pi-scriptgo/gen/tui"
-	OutDir    string `json:"outDir"`    // Output directory relative to -o
-	Entry     string `json:"entry"`     // Optional entry TS file (marks package main)
+	Name      string   `json:"name"`              // npm package name, e.g. "@pi/tui"
+	Dir       string   `json:"dir"`               // TS source root relative to scriptgo.json
+	GoPackage string   `json:"goPackage"`         // Go import path, e.g. "pi-scriptgo/gen/tui"
+	OutDir    string   `json:"outDir"`            // Output directory relative to -o
+	Entry     string   `json:"entry"`             // Optional entry TS file (marks package main)
+	Exclude   []string `json:"exclude,omitempty"` // Relative paths/prefixes under Dir to skip
+	Subpaths  []string `json:"subpaths,omitempty"` // Extra subdir patterns for wildcard imports (e.g. "providers", "components")
 }
 
 // BindingSpec maps one npm package name to a Go adapter package.

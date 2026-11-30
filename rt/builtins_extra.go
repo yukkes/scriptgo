@@ -13,6 +13,38 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
+// GlobalThis is the JavaScript globalThis object.
+var GlobalThis = NewObject()
+
+// ObjectPrototype represents Object.prototype for `k in Object.prototype` checks.
+var ObjectPrototype = NewObject(
+	"constructor", true,
+	"hasOwnProperty", true,
+	"isPrototypeOf", true,
+	"propertyIsEnumerable", true,
+	"toLocaleString", true,
+	"toString", true,
+	"valueOf", true,
+	"__proto__", true,
+)
+
+// ObjectConstructor represents the global Object value (with .prototype, .keys, etc.).
+var ObjectConstructor = NewObject(
+	"prototype", ObjectPrototype,
+	"keys", func(args ...Value) Value {
+		if len(args) > 0 {
+			return ObjectKeys(args[0])
+		}
+		return NewArray[string]()
+	},
+	"hasOwn", func(args ...Value) Value {
+		if len(args) >= 2 {
+			return ObjectHasOwn(args[0], args[1])
+		}
+		return false
+	},
+)
+
 // ObjectFromEntries implements Object.fromEntries(iterable).
 func ObjectFromEntries(entries Value) *Object {
 	out := NewObject()

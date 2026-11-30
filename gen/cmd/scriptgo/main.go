@@ -20,6 +20,7 @@ import (
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/bundled"
+	"github.com/microsoft/typescript-go/internal/collections"
 	"github.com/microsoft/typescript-go/internal/compiler"
 	"github.com/microsoft/typescript-go/internal/core"
 	"github.com/microsoft/typescript-go/internal/diagnosticwriter"
@@ -48,6 +49,10 @@ func projectDir(files []string) string {
 }
 
 func newProgram(files []string) *compiler.Program {
+	return newProgramWithConfig(files, nil)
+}
+
+func newProgramWithConfig(files []string, cfg *emit.Config) *compiler.Program {
 	cwd := projectDir(files)
 	fs := bundled.WrapFS(osvfs.FS())
 	host := compiler.NewCompilerHost(cwd, fs, bundled.LibPath(), nil, nil)
@@ -58,8 +63,35 @@ func newProgram(files []string) *compiler.Program {
 		ModuleResolution:           core.ModuleResolutionKindBundler,
 		Lib:                        []string{"lib.es2024.d.ts", "lib.dom.d.ts"},
 		AllowImportingTsExtensions: core.TSTrue,
+		ResolveJsonModule:          core.TSTrue,
 		NoEmit:                     core.TSTrue,
 		SkipLibCheck:               core.TSTrue,
+	}
+	if cfg != nil && len(cfg.Workspace) > 0 {
+		pm := &collections.OrderedMap[string, []string]{}
+		for _, w := range cfg.Workspace {
+			if w.Name == "" {
+				continue
+			}
+			dir := w.Dir
+			if !filepath.IsAbs(dir) && cfg.BaseDir != "" {
+				dir = filepath.Join(cfg.BaseDir, dir)
+			}
+			dir, _ = filepath.Abs(dir)
+			relDir, err := filepath.Rel(cwd, dir)
+			if err != nil {
+				relDir = dir
+			}
+			relDir = filepath.ToSlash(relDir)
+			pm.Set(w.Name, []string{relDir + "/index.ts"})
+			wild := []string{relDir + "/*.ts", relDir + "/*/index.ts"}
+			for _, sub := range w.Subpaths {
+				wild = append(wild, relDir+"/"+strings.Trim(sub, "/")+"/*.ts")
+			}
+			pm.Set(w.Name+"/*", wild)
+		}
+		opts.BaseUrl = cwd
+		opts.Paths = pm
 	}
 	if _, err := os.Stat(filepath.Join(cwd, "node_modules", "@types", "node")); err == nil {
 		opts.Types = []string{"node"}
@@ -208,13 +240,24 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 			if err != nil {
 				return nil
 			}
+			rel, _ := filepath.Rel(dir, path)
+			relSlash := filepath.ToSlash(rel)
+			for _, ex := range w.Exclude {
+				ex = strings.TrimSuffix(filepath.ToSlash(ex), "/")
+				if relSlash == ex || strings.HasPrefix(relSlash, ex+"/") {
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+			}
 			if d.IsDir() {
 				if d.Name() == "node_modules" || strings.HasPrefix(d.Name(), ".") {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			if strings.HasSuffix(path, ".ts") && !strings.HasSuffix(path, ".d.ts") && !strings.HasSuffix(path, ".test.ts") {
+			if strings.HasSuffix(path, ".ts") && !strings.HasSuffix(path, ".test.ts") {
 				abs, _ := filepath.Abs(path)
 				allFiles = append(allFiles, abs)
 			}
@@ -225,7 +268,7 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 		fmt.Fprintln(os.Stderr, "scriptgo: no TypeScript files found in workspace")
 		return 1
 	}
-	program := newProgram(allFiles)
+	program := newProgramWithConfig(allFiles, cfg)
 	ctx := context.Background()
 	c, release := program.GetTypeChecker(ctx)
 	defer release()

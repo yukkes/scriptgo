@@ -18,6 +18,8 @@ type Module struct {
 	// InitFunc runs the module's top-level code once, after the modules it
 	// imports, which is the evaluation order of ES modules.
 	InitFunc string
+	IsJSON   bool
+	JSONVar  string
 }
 
 // Plan holds what every file's emitter needs to know about the others: the
@@ -249,7 +251,7 @@ func (p *Plan) classType(s *ast.Symbol) string {
 
 func stemOf(path string) string {
 	base := filepath.Base(path)
-	for _, ext := range []string{".d.ts", ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs"} {
+	for _, ext := range []string{".d.ts", ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".json"} {
 		if strings.HasSuffix(base, ext) {
 			base = strings.TrimSuffix(base, ext)
 			break

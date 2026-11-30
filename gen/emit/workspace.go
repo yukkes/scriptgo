@@ -31,14 +31,14 @@ func NewPackagePlan(program *compiler.Program, c *checker.Checker, cfg *Config, 
 	p.Exported = goPkgName != "main"
 
 	stems := map[string]int{}
-	for _, sf := range program.GetSourceFiles() {
-		if sf.IsDeclarationFile || program.IsSourceFileDefaultLibrary(sf.Path()) || strings.Contains(sf.FileName(), "/node_modules/") {
-			continue
-		}
-		if !strings.HasPrefix(filepath.Clean(sf.FileName()), pkgDir) {
-			continue
+	addMod := func(sf *ast.SourceFile, isJSON bool) {
+		if p.byFile[sf] != nil {
+			return
 		}
 		stem := stemOf(sf.FileName())
+		if isJSON {
+			stem = "json_" + stem
+		}
 		if stems[stem] > 0 {
 			stem = stemOf(filepath.Dir(sf.FileName())) + "_" + stem
 		}
@@ -46,9 +46,41 @@ func NewPackagePlan(program *compiler.Program, c *checker.Checker, cfg *Config, 
 			stem += "_"
 		}
 		stems[stem]++
-		m := &Module{File: sf, Stem: stem, InitFunc: "init_" + stem}
+		m := &Module{File: sf, Stem: stem, InitFunc: "init_" + stem, IsJSON: isJSON}
+		if isJSON {
+			m.JSONVar = "jsonVal_" + stem
+		}
 		p.Modules = append(p.Modules, m)
 		p.byFile[sf] = m
+	}
+	for _, sf := range program.GetSourceFiles() {
+		if sf.IsDeclarationFile || program.IsSourceFileDefaultLibrary(sf.Path()) || strings.Contains(sf.FileName(), "/node_modules/") {
+			continue
+		}
+		if !strings.HasPrefix(filepath.Clean(sf.FileName()), pkgDir) {
+			continue
+		}
+		addMod(sf, strings.HasSuffix(sf.FileName(), ".json"))
+	}
+	// Also include JSON files imported via relative paths (even outside pkgDir, e.g. ../package.json).
+	for _, m := range append([]*Module(nil), p.Modules...) {
+		if m.IsJSON {
+			continue
+		}
+		for _, s := range m.File.Statements.Nodes {
+			if !ast.IsImportDeclaration(s) || ast.IsTypeOnlyImportOrExportDeclaration(s) {
+				continue
+			}
+			spec := s.AsImportDeclaration().ModuleSpecifier
+			if spec == nil || !ast.IsStringLiteral(spec) {
+				continue
+			}
+			if sym := c.ResolveExternalModuleName(spec); sym != nil && sym.ValueDeclaration != nil && ast.IsSourceFile(sym.ValueDeclaration) {
+				if target := sym.ValueDeclaration.AsSourceFile(); strings.HasSuffix(target.FileName(), ".json") {
+					addMod(target, true)
+				}
+			}
+		}
 	}
 
 	// Build a merged config that includes synthetic bindings for all other

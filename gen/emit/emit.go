@@ -182,7 +182,7 @@ func (e *Emitter) countReferences(root *ast.Node) {
 	visit = func(n *ast.Node) bool {
 		if ast.IsIdentifier(n) {
 			p := n.Parent
-			isDeclName := p != nil && (ast.IsVariableDeclaration(p) || ast.IsParameterDeclaration(p)) && p.Name() == n
+			isDeclName := p != nil && (ast.IsVariableDeclaration(p) || ast.IsParameterDeclaration(p) || ast.IsBindingElement(p)) && p.Name() == n
 			if !isDeclName {
 				if s := e.c.GetSymbolAtLocation(n); s != nil {
 					e.refs[s]++
@@ -205,6 +205,16 @@ func (e *Emitter) unused(name *ast.Node) bool {
 // EmitFile returns the Go source for the module. The module's top-level
 // code runs in its init function; the entry module also gets func main.
 func (e *Emitter) EmitFile(entry bool) string {
+	if e.module.IsJSON {
+		flag := e.module.InitFunc + "_done"
+		var b strings.Builder
+		fmt.Fprintf(&b, "package %s\n\nimport \"scriptgo/rt\"\n\n", e.plan.PackageName)
+		fmt.Fprintf(&b, "var %s rt.Value\n", e.module.JSONVar)
+		fmt.Fprintf(&b, "var %s bool\n\n", flag)
+		fmt.Fprintf(&b, "func %s() {\n\tif %s {\n\t\treturn\n\t}\n\t%s = true\n\t%s = rt.JSONParse(%q)\n}\n",
+			e.module.InitFunc, flag, flag, e.module.JSONVar, e.sf.Text())
+		return b.String()
+	}
 	var body []*ast.Node
 	var inits []string
 	for _, s := range e.sf.Statements.Nodes {
@@ -472,6 +482,23 @@ func (e *Emitter) typeParams(n *ast.Node) (decl, use string) {
 	return "[" + strings.Join(d, ", ") + "]", "[" + strings.Join(u, ", ") + "]"
 }
 
+func (e *Emitter) pushTypeParams(n *ast.Node) func() {
+	tps := n.TypeParameters()
+	if len(tps) == 0 {
+		return func() {}
+	}
+	prev := e.m.inScopeTP
+	next := map[string]bool{}
+	for k, v := range prev {
+		next[k] = v
+	}
+	for _, tp := range tps {
+		next[GoName(tp.Name().Text())] = true
+	}
+	e.m.inScopeTP = next
+	return func() { e.m.inScopeTP = prev }
+}
+
 func (e *Emitter) functionDeclaration(n *ast.Node) {
 	if n.Body() == nil {
 		// Overload signature or ambient declaration; skip.
@@ -480,12 +507,58 @@ func (e *Emitter) functionDeclaration(n *ast.Node) {
 	if e.plan.nameOf(n) == "" {
 		e.fail(n, "function without name")
 	}
+	tps := n.TypeParameters()
+	keepGeneric := false
+	if len(tps) > 0 {
+		// Keep Go generics only when every type parameter appears in the Go parameter
+		// types so Go can infer them at call sites without explicit type arguments.
+		pop := e.pushTypeParams(n)
+		probe := e.signature(n)
+		pop()
+		allInParams := true
+		paramStr := strings.Join(probe.types, " ")
+		for _, tp := range tps {
+			name := GoName(tp.Name().Text())
+			if !containsGoIdent(paramStr, name) {
+				allInParams = false
+				break
+			}
+		}
+		keepGeneric = allInParams
+	}
+	var tp string
+	if keepGeneric {
+		defer e.pushTypeParams(n)()
+		tp, _ = e.typeParams(n)
+	} else if len(tps) > 0 {
+		savedErase := e.m.eraseTypeParams
+		e.m.eraseTypeParams = true
+		defer func() { e.m.eraseTypeParams = savedErase }()
+	}
 	sig := e.signature(n)
-	tp, _ := e.typeParams(n)
 	e.line("func %s%s(%s)%s {", e.plan.nameOf(n), tp, sig.params, retSuffix(sig.ret))
 	e.emitFuncBody(n, n.Body(), sig)
 	e.line("}")
 	e.line("")
+}
+
+func containsGoIdent(s, ident string) bool {
+	if ident == "" {
+		return false
+	}
+	isId := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+	}
+	for i := 0; i+len(ident) <= len(s); i++ {
+		if s[i:i+len(ident)] == ident {
+			leftOk := i == 0 || !isId(s[i-1])
+			rightOk := i+len(ident) == len(s) || !isId(s[i+len(ident)])
+			if leftOk && rightOk {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isGeneratorNode(n *ast.Node) bool {

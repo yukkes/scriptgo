@@ -9,6 +9,7 @@ import (
 
 	"scriptgo/rt"
 	nodeevents "scriptgo/rt/node/events"
+	nodestream "scriptgo/rt/node/stream"
 )
 
 // SpawnSyncResult is the return value of spawnSync.
@@ -69,21 +70,16 @@ func ExecSync(command string, opts ...rt.Value) rt.Value {
 	return rt.BytesFromSlice(out, true)
 }
 
-// ChildStream wraps a child process stdio stream with EventEmitter + SetEncoding.
-type ChildStream struct {
-	*nodeevents.EventEmitter
-}
-
-func (s *ChildStream) SetEncoding(_ string) *ChildStream { return s }
-
 // ChildProcess represents a spawned child process returned by spawn().
 type ChildProcess struct {
 	*nodeevents.EventEmitter
-	Stdout *ChildStream
-	Stderr *ChildStream
-	cmd    *exec.Cmd
-	Pid    float64
-	Killed bool
+	Stdin    *nodestream.Writable
+	Stdout   *nodestream.Readable
+	Stderr   *nodestream.Readable
+	cmd      *exec.Cmd
+	Pid      rt.Opt[float64]
+	ExitCode rt.Opt[float64]
+	Killed   bool
 }
 
 func (c *ChildProcess) Kill(sig ...rt.Value) bool {
@@ -94,13 +90,18 @@ func (c *ChildProcess) Kill(sig ...rt.Value) bool {
 	return c.cmd.Process.Kill() == nil
 }
 
+func (c *ChildProcess) Unref() {}
+func (c *ChildProcess) Ref()   {}
+
 func Spawn(file string, args *rt.Array[string], opts ...rt.Value) *ChildProcess {
 	cmd := exec.CommandContext(signalContext(opts...), file, extractArgs(args)...)
 	applyOpts(cmd, opts...)
+	stdinPipe, _ := cmd.StdinPipe()
 	cp := &ChildProcess{
 		EventEmitter: nodeevents.NewEventEmitter(),
-		Stdout:       &ChildStream{EventEmitter: nodeevents.NewEventEmitter()},
-		Stderr:       &ChildStream{EventEmitter: nodeevents.NewEventEmitter()},
+		Stdin:        nodestream.NewWritableSink(stdinPipe),
+		Stdout:       nodestream.NewPassThrough(),
+		Stderr:       nodestream.NewPassThrough(),
 		cmd:          cmd,
 	}
 	stdoutPipe, err1 := cmd.StdoutPipe()
@@ -113,7 +114,7 @@ func Spawn(file string, args *rt.Array[string], opts ...rt.Value) *ChildProcess 
 		return cp
 	}
 	if cmd.Process != nil {
-		cp.Pid = float64(cmd.Process.Pid)
+		cp.Pid = rt.Some(float64(cmd.Process.Pid))
 	}
 	// Run process I/O off the JS thread and deliver chunks/close back onto the event loop.
 	type spawnOut struct {
@@ -136,13 +137,25 @@ func Spawn(file string, args *rt.Array[string], opts ...rt.Value) *ChildProcess 
 		return spawnOut{stdout: outBytes, stderr: errBytes, code: code}, nil
 	})
 	rt.Then(p, func(res spawnOut) rt.Void {
+		cp.ExitCode = rt.Some(res.code)
 		if len(res.stdout) > 0 {
-			cp.Stdout.Emit("data", rt.BytesFromSlice(res.stdout, true))
+			if cp.Stdout.Encoding != "" {
+				cp.Stdout.Emit("data", rt.BytesFromSlice(res.stdout, true).ToString(cp.Stdout.Encoding))
+			} else {
+				cp.Stdout.Emit("data", rt.BytesFromSlice(res.stdout, true))
+			}
 		}
+		cp.Stdout.Emit("end")
 		if len(res.stderr) > 0 {
-			cp.Stderr.Emit("data", rt.BytesFromSlice(res.stderr, true))
+			if cp.Stderr.Encoding != "" {
+				cp.Stderr.Emit("data", rt.BytesFromSlice(res.stderr, true).ToString(cp.Stderr.Encoding))
+			} else {
+				cp.Stderr.Emit("data", rt.BytesFromSlice(res.stderr, true))
+			}
 		}
-		cp.Emit("close", res.code)
+		cp.Stderr.Emit("end")
+		cp.Emit("exit", res.code, rt.Null)
+		cp.Emit("close", res.code, rt.Null)
 		return rt.Void{}
 	})
 	return cp

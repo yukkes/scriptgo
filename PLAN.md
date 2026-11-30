@@ -1,319 +1,285 @@
-# scriptgo 計画
+# scriptgo Plan
 
-TypeScript のプログラムを、素直な Go のコードへ機械的に変換するコンパイラ。
-Pi Coding Agent（以下 Pi）の本体コードをパッチなしで自動変換し、外部依存には手作業の Go 移植版である PiG と同じ Go ライブラリ群を組み合わせることで、**PiG のような小さく速い Go バイナリへの移植と本家への追従を自動化する**ことを最初の目標とする。
+A compiler that mechanically translates TypeScript programs into straightforward, idiomatic Go code.
+Its initial goal is to **automate porting Pi Coding Agent (Pi) into a small, fast Go binary and tracking upstream releases** by transpiling Pi's core TypeScript code with zero patches and binding external npm dependencies to the same Go libraries used by the manual Go port, PiG.
 
-**状態**: 2026-11-29 に一から作り始め、`scriptgo` 側のフェーズ 1〜5（基本構文・標準組み込み・静的構造体＆判別可能ユニオン・`scriptgo.json` 束縛＆`bindgen`・協調スケジューラ `async`/`await`＆ジェネレータ・マルチパッケージワークスペース・`Buffer`/`JSON`・Node 組み込みモジュール＆`fetch`）を完了した。全 21 個の比較例が Node 24 と完全一致し、`go test ./...` 通過・未使用モジュール（`net/http` 等）の未リンクを確認済み。次は `pi-scriptgo` 側での Pi 実コード検証（フェーズ 3 マイルストーン 1・フェーズ 6）へ進む段階である。
+**Status**: Started on 2026-11-29. Phases 1–5 on the `scriptgo` side are complete (core syntax, standard built-ins, static structs and discriminated unions, `scriptgo.json` package bindings and `bindgen`, cooperative scheduler for `async`/`await` and generators, multi-package workspaces, `Buffer`/`JSON`, and split `rt/node/*` built-in modules including `fetch`). All 21 parity examples match Node 24 byte-for-byte, `go test ./...` passes, and unused modules (such as `net/http`) are verified not to be linked. In `pi-scriptgo`, Milestone 1 (`tui`) and all four external adapter categories (A–D) are complete, and full-workspace code generation across all 8 Pi 1.7.0 packages succeeds with zero patches to Pi TypeScript.
 
-**リポジトリの役割分担**:
-- **`~/work/scriptgo`（本リポジトリ）**: 汎用の TS→Go 生成器（`gen/`）、基本ランタイムと Node 組み込みモジュール（`rt/`）、未対応構文の走査（`scan`）と束縛雛形の生成（`bindgen`）を担う。特定のアプリケーション固有の名前や規則は入れない。
-- **`~/work/pi-scriptgo`**: Pi の自動移植パイプラインを担う。本家の TS タグを取得して `scriptgo` で本体を Go に変換し、PiG と同じ Go ライブラリ群と薄いアダプタを束縛して単一バイナリをビルド・検証する。
-
----
-
-## 方針
-
-1. **本体は機械的に自動変換し、外部ライブラリは Go の実装を使う。**
-   - アプリケーション本体の TS コードは、パッチなしで構文木と型情報から機械的に Go へ変換する。本体の変換に人の手や AI は使わない。
-   - npm の外部依存は TS から無理に変換せず、PiG が採用しているのと同じ Go ライブラリ（定番の Go パッケージ、標準ライブラリ、移植済みの純 Go パッケージ）を薄いアダプタ経由で束縛して使う（§2.8）。
-2. **コンパイラ自体は汎用に保つ（開発段階の暫定分離ルール付き）。** 特定のプログラムに合わせた特別扱い（パッケージ名や型の決め打ち）を生成器とランタイムの本体に入れない。プログラム固有の依存対応は設定ファイル（`scriptgo.json`）とアダプタパッケージで外から与える（§2.8）。開発段階で Pi 固有の暫定対応を入れる必要が生じた場合は、本体ロジックに混ぜず専用ファイル／フックに隔離し、後から `pi-scriptgo` 側へ切り離せる構造を保つ。
-3. **素直な Go を生成する。** 人が TS を Go に移植したとき（PiG）の形に近づけ、関数を増やす変換をしない。
-   - TS の関数 1 つを、Go の関数 1 つにする。
-   - TS のクラスを、Go の構造体・インターフェースとメソッドにする。
-   - ソースの識別子名を極力そのまま保つ。
-4. **生成の元は、TS の構文木と型チェッカーの結果にする。** scriptc の lowering 後の型付き IR は使わない（§1.2）。
-5. **型チェッカーは `typescript-go` を同じプロセスで使う。** 生成器は Go で書き、RPC の待ちをなくす（§2.9）。
-6. **メモリは Go の GC に任せる。** 参照カウントのコードは生成しない（§2.6）。
-7. **変換できない書き方を黙って動的にしない。** 位置と種類を報告し、未対応箇所はビルド時に失敗させる（または検証モードでのみ `panic` を出す）。
-8. **決定的にビルドできること。** 同じ入力から常に同じ Go のソースとバイナリを作る。
+**Repository Responsibilities**:
+- **`scriptgo` (this repository)**: General-purpose TypeScript-to-Go generator (`gen/`), core runtime and Node built-in modules (`rt/`), unsupported-construct scanner (`scan`), and binding surface generator/checker (`bindgen`). Contains no application-specific rules or hardcoded package names.
+- **`pi-scriptgo`**: Automated Pi porting pipeline. Checks out upstream Pi tags, transpiles the core with `scriptgo`, binds PiG's Go libraries through thin Go adapters, and builds and verifies the single binary.
 
 ---
 
-## 1. 背景と前提
+## Principles
 
-### 1.1 目指す自動移植の位置づけ
+1. **Mechanically transpile the core; use native Go libraries for external dependencies.**
+   - Core application TypeScript is translated mechanically from the AST and type information with zero patches. No manual edits or AI rewrites are applied to core application source.
+   - External npm dependencies are not compiled from JS/TS; instead, the same Go libraries used by PiG (standard library, established Go packages, and pure-Go ports) are bound via thin Go adapters (§2.8).
+2. **Keep the compiler general-purpose (with strict isolation for any temporary workarounds).** No application-specific special cases (package names or hardcoded types) belong in the generator or runtime core. Project-specific bindings are supplied externally via `scriptgo.json` and adapter packages (§2.8). If any Pi-specific workaround is temporarily needed during development, isolate it cleanly so it can be separated into `pi-scriptgo` later.
+3. **Generate straightforward Go.** Aim for the structure a human writing Go (like PiG) would produce, without multiplying functions:
+   - One TypeScript function becomes one Go function.
+   - TypeScript classes become Go structs, interfaces, and methods.
+   - Preserve source identifier names wherever possible.
+4. **Generate directly from the TypeScript AST and type checker.** Do not use `scriptc`'s lowered typed IR (§1.2).
+5. **Run `typescript-go` in-process.** The generator is written in Go, eliminating IPC latency (§2.9).
+6. **Rely on Go's garbage collector.** Do not emit reference-counting code (§2.6).
+7. **Never silently fall back to dynamic behavior for unsupported syntax.** Report exact source locations and kinds, and fail the build (or emit explicit errors only in verification mode).
+8. **Deterministic builds.** Identical inputs must always produce byte-identical Go sources and reproducible binaries.
 
-Pi（4 パッケージ、約 490 ファイル・13 万行、npm 依存 30 個）をネイティブバイナリにする既存の 2 つのアプローチには、それぞれ明確な弱点がある。`scriptgo` は両者の長所を組み合わせる。
+---
 
-| 観点 | scriptc による丸ごと変換（pi-scriptc） | 手作業の Go 移植（PiG） | scriptgo による自動移植（本計画） |
+## 1. Background and Context
+
+### 1.1 Positioning of Automated Porting
+
+Two existing approaches to compiling Pi (4 core packages / 8 workspace packages, ~130K LOC, ~30 npm dependencies) into a native binary each have clear trade-offs. `scriptgo` combines their strengths:
+
+| Aspect | Full compilation via `scriptc` (`pi-scriptc`) | Manual Go port (`PiG`) | Automated porting via `scriptgo` (this plan) |
 |---|---|---|---|
-| **本体コードの扱い** | TS から LLVM IR へ変換（パッチ 171 か所） | 人手（＋AI）で Go に書き直し | **パッチなしで TS から素直な Go へ自動変換** |
-| **npm 依存の扱い** | 本体と一緒に JS/TS としてコンパイル | Go の定番ライブラリや純 Go 実装に置き換え | **PiG と同じ Go ライブラリをアダプタで束縛** |
-| **マシンコード（`.text`）** | 161 MB（実行ファイル 203 MB） | 25.8 MB（実行ファイル 63 MB） | **目標 40 MB 以下** |
-| **実行時の安定性** | `.d.ts` と実態のズレ（TypeBox 等）でクラッシュ | Go の型で安定して動作 | **束縛境界と動的値の規則（§2.2）で安全に吸収** |
-| **本家更新への追従** | パッチの再適用と長いビルド（約 6 分）が必要 | リリースごとの数千行の変更を手で追う必要がある | **本体変更は自動追従。依存 API の差分だけ更新** |
+| **Core code** | TS to LLVM IR (171 patches) | Manually rewritten in Go | **Zero-patch automated translation from TS to idiomatic Go** |
+| **npm dependencies** | Compiled as JS/TS alongside core | Replaced with Go libraries and pure-Go ports | **Same Go libraries as PiG, bound via thin adapters** |
+| **Machine code (`.text`)** | 161 MB (203 MB binary) | 25.8 MB (63 MB binary) | **Target ≤ 40 MB** |
+| **Runtime stability** | Crashes where `.d.ts` diverges from runtime values (e.g., TypeBox) | Stable Go types | **Handled safely via binding boundaries and dynamic value rules (§2.2)** |
+| **Tracking upstream** | Re-applying patches + long builds (~6 min) | Manually porting thousands of lines per release | **Core updates tracked automatically; update only changed dependency APIs** |
 
-### 1.2 scriptc の IR を使わない理由
+### 1.2 Why Not Use `scriptc`'s IR
 
-scriptc の型付き IR は、LLVM で速いネイティブコードを作るためにソースの構造を崩している。
+`scriptc`'s typed IR breaks down source structure to generate fast LLVM native code:
 
-- **特殊化**: 総称関数を、型引数の組み合わせごとに別の関数へ複製する。
-- **サイトごとの補助関数**: 動的なプロパティアクセスのたびに、候補のクラスを照合する関数を生成する（21 MB）。
-- **メソッドの写し**: メソッドを通常の本体と `prototype` 用の 2 回コンパイルする（18 MB）。
-- **`async` の分割**: `async` 関数を再開用の状態機械（ramp / resume）に分割する（30 MB）。
-- **パスの比較**: 同じプログラムを別の表現で何度も lowering し、拒否の少ないほうを選ぶ。
-- **参照カウント**: 関数呼び出しの 54% が参照カウントの増減になる。
+- **Monomorphization**: Duplicates generic functions for every combination of type arguments.
+- **Per-site helper functions**: Generates candidate-class dispatch helpers at every dynamic property access (21 MB).
+- **Method duplication**: Compiles methods twice (normal body and `prototype` wrapper, 18 MB).
+- **`async` splitting**: Splits `async` functions into ramp/resume state machines (30 MB).
+- **Multi-pass comparison**: Lowers the same program multiple ways and picks the pass with fewer rejections.
+- **Reference counting**: 54% of all function calls are refcount increments/decrements.
 
-この IR から Go を生成すると同じ膨張が Go のコードに持ち込まれる。scriptc の 161 MB と PiG の 25.8 MB の差の大半は、言語の差ではなくこの生成方針の差から来ている（詳細は `../pi-scriptc-binary-size.md`）。
+Generating Go from this IR would carry the same code bloat into Go. Most of the gap between `scriptc`'s 161 MB and PiG's 25.8 MB comes from code-generation strategy rather than language differences.
 
-### 1.3 Go のバイナリの性質
+### 1.3 Go Binary Characteristics
 
-- **関数のメタデータ（`.gopclntab`）**: PiG（実行ファイル 63 MB）の内訳は、マシンコード 25.8 MB に対して `.gopclntab` が 18.1 MB（約 7 割）、`.rodata` が 10.1 MB、型情報が 5.3 MB である。Go では関数数が増えるとメタデータも比例して増えるため、展開・複製・サイト別補助関数を作らないことがバイナリサイズに直結する。
-- **リンカのデッドコード除去**: ランタイムで `reflect.Value.Method` や `MethodByName` を使うと、Go リンカの到達可能性解析が無効になり、使われない公開メソッドまでバイナリに残る。束縛した大きな Go ライブラリの未使用 API をリンカに削らせるためにも、メソッド名リフレクションは一切使わない。
+- **Function metadata (`.gopclntab`)**: In PiG (63 MB binary), alongside 25.8 MB of `.text`, `.gopclntab` takes 18.1 MB (~70%), `.rodata` 10.1 MB, and type info 5.3 MB. Because metadata scales with function count, avoiding function duplication, state-machine splitting, and per-site helpers directly controls binary size.
+- **Linker dead-code elimination (DCE)**: Calling `reflect.Value.Method` or `MethodByName` disables the Go linker's reachability analysis and retains all exported methods in the binary. Method-name reflection is strictly forbidden so unused APIs in large Go libraries are pruned by the linker.
 
 ---
 
-## 2. 設計
+## 2. Design
 
 ```
-Pi 本体の TS ソース（パッチなし） ＋ 依存の .d.ts
+Upstream Pi TypeScript source (0 patches) + dependency .d.ts
    │
-   │  typescript-go（同一プロセス）で構文解析・型チェック
+   │  Parse & type-check in-process via typescript-go
    ▼
-TS の構文木 ＋ 型情報
+TypeScript AST + Type Info
    │
-   ├─► scriptgo scan / bindgen（未対応構文の検査・使用 API 断面の抽出）
+   ├─► scriptgo scan / bindgen (unsupported syntax report & used API surface extraction)
    │
-   │  scriptgo の生成器（gen/）
+   │  scriptgo code generator (gen/)
    ▼
-生成された Go のソース（ワークスペースのパッケージごとに 1 Go パッケージ）
-   ＋ scriptgo のランタイム（rt/ : 組み込み型・協調スケジューラ・Node API）
-   ＋ 束縛アダプタ（bindings/ : npm の使用 API を Go 実装へ橋渡し）
-   ＋ PiG と同じ Go ライブラリ群（regexp2, flock, x/image, wazero, aws-sdk-go-v2, 純 Go 移植部品…）
+Generated Go source (1 Go package per workspace package)
+   + scriptgo runtime (rt/: built-ins, cooperative scheduler, split Node APIs)
+   + binding adapters (deps/: bridge used npm APIs to Go implementations)
+   + Go libraries shared with PiG (regexp2, flock, x/image, wazero, aws-sdk-go-v2, pure-Go ports...)
    │
    │  go build -trimpath
    ▼
-単一の実行ファイル
+Single native executable
 ```
 
-### 2.1 変換の規則
+### 2.1 Translation Rules
 
-| TS の書き方 | Go の出力 | 状態 |
+| TypeScript Construct | Generated Go | Status |
 |---|---|---|
-| 関数・クロージャ | Go の関数 1 つ。省略引数・既定値・可変長引数（`...rest`）に対応 | **済み** |
-| クラスと継承 | 構造体とメソッド。getter/setter、static、パラメータプロパティ対応。継承階層にあるクラスは `<Class>Like` インターフェースと基底構造体埋め込み＋`self` による仮想ディスパッチで表現 | **済み** |
-| モジュールと初期化 | パッケージ内の 1 モジュールを 1 `.go` ファイルに出力。名前衝突時のみファイル名を前置。ES モジュールの import 順に一度だけ走る `init_<stem>()` を生成 | **済み** |
-| ワークスペース分割 | npm ワークスペースのパッケージごとに 1 つの Go パッケージを生成し、`go build` のキャッシュを効かせる。公開シンボルは大文字始まりにする | **済み** |
-| オプショナルチェーン・分割代入 | `?.`（プロパティ・要素・呼び出しの短絡評価）、オブジェクト・配列の分割代入（入れ子・既定値・引数・残余） | **済み** |
-| コレクションと正規表現 | `Array<T>`（`*rt.Array[T]`）、挿入順を保つ `Map` / `Set`、`RegExp`（`dlclark/regexp2`）、`Intl.Segmenter` | **済み** |
-| タプル・`Record<string, V>` | 同型要素タプルは `*rt.Array[T]`、異型は `*rt.Array[rt.Value]`。辞書型は JS のキー順を保つ `*rt.Record[V]` | **済み** |
-| オブジェクト型・インターフェース | 名前付き `interface` / `type` や無名オブジェクト型を Go の `struct` ポインタに写し、spread・構造的変換に対応（§2.3） | **済み** |
-| 総称型（ジェネリクス） | Go の型パラメータに写す。Go の型制約で表せないものだけ型引数を消して `rt.Value` にし、インスタンス化ごとの関数複製はしない | 一部対応 |
-| ユニオン型 | `T \| undefined` は値型 `rt.Opt[T]`、判別可能なユニオンは封じ込めインターフェース＋分岐 `struct` に写し、それ以外は `rt.Value` にする（§2.3） | **済み** |
-| `throw` / `try` / `finally` | `panic` と `defer` + `recover`。`try` ブロック内の `return` / `break` / `continue` は分岐タグと名前付き戻り値で関数を増やさず表現 | **済み** |
-| `async` / `await` | 関数を状態機械に分割せず、シングルトークン協調スケジューラと `rt.Promise[T]`・`AbortSignal`・トップレベル `await` で表現（§2.5） | **済み** |
-| ジェネレータ / `AsyncGenerator` | 協調トークン付きの同期 `rt.Generator[T]`・非同期 `rt.AsyncGenerator[T]` で `yield` / `yield*` / `for await` / 途中 `break` 時の `finally` を表現（§2.5） | **済み** |
-| パッケージ束縛・Node 組み込み | `scriptgo.json`＋`bindgen` による外部 Go パッケージ束縛、および未使用モジュールをリンクしない分割 `rt/node/*`（`fs`, `path`, `os`, `url`, `events`, `util`, `process`, `child_process`, `stream`, `readline`, `tty`, `crypto`, `zlib`, `http`, `fetch`, `buffer`） | **済み** |
+| Functions & closures | One Go function; supports optional params, defaults, and rest params (`...rest`) | **Done** |
+| Classes & inheritance | Structs and methods; getters/setters, static members, parameter properties. Class hierarchies use `<Class>Like` interfaces + embedded base struct + `self` virtual dispatch | **Done** |
+| Modules & initialization | One `.go` file per TS module; filename prefix only on collisions. Generates `init_<stem>()` run once in ES module import order | **Done** |
+| Workspaces | One Go package per npm workspace package for `go build` caching; exported symbols capitalized | **Done** |
+| Optional chaining & destructuring | `?.` (short-circuiting property/index/call) and nested object/array destructuring with defaults & rest | **Done** |
+| Collections & RegExp | `Array<T>` (`*rt.Array[T]`), insertion-ordered `Map`/`Set`, `RegExp` (`dlclark/regexp2`), `Intl.Segmenter` | **Done** |
+| Tuples & `Record<string, V>` | Homogeneous tuples as `*rt.Array[T]`, heterogeneous as `*rt.Array[rt.Value]`; JS key-ordered `*rt.Record[V]` | **Done** |
+| Object types & interfaces | Named `interface`/`type` and anonymous object types map to Go `struct` pointers with spread and structural conversion (§2.3) | **Done** |
+| Generics | Mapped to Go type parameters where expressible; unbound/non-Go-expressible type params erase to `rt.Value` with zero function duplication | **Done** |
+| Union types | `T \| undefined` maps to value type `rt.Opt[T]`; discriminated unions map to sealed interface + branch structs; other unions map to `rt.Value` (§2.3) | **Done** |
+| `throw` / `try` / `finally` | `panic` + `defer`/`recover`. `return`/`break`/`continue` inside `try` use named returns and control tags without extra helper functions | **Done** |
+| `async` / `await` | Single-token cooperative scheduler with `rt.Promise[T]`, `AbortSignal`, and top-level `await`, without state-machine splitting (§2.5) | **Done** |
+| Generators / `AsyncGenerator` | Cooperative token-passing `rt.Generator[T]` and `rt.AsyncGenerator[T]` supporting `yield`, `yield*`, `for await`, and `finally` on early `break` (§2.5) | **Done** |
+| Package bindings & Node built-ins | `scriptgo.json` + `bindgen` external Go bindings and split `rt/node/*` modules (`fs`, `path`, `os`, `url`, `events`, `util`, `process`, `child_process`, `stream`, `readline`, `tty`, `crypto`, `zlib`, `http`, `fetch`, `buffer`, `perf_hooks`, `worker_threads`) | **Done** |
 
-### 2.2 型を信じる範囲と境界の規則
+### 2.2 Trust Boundaries for Types
 
-型の扱いは 1 回の決定的な規則で定め、scriptc のような複数パスの試行比較は行わない。値は以下の 3 区分で扱う。
+Type decisions follow a single deterministic rule (no multi-pass trial lowering). Values fall into three tiers:
 
-1. **プログラム本体の型注釈がある値 → 静的な Go の型**
-   `typescript-go` が解決した型が §2.1・§2.3 の規則で Go の型に写せる場合、そのまま Go の静的な型（`float64`, `string`, `bool`, `*Class`, `*Struct`, `*rt.Array[T]` など）にする。
-2. **束縛された外部パッケージ（`scriptgo.json` 登録済み）の値 → アダプタが宣言する Go の型**
-   PiG と同じ Go ライブラリを束縛したパッケージについては、アダプタ側の Go シグネチャを正とする（§2.8）。戻り値が具体的な Go の型であれば呼び出し側も静的な型のまま保ち、`rt.Value` の伝播を防ぐ。逆に TypeBox の `'~unsafe'` のように `.d.ts` の宣言と実行時の値（`null` 等）が食い違う API は、アダプタ側の型を `rt.Value` にすることでクラッシュを防ぐ。
-3. **未束縛の `.d.ts`、`any`、`unknown`、`as` による強制変換、`JSON.parse` 等の外部入力 → `rt.Value`**
-   型が保証されない値は `rt.Value` で保持する。`rt.Value` から静的な型へ移る境界ではその場で型検査（または構造体へのフィールド読み出し）を行い、JS でも実行時例外になる操作のときだけ例外を投げる。
+1. **Annotated values inside the program → static Go types**:
+   When `typescript-go` resolves a type representable under §2.1 and §2.3, emit a static Go type (`float64`, `string`, `bool`, `*Class`, `*Struct`, `*rt.Array[T]`, etc.).
+2. **Bound external packages (`scriptgo.json`) → adapter-declared Go types**:
+   For packages bound to Go libraries, the Go adapter's signature is authoritative (§2.8). Concrete Go return types stay statically typed at call sites, avoiding `rt.Value` contagion. Conversely, APIs whose `.d.ts` contradicts runtime values (such as TypeBox's `'~unsafe'`) declare `rt.Value` in the adapter to avoid runtime crashes.
+3. **Unbound `.d.ts`, `any`, `unknown`, `as` casts, external inputs (`JSON.parse`, etc.) → `rt.Value`**:
+   Unverified values stay in `rt.Value`. Crossing from `rt.Value` into a static type checks/converts at the boundary and throws only on operations that would also throw in JavaScript.
 
-### 2.3 オブジェクト型とユニオン型の写し方
+### 2.3 Mapping Object Types and Unions
 
-Pi 本体にはユニオン型（約 2,840 か所）とオブジェクトの spread（約 1,280 か所）が多用されているため、ここをどこまで静的な型に保てるかがコード量と速度を左右する。
+Because Pi heavily uses union types (~2,840 sites) and object spreads (~1,280 sites), keeping them statically typed is critical for both code size and performance:
 
-- **インターフェースとオブジェクト型リテラル**:
-  - 固定プロパティからなる `interface` と `type` は Go の `struct` ポインタに写す。
-  - 無名のオブジェクト型（引数や戻り値の `{ a: string; b?: number }` など）は、正規化したフィールド名と型から一意な構造体型を生成する。
-  - TS の構造的型付けにより異なる名前の構造体へ代入される箇所では、フィールドを詰め替える薄い変換関数をパッケージ内に 1 つ生成する。
-  - オブジェクトの spread（`{ ...base, timeout: 1000 }`）は、対象が既知の構造体であれば構造体の浅いコピーとフィールド上書きに展開する。動的なオブジェクトが含まれる場合のみ `*rt.Record` / `rt.Value` のマージ関数を呼ぶ。
-- **Nullish ユニオン（`T | undefined | null`）**:
-  - `T` がポインタ型・インターフェース・関数型であれば、Go のゼロ値 `nil` で nullish を表す（実装済み）。
-  - `number | undefined`、`string | undefined`、`boolean | undefined` のようなプリミティブの省略可能型は、ボクシングを避ける値型ラッパ `rt.Opt[T]`（値と `Valid bool` の組）またはポインタに写し、`rt.Value` への退化を防ぐ。
-- **判別可能なユニオン（Discriminated Unions）**:
-  - LLM のメッセージやイベント（`{ type: "text"; text: string } | { type: "tool_use"; id: string; ... }`）のように共通のリテラル判別プロパティを持つユニオンは、マーカーメソッドを持つ Go のインターフェースと各分岐の構造体に写す。
-  - `switch (msg.type)` や `if (msg.type === "text")` による型の絞り込み（narrowing）は、Go の型 switch / 型アサーションに直接変換する。
-  - 判別子のない異種ユニオン（`string | number` など）は `rt.Value` にする。
+- **Interfaces and object type literals**:
+  - Fixed-property `interface` and `type` declarations emit Go `struct` pointers.
+  - Anonymous object types (e.g., `{ a: string; b?: number }` in parameters or return types) emit a canonical struct type keyed by normalized field names and types.
+  - Structural assignments between distinct struct types emit a single thin package-local conversion helper (`conv_A_to_B`).
+  - Object spread (`{ ...base, timeout: 1000 }`) expands to a shallow struct copy plus field overrides when the source is a known struct, falling back to dynamic property merging only for dynamic sources.
+- **Nullish unions (`T | undefined | null`)**:
+  - Pointer, interface, and function types represent nullish directly with Go `nil`.
+  - Optional primitives (`number | undefined`, `string | undefined`, `boolean | undefined`) use value-type `rt.Opt[T]` (`{ V T; Ok bool }`) to avoid boxing into `rt.Value`.
+- **Discriminated unions**:
+  - Unions sharing a literal discriminant property (e.g., `{ type: "text"; text: string } | { type: "tool_use"; ... }`) emit a sealed Go interface and branch structs.
+  - `switch (msg.type)` and `if (msg.type === "text")` narrow directly to Go type assertions.
+  - Heterogeneous unions without a discriminant (`string | number`) map to `rt.Value`.
 
-### 2.4 動的な値（`rt.Value`）
+### 2.4 Dynamic Values (`rt.Value`)
 
-- **単一表現**: 動的な値は `rt.Value`（`= any`、ランタイム内部で `Undefined`、`Null`、プリミティブ、コレクション、生成構造体を判別）の 1 種類にまとめる。
-- **共通関数の 1 回呼び出し**: プロパティの読み書き、演算子、動的呼び出しは `rt.GetProp(v, key)`、`rt.Add(a, b)` のようにランタイム関数を 1 回呼ぶコードだけを出す。呼び出し箇所に型分岐を展開しない。
-- **クラスのプロパティ表の最小化**: クラスインスタンスが `rt.Value` に入った状態でプロパティアクセスされる可能性があるクラスに限り、フィールド・メソッドのディスパッチ表を生成する。表に載ったメソッドは Go リンカで除去されなくなるため、静的にしか使われないクラスには生成しない。
+- **Single representation**: Dynamic values use `rt.Value` (`= any`), distinguishing `Undefined`, `Null`, primitives, collections, and generated structs inside the runtime.
+- **Single runtime helper call per site**: Dynamic property access, operators, and calls emit a single call (`rt.GetProp`, `rt.Add`, `rt.CallDynamic`) rather than inline type switches.
+- **Minimal class dispatch tables**: `GetField`/`SetField` dispatch methods are generated only for classes that can actually flow into `rt.Value`, keeping dead methods prunable by the Go linker.
 
-### 2.5 非同期処理（`async` / `await` / ジェネレータ）とイベントループ
+### 2.5 Asynchronous Execution (`async`/`await`/Generators) and Event Loop
 
-LLM のストリーミング応答やエージェント制御で使われる `async` 関数と `AsyncGenerator` を、関数分割（状態機械化）なしで表現する。
+`async` functions and `AsyncGenerator`s used for LLM streaming and agent loops are implemented without splitting functions into state machines:
 
-- **協調トークンスケジューラ**:
-  - JS のイベントループを再現するシングルトークン（同時に 1 つの JS ゴルーチンだけが実行権を持つセマフォ）をランタイムに置く。
-  - `async` 関数は 1 つのゴルーチンとして起動し、`rt.Promise[T]` を返す。`await p` に到達すると現在のゴルーチンは実行権トークンを手放して `p` の完了を待つ。`p` が解決されると継続が microtask 待ち行列に積まれ、順番にトークンを受け取って再開する。
-  - これにより、**(1) 関数の本体を分割しないため `.gopclntab` が増えずスタックトレースも素直なまま、(2) 複数の JS 処理が同時に `Map` や構造体へ触らないためロック不要でデータ競合が起きず、(3) Node と同じ microtask の実行順序を保てる**。
-- **Go ライブラリの非同期 I/O との接続**:
-  - `fetch`（`net/http`）、ファイル I/O、子プロセス、LLM ストリーミングなどのブロッキング処理は、アダプタ／ランタイム側で実行権トークンを解放した裏のゴルーチンで並列に実行し、完了やチャンク到着をイベントループのキューへ通知して JS ゴルーチンを再開させる。
-- **ジェネレータと `AsyncGenerator`**:
-  - 同期ジェネレータは `iter.Seq`（またはトークン引き渡し型のコルーチン）、`async function*` と `for await (const x of stream)` は協調トークンとリンクした非同期イテレータで同じ仕組みの上に載せる。
+- **Cooperative single-token scheduler**:
+  - A single execution token ensures at most one JS goroutine runs at a time, reproducing JS's single-threaded event loop.
+  - An `async` function runs in a goroutine returning `*rt.Promise[T]`. On `await p`, it releases the token until `p` settles, then resumes in microtask queue order.
+  - Benefits: (1) no function splitting, keeping `.gopclntab` compact and stack traces readable; (2) no data races or locks on `Map`/structs; (3) Node-compatible microtask ordering.
+- **Bridging blocking Go I/O**:
+  - `fetch` (`net/http`), file I/O, child processes, and LLM streaming run concurrently on background goroutines outside the JS token via `rt.Async` / `rt.AsyncVoid`, posting completions back to the event loop.
+- **Generators and `AsyncGenerator`**:
+  - Synchronous generators and `async function*` / `for await` share the same cooperative token handoff, including immediate `finally` execution on early `break`.
 
-### 2.6 メモリ・データ表現と Go ライブラリとの親和性
+### 2.6 Memory, Data Representation, and Go Library Interop
 
-参照カウントは生成せず、Go の GC と標準ランタイム機能を使う。あわせて、束縛先の Go ライブラリへ極力コピーなしで値を渡せる表現を選ぶ。
+No reference counting is emitted; values rely on Go's GC and use zero-copy-friendly representations for Go libraries:
 
-| 対象 | Go での表現と方針 |
+| Concept | Go Representation & Strategy |
 |---|---|
-| メモリ管理・循環参照 | Go の GC に一任する |
-| `WeakRef` / `FinalizationRegistry` | Go 標準の `weak.Pointer` と `runtime.AddCleanup` |
-| `WeakMap` / `WeakSet` | キー側オブジェクトの隠しテーブルに値を持たせ、`WeakMap` 自体は強参照を持たない |
-| 数値 | `float64`。文字列化は JS の `Number.prototype.toString` に一致させる。リテラル定数式は Go の高精度定数で結果がずれないよう、生成器が JS の IEEE 754 規則で畳み込む（実装済み） |
-| 文字列 | Go の `string`（UTF-8）をそのまま使う。`net/http`、`regexp2`、`os`、各種 Go ライブラリへゼロコピーで渡せる。JS の UTF-16 長と添字操作はランタイム関数で行い、ASCII のみの文字列は `len(s)` で O(1) に処理する。文字列連結の連続追記は必要に応じてスライスバッファを使う |
-| 配列（`T[]`） | `*rt.Array[T]`（内部フィールド `Items []T`）。Go ライブラリの `[]T` とは `Items` の参照だけでゼロコピーで相互変換できる |
-| バイト列（`Uint8Array` / `Buffer`） | `[]byte` を包む `*rt.Uint8Array` / `*rt.Buffer`。画像処理（`x/image`）、暗号、HTTP、Wasm（`wazero`）へ裏の `[]byte` をそのまま渡す |
+| Memory & cycles | Go garbage collector |
+| `WeakRef` / `FinalizationRegistry` | Go standard `weak.Pointer` and `runtime.AddCleanup` |
+| `WeakMap` / `WeakSet` | Weakly keyed table without retaining keys strongly |
+| Numbers | `float64`; stringification matches JS `Number.prototype.toString`; literal constant expressions folded with IEEE 754 semantics at compile time |
+| Strings | Go UTF-8 `string` for zero-copy interop with `net/http`, `regexp2`, `os`, and Go libraries; UTF-16 length/indexing handled in runtime helpers with O(1) ASCII fast path |
+| Arrays (`T[]`) | `*rt.Array[T]` wrapping `Items []T` for zero-copy slice access |
+| Byte buffers (`Uint8Array`/`Buffer`) | `*rt.Bytes` wrapping `[]byte` for zero-copy handoff to `x/image`, `crypto`, `net/http`, and `wazero` |
 
-### 2.7 ランタイム（`rt/`）と Node 組み込みモジュール
+### 2.7 Runtime (`rt/`) and Node Built-in Modules
 
-- **組み込みオブジェクト**: `Array`、`Map`、`Set`、`Record`、`Error`（サブクラス継承含む）、`RegExp`、`Date`、`JSON`、`Math`、`Promise`、`Symbol`、`Intl.Segmenter`、`console`、`structuredClone`。
-- **Node 組み込みモジュール（`rt/node/...`）**: `node:fs`（および `fs/promises`）、`node:path`、`node:os`、`node:process`、`node:child_process`、`node:crypto`、`node:http` / `https`、`node:stream`、`node:readline`、`node:url`、`node:util`、`node:events`、`node:zlib`、`node:worker_threads` などを汎用ランタイムパッケージとして実装する。
-- **不要パッケージの排除**: 生成器はプログラムが実際に import した Node モジュールだけを Go の `import` に出力する。使わないモジュール（`net/http` 等）はリンクされない。
-- **`fetch`**: Go の `net/http` で実装する。接続タイムアウト等の既定値は Node（undici）および PiG の設定に揃える。
+- **Built-ins**: `Array`, `Map`, `Set`, `Record`, `Error` (with subclassing), `RegExp`, `Date`, `JSON`, `Math`, `Promise`, `Symbol`, `Intl.Segmenter`, `console`, `structuredClone`.
+- **Node built-in modules (`rt/node/*`)**: `node:fs`, `node:fs/promises`, `node:path`, `node:os`, `node:process`, `node:child_process`, `node:crypto`, `node:http`/`https`, `node:stream`, `node:readline`, `node:url`, `node:util`, `node:events`, `node:zlib`, `node:tty`, `node:buffer`, `node:perf_hooks`, `node:worker_threads`, `node:module`, `node:assert/strict`, `node:timers/promises`, `node:string_decoder`.
+- **Dead-package exclusion**: Only imported Node modules are emitted in Go `import` blocks, preventing unused packages like `net/http` from being linked.
+- **`fetch`**: Implemented over `net/http` in a separate `rt/node/fetch` package with a 10 s connect timeout matching Node (`undici`) and PiG.
 
-### 2.8 パッケージの束縛（PiG と同じ Go ライブラリを使う仕組み）
+### 2.8 Package Bindings (Using PiG's Go Libraries)
 
-npm パッケージの API（camelCase、省略可能なオプション引数、例外送出、`Promise`、`AbortSignal`）と、Go ライブラリの API（PascalCase、`[]T`、`(T, error)`、`context.Context`）は形が一致しない。生成器に個別ライブラリごとの変換規則を持たせるのではなく、**「薄い Go アダプタパッケージ」を挟む 2 段構成**にする。
+Rather than encoding library-specific rules in the compiler, external npm packages are bound via a **two-layer thin Go adapter architecture**:
 
-#### 仕組み
+1. **Configuration (`scriptgo.json`)**:
+   Maps npm package names (and subpaths) to Go adapter package paths in the consumer repository (`pi-scriptgo`).
+2. **Used API surface extraction (`scriptgo bindgen`)**:
+   Extracts only the functions, classes, methods, and types actually imported and called by the TypeScript program, generates Go adapter stubs (`-o`), and checks adapters for missing symbols on upstream updates (`--check`).
+3. **Runtime adapter helpers**:
+   - `rt.Must(val, err)` / `rt.Must0(err)`: convert Go errors into JS `Error` panics.
+   - `rt.Async(fn)` / `rt.AsyncVoid(fn)`: run blocking Go operations off the JS token and return `*rt.Promise[T]`.
+   - `rt.Context(signal)`: bridge JS `AbortSignal` to Go `context.Context`.
+4. **Unbound dependency detection**:
+   Value imports from npm packages missing from `scriptgo.json` are flagged by `scan` and `build`; type-only imports (`import type`) are erased cleanly.
 
-1. **設定ファイル（`scriptgo.json`）**:
-   利用者リポジトリ（`pi-scriptgo` 等）に置き、npm パッケージ名からアダプタの Go パッケージパスへの対応を宣言する。
-   ```json
-   {
-     "bindings": {
-       "minimatch": "pi-scriptgo/bindings/minimatch",
-       "proper-lockfile": "pi-scriptgo/bindings/lockfile",
-       "@silvia-odwyer/photon": "pi-scriptgo/bindings/photon"
-     }
-   }
-   ```
-2. **使用断面の自動抽出（`scriptgo bindgen`）**:
-   npm パッケージ全体の API を実装する必要はない。`scriptgo bindgen` は本体 TS の型チェック結果から、**本体が実際に import して呼んでいる関数・クラス・プロパティと、その箇所で期待される型だけ**を抽出し、アダプタパッケージの Go 関数・型の雛形（スタブ）を出力する。`scriptgo bindgen --check` で本家更新時の不足シンボルを機械的に検出できる。
-3. **アダプタの役割と共通ヘルパー**:
-   アダプタは数行〜数十行の Go コードで、裏にある「PiG と同じ Go ライブラリ」を呼び出す。`rt` パッケージが以下の変換ヘルパーを提供する。
-   - `rt.Must(val, err)`: `err != nil` のとき JS の `Error` として `panic` に変換する。
-   - `rt.Async(fn)`: ブロッキングする Go ライブラリの呼び出しを裏のゴルーチンで走らせ、`*rt.Promise[T]` を返す。
-   - `rt.Context(signal)`: JS の `AbortSignal` を Go の `context.Context` に対応付ける。
-4. **未束縛パッケージの検出**:
-   `scriptgo.json` に登録されていない npm パッケージから**値**を import して使うと、`scan` / `build` が未対応として位置を報告する。`import type` など型だけの import は実行時に残らないためそのまま通す。
+#### Four Dependency Categories in `pi-scriptgo`
 
-#### Pi における外部ライブラリの 4 分類（`pi-scriptgo` での適用方針）
-
-PiG と同じライブラリ群を用いるにあたり、Pi の npm 依存は次の 4 パターンに整理できる。いずれも `scriptgo` からは同じ `scriptgo.json` の束縛機構で扱う。
-
-| 分類 | 代表的な依存パッケージ | 裏で使う Go ライブラリ（PiG と共通） | 作業内容 |
+| Category | Representative npm Packages | Underlying Go Libraries (shared with PiG) | Approach |
 |---|---|---|---|
-| **A. Go の定番・標準ライブラリが対応** | `proper-lockfile`、`@silvia-odwyer/photon`、`quickjs-wasi`、`@aws-sdk/client-bedrock-runtime`、`undici` / プロキシ | `github.com/gofrs/flock`、`golang.org/x/image`、`github.com/tetratelabs/wazero`、`aws-sdk-go-v2`、`net/http` | `go.mod` で直接依存し、使用 API 断面だけの薄いアダプタを書く |
-| **B. PiG が純 Go で実装している部品** | `yaml`、`minimatch`、`brace-expansion`、`diff`、`semver`、`ignore`、`cross-spawn`、`marked`、`highlight.js`、`lovely-mermaid`、`get-east-asian-width`、`chalk`、`typebox`（検証部）、`partial-json` | PiG（MIT ライセンス）の対応 Go パッケージ（または同等の Go ライブラリ） | PiG のコミットと SHA-256 を記録して機械的に取り込み、薄いアダプタでつなぐ |
-| **C. LLM プロバイダ SDK** | `openai`、`@anthropic-ai/sdk`、`@google/genai` | **公式 Go SDK は使わず、PiG と同じ `net/http`＋共通 SSE パーサで薄く自作** | Pi の `ai` パッケージが実際に呼ぶ狭い断面（POST＋SSE ストリーム生成）だけを `bindgen` で特定し、JSON を透過的に送受信する薄い HTTP/SSE アダプタを書く（§6 の 1） |
-| **D. 実行時の JS 拡張読み込み** | `jiti` | PiG と同じ Node 子プロセス実行（または `goja` 組み込み） | 拡張機能を使うときだけホストブリッジ越しに動かし、本体バイナリの肥大化を防ぐ |
+| **A. Established & stdlib Go libraries** | `proper-lockfile`, `@silvia-odwyer/photon-node`, `quickjs-wasi`, `@aws-sdk/client-bedrock-runtime`, `undici` / proxy agents | `github.com/gofrs/flock`, `golang.org/x/image`, `github.com/tetratelabs/wazero`, `aws-sdk-go-v2`, `net/http` | Depend directly in `go.mod` and write thin adapters for the used API surface |
+| **B. PiG pure-Go ports** | `yaml`, `minimatch`, `brace-expansion`, `diff`, `semver`, `ignore`, `cross-spawn`, `hosted-git-info`, `marked`, `highlight.js`, `lovely-mermaid`, `get-east-asian-width`, `chalk`, `typebox`, `partial-json` | PiG (MIT) Go packages + `alecthomas/chroma/v2` | Mechanically sync from a pinned PiG commit with `LICENSE.PiG` and SHA-256 `SOURCE` manifest, plus thin adapters |
+| **C. LLM provider SDKs** | `openai`, `@anthropic-ai/sdk`, `@google/genai` | **No official Go SDKs — thin custom `net/http` + shared SSE parser (like PiG)** | Transparently serialize request JSON and stream SSE events directly over `net/http` (§6.1) |
+| **D. Runtime JS extension loader** | `jiti` | Node subprocess host bridge (default, like PiG) + optional `//go:build goja` embedded engine | Avoids bloating the default binary while supporting an optional single-binary mode |
 
-### 2.9 typescript-go とのつなぎ方
+### 2.9 Integrating `typescript-go`
 
-- **版と配置**: `typescript-go` を `third_party/typescript-go` にサブモジュールとして置く（現在 `typescript/v7.0.2`、Go 1.26 を使用）。
-- **内部 API の利用**: `typescript-go` の `internal/` パッケージを直接呼ぶため、生成器のモジュールパスを `github.com/microsoft/typescript-go/shim/scriptgo` にしている（`oxc-project/tsgolint` と同じ shim 方式）。
-- **効果と保守**: 型チェッカーを同一プロセスで動かすため、scriptc で読み込み時間の過半を占めていたプロセス間 RPC 待ちがゼロになる（47 ファイルの型チェック＋走査で実測 0.16 秒）。TypeScript の版を上げる際の影響を局所化するため、`checker` の直接呼び出しは `gen/emit` 内に閉じ込める。
-
----
-
-## 3. 本家（Pi）への自動追従フロー
-
-本システムが完成した後の、本家リリースへの追従サイクルは次のとおりである。**通常の本体更新には人の手も AI も介在しない。**
-
-1. **取得**: 本家の新しいリリースタグ（TS ソースと lockfile）を取得する。本体ソースへのパッチディレクトリは持たない。
-2. **検査**:
-   - `scriptgo scan` で本体の全ファイルを走査し、未対応の TS 構文がないか確かめる。
-   - `scriptgo bindgen --check` と lockfile の差分検査で、新しく追加された依存や、既存依存で新たに呼ばれ始めた関数・型がないか確かめる。
-3. **変換とビルド**: `scriptgo build` で本体を Go コードへ変換し、アダプタ・Go ライブラリ群と合わせて `go build -trimpath` でバイナリを生成する。
-4. **差分が生じたときの対処先（本体 TS は一切書き換えない）**:
-   - **本体ロジックや内部クラス・関数の変更のみ** → そのまま自動でビルドが通る。
-   - **既存の依存パッケージの新しい API を使い始めた / 依存が増えた** → `bindgen` が出力した不足スタブに合わせて `pi-scriptgo/bindings/` のアダプタだけを追加し、Node 版との単体比較テストを通す。
-   - **未対応の TS 構文が現れた** → `scan` が報告した構文を `scriptgo` 側の汎用ルールとして実装する。
-5. **検証**: Node 版と Go 版の比較テスト、バイナリサイズ上限、起動速度・RSS を自動計測してからリリースする。
+- **Version & layout**: `typescript-go` (`typescript/v7.0.2`, Go 1.26) is vendored as a git submodule at `third_party/typescript-go`.
+- **Internal API shim**: Uses module path `github.com/microsoft/typescript-go/shim/scriptgo` (the same shim pattern used by `oxc-project/tsgolint`) to call `typescript-go`'s `internal/` packages directly in-process.
+- **Maintainability**: Direct `checker` usage is isolated inside `gen/emit` to localize upgrades across TypeScript versions.
 
 ---
 
-## 4. 成功条件とテスト
+## 3. Automated Upstream Tracking Flow (`pi-scriptgo`)
 
-### 4.1 成功条件
+Once complete, tracking new Pi releases requires **zero manual edits or AI rewrites for core updates**:
 
-| 項目 | `scriptgo` 単体の目標 | Pi 自動移植（`pi-scriptgo`）での目標 |
+1. **Fetch**: Check out the new upstream Pi release tag (TypeScript source + lockfile). No patch directory exists.
+2. **Verify**:
+   - Run `scriptgo scan` across all workspace packages to ensure zero unsupported TS constructs.
+   - Run `scriptgo bindgen --check` to detect newly added dependencies or newly called symbols on existing dependencies.
+3. **Transpile & build**: Run `scriptgo build` and `go build -trimpath` to produce the single binary.
+4. **Handling diffs (never patch Pi TS)**:
+   - **Core logic changes only** → builds automatically.
+   - **New external dependency APIs** → update only the corresponding thin adapter in `pi-scriptgo/deps/` guided by `bindgen --check`, and verify parity against Node.
+   - **New unsupported TS construct** → implement the general rule in `scriptgo`.
+5. **Validate**: Run Node-vs-Go parity tests, E2E tests, `.text` size gate, startup time, and RSS checks before publishing a release.
+
+---
+
+## 4. Success Criteria and Testing
+
+### 4.1 Targets
+
+| Criterion | `scriptgo` Standalone Target | `pi-scriptgo` Target |
 |---|---|---|
-| **正しさ** | 例と機能別テストが Node と同じ標準出力・終了コードになる | 本体へのパッチ 0 でビルドでき、Node 版との比較テストが一致する |
-| **素直さ** | ソースの関数・クラスと生成された Go の関数・構造体が 1 対 1 に対応する | 生成コードが読める構造を保ち、スタックトレースが元の関数名と対応する |
-| **サイズ** | 型付きコードで手書き Go の 2 倍以内のマシンコード | マシンコード（`.text`）**40 MB 以下**（PiG の 25.8 MB が基準、scriptc は 161 MB） |
-| **速さと省メモリ** | 千ファイル規模のプログラムを数秒で Go に変換する | `--version` 200 ms 以下、TUI 待機時 RSS 80 MB 以下 |
-| **決定性** | 同じ入力から完全に同一の Go ソースを出力する | 標準ランナー（4 vCPU / 16 GB）で決定的に再現ビルドできる |
+| **Correctness** | All examples and unit tests match Node stdout and exit code | Builds with **0 patches** to Pi source; passes Node parity suite |
+| **Readability** | 1-to-1 correspondence between TS functions/classes and Go functions/structs | Readable generated Go code with original function names in stack traces |
+| **Binary size** | Typed Go machine code within 2× handwritten Go | `.text` section **≤ 40 MB** (PiG baseline: 25.8 MB; `scriptc`: 161 MB) |
+| **Speed & memory** | Transpile ~1,000 files in a few seconds | `--version` **≤ 200 ms**; idle TUI RSS **≤ 80 MB** |
+| **Determinism** | Byte-identical Go output for identical inputs | Reproducible builds on standard CI runners (4 vCPU / 16 GB) |
 
-### 4.2 テストの段階
+### 4.2 Test Layers
 
-1. **コンパイラ機能テスト（`scripts/test-examples.sh`）**: `examples/*.ts` と `examples/*/main.ts` を Node と生成 Go バイナリの両方で実行し、標準出力と終了コードの完全一致を検査する。JS の意味論が微妙な箇所は test262 の該当ケースから抜粋して追加する。
-2. **束縛アダプタの単体比較テスト**: 束縛した各パッケージについて、本物の npm パッケージ（Node）とアダプタ越しの Go ライブラリに同じ入力を与え、出力が一致することを個別に検証する。
-3. **実コード走査（`scriptgo scan`）**: Pi 本体の各パッケージに対して未対応構文の件数と内訳、および静的な型になった割合対 `rt.Value` に落ちた割合を定量追跡する。
-4. **E2E 比較テスト**: `--version`、非対話実行（モック LLM サーバーを用いた `-p` 実行）、RPC、TUI の動作を Node 版と比較する。
-
----
-
-## 5. ロードマップ（次の作業）
-
-具体的なチェックリストと各タスクの完了条件は [TASKS.md](TASKS.md) で管理する。
-
-### 完了済み
-- 同一プロセス `typescript-go` による高速な型チェックと `build` / `scan` CLI
-- 単一パッケージ内の複数モジュール変換、名前衝突回避、ES モジュール評価順の初期化
-- 関数（省略・既定値・可変長引数）、クラスと単一継承（インターフェース・仮想ディスパッチ・`super`・`instanceof`）
-- オプショナルチェーン、分割代入、`Map` / `Set`、配列スプレッド、正規表現（`regexp2`）、基本的な `try` / `catch` / `finally`
-
-### 今後のステップ
-
-1. **`tui` パッケージの未対応構文をゼロにする（基本構文の仕上げ）**
-   - 作業中のタプル型・`Record<string, V>` を仕上げる。
-   - `try` / `finally` ブロック内の `return` / `break` / `continue` に対応する。
-   - `tui` の `scan` で検出された残りの標準メソッド（文字列・配列・`Number`・`Object` の不足分）をランタイムに追加する。
-2. **オブジェクト型と判別可能なユニオン型の構造体化（§2.3）**
-   - `interface`、オブジェクト型の `type`、オブジェクトリテラル、オブジェクト spread を Go の構造体に写す。
-   - リテラル判別子を持つユニオン型を Go のインターフェース＋構造体に写し、`switch` / `if` での型の絞り込みに対応する。
-3. **パッケージ束縛機構と `tui` パッケージでのサイズ実証（マイルストーン 1）**
-   - `scriptgo.json` の読み込みと `scriptgo bindgen` を実装する（§2.8）。
-   - `pi-scriptgo` 側で `tui` が依存する少数のパッケージ（文字幅計算、Markdown、ハイライト、色付け等）を PiG と同じ Go 実装に束縛してビルドを通す。
-   - **判定基準**: 生成された `tui` のマシンコードサイズが、PiG の `tui` パッケージの **2 倍以内** に収まることを実測で確かめる。
-4. **`async` / `await`・`AsyncGenerator` と協調スケジューラ（§2.5）**
-   - シングルトークン協調スケジューラ、`rt.Promise[T]`、非同期ジェネレータ、`for await` を実装する。
-   - Go のブロッキング処理を `Promise` に橋渡しする `rt.Async` と microtask 順序のテストを整備する。
-5. **ワークスペース（マルチパッケージ）出力と Node API ランタイム（§2.1, §2.7）**
-   - Pi の複数ワークスペースパッケージ（`tui`、`ai`、`agent`、`coding-agent`）を個別の Go パッケージとして出力できるようにする。
-   - ファイル・プロセス・HTTP（`fetch`）・ストリーム・暗号などの Node 組み込みモジュールを `rt/node/...` に揃える。
-6. **Pi 全体の結合と自動追従 CI の確立（マイルストーン 2）**
-   - 残りの外部依存（`flock`、`x/image`、`wazero`、`aws-sdk-go-v2`、LLM SDK アダプタ等）を束縛し、Pi 全体のバイナリをビルドする。
-   - モック LLM サーバーを用いた E2E 比較テストを通し、サイズ・RSS・起動時間を計測した上で、本家タグへの自動追従 CI（§3）を稼働させる。
+1. **Compiler parity suite (`scripts/test-examples.sh`)**: Runs all `examples/*.ts`, `examples/*/main.ts`, and `examples/workspace/` under both Node 24 and compiled Go binaries, verifying byte-for-byte stdout and exit code parity.
+2. **Binding adapter parity tests**: Compares each Go adapter directly against the real npm package under Node for identical inputs.
+3. **Static codebase scanning (`scriptgo scan`)**: Tracks unsupported construct counts and static-vs-dynamic typing ratios quantitatively across Pi packages.
+4. **End-to-end comparison tests**: Verifies `--version`, non-interactive `-p` execution against a mock LLM SSE server, RPC mode, and TUI startup against Node Pi.
 
 ---
 
-## 6. 設計判断と未決定の論点
+## 5. Roadmap
 
-1. **LLM プロバイダ SDK（`openai`、`@anthropic-ai/sdk`、`@google/genai`）の実装方式 → 決定済み（公式 Go SDK は使わず `net/http`＋SSE で自作）**:
-   - **理由 1（バイナリサイズ）**: 3 社の公式 Go SDK は自動生成された大量の型・メソッド・シリアライザを含み、リンクするだけでマシンコード・`.gopclntab`・型情報が十数〜数十 MB 膨らみやすい。PiG が 25.8 MB のマシンコードに収まっている大きな要因は、これらを入れず `net/http` で直接通信している点にある。
-   - **理由 2（透過性と本家追従性）**: Pi 本体の `packages/ai` がすでにリクエスト JSON の構築・ツール定義・拡張パラメータ（`thinking`、`cache_control`、OpenRouter 等の互換エンドポイント独自フィールド）を TS 側で組み立てている。公式 Go SDK を挟むと厳密な Go 型への詰め替えで未知フィールドが落ちたり SDK 更新に振り回されたりするが、`net/http`＋共通 SSE パーサで薄く自作すれば、TS が渡したリクエストオブジェクトをそのまま JSON 送信して SSE イベントを返すだけで済み、新パラメータにも自動で追従できる。
-   - **例外（AWS Bedrock）**: `@aws-sdk/client-bedrock-runtime` は SigV4 署名・AWS 認証チェーン・EventStream バイナリフレーミングを要するため、ここだけは PiG と同じく `aws-sdk-go-v2` の最小サブパッケージを使う。
-2. **プリミティブの省略可能型（`number | undefined` 等）の表現 → 決定済み（`rt.Opt[T]`）**:
-   ヒープ割り当てを避ける値型 `rt.Opt[T]`（`{ V T; Ok bool }`）を採用済み。
-3. **実行時拡張（`jiti`）の扱い → 決定済み（Node 子プロセス既定＋`goja` 組み込みオプション併設・低優先度）**:
-   PiG と同じく拡張利用時のみ Node 子プロセスを起動する方式を既定とし、単一バイナリ完結が必須な環境向けにビルドタグ等で切り替えられる `goja` 組み込みオプションも併設する（優先度は低く、本体移植の完了後に追加する）。
-4. **対になっていない UTF-16 サロゲートの扱い → 決定済み（Go の UTF-8 `string` のまま）**:
-   Go の `string`（UTF-8）で保持し、Go ライブラリとのゼロコピー受け渡しを優先する（WTF-8 等の補助表現は導入しない）。
+Detailed checklists and acceptance criteria are tracked in [TASKS.md](TASKS.md).
+
+- **Completed (Phases 1–5 & Phase 6.1–6.5)**:
+  - In-process `typescript-go` CLI (`build`, `scan`, `bindgen`)
+  - Full core TypeScript syntax, static structs, discriminated unions, `rt.Opt[T]`, `async`/`await`, generators, workspaces, `Buffer`/`JSON`, and split `rt/node/*` modules (21/21 parity examples passing)
+  - Milestone 1 (`tui`): 0-patch build, 100% Node 24 parity, unstripped `.text` at 1.81× PiG (within 2× gate)
+  - All 4 adapter categories (A, B, C, D) implemented and verified in `pi-scriptgo`
+- **Remaining (Phase 6.6–6.7)**:
+  - Milestone 2: Compile all 8 Pi 1.7.0 workspace packages into a single `pi` binary with 0 patches, pass E2E tests, and verify `.text` ≤ 40 MB, `--version` ≤ 200 ms, and idle RSS ≤ 80 MB
+  - Automated upstream tracking CI (Linux runner) and zero-patch retro-testing across Pi tags `1.5.0`–`1.7.0`
 
 ---
 
-## 7. リスクと対策
+## 6. Resolved Design Decisions
 
-| リスク | 影響 | 対策 |
+1. **LLM Provider SDKs (`openai`, `@anthropic-ai/sdk`, `@google/genai`) → Custom thin `net/http` + shared SSE parser (no official Go SDKs)**:
+   - **Binary size**: Official Go SDKs bundle tens of megabytes of generated types, serializers, and metadata. Direct `net/http` keeps `.text` and `.gopclntab` lean, matching PiG.
+   - **Transparency & upstream tracking**: Pi's `packages/ai` already constructs full JSON request payloads (including provider extensions like `thinking`, `cache_control`, and OpenRouter fields). Forwarding JSON directly over `net/http` and streaming SSE events preserves unknown fields automatically across upstream releases.
+   - **Exception (AWS Bedrock)**: `@aws-sdk/client-bedrock-runtime` requires SigV4 signing, AWS credential chains, and binary EventStream framing, so it uses minimal `aws-sdk-go-v2` subpackages just like PiG.
+2. **Optional primitives (`number | undefined`, etc.) → `rt.Opt[T]`**:
+   Value type `{ V T; Ok bool }` avoids heap allocations and dynamic boxing.
+3. **Runtime extensions (`jiti`) → Node subprocess bridge by default + optional `//go:build goja` embedded engine**:
+   Matches PiG's lightweight default while providing a single-binary `goja` build tag option.
+4. **Unpaired UTF-16 surrogates → Keep Go UTF-8 `string`**:
+   Prioritizes zero-copy interop with Go libraries without introducing WTF-8.
+
+---
+
+## 7. Risks and Mitigations
+
+| Risk | Impact | Mitigation |
 |---|---|---|
-| ユニオン型や構造的型付けの箇所で `rt.Value` への退化が増える | 生成コードが膨らみ、実行速度が落ちる | `scan` で静的型率を計測し、判別可能なユニオンと無名オブジェクト型を優先して構造体化する（§2.3） |
-| 外部 `.d.ts` の型宣言と実行時の値が食い違う（TypeBox の `~unsafe` 等） | 境界の型検査で実行時パニックになる | 束縛アダプタ側で該当フィールド・戻り値だけを `rt.Value` として受け、JS と同じく例外になる操作まで遅延させる（§2.2） |
-| 束縛した大きな Go ライブラリ（AWS SDK 等）でバイナリが膨らむ | 実行ファイルが目標サイズを超える | メソッド名リフレクションを禁止して Go リンカのデッドコード除去を効かせ、アダプタは必要最小限のパッケージだけを import する（§1.3, §2.8） |
-| ゴルーチンで `async` を表すと microtask の順序や共有状態の競合が起きる | Node と挙動がずれる、または `map` 同時書き込みで落ちる | シングルトークンの協調スケジューラで JS コードの同時実行数を 1 に制限し、microtask キューを再現する（§2.5） |
-| Pi 本家の更新で外部依存の版や使用 API が変わる | アダプタのビルドが止まる | `bindgen --check` で不足関数だけを特定し、本体には触れず薄いアダプタのみを更新する（§3） |
-| `typescript-go` の内部 API が変わる | TypeScript の版を上げる際に修正が要る | サブモジュールでタグを固定し、`checker` への依存を `gen/emit` パッケージ内に閉じ込める（§2.9） |
+| Excessive fallback to `rt.Value` on unions or structural types | Larger code and slower runtime | Track static typing ratio via `scan`; prioritize static structs and discriminated unions (§2.3) |
+| Mismatch between external `.d.ts` declarations and runtime values (e.g., TypeBox `~unsafe`) | Runtime type-check panics at boundaries | Declare `rt.Value` in the adapter for affected fields/returns (§2.2) |
+| Binary bloat from large Go libraries (e.g., AWS SDK) | Binary exceeds size target | Forbid method-name reflection so Go linker DCE works; import only minimal subpackages (§1.3, §2.8) |
+| Goroutine concurrency bugs or microtask drift in `async` | Divergence from Node or concurrent map writes | Enforce single-token cooperative scheduling and microtask FIFO ordering (§2.5) |
+| Upstream Pi releases change dependency versions or called APIs | Adapter build failure | Detect missing symbols via `bindgen --check`; update only thin adapters without touching Pi TS (§3) |
+| `typescript-go` internal API changes | Maintenance cost on TS upgrades | Pin submodule tag and confine `checker` access to `gen/emit` (§2.9) |

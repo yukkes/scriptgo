@@ -273,6 +273,25 @@ func CallDynamic(fn Value, args ...Value) Value {
 		}
 		f(a)
 		return Undefined
+	case func(Value, Value) Value:
+		var a, b Value = Undefined, Undefined
+		if len(args) > 0 {
+			a = args[0]
+		}
+		if len(args) > 1 {
+			b = args[1]
+		}
+		return f(a, b)
+	case func(Value, Value):
+		var a, b Value = Undefined, Undefined
+		if len(args) > 0 {
+			a = args[0]
+		}
+		if len(args) > 1 {
+			b = args[1]
+		}
+		f(a, b)
+		return Undefined
 	case func(string) Value:
 		var a string
 		if len(args) > 0 {

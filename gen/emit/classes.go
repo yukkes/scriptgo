@@ -248,6 +248,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	name := e.plan.nameOf(n)
 	hier := e.plan.inHierarchy(n)
 	base := e.plan.base[n]
+	defer e.pushTypeParams(n)()
 	fields, ctor := e.fields(n)
 	sfields := e.staticFields(n)
 	tp, tpUse := e.typeParams(n)
@@ -301,13 +302,24 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		e.line("func (this *%s%s) as%s() *%s%s { return this }", name, tpUse, name, name, tpUse)
 		e.line("")
 	}
+	if tp != "" {
+		e.line("type is_%s interface { is_%s() }", name, name)
+		e.line("func (this *%s%s) is_%s() {}", name, tpUse, name)
+		e.line("")
+	}
 
 	// Construction: New allocates and runs the init function, which runs the
 	// base's init at super(...) and then this class's field initializers.
 	runs := e.constructorOf(n)
 	sig := signature{}
+	implicitErrorCtor := false
 	if runs != nil {
 		sig = e.signature(runs)
+	} else if ctor == nil && boundBase != nil && boundBase.goType == "*rt.Error" {
+		implicitErrorCtor = true
+		sig.params = "args_rest ...rt.Value"
+		sig.names = []string{"args"}
+		sig.types = []string{"...rt.Value"}
 	}
 	e.line("func New%s%s(%s) *%s%s {", name, tp, sig.params, name, tpUse)
 	e.indent++
@@ -353,7 +365,12 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		e.line("this.%s.init_%s(%s)", e.plan.nameOf(base), e.plan.nameOf(base), callArgs(sig))
 		initFields()
 	case ctor == nil && boundBase != nil:
-		if boundBase.goType == "*rt.Error" {
+		if implicitErrorCtor {
+			e.line("var _msg string")
+			e.line("if len(args_rest) > 0 && !rt.IsNullish(args_rest[0]) { _msg = rt.ToString(args_rest[0]) }")
+			e.line("if len(args_rest) > 1 { this.%s = %s(_msg, args_rest[1:]...) } else { this.%s = %s(_msg) }", boundBaseField, boundBase.newFunc, boundBaseField, boundBase.newFunc)
+			e.line("this.%s.Name = %q", boundBaseField, name)
+		} else if boundBase.goType == "*rt.Error" {
 			e.line("this.%s = %s(\"\")", boundBaseField, boundBase.newFunc)
 		} else {
 			e.line("this.%s = %s()", boundBaseField, boundBase.newFunc)

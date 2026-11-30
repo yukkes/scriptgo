@@ -41,6 +41,7 @@ type typeMapper struct {
 	onBoundUse      func(*BindingSpec)
 	onFetchUse      func()
 	eraseTypeParams bool
+	inScopeTP       map[string]bool
 }
 
 // isOptType reports whether t is "rt.Opt[T]" and returns T.
@@ -225,7 +226,11 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		}
 	}
 	if el := m.arrayElement(t); el != nil {
-		return "*rt.Array[" + m.goType(el) + "]"
+		et := m.goType(el)
+		if et == "" {
+			et = "rt.Void"
+		}
+		return "*rt.Array[" + et + "]"
 	}
 	if checker.IsTupleType(t) {
 		// A tuple is an array: of its elements' Go type when they share one.
@@ -244,7 +249,11 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		return "*rt.Array[" + el + "]"
 	}
 	if v := m.recordValue(t); v != nil {
-		return "*rt.Record[" + m.goType(v) + "]"
+		vt := m.goType(v)
+		if vt == "" {
+			vt = Dyn
+		}
+		return "*rt.Record[" + vt + "]"
 	}
 	if el := m.promiseElement(t); el != nil {
 		inner := m.goType(el)
@@ -406,13 +415,14 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		}
 	}
 	if t.Flags()&checker.TypeFlagsTypeParameter != 0 && t.Symbol() != nil {
-		if m.eraseTypeParams {
+		gn := GoName(t.Symbol().Name)
+		if m.eraseTypeParams || !m.inScopeTP[gn] {
 			if c := m.c.GetBaseConstraintOfType(t); c != nil && c != t {
 				return m.goType(c)
 			}
 			return Dyn
 		}
-		return GoName(t.Symbol().Name)
+		return gn
 	}
 	sigs := m.c.GetSignaturesOfType(t, checker.SignatureKindCall)
 	if len(sigs) == 1 && len(m.c.GetPropertiesOfType(t)) == 0 {
@@ -426,6 +436,9 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			pt := m.goType(m.c.GetTypeOfSymbol(p))
 			if pt == "" {
 				pt = Dyn
+			}
+			if p.Flags&ast.SymbolFlagsOptional != 0 && (pt == "float64" || pt == "string" || pt == "bool") {
+				pt = "rt.Opt[" + pt + "]"
 			}
 			params = append(params, pt)
 		}

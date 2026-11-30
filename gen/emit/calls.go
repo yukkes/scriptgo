@@ -65,6 +65,23 @@ func (e *Emitter) dynamicImport(args []*ast.Node, n *ast.Node) expr {
 	return expr{c: "rt.PromiseReject[rt.Value](rt.NewError(\"dynamic import not available: \" + " + pathExpr + "))", t: "*rt.Promise[rt.Value]"}
 }
 
+func splitTopLevelComma(s string) (string, string) {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		case ',':
+			if depth == 0 {
+				return strings.TrimSpace(s[:i]), strings.TrimSpace(s[i+1:])
+			}
+		}
+	}
+	return strings.TrimSpace(s), ""
+}
+
 func (e *Emitter) call(n *ast.Node) expr {
 	ce := n.AsCallExpression()
 	if ce.QuestionDotToken != nil && !e.plainRoot[n] {
@@ -206,6 +223,13 @@ func (e *Emitter) call(n *ast.Node) expr {
 					return expr{c: target + "." + e.memberPropGoName(callee.Name()) + "(" + e.varOverrideArguments(args, sig, baseCount, n) + ")", t: retType(sig, "")}
 				}
 			}
+			if sig != nil && sig.Declaration() != nil && len(sig.Declaration().TypeParameters()) > 0 {
+				savedErase := e.m.eraseTypeParams
+				e.m.eraseTypeParams = true
+				declSig := e.signature(sig.Declaration())
+				e.m.eraseTypeParams = savedErase
+				return expr{c: target + "." + e.memberPropGoName(callee.Name()) + "(" + e.typedArguments(args, declSig.types, sig, n) + ")", t: declSig.ret}
+			}
 			return expr{c: target + "." + e.memberPropGoName(callee.Name()) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
 		}
 		obj := e.expr(object)
@@ -213,6 +237,9 @@ func (e *Emitter) call(n *ast.Node) expr {
 			if f, ok := st.fieldMap[method]; ok {
 				if hasPrefix(f.typ, "func(") {
 					sig := e.c.GetResolvedSignature(n)
+					if fParams, fRet, ok := parseGoFuncSig(f.typ); ok {
+						return expr{c: obj.c + "." + f.goName + "(" + e.typedArguments(args, fParams, sig, n) + ")", t: fRet}
+					}
 					return expr{c: obj.c + "." + f.goName + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, f.typ)}
 				}
 				if f.typ == Dyn {
@@ -302,7 +329,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 		}
 		if hasPrefix(obj.t, "*rt.WeakMap[") {
 			inner := obj.t[len("*rt.WeakMap[") : len(obj.t)-1]
-			k, v, _ := strings.Cut(inner, ", ")
+			k, v := splitTopLevelComma(inner)
 			switch method {
 			case "get":
 				if nilable(v) || v == Dyn {
@@ -397,6 +424,27 @@ func (e *Emitter) call(n *ast.Node) expr {
 			}
 		}
 		sig := e.c.GetResolvedSignature(n)
+		isFnDecl := false
+		if sym := e.c.GetSymbolAtLocation(callee); sym != nil {
+			if d := e.plan.declarationOf(sym); d != nil && ast.IsFunctionDeclaration(d) {
+				isFnDecl = true
+			}
+		}
+		if !isFnDecl && hasPrefix(target.t, "func(") {
+			hasSpread := false
+			for _, a := range args {
+				if ast.IsSpreadElement(a) {
+					hasSpread = true
+					break
+				}
+			}
+			if hasSpread {
+				return expr{c: "rt.CallDynamic(" + target.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+			}
+			if fParams, fRet, ok := parseGoFuncSig(target.t); ok {
+				return expr{c: target.c + "(" + e.typedArguments(args, fParams, sig, n) + ")", t: fRet}
+			}
+		}
 		return expr{c: target.c + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, target.t)}
 	}
 	target := e.expr(callee)
@@ -414,6 +462,27 @@ func (e *Emitter) call(n *ast.Node) expr {
 			}
 		}
 		sig := e.c.GetResolvedSignature(n)
+		isFnDecl := false
+		if sym := e.c.GetSymbolAtLocation(callee); sym != nil {
+			if d := e.plan.declarationOf(sym); d != nil && ast.IsFunctionDeclaration(d) {
+				isFnDecl = true
+			}
+		}
+		if !isFnDecl && hasPrefix(target.t, "func(") {
+			hasSpread := false
+			for _, a := range args {
+				if ast.IsSpreadElement(a) {
+					hasSpread = true
+					break
+				}
+			}
+			if hasSpread {
+				return expr{c: "rt.CallDynamic(" + target.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+			}
+			if fParams, fRet, ok := parseGoFuncSig(target.t); ok {
+				return expr{c: target.c + "(" + e.typedArguments(args, fParams, sig, n) + ")", t: fRet}
+			}
+		}
 		return expr{c: target.c + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, target.t)}
 	}
 	if target.t == Dyn {
@@ -560,6 +629,50 @@ func (e *Emitter) boundArguments(args []*ast.Node, sig *checker.Signature, n *as
 	return strings.Join(out, ", ")
 }
 
+// typedArguments emits call arguments coerced to explicit Go parameter types
+// (used for function values and type-erased generic methods so the argument
+// types match the Go declaration verbatim).
+func (e *Emitter) typedArguments(args []*ast.Node, paramTypes []string, sig *checker.Signature, n *ast.Node) string {
+	var out []string
+	var sigParams []*ast.Symbol
+	if sig != nil {
+		sigParams = sig.Parameters()
+	}
+	for i, pt := range paramTypes {
+		if strings.HasPrefix(pt, "...") {
+			el := pt[3:]
+			rest := e.variadicArgs(args[min(i, len(args)):], el, n)
+			if rest != "" {
+				out = append(out, rest)
+			}
+			return strings.Join(out, ", ")
+		}
+		if i < len(args) {
+			if isUndefinedLiteral(args[i]) {
+				if inner, ok := isOptType(pt); ok {
+					out = append(out, "rt.None["+inner+"]()")
+					continue
+				}
+			}
+			out = append(out, e.coerce(e.expr(args[i]), pt, args[i]))
+			continue
+		}
+		if inner, ok := isOptType(pt); ok {
+			out = append(out, "rt.None["+inner+"]()")
+			continue
+		}
+		if i < len(sigParams) && sigParams[i].ValueDeclaration != nil && ast.IsParameterDeclaration(sigParams[i].ValueDeclaration) {
+			pd := sigParams[i].ValueDeclaration.AsParameterDeclaration()
+			if pd.Initializer != nil && e.callerSafe(pd.Initializer) {
+				out = append(out, e.coerce(e.expr(pd.Initializer), pt, pd.Initializer))
+				continue
+			}
+		}
+		out = append(out, zeroOf(pt))
+	}
+	return strings.Join(out, ", ")
+}
+
 func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Node) string {
 	if sig == nil {
 		e.fail(n, "unresolved call")
@@ -698,6 +811,16 @@ func isUndefinedLiteral(n *ast.Node) bool {
 
 // zeroOf is the Go value of undefined in a slot of type t.
 func zeroOf(t string) string {
+	switch t {
+	case "string":
+		return `""`
+	case "float64":
+		return "0.0"
+	case "bool":
+		return "false"
+	case "rt.Void":
+		return "rt.Void{}"
+	}
 	if nilable(t) {
 		return "nil"
 	}
@@ -1543,11 +1666,12 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		}
 	}
 	if pe := e.m.promiseElement(objType); pe != nil {
-		p := e.expr(object).c
+		pExpr := e.expr(object)
 		inT := e.m.goType(pe)
 		if inT == "" {
 			inT = "rt.Void"
 		}
+		p := e.coerce(pExpr, "*rt.Promise["+inT+"]", object)
 		res := e.goTypeOf(n)
 		outT := Dyn
 		if hasPrefix(res, "*rt.Promise[") {
@@ -1596,7 +1720,7 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		return expr{c: e.expr(object).c + ".Containing(" + idx + ")", t: "*rt.SegmentData"}, true
 	}
 	if e.m.goType(objType) == "*rt.RegExp" {
-		re := e.expr(object).c
+		re := e.coerce(e.expr(object), "*rt.RegExp", object)
 		switch method {
 		case "test":
 			return expr{c: re + ".Test(" + strArg(0) + ")", t: "bool"}, true
@@ -1740,7 +1864,7 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			out := result[len("*rt.Array[") : len(result)-1]
 			return expr{c: "rt.FlatMap[" + elem + ", " + out + "](" + arr + ", " + arrCb(args[0], result) + ")", t: result}, true
 		case "filter":
-			return expr{c: arr + ".Filter(" + arrCb(args[0], "bool") + ")", t: result}, true
+			return expr{c: arr + ".Filter(" + arrCb(args[0], "bool") + ")", t: "*rt.Array[" + elem + "]"}, true
 		case "forEach":
 			return expr{c: arr + ".ForEach(" + arrCb(args[0], "") + ")"}, true
 		case "some":
@@ -2251,8 +2375,11 @@ func (e *Emitter) namespaceMember(n *ast.Node) (expr, bool) {
 	if d == nil || (!ast.IsSourceFile(d) && d.Kind != ast.KindNamespaceExport) {
 		return expr{}, false
 	}
-	if ast.IsSourceFile(d) && e.plan.byFile[d.AsSourceFile()] == nil {
-		return expr{}, false
+	if ast.IsSourceFile(d) {
+		jm := e.plan.byFile[d.AsSourceFile()]
+		if jm == nil || jm.IsJSON {
+			return expr{}, false
+		}
 	}
 	member := e.plan.declarationOf(e.c.GetSymbolAtLocation(n.Name()))
 	name := e.plan.nameOf(member)
@@ -2596,7 +2723,8 @@ func (e *Emitter) virtualThis(member *ast.Node) string {
 	if decl == nil || e.plan.base[decl] == nil {
 		return "this.self"
 	}
-	return "this.self.(" + e.plan.nameOf(decl) + "Like)"
+	_, tpUse := e.typeParams(decl)
+	return "this.self.(" + e.plan.nameOf(decl) + "Like" + tpUse + ")"
 }
 
 func enclosingClass(n *ast.Node) *ast.Node {

@@ -70,20 +70,56 @@ func (e *Emitter) statement(n *ast.Node) {
 }
 
 func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
+	// Index all block-local variable declarations by symbol and statement position.
+	declIdx := map[*ast.Symbol]int{}
+	declNode := map[*ast.Symbol]*ast.Node{}
+	for idx, s := range stmts {
+		if !ast.IsVariableStatement(s) {
+			continue
+		}
+		for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+			if !ast.IsIdentifier(d.Name()) {
+				continue
+			}
+			sym := e.c.GetSymbolAtLocation(d.Name())
+			if sym == nil || e.topLevel[sym] {
+				continue
+			}
+			declIdx[sym] = idx
+			declNode[sym] = d
+		}
+	}
+	// Mark any variable referenced in a statement before its declaration (e.g., closure capturing a later let).
+	forwardUsed := map[*ast.Node]bool{}
+	for idx, s := range stmts {
+		var walk func(n *ast.Node) bool
+		walk = func(n *ast.Node) bool {
+			if ast.IsIdentifier(n) {
+				if sym := e.c.GetSymbolAtLocation(n); sym != nil {
+					if di, ok := declIdx[sym]; ok && di > idx {
+						forwardUsed[declNode[sym]] = true
+					}
+				}
+			}
+			return n.ForEachChild(walk)
+		}
+		s.ForEachChild(walk)
+	}
 	for _, s := range stmts {
 		if !ast.IsVariableStatement(s) {
 			continue
 		}
 		for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
-			if !ast.IsIdentifier(d.Name()) || d.Initializer() == nil {
-				continue
-			}
-			init := d.Initializer()
-			if !(ast.IsArrowFunction(init) || ast.IsFunctionExpression(init)) {
+			if !ast.IsIdentifier(d.Name()) {
 				continue
 			}
 			sym := e.c.GetSymbolAtLocation(d.Name())
 			if sym != nil && e.topLevel[sym] {
+				continue
+			}
+			init := d.Initializer()
+			isFn := init != nil && (ast.IsArrowFunction(init) || ast.IsFunctionExpression(init))
+			if !isFn && !forwardUsed[d] {
 				continue
 			}
 			name := GoName(d.Name().Text())
@@ -140,11 +176,13 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 			} else {
 				e.line("var %s %s = %s", name, t, v)
 			}
-		} else if !top {
+		} else if !top && !e.predeclared[d] {
 			e.line("var %s %s", name, t)
 			if t == Dyn {
 				e.line("%s = rt.Undefined", name)
 			}
+		} else if e.predeclared[d] && t == Dyn {
+			e.line("%s = rt.Undefined", name)
 		}
 		if !top && e.unused(d.Name()) {
 			e.line("_ = %s", name)
@@ -201,7 +239,12 @@ func (e *Emitter) forStatement(n *ast.Node) {
 			if len(decls) == 1 && ast.IsIdentifier(decls[0].Name()) && decls[0].Initializer() != nil {
 				d := decls[0]
 				t := e.declaredType(d)
-				init = GoName(d.Name().Text()) + " := " + t + "(" + e.coerce(e.expr(d.Initializer()), t, d.Initializer()) + ")"
+				val := e.coerce(e.expr(d.Initializer()), t, d.Initializer())
+				if t == "float64" || t == "string" || t == "bool" {
+					init = GoName(d.Name().Text()) + " := " + t + "(" + val + ")"
+				} else {
+					init = GoName(d.Name().Text()) + " := " + val
+				}
 			} else {
 				wrapped = true
 				e.line("{")
@@ -748,6 +791,16 @@ func (e *Emitter) simpleStatement(x *ast.Node) string {
 	if ast.IsParenthesizedExpression(x) {
 		return e.simpleStatement(x.Expression())
 	}
+	if ast.IsIdentifier(x) {
+		return "_ = " + e.expr(x).c
+	}
+	if x.Kind == ast.KindVoidExpression {
+		inner := e.expr(x.Expression())
+		if inner.t == "" {
+			return inner.c
+		}
+		return "_ = " + inner.c
+	}
 	if ast.IsBinaryExpression(x) && ast.IsAssignmentOperator(x.AsBinaryExpression().OperatorToken.Kind) {
 		return e.assignment(x)
 	}
@@ -1049,8 +1102,12 @@ func (e *Emitter) forInStatement(n *ast.Node) {
 	e.line("for _, %s := range %s {", kVar, keysExpr)
 	e.indent++
 	if declVar {
-		e.line("var %s string = %s", targetName, kVar)
-		e.line("_ = %s", targetName)
+		if targetName != "_" {
+			e.line("var %s string = %s", targetName, kVar)
+			e.line("_ = %s", targetName)
+		} else {
+			e.line("_ = %s", kVar)
+		}
 	} else {
 		e.line("%s = %s", targetName, kVar)
 	}

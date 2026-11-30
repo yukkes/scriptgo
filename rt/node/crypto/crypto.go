@@ -88,6 +88,59 @@ func RandomBytes(size float64) *rt.Bytes {
 	return rt.BytesFromSlice(b, true)
 }
 
+// GetRandomValues implements Web Crypto `crypto.getRandomValues(typedArray)`.
+func GetRandomValues(arr rt.Value) rt.Value {
+	if b, ok := arr.(*rt.Bytes); ok && b != nil {
+		_, err := rand.Read(b.Data)
+		rt.Must0(err)
+		return b
+	}
+	return arr
+}
+
+// SubtleDigest implements Web Crypto `crypto.subtle.digest(alg, data)`.
+func SubtleDigest(alg rt.Value, data rt.Value) *rt.Promise[*rt.Bytes] {
+	return rt.Async(func() (*rt.Bytes, error) {
+		algName := rt.ToString(alg)
+		if obj, ok := alg.(*rt.Object); ok {
+			algName = rt.ToString(obj.Get("name"))
+		}
+		h := CreateHash(algName)
+		h.Update(data)
+		return h.Digest().(*rt.Bytes), nil
+	})
+}
+
+var webCryptoObj = func() *rt.Object {
+	subtleObj := rt.NewObject(
+		"digest", func(args ...rt.Value) rt.Value {
+			var a, d rt.Value
+			if len(args) > 0 {
+				a = args[0]
+			}
+			if len(args) > 1 {
+				d = args[1]
+			}
+			return SubtleDigest(a, d)
+		},
+	)
+	return rt.NewObject(
+		"getRandomValues", func(args ...rt.Value) rt.Value {
+			if len(args) > 0 {
+				return GetRandomValues(args[0])
+			}
+			return rt.Undefined
+		},
+		"randomUUID", func(args ...rt.Value) rt.Value {
+			return RandomUUID()
+		},
+		"subtle", subtleObj,
+	)
+}()
+
+// WebCrypto returns the global Web Crypto object (`globalThis.crypto`).
+func WebCrypto() *rt.Object { return webCryptoObj }
+
 func RandomUUID() string {
 	var u [16]byte
 	_, err := rand.Read(u[:])

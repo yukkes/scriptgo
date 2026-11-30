@@ -5,10 +5,20 @@ import (
 	nodeevents "scriptgo/rt/node/events"
 )
 
+// MessagePort is a node:worker_threads message port.
+type MessagePort struct {
+	*nodeevents.EventEmitter
+}
+
+func (p *MessagePort) PostMessage(val rt.Value, transferList ...rt.Value) {}
+func (p *MessagePort) Close()                                             {}
+func (p *MessagePort) Unref()                                             {}
+func (p *MessagePort) Ref()                                               {}
+
 var (
-	IsMainThread bool     = true
-	ParentPort   rt.Value = rt.Null
-	WorkerData   rt.Value = rt.Undefined
+	IsMainThread bool         = true
+	ParentPort   *MessagePort = nil
+	WorkerData   rt.Value     = rt.Undefined
 )
 
 // Worker is a minimal node:worker_threads Worker stub.

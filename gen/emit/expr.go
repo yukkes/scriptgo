@@ -46,6 +46,11 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		return x.c
 	case want == "rt.Void" && x.t == "":
 		return "func() rt.Void { " + x.c + "; return rt.Void{} }()"
+	case want == "rt.Void":
+		if x.c == "rt.Undefined" || x.c == "rt.Null" {
+			return "rt.Void{}"
+		}
+		return "func() rt.Void { _ = " + x.c + "; return rt.Void{} }()"
 	case want == Dyn:
 		if x.t == "" {
 			return "func() rt.Value { " + x.c + "; return rt.Undefined }()"
@@ -200,6 +205,11 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 	if x.t == "*rt.Promise["+want+"]" {
 		return "rt.Await(" + x.c + ")"
 	}
+	if hasPrefix(x.t, "func(") && hasPrefix(want, "func(") {
+		if adapted, ok := e.adaptFunc(x, want, n); ok {
+			return adapted
+		}
+	}
 	if x.t == Dyn {
 		if (x.c == "rt.Null" || x.c == "rt.Undefined") && (nilable(want) || e.plan.unions[want] != nil) {
 			return "nil"
@@ -229,7 +239,7 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		if nilable(want) {
 			return "rt.As[" + want + "](" + x.c + ")"
 		}
-		return x.c + ".(" + want + ")"
+		return "any(" + x.c + ").(" + want + ")"
 	}
 	if e.isTypeParamName(x.t) || e.isTypeParamName(want) {
 		return e.coerce(expr{c: "rt.Value(" + x.c + ")", t: Dyn}, want, n)
@@ -550,9 +560,32 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		}
 		return expr{c: goId, t: t}
 	}
+	if s != nil && s.ValueDeclaration != nil {
+		if ic := s.ValueDeclaration; ast.IsImportClause(ic) && ic.Parent != nil && ast.IsImportDeclaration(ic.Parent) {
+			if spec := ic.Parent.AsImportDeclaration().ModuleSpecifier; spec != nil {
+				if jm := e.plan.moduleOf(spec); jm != nil && jm.IsJSON {
+					return expr{c: jm.JSONVar, t: Dyn}
+				}
+			}
+		}
+	}
 	if n.Text() == "process" && e.isLib(s) {
 		e.useAlias("node_process", "scriptgo/rt/node/process")
 		return expr{c: "node_process.Self()", t: Dyn}
+	}
+	if n.Text() == "globalThis" && (e.isLib(s) || s == nil || len(s.Declarations) == 0) {
+		return expr{c: "rt.GlobalThis", t: Dyn}
+	}
+	if n.Text() == "crypto" && e.isLib(s) {
+		e.useAlias("node_crypto", "scriptgo/rt/node/crypto")
+		return expr{c: "node_crypto.WebCrypto()", t: Dyn}
+	}
+	if n.Text() == "performance" && e.isLib(s) {
+		e.useAlias("node_perf_hooks", "scriptgo/rt/node/perfhooks")
+		return expr{c: "node_perf_hooks.Performance", t: Dyn}
+	}
+	if n.Text() == "Object" && e.isLib(s) {
+		return expr{c: "rt.ObjectConstructor", t: Dyn}
 	}
 	if d := e.plan.declarationOf(s); d != nil {
 		if top := e.plan.nameOf(d); top != "" {
@@ -844,15 +877,13 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 					}
 					stmts = append(stmts, "if "+sv+" != nil { "+strings.Join(copies, "; ")+" }")
 				}
-			} else if src.t == Dyn || hasPrefix(src.t, "*rt.Record[") || e.plan.isBoundType(src.t) != nil {
+			} else {
 				var copies []string
 				for _, tf := range st.fields {
 					raw := "rt.GetProp(" + sv + ", " + strconv.Quote(tf.tsName) + ")"
 					copies = append(copies, "if rt.HasProp("+sv+", "+strconv.Quote(tf.tsName)+") { "+o+"."+tf.goName+" = "+e.plan.convertFieldExpr(raw, Dyn, tf.typ)+" }")
 				}
 				stmts = append(stmts, "if !rt.IsNullish("+sv+") { "+strings.Join(copies, "; ")+" }")
-			} else {
-				e.fail(p, "spread of "+src.t+" into *"+st.name)
 			}
 		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
 			if f, ok := st.fieldMap[p.Name().Text()]; ok {
@@ -1013,7 +1044,11 @@ func (e *Emitter) binary(n *ast.Node) expr {
 		var target string
 		switch cls := e.plan.classType(s); {
 		case cls != "":
-			target = cls
+			if decl := e.plan.declarationOf(s); decl != nil && len(decl.TypeParameters()) > 0 {
+				target = "is_" + e.plan.nameOf(decl)
+			} else {
+				target = cls
+			}
 		case e.isLib(s):
 			switch s.Name {
 			case "Error", "AggregateError":
@@ -1211,7 +1246,7 @@ func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) s
 		if other != nil && loose {
 			return bang + "rt.IsNullish(" + other.c + ")"
 		}
-		if left.t == right.t && left.t != Dyn && left.t != "" {
+		if left.t == right.t && left.t != Dyn && left.t != "" && !hasPrefix(left.t, "func(") {
 			if _, ok := isOptType(left.t); !ok {
 				return left.c + " " + eq + " " + right.c
 			}
@@ -1541,7 +1576,11 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 	}
 	zero := ""
 	if t != "" {
-		zero = " " + zeroOf(t)
+		if e.plan.unions[t] != nil {
+			zero = " nil"
+		} else {
+			zero = " " + zeroOf(t)
+		}
 	}
 	return expr{c: "func()" + ret + " { " + v + " := " + obj.c + "; if " + test + " { return" + zero + " }; " + body + " }()", t: t}
 }
