@@ -1,6 +1,10 @@
 package rt
 
-import "os"
+import (
+	"fmt"
+	"os"
+	"runtime/debug"
+)
 
 // Thrown carries a JavaScript exception through a Go panic or Async rejection.
 type Thrown struct {
@@ -18,8 +22,14 @@ func (t *Thrown) Error() string {
 
 // Throw is the throw statement.
 func Throw(v Value) {
+	if traceThrows {
+		fmt.Fprintf(os.Stderr, "scriptgo: throw %s\n%s\n", Inspect(v), debug.Stack())
+	}
 	panic(&Thrown{Value: v})
 }
+
+// traceThrows (SCRIPTGO_TRACE_THROW=1) prints the Go stack of every throw.
+var traceThrows = os.Getenv("SCRIPTGO_TRACE_THROW") != ""
 
 // Error is a JavaScript Error object.
 type Error struct {
@@ -225,3 +235,17 @@ func Run(body func()) {
 // ExitHook, when set (by node:process), runs once the event loop is empty; it
 // emits process "beforeExit"/"exit" and returns process.exitCode.
 var ExitHook func() int
+
+// TryGet evaluates an object-literal getter while the object is built. A
+// struct field cannot hold an accessor, so the getter runs once here; if it
+// throws (it reads state that is only ready later), the field stays empty.
+func TryGet[T any](get func() T) (v T) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(*Thrown); !ok {
+				panic(r)
+			}
+		}
+	}()
+	return get()
+}

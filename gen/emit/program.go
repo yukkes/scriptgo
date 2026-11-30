@@ -68,7 +68,8 @@ type Plan struct {
 	boundBases    map[string]boundBaseRef // className -> embedded bound base
 	typesImports  map[string]string       // alias -> goPkgPath used in scriptgo_types.go
 	wsDirBindings map[string]*BindingSpec
-	wsDepInits    map[*Module][]*BindingSpec
+	wsDepInits    map[*Module][]wsDepInit
+	wsModuleInits map[string]string
 	wsFuncSigs    map[*ast.Symbol]*wsFuncSigInfo
 	wsNames       map[*ast.Symbol]string
 	wsUnionsByKey map[string]*boundClassInfo
@@ -116,7 +117,7 @@ func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		boundBases:    map[string]boundBaseRef{},
 		typesImports:  map[string]string{},
 		wsDirBindings: map[string]*BindingSpec{},
-		wsDepInits:    map[*Module][]*BindingSpec{},
+		wsDepInits:    map[*Module][]wsDepInit{},
 		wsFuncSigs:    map[*ast.Symbol]*wsFuncSigInfo{},
 		wsUnionsByKey: map[string]*boundClassInfo{},
 		exportedFuncs: map[*ast.Symbol]emittedFuncSig{},

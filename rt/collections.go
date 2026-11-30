@@ -677,3 +677,20 @@ func ConvertRecord[V1, V2 any](r *Record[V1], fv func(V1) V2) *Record[V2] {
 	}
 	return NewRecord[V2](keys, vals)
 }
+
+// MapKeepNil is Map for converting an optional array value: nil stays nil.
+func MapKeepNil[T, U any](a *Array[T], f func(T, float64) U) *Array[U] {
+	if a == nil {
+		return nil
+	}
+	return Map(a, f)
+}
+
+// ItemsOf returns an array's elements; a nil (undefined) array has none, as
+// `new Set(undefined)` and `new Map(undefined)` expect.
+func ItemsOf[T any](a *Array[T]) []T {
+	if a == nil {
+		return nil
+	}
+	return a.Items
+}

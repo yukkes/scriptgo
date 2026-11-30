@@ -63,6 +63,9 @@ type WorkspaceTypes struct {
 	FuncSigs map[*ast.Symbol]WorkspaceFuncEntry
 	// Names maps each exported top-level declaration to its emitted Go name.
 	Names map[*ast.Symbol]string
+	// ModuleInits maps a module's source file to its exported init function,
+	// so importers initialize only the modules they import, as ES modules do.
+	ModuleInits map[string]string
 }
 
 func NewWorkspaceTypes() *WorkspaceTypes {
@@ -70,7 +73,8 @@ func NewWorkspaceTypes() *WorkspaceTypes {
 		BySym:    map[*ast.Symbol]WorkspaceTypeEntry{},
 		ByName:   map[string]WorkspaceTypeEntry{},
 		FuncSigs: map[*ast.Symbol]WorkspaceFuncEntry{},
-		Names:    map[*ast.Symbol]string{},
+		Names:       map[*ast.Symbol]string{},
+		ModuleInits: map[string]string{},
 	}
 }
 
@@ -216,6 +220,11 @@ func (p *Plan) ExportWorkspaceTypes(pkgName string, out *WorkspaceTypes) {
 			PkgName:      pkgName,
 			GoTypeSuffix: "*" + stName,
 			StructFields: qfields,
+		}
+	}
+	for _, m := range p.Modules {
+		if !m.IsJSON {
+			out.ModuleInits[filepath.Clean(m.File.FileName())] = "I" + m.InitFunc[1:]
 		}
 	}
 	for node, name := range p.names {
@@ -514,6 +523,7 @@ func NewPackagePlan(program *compiler.Program, c *checker.Checker, cfg *Config, 
 	}
 	if len(wsTypes) > 0 && wsTypes[0] != nil {
 		p.wsNames = wsTypes[0].Names
+		p.wsModuleInits = wsTypes[0].ModuleInits
 	}
 	p.SetConfig(merged)
 	p.collectWorkspaceImports()
@@ -539,7 +549,7 @@ func (p *Plan) collectWorkspaceImports() {
 			if spec == nil {
 				continue
 			}
-			p.wsDepInits[m] = append(p.wsDepInits[m], spec)
+			p.wsDepInits[m] = append(p.wsDepInits[m], wsDepInit{spec: spec, fn: p.wsInitFor(id.ModuleSpecifier)})
 			clause := id.ImportClause
 			if clause == nil {
 				continue
@@ -619,4 +629,21 @@ func (p *Plan) memberGoName(name string) string {
 		return GoExportName(name)
 	}
 	return GoName(name)
+}
+
+// wsDepInit is an import of another workspace package's module: the module's
+// exported init function, or "" to initialize the whole package.
+type wsDepInit struct {
+	spec *BindingSpec
+	fn   string
+}
+
+// wsInitFor returns the exported init function of the workspace module a
+// specifier resolves to, or "".
+func (p *Plan) wsInitFor(specifier *ast.Node) string {
+	sym := p.c.ResolveExternalModuleName(specifier)
+	if sym == nil || sym.ValueDeclaration == nil || !ast.IsSourceFile(sym.ValueDeclaration) {
+		return ""
+	}
+	return p.wsModuleInits[filepath.Clean(sym.ValueDeclaration.AsSourceFile().FileName())]
 }

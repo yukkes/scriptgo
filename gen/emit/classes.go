@@ -522,10 +522,14 @@ func (e *Emitter) recordClassMethods(n *ast.Node, clsName string) {
 			tsName := m.Name().Text()
 			switch {
 			case ast.IsMethodDeclaration(m):
+				// Generic methods are emitted with erased type parameters,
+				// which is also how a dynamic call reaches them.
+				savedErase := e.m.eraseTypeParams
 				if len(m.TypeParameters()) > 0 {
-					continue
+					e.m.eraseTypeParams = true
 				}
 				msig := e.methodSignature(c, m)
+				e.m.eraseTypeParams = savedErase
 				methods = append(methods, classMethodInfo{
 					tsName:     tsName,
 					goName:     e.methodName(m),

@@ -163,6 +163,33 @@ func (e *Emitter) typeOf(n *ast.Node) *checker.Type { return e.c.GetTypeAtLocati
 
 func (e *Emitter) goTypeOf(n *ast.Node) string { return e.m.goType(e.typeOf(n)) }
 
+// isProxyVariable reports whether s is a variable initialized with
+// `new Proxy(...)`. Its TS type is the proxied interface, but each access
+// must go through the proxy's traps, so it is held as a dynamic value.
+func (e *Emitter) isProxyVariable(s *ast.Symbol) bool {
+	if s == nil {
+		return false
+	}
+	if s.Flags&ast.SymbolFlagsAlias != 0 {
+		if t := e.c.GetAliasedSymbol(s); t != nil {
+			s = t
+		}
+	}
+	d := s.ValueDeclaration
+	if d == nil || !ast.IsVariableDeclaration(d) || d.Initializer() == nil {
+		return false
+	}
+	init := d.Initializer()
+	for ast.IsParenthesizedExpression(init) || ast.IsAsExpression(init) {
+		init = init.Expression()
+	}
+	if !ast.IsNewExpression(init) {
+		return false
+	}
+	name, lib := e.libIdentifier(init.AsNewExpression().Expression)
+	return lib && name == "Proxy"
+}
+
 // objectType is the type of a member access's object without undefined and
 // null: inside an optional chain the object is known to be present.
 func (e *Emitter) objectType(n *ast.Node) *checker.Type {
@@ -281,13 +308,18 @@ func (e *Emitter) EmitFile(entry bool) string {
 	e.line("}")
 	e.line("%s = true", flag)
 	seenWs := map[string]bool{}
-	for _, ws := range e.plan.wsDepInits[e.module] {
-		if seenWs[ws.Alias] {
+	for _, dep := range e.plan.wsDepInits[e.module] {
+		fn := dep.fn
+		if fn == "" {
+			fn = "Init"
+		}
+		key := dep.spec.Alias + "." + fn
+		if seenWs[key] {
 			continue
 		}
-		seenWs[ws.Alias] = true
-		e.useAlias(ws.Alias, ws.Package)
-		e.line("%s.Init()", ws.Alias)
+		seenWs[key] = true
+		e.useAlias(dep.spec.Alias, dep.spec.Package)
+		e.line("%s.%s()", dep.spec.Alias, fn)
 	}
 	for _, call := range inits {
 		e.line("%s", call)
@@ -369,6 +401,9 @@ func (e *Emitter) guard(n *ast.Node, f func()) {
 }
 
 func (e *Emitter) declaredType(d *ast.Node) string {
+	if ast.IsVariableDeclaration(d) && ast.IsIdentifier(d.Name()) && e.isProxyVariable(e.c.GetSymbolAtLocation(d.Name())) {
+		return Dyn
+	}
 	if t := e.m.goType(e.c.GetTypeAtLocation(d.Name())); t != "" {
 		return t
 	}
@@ -426,7 +461,7 @@ func (e *Emitter) signature(n *ast.Node) signature {
 				if nilable(t) || e.plan.unions[t] != nil {
 					s.prologue = append(s.prologue, "if "+name+" == nil { "+name+" = "+initExpr+" }")
 				} else if t == Dyn {
-					s.prologue = append(s.prologue, "if rt.IsUndefined("+name+") { "+name+" = "+initExpr+" }")
+					s.prologue = append(s.prologue, "if rt.IsMissingArg("+name+") { "+name+" = "+initExpr+" }")
 				}
 			}
 			s.patterns = append(s.patterns, paramPattern{pattern: p.Name(), arg: expr{c: name, t: t}})
@@ -459,6 +494,15 @@ func (e *Emitter) signature(n *ast.Node) signature {
 		s.names = append(s.names, name)
 		s.types = append(s.types, t)
 		parts = append(parts, name+" "+t)
+		// A caller-safe default still applies when undefined is passed
+		// explicitly or forwarded from the caller's own optional parameter.
+		if pd.Initializer != nil {
+			if t == Dyn {
+				s.prologue = append(s.prologue, "if rt.IsMissingArg("+name+") { "+name+" = "+e.coerce(e.expr(pd.Initializer), t, pd.Initializer)+" }")
+			} else if nilable(t) && !strings.HasPrefix(t, "func(") {
+				s.prologue = append(s.prologue, "if "+name+" == nil { "+name+" = "+e.coerce(e.expr(pd.Initializer), t, pd.Initializer)+" }")
+			}
+		}
 	}
 	s.params = strings.Join(parts, ", ")
 	s.ret = e.m.goType(e.c.GetReturnTypeOfSignature(sig))
@@ -685,7 +729,15 @@ func (e *Emitter) functionBody(body *ast.Node, sig signature) {
 		e.statement(s)
 	}
 	if ret != "" && !endsWithReturn(body) {
-		e.line(`panic("scriptgo: missing return")`)
+		// Falling off the end returns undefined.
+		switch {
+		case e.plan.unions[ret] != nil || isClassInterface(ret):
+			e.line("return nil")
+		case e.isTypeParamName(ret):
+			e.line("return *new(%s)", ret)
+		default:
+			e.line("return %s", zeroOf(ret))
+		}
 	}
 	e.indent--
 	e.tryStack = savedTry

@@ -67,12 +67,15 @@ func (e *Emitter) dynamicImport(args []*ast.Node, n *ast.Node) expr {
 		}
 		if spec := e.plan.lookupBinding(specStr); spec != nil {
 			e.useAlias(spec.Alias, spec.Package)
+			if e.isNodeBuiltinSpec(spec) {
+				return expr{c: "rt.DynamicImport(" + strconv.Quote(specStr) + ")", t: "*rt.Promise[rt.Value]"}
+			}
 			return expr{c: "rt.PromiseResolve[rt.Value](rt.NewObject())", t: "*rt.Promise[rt.Value]"}
 		}
-		return expr{c: "rt.PromiseReject[rt.Value](rt.NewError(" + strconv.Quote("dynamic import not available: "+specStr) + "))", t: "*rt.Promise[rt.Value]"}
+		return expr{c: "rt.DynamicImport(" + strconv.Quote(specStr) + ")", t: "*rt.Promise[rt.Value]"}
 	}
 	pathExpr := e.coerce(e.expr(args[0]), "string", args[0])
-	return expr{c: "rt.PromiseReject[rt.Value](rt.NewError(\"dynamic import not available: \" + " + pathExpr + "))", t: "*rt.Promise[rt.Value]"}
+	return expr{c: "rt.DynamicImport(" + pathExpr + ")", t: "*rt.Promise[rt.Value]"}
 }
 
 func splitTopLevelComma(s string) (string, string) {
@@ -720,7 +723,12 @@ func (e *Emitter) boundCall(callee *ast.Node, args []*ast.Node, n *ast.Node, ret
 			if e.isNodeBuiltinSpec(ref.spec) && e.isStaticMember(callee.Name()) {
 				sep = "_"
 			}
-			return expr{c: ref.spec.Alias + "." + ref.goIdent() + sep + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}, true
+			argList := e.boundArguments(args, sig, n)
+			if ref.spec.dynSet[ref.exportName] {
+				// A dynamic adapter object takes its arguments as values.
+				argList = e.variadicArgs(args, Dyn, n)
+			}
+			return expr{c: ref.spec.Alias + "." + ref.goIdent() + sep + GoExportName(method) + "(" + argList + ")", t: rtT}, true
 		}
 	}
 	if object.Kind == ast.KindSuperKeyword {
@@ -2543,7 +2551,7 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 				return expr{c: "rt.NewSet[" + el + "](" + src.c + ".Values()...)", t: t}
 			}
 			if hasPrefix(src.t, "*rt.Array[") {
-				return expr{c: "rt.NewSet[" + el + "](" + src.c + ".Items...)", t: t}
+				return expr{c: "rt.NewSet[" + el + "](rt.ItemsOf(" + src.c + ")...)", t: t}
 			}
 			return expr{c: "rt.NewSet[" + el + "](rt.IterToSlice[" + el + "](" + src.c + ", func(_v rt.Value) " + el + " { return " + e.coerce(expr{c: "_v", t: Dyn}, el, args[0]) + " })...)", t: t}
 		case "Map":

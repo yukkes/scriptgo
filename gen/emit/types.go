@@ -98,7 +98,8 @@ func (m *typeMapper) arrayElement(t *checker.Type) *checker.Type {
 
 func (m *typeMapper) mapTypes(t *checker.Type) (*checker.Type, *checker.Type) {
 	s := t.Symbol()
-	if s == nil || s.Name != "Map" || !m.isLib(s) {
+	// ReadonlyMap is the same object, typed without the mutators.
+	if s == nil || (s.Name != "Map" && s.Name != "ReadonlyMap") || !m.isLib(s) {
 		return nil, nil
 	}
 	args := m.c.GetTypeArguments(t)
@@ -111,7 +112,7 @@ func (m *typeMapper) mapTypes(t *checker.Type) (*checker.Type, *checker.Type) {
 // className is the Go type name of the program class t instantiates, or "".
 func (m *typeMapper) setElement(t *checker.Type) *checker.Type {
 	s := t.Symbol()
-	if s == nil || s.Name != "Set" || !m.isLib(s) {
+	if s == nil || (s.Name != "Set" && s.Name != "ReadonlySet") || !m.isLib(s) {
 		return nil
 	}
 	if args := m.c.GetTypeArguments(t); len(args) == 1 {

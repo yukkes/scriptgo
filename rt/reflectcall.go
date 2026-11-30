@@ -60,7 +60,75 @@ func convertTo(v Value, t reflect.Type) reflect.Value {
 	if rv.Type().ConvertibleTo(t) {
 		return rv.Convert(t)
 	}
+	if out, ok := convertShape(v, t); ok {
+		return out
+	}
+	if out, ok := convertPromise(v, t); ok {
+		return out
+	}
 	return reflect.Zero(t)
+}
+
+// convertPromise re-types a promise (*Promise[A] to *Promise[B]): the new
+// promise settles like the old one, its value converted.
+func convertPromise(v Value, t reflect.Type) (reflect.Value, bool) {
+	src, ok := v.(interface {
+		promiseAny
+		settledReader
+	})
+	if !ok || t.Kind() != reflect.Pointer {
+		return reflect.Value{}, false
+	}
+	nv := reflect.New(t.Elem())
+	resolve := nv.MethodByName("Resolve")
+	reject := nv.MethodByName("Reject")
+	if !resolve.IsValid() || !reject.IsValid() {
+		return reflect.Value{}, false
+	}
+	src.onSettledAny(func() {
+		val, reason, fulfilled := src.settledOutcome()
+		if fulfilled {
+			resolve.Call([]reflect.Value{convertTo(val, resolve.Type().In(0))})
+		} else {
+			reject.Call([]reflect.Value{convertTo(reason, reject.Type().In(0))})
+		}
+	})
+	return nv, true
+}
+
+type fieldLister interface {
+	InspectFields() (string, []string, []Value)
+}
+
+type fieldSetter interface {
+	SetField(string, Value) bool
+}
+
+// convertShape copies an object of one generated shape into another (*T with
+// SetField) property by property, as structural typing allows in TS.
+func convertShape(v Value, t reflect.Type) (reflect.Value, bool) {
+	if t.Kind() != reflect.Pointer || t.Elem().Kind() != reflect.Struct {
+		return reflect.Value{}, false
+	}
+	nv := reflect.New(t.Elem())
+	setter, ok := nv.Interface().(fieldSetter)
+	if !ok {
+		return reflect.Value{}, false
+	}
+	switch src := v.(type) {
+	case fieldLister:
+		_, ks, vs := src.InspectFields()
+		for i := range ks {
+			setter.SetField(ks[i], vs[i])
+		}
+	case *Object:
+		for _, k := range src.keys {
+			setter.SetField(k, src.Get(k))
+		}
+	default:
+		return reflect.Value{}, false
+	}
+	return nv, true
 }
 
 // fromReflect converts call results back into a dynamic Value.

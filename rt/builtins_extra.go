@@ -1007,3 +1007,26 @@ func asAnyAsyncIter(v Value) anyAsyncIter {
 	}
 	return nil
 }
+
+// Resolve returns the object a forwarding proxy currently stands for: its
+// get trap's answer for SelfKey, or the target when there is no trap.
+func (p *Proxy) Resolve() Value {
+	if !IsNullish(p.Handler) {
+		if trap := GetProp(p.Handler, "get"); !IsNullish(trap) {
+			return CallDynamic(trap, p.Target, SelfKey, p)
+		}
+	}
+	return p.Target
+}
+
+func (p *Proxy) HasMethod(name string) bool {
+	return HasMethod(p.Resolve(), name)
+}
+
+func (p *Proxy) CallMethod(name string, args ...Value) (Value, bool) {
+	fn, _ := p.GetField(name)
+	if IsNullish(fn) {
+		return nil, false
+	}
+	return CallDynamic(fn, args...), true
+}

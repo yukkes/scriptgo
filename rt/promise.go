@@ -93,18 +93,19 @@ func (p *Promise[T]) Resolve(v T) {
 	}
 	// If T is Value and v is itself a *Promise, adopt its settlement.
 	if pa, ok := any(v).(promiseAny); ok {
+		// Adopt the inner promise's state once it settles. This runs on the
+		// event loop, so it must read the outcome rather than await it.
 		pa.onSettledAny(func() {
-			defer func() {
-				if r := recover(); r != nil {
-					if t, ok := r.(*Thrown); ok {
-						p.Reject(t.Value)
-						return
-					}
-					panic(r)
-				}
-			}()
-			res := pa.awaitAny()
-			p.Resolve(res.(T))
+			val, reason, fulfilled := pa.(settledReader).settledOutcome()
+			if !fulfilled {
+				p.Reject(reason)
+				return
+			}
+			if tv, ok := val.(T); ok {
+				p.Resolve(tv)
+			} else {
+				p.Resolve(As[T](val))
+			}
 		})
 		return
 	}
@@ -569,4 +570,14 @@ func PromiseResolveVoidFrom(v Value) *Promise[Void] {
 		}
 	})
 	return out
+}
+
+// settledReader reads a settled promise's outcome without waiting.
+type settledReader interface {
+	settledOutcome() (val Value, reason Value, fulfilled bool)
+}
+
+func (p *Promise[T]) settledOutcome() (Value, Value, bool) {
+	p.handled = true
+	return p.val, p.reason, p.state == promiseFulfilled
 }

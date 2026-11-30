@@ -302,7 +302,16 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 			if filepath.IsAbs(w.Entry) {
 				entryAbs = filepath.Clean(w.Entry)
 			} else {
-				entryAbs = filepath.Clean(filepath.Join(cfg.BaseDir, w.Entry))
+				// Relative to the workspace member's source directory, or
+				// else to the configuration file.
+				dir := w.Dir
+				if !filepath.IsAbs(dir) {
+					dir = filepath.Join(cfg.BaseDir, dir)
+				}
+				entryAbs = filepath.Clean(filepath.Join(dir, w.Entry))
+				if _, err := os.Stat(entryAbs); err != nil {
+					entryAbs = filepath.Clean(filepath.Join(cfg.BaseDir, w.Entry))
+				}
 			}
 		}
 		for _, m := range plan.Modules {

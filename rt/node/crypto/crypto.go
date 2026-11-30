@@ -156,3 +156,11 @@ func TimingSafeEqual(a, b *rt.Bytes) bool {
 	}
 	return subtle.ConstantTimeCompare(a.Data, b.Data) == 1
 }
+
+func init() {
+	// globalThis.crypto is the Web Crypto object, as in Node.
+	rt.GlobalThis.Put("crypto", webCryptoObj)
+	rt.RegisterBuiltinModule("crypto", func() rt.Value {
+		return rt.NewObject("randomUUID", RandomUUID, "webcrypto", webCryptoObj)
+	})
+}

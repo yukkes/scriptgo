@@ -354,9 +354,9 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 		fromEl := fromType[len("*rt.Array[") : len(fromType)-1]
 		toEl := toType[len("*rt.Array[") : len(toType)-1]
 		if toEl == Dyn {
-			return "rt.NewArray[rt.Value](rt.ToValues(" + src + ".Items)...)"
+			return "rt.ArrayAsValues(" + src + ")"
 		}
-		return "rt.Map[" + fromEl + ", " + toEl + "](" + src + ", func(_e " + fromEl + ", _ float64) " + toEl + " { return " + p.convertFieldExpr("_e", fromEl, toEl) + " })"
+		return "rt.MapKeepNil[" + fromEl + ", " + toEl + "](" + src + ", func(_e " + fromEl + ", _ float64) " + toEl + " { return " + p.convertFieldExpr("_e", fromEl, toEl) + " })"
 	}
 	if strings.HasPrefix(fromType, "func(") && strings.HasPrefix(toType, "func(") {
 		fromP, fromR, ok1 := parseGoFuncSig(fromType)
@@ -467,6 +467,13 @@ func (p *Plan) EmitTypesFile() string {
 			b.WriteString("\t" + m.InitFunc + "()\n")
 		}
 		b.WriteString("}\n\n")
+		// Per-module initializers: an importer evaluates only what it imports.
+		for _, m := range p.Modules {
+			if !m.IsJSON {
+				b.WriteString("func I" + m.InitFunc[1:] + "() { " + m.InitFunc + "() }\n")
+			}
+		}
+		b.WriteString("\n")
 	}
 
 	for _, name := range p.unionOrder {

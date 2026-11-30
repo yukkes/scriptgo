@@ -6,6 +6,7 @@ package rt
 
 import (
 	"math"
+	"reflect"
 	"strings"
 )
 
@@ -80,6 +81,12 @@ func TypeOf(v Value) string {
 	case *Symbol:
 		return "symbol"
 	case Func:
+		return "function"
+	}
+	if isFuncValue(v) {
+		if reflect.ValueOf(v).IsNil() {
+			return "undefined"
+		}
 		return "function"
 	}
 	if isNilPointer(v) {
@@ -213,3 +220,17 @@ func StringToNumber(s string) float64 {
 
 // IsUndefined reports whether v is undefined, which a default value replaces.
 func IsUndefined(v Value) bool { return isUndefined(v) }
+
+// IsMissingArg reports whether an argument is undefined for default-parameter
+// purposes: undefined itself, or a nil pointer standing for an absent optional
+// value (not null, which keeps the default from applying).
+func IsMissingArg(v Value) bool {
+	v = unwrapOpt(v)
+	switch v.(type) {
+	case nil, UndefinedType:
+		return true
+	case NullType:
+		return false
+	}
+	return isNilPointer(v)
+}

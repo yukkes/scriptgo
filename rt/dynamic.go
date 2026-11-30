@@ -3,6 +3,7 @@ package rt
 import (
 	"iter"
 	"math"
+	"reflect"
 	"strings"
 	"sync"
 )
@@ -24,6 +25,35 @@ func As[T any](v Value) T {
 		var zero T
 		return zero
 	}
+	if t, ok := v.(T); ok {
+		return t
+	}
+	// A forwarding Proxy stands for the object its get trap reads from.
+	if p, ok := v.(*Proxy); ok {
+		if t, ok := p.Resolve().(T); ok {
+			return t
+		}
+	}
+	// `{} as T` for a class or struct pointer: no such object exists yet.
+	if o, ok := v.(*Object); ok && len(o.props) == 0 {
+		if reflect.TypeOf((*T)(nil)).Elem().Kind() == reflect.Pointer {
+			var zero T
+			return zero
+		}
+	}
+	// A function held with another Go signature than the one expected here
+	// (generic instantiations, erased callbacks): adapt it.
+	if t := reflect.TypeOf((*T)(nil)).Elem(); t.Kind() == reflect.Func && reflect.TypeOf(v).Kind() == reflect.Func {
+		return adaptFuncValue(reflect.ValueOf(v), t).Interface().(T)
+	}
+	// Another generated object shape with the same properties, or a promise
+	// of another element type.
+	if out, ok := convertShape(v, reflect.TypeOf((*T)(nil)).Elem()); ok {
+		return out.Interface().(T)
+	}
+	if out, ok := convertPromise(v, reflect.TypeOf((*T)(nil)).Elem()); ok {
+		return out.Interface().(T)
+	}
 	return v.(T)
 }
 
@@ -31,7 +61,7 @@ func As[T any](v Value) T {
 // it returns v directly without copying; if v is another *Array[U], it maps
 // each element with conv.
 func AsArray[T any](v Value, conv func(Value) T) *Array[T] {
-	if v == nil || v == Undefined || v == Null {
+	if IsNullish(v) {
 		return nil
 	}
 	if a, ok := v.(*Array[T]); ok {
@@ -346,6 +376,9 @@ func CallDynamic(fn Value, args ...Value) Value {
 		}
 		return f(a)
 	}
+	if c, ok := fn.(interface{ CallValue(...Value) Value }); ok {
+		return c.CallValue(args...)
+	}
 	if res, ok := reflectCall(fn, args); ok {
 		return res
 	}
@@ -386,7 +419,14 @@ func IterValues(v Value) []Value {
 }
 
 // GetProp reads v[name] on a dynamic value.
+// SelfKey is a property name no script uses: reading it returns the object
+// itself, which lets a forwarding Proxy's get trap reveal its target.
+const SelfKey = "\x00scriptgo:self"
+
 func GetProp(v Value, name string) Value {
+	if name == SelfKey && !IsNullish(v) {
+		return v
+	}
 	switch x := v.(type) {
 	case *Object:
 		return x.Get(name)
@@ -411,11 +451,11 @@ func GetProp(v Value, name string) Value {
 			return x.LastIndex
 		}
 	case *Error:
-		switch name {
-		case "message":
-			return x.Message
-		case "name":
-			return x.Name
+		// name, message, stack, cause, code and any own property.
+		if x != nil {
+			if f, ok := x.GetField(name); ok {
+				return f
+			}
 		}
 	case string:
 		if name == "length" {

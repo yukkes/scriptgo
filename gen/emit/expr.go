@@ -542,6 +542,29 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 }
 
 func (e *Emitter) identifier(n *ast.Node) expr {
+	x := e.identifierValue(n)
+	// A proxy variable holds the Proxy; each read stands for the object its
+	// get trap forwards to right now.
+	ps := e.c.GetSymbolAtLocation(n)
+	if n.Parent != nil && ast.IsShorthandPropertyAssignment(n.Parent) {
+		ps = e.c.GetShorthandAssignmentValueSymbol(n.Parent)
+	}
+	if !isWriteTarget(n) && e.isProxyVariable(ps) {
+		if t := e.goTypeOf(n); t != "" && t != Dyn && nilable(t) {
+			return expr{c: "rt.As[" + t + "](" + x.c + ")", t: t}
+		}
+	}
+	return x
+}
+
+// isWriteTarget reports whether identifier n is assigned to.
+func isWriteTarget(n *ast.Node) bool {
+	p := n.Parent
+	return p != nil && ast.IsBinaryExpression(p) && p.AsBinaryExpression().Left == n &&
+		ast.IsAssignmentOperator(p.AsBinaryExpression().OperatorToken.Kind)
+}
+
+func (e *Emitter) identifierValue(n *ast.Node) expr {
 	switch n.Text() {
 	case "undefined":
 		want := e.contextualGoType(n)
@@ -839,7 +862,7 @@ func (e *Emitter) dynamicObjectLiteral(n *ast.Node) expr {
 				parts = append(parts, e.coerce(e.expr(keyExpr), "string", keyExpr), fn.c)
 			case ast.IsGetAccessorDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
 				fn := e.functionLiteral(p, nil)
-				parts = append(parts, strconv.Quote(p.Name().Text()), "("+fn.c+")()")
+				parts = append(parts, strconv.Quote(p.Name().Text()), "rt.TryGet("+fn.c+")")
 			case ast.IsSetAccessorDeclaration(p):
 				continue
 			default:
@@ -872,7 +895,7 @@ func (e *Emitter) dynamicObjectLiteral(n *ast.Node) expr {
 			curKV = append(curKV, strconv.Quote(p.Name().Text()), fn.c)
 		case ast.IsGetAccessorDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
 			fn := e.functionLiteral(p, nil)
-			curKV = append(curKV, strconv.Quote(p.Name().Text()), "("+fn.c+")()")
+			curKV = append(curKV, strconv.Quote(p.Name().Text()), "rt.TryGet("+fn.c+")")
 		case ast.IsSetAccessorDeclaration(p):
 			continue
 		default:
@@ -917,7 +940,7 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 				if r, ok := funcReturnType(fn.t); ok && r != "" {
 					retT = r
 				}
-				val = expr{c: "(" + fn.c + ")()", t: retT}
+				val = expr{c: "rt.TryGet(" + fn.c + ")", t: retT}
 			case ast.IsSetAccessorDeclaration(p):
 				continue
 			default:
@@ -979,7 +1002,7 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 				if r, ok := funcReturnType(fn.t); ok && r != "" {
 					retT = r
 				}
-				stmts = append(stmts, o+"."+f.goName+" = "+e.coerce(expr{c: "(" + fn.c + ")()", t: retT}, f.typ, p))
+				stmts = append(stmts, o+"."+f.goName+" = "+e.coerce(expr{c: "rt.TryGet(" + fn.c + ")", t: retT}, f.typ, p))
 			}
 		case ast.IsSetAccessorDeclaration(p):
 			continue
@@ -1197,6 +1220,20 @@ func (e *Emitter) binary(n *ast.Node) expr {
 			x := num(k)
 			x.c = e.numberCode(k)
 			return x
+		}
+	}
+	nullishCode := func(x expr) bool { return x.c == "rt.Undefined" || x.c == "rt.Null" || x.c == "nil" }
+	if (left.t == "*rt.BigInt" || right.t == "*rt.BigInt") && (nullishCode(left) || nullishCode(right)) {
+		// bigint | undefined compared with undefined/null: a nil check.
+		v := left
+		if nullishCode(left) {
+			v = right
+		}
+		switch op {
+		case "===", "==":
+			return expr{c: "(" + v.c + " == nil)", t: "bool"}
+		case "!==", "!=":
+			return expr{c: "(" + v.c + " != nil)", t: "bool"}
 		}
 	}
 	if left.t == "*rt.BigInt" || right.t == "*rt.BigInt" {
