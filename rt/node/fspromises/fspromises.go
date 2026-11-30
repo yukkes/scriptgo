@@ -483,3 +483,25 @@ func Glob(pattern rt.Value, opts ...rt.Value) *rt.AsyncGenerator[string] {
 
 // Constants is fs/promises constants (same as fs.constants).
 var Constants = nodefs.Constants
+
+// CreateReadStream is filehandle.createReadStream({ start, end, encoding, autoClose }).
+func (h *FileHandle) CreateReadStream(opts ...rt.Value) *nodefs.ReadStream {
+	start, end := 0.0, -1.0
+	autoClose := true
+	enc := ""
+	if len(opts) > 0 && !rt.IsNullish(opts[0]) {
+		if v := rt.GetProp(opts[0], "start"); !rt.IsNullish(v) {
+			start = rt.ToNumber(v)
+		}
+		if v := rt.GetProp(opts[0], "end"); !rt.IsNullish(v) {
+			end = rt.ToNumber(v)
+		}
+		if v := rt.GetProp(opts[0], "autoClose"); !rt.IsNullish(v) {
+			autoClose = rt.Truthy(v)
+		}
+		enc = nodefs.EncodingOf(opts[0])
+	}
+	rs := nodefs.NewFileReadStream(h.f, start, end, autoClose)
+	rs.Encoding = enc
+	return rs
+}

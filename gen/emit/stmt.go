@@ -213,7 +213,7 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 		} else if e.predeclared[d] && t == Dyn {
 			e.line("%s = rt.Undefined", name)
 		}
-		if !top && e.unused(d.Name()) {
+		if !top && e.unused(d.Name()) && name != "_" {
 			e.line("_ = %s", name)
 		}
 	}
@@ -946,6 +946,10 @@ func (e *Emitter) assignment(x *ast.Node) string {
 		if strings.HasPrefix(cur, "rt.GetProp(") || strings.HasPrefix(cur, "rt.GetIndex(") {
 			curT = Dyn
 		}
+		if inner, ok := isOptType(curT); ok {
+			// The checker narrowed the optional slot to defined here.
+			cur, curT = cur+".V", inner
+		}
 		res := e.binaryCode(op, expr{c: cur, t: curT}, right, be.Left, be.Right, x)
 		return e.coerce(expr{c: res, t: binaryResultType(op, expr{t: curT}, right)}, lvT, x)
 	})
@@ -962,10 +966,33 @@ func (e *Emitter) lvalueType(target *ast.Node) string {
 				return f.typ
 			}
 		}
+		// A class field holds its declared type, not the narrowed one.
+		if s := e.c.GetSymbolAtLocation(target.Name()); s != nil && s.ValueDeclaration != nil &&
+			(ast.IsPropertyDeclaration(s.ValueDeclaration) || ast.IsParameterDeclaration(s.ValueDeclaration)) &&
+			(isClassPointer(obj.t) || isClassInterface(obj.t)) {
+			if t := e.m.goType(e.c.GetTypeAtLocation(s.ValueDeclaration.Name())); t != "" {
+				if pd := s.ValueDeclaration; ast.IsPropertyDeclaration(pd) && pd.AsPropertyDeclaration().PostfixToken != nil &&
+					pd.AsPropertyDeclaration().PostfixToken.Kind == ast.KindQuestionToken {
+					if t == "float64" || t == "string" || t == "bool" {
+						return "rt.Opt[" + t + "]"
+					}
+				}
+				return t
+			}
+		}
 	}
 	if ast.IsElementAccessExpression(target) {
 		if el := e.m.arrayElement(e.typeOf(target.Expression())); el != nil {
 			return e.m.goType(el)
+		}
+	}
+	// A local variable holds its declared type, not the narrowed one.
+	if ast.IsIdentifier(target) {
+		if s := e.c.GetSymbolAtLocation(target); s != nil && s.ValueDeclaration != nil && ast.IsVariableDeclaration(s.ValueDeclaration) &&
+			ast.IsIdentifier(s.ValueDeclaration.Name()) {
+			if t := e.declaredType(s.ValueDeclaration); t != "" {
+				return t
+			}
 		}
 	}
 	if t := e.goTypeOf(target); t != "" {

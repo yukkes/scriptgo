@@ -61,7 +61,7 @@ func (e *Emitter) destructure(pattern *ast.Node, src expr, declare bool) {
 		v := e.coerce(part, t, el)
 		if declare {
 			e.line("var %s %s = %s", goName, t, v)
-			if e.unused(name) {
+			if e.unused(name) && goName != "_" {
 				e.line("_ = %s", goName)
 			}
 		} else {
@@ -94,6 +94,12 @@ func (e *Emitter) objectRest(value expr, omit []string, el *ast.Node) expr {
 // memberOf reads a property of a destructured value.
 func (e *Emitter) memberOf(value expr, key string, pattern, el *ast.Node) expr {
 	switch {
+	case e.plan.unions[value.t] != nil:
+		u := e.plan.unions[value.t]
+		if key == u.tagProp {
+			return expr{c: value.c + "." + u.tagMethod + "()", t: "string"}
+		}
+		return expr{c: "rt.GetProp(" + value.c + ", " + strconv.Quote(key) + ")", t: Dyn}
 	case e.plan.structOf(value.t) != nil:
 		st := e.plan.structOf(value.t)
 		if f, ok := st.fieldMap[key]; ok {

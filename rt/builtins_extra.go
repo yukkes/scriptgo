@@ -773,12 +773,38 @@ func (f *Float32Array) Set(i float64, v float64) {
 		f.Data[idx] = float32(v)
 	}
 }
-func (f *Float32Array) Fill(v float64) *Float32Array {
+// Fill is fill(value, start?, end?) with negative indices from the end.
+func (f *Float32Array) Fill(v float64, bounds ...float64) *Float32Array {
 	fv := float32(v)
-	for i := range f.Data {
+	n := len(f.Data)
+	start, end := 0, n
+	if len(bounds) > 0 {
+		start = relIndex(bounds[0], n)
+	}
+	if len(bounds) > 1 {
+		end = relIndex(bounds[1], n)
+	}
+	for i := start; i < end; i++ {
 		f.Data[i] = fv
 	}
 	return f
+}
+
+func relIndex(x float64, n int) int {
+	if x != x {
+		return 0
+	}
+	i := int(x)
+	if x < 0 {
+		i = n + int(x)
+	}
+	if i < 0 {
+		return 0
+	}
+	if i > n {
+		return n
+	}
+	return i
 }
 
 // StrReplaceReDyn implements str.replace(re, replacer) when replacer is dynamic.

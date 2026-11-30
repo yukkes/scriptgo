@@ -17,6 +17,8 @@ import (
 type ReadStream struct {
 	*events.EventEmitter
 	f         *os.File
+	src       io.Reader
+	noClose   bool
 	err       error
 	Path      string
 	BytesRead float64
@@ -38,12 +40,28 @@ func CreateReadStream(path rt.Value, opts ...rt.Value) *ReadStream {
 	return rs
 }
 
+// NewFileReadStream streams bytes [start, end] (inclusive; end < 0 means to
+// EOF) of an open file, as FileHandle.createReadStream does.
+func NewFileReadStream(f *os.File, start, end float64, autoClose bool) *ReadStream {
+	rs := &ReadStream{EventEmitter: events.NewEventEmitter(), Path: f.Name(), Readable: true, f: f, noClose: !autoClose}
+	rs.src = io.NewSectionReader(f, int64(start), 1<<62)
+	if end >= 0 {
+		rs.src = io.LimitReader(rs.src, int64(end)-int64(start)+1)
+	}
+	return rs
+}
+
 func (rs *ReadStream) Read(p []byte) (int, error) {
 	if rs.err != nil {
 		return 0, rs.err
 	}
 	if rs.f == nil || rs.Destroyed {
 		return 0, io.EOF
+	}
+	if rs.src != nil {
+		n, err := rs.src.Read(p)
+		rs.BytesRead += float64(n)
+		return n, err
 	}
 	n, err := rs.f.Read(p)
 	rs.BytesRead += float64(n)
@@ -71,7 +89,7 @@ func (rs *ReadStream) Destroy(_ ...rt.Value) *ReadStream {
 	}
 	rs.Destroyed = true
 	rs.Readable = false
-	if rs.f != nil {
+	if rs.f != nil && !rs.noClose {
 		_ = rs.f.Close()
 	}
 	rt.QueueMicrotask(func() { rs.Emit("close") })

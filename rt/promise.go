@@ -544,3 +544,29 @@ func PromiseMap[A, B any](p *Promise[A], conv func(A) B) *Promise[B] {
 		return conv(Await(p))
 	})
 }
+
+// settleable is any *Promise[T].
+type settleable interface {
+	onSettled(func())
+	outcome() (reason Value, fulfilled bool)
+}
+
+func (p *Promise[T]) outcome() (Value, bool) { return p.reason, p.state == promiseFulfilled }
+
+// PromiseResolveVoidFrom is Promise.resolve(v) where only settlement matters:
+// it adopts v's state when v is a promise, else resolves immediately.
+func PromiseResolveVoidFrom(v Value) *Promise[Void] {
+	s, ok := v.(settleable)
+	if !ok {
+		return PromiseResolveVoid()
+	}
+	out := NewPromise[Void]()
+	s.onSettled(func() {
+		if reason, ok := s.outcome(); ok {
+			out.Resolve(Void{})
+		} else {
+			out.Reject(reason)
+		}
+	})
+	return out
+}

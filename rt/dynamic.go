@@ -346,6 +346,9 @@ func CallDynamic(fn Value, args ...Value) Value {
 		}
 		return f(a)
 	}
+	if res, ok := reflectCall(fn, args); ok {
+		return res
+	}
 	Throw(NewTypeError("value is not a function"))
 	return Undefined
 }

@@ -503,22 +503,84 @@ func (e *TextEncoder) Encode(s string) *Bytes {
 	return &Bytes{Data: []byte(s), IsBuffer: false}
 }
 
-// TextDecoder is the Web/Node TextDecoder.
+// TextDecoder is the Web/Node TextDecoder, including streaming decode.
 type TextDecoder struct {
-	Encoding string
+	Encoding  string
+	Fatal     bool
+	IgnoreBOM bool
+	pending   []byte
+	sawData   bool
 }
 
-func NewTextDecoder(label ...string) *TextDecoder {
+// NewTextDecoder is new TextDecoder(label?, { fatal?, ignoreBOM? }).
+func NewTextDecoder(args ...Value) *TextDecoder {
 	enc := "utf-8"
-	if len(label) > 0 && label[0] != "" {
-		enc = strings.ToLower(label[0])
+	if len(args) > 0 && !IsNullish(args[0]) {
+		if l := ToString(args[0]); l != "" {
+			enc = strings.ToLower(l)
+		}
 	}
-	return &TextDecoder{Encoding: enc}
+	if enc == "utf8" {
+		enc = "utf-8"
+	}
+	d := &TextDecoder{Encoding: enc}
+	if len(args) > 1 && !IsNullish(args[1]) {
+		d.Fatal = Truthy(GetProp(args[1], "fatal"))
+		d.IgnoreBOM = Truthy(GetProp(args[1], "ignoreBOM"))
+	}
+	return d
 }
 
-func (d *TextDecoder) Decode(b *Bytes) string {
-	if b == nil {
-		return ""
+// Decode is decoder.decode(input?, { stream? }). With stream: true an
+// incomplete trailing UTF-8 sequence is kept for the next call.
+func (d *TextDecoder) Decode(args ...Value) string {
+	var data []byte
+	if len(args) > 0 && !IsNullish(args[0]) {
+		switch x := args[0].(type) {
+		case *Bytes:
+			data = x.Data
+		case string:
+			data = []byte(x)
+		}
 	}
-	return b.ToString(d.Encoding)
+	stream := len(args) > 1 && !IsNullish(args[1]) && Truthy(GetProp(args[1], "stream"))
+	if d.Encoding != "utf-8" {
+		return BytesFromSlice(data, true).ToString(d.Encoding)
+	}
+	buf := append(d.pending, data...)
+	d.pending = nil
+	if stream {
+		// Keep an incomplete trailing sequence (at most 3 bytes).
+		cut := len(buf)
+		for i := len(buf) - 1; i >= 0 && i >= len(buf)-3; i-- {
+			b := buf[i]
+			if b&0xC0 == 0x80 {
+				continue
+			}
+			if b >= 0xC0 {
+				need := 2
+				if b >= 0xF0 {
+					need = 4
+				} else if b >= 0xE0 {
+					need = 3
+				}
+				if len(buf)-i < need {
+					cut = i
+				}
+			}
+			break
+		}
+		d.pending = append([]byte(nil), buf[cut:]...)
+		buf = buf[:cut]
+	}
+	if !d.IgnoreBOM && !d.sawData && len(buf) >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF {
+		buf = buf[3:]
+	}
+	if len(buf) > 0 {
+		d.sawData = true
+	}
+	if !stream {
+		d.sawData = false
+	}
+	return BytesFromSlice(buf, true).ToString("utf-8")
 }

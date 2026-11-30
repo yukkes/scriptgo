@@ -382,6 +382,16 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 			return "func(_fn " + fromType + ") " + toType + " { if _fn == nil { return nil }; return func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " } }(" + src + ")"
 		}
 	}
+	if k1, v1, ok := mapTypeArgs(fromType); ok {
+		if k2, v2, ok := mapTypeArgs(toType); ok {
+			return "rt.ConvertMap[" + k1 + ", " + v1 + ", " + k2 + ", " + v2 + "](" + src + ", func(_k " + k1 + ") " + k2 + " { return " + p.convertFieldExpr("_k", k1, k2) + " }, func(_v " + v1 + ") " + v2 + " { return " + p.convertFieldExpr("_v", v1, v2) + " })"
+		}
+	}
+	if strings.HasPrefix(fromType, "*rt.Record[") && strings.HasPrefix(toType, "*rt.Record[") {
+		v1 := fromType[len("*rt.Record[") : len(fromType)-1]
+		v2 := toType[len("*rt.Record[") : len(toType)-1]
+		return "rt.ConvertRecord[" + v1 + ", " + v2 + "](" + src + ", func(_v " + v1 + ") " + v2 + " { return " + p.convertFieldExpr("_v", v1, v2) + " })"
+	}
 	if fromType == Dyn {
 		if toSt := p.structOf(toType); toSt != nil {
 			return p.structFromDyn(toSt) + "(" + src + ")"
@@ -406,7 +416,40 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 		}
 		return src + ".(" + toType + ")"
 	}
+	if fromType != "" && toType != "" && fromType != toType && !strings.HasPrefix(fromType, "func(") {
+		// Unrelated shapes for the same TS value: go through a dynamic value.
+		dyn := "rt.Value(" + src + ")"
+		if _, ok := isOptType(fromType); ok {
+			dyn = src + ".OptValue()"
+		}
+		if toSt := p.structOf(toType); toSt != nil {
+			return "func(_u rt.Value) " + toType + " { if _x, ok := _u.(" + toType + "); ok { return _x }; return " + p.structFromDyn(toSt) + "(_u) }(" + dyn + ")"
+		}
+		return p.convertFieldExpr(dyn, Dyn, toType)
+	}
 	return src
+}
+
+// mapTypeArgs splits *rt.OrderedMap[K, V] into K and V.
+func mapTypeArgs(t string) (string, string, bool) {
+	if !strings.HasPrefix(t, "*rt.OrderedMap[") || !strings.HasSuffix(t, "]") {
+		return "", "", false
+	}
+	inner := t[len("*rt.OrderedMap[") : len(t)-1]
+	depth := 0
+	for i, c := range inner {
+		switch c {
+		case '[', '(':
+			depth++
+		case ']', ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				return strings.TrimSpace(inner[:i]), strings.TrimSpace(inner[i+1:]), true
+			}
+		}
+	}
+	return "", "", false
 }
 
 // EmitTypesFile returns the generated Go source for shared data structs,

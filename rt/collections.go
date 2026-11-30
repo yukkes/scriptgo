@@ -642,3 +642,38 @@ func IterToSlice[T any](v Value, conv func(Value) T) []T {
 	}
 	return out
 }
+
+// ArrayAsValues copies a typed array into an array of dynamic values; a nil
+// array stays nil.
+func ArrayAsValues[T any](a *Array[T]) *Array[Value] {
+	if a == nil {
+		return nil
+	}
+	return NewArray[Value](ToValues(a.Items)...)
+}
+
+// ConvertMap copies a Map into one with other key/value Go types (a typed
+// view of the same entries, in order).
+func ConvertMap[K1, V1, K2, V2 any](m *OrderedMap[K1, V1], fk func(K1) K2, fv func(V1) V2) *OrderedMap[K2, V2] {
+	if m == nil {
+		return nil
+	}
+	out := NewMap[K2, V2]()
+	for k, v := range m.All() {
+		out.Set(fk(k), fv(v))
+	}
+	return out
+}
+
+// ConvertRecord copies a Record into one with another value Go type.
+func ConvertRecord[V1, V2 any](r *Record[V1], fv func(V1) V2) *Record[V2] {
+	if r == nil {
+		return nil
+	}
+	keys := r.keys()
+	vals := make([]V2, len(keys))
+	for i, k := range keys {
+		vals[i] = fv(r.Get(k))
+	}
+	return NewRecord[V2](keys, vals)
+}

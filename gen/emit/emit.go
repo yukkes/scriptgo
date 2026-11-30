@@ -79,6 +79,7 @@ type Emitter struct {
 	inChain     map[*ast.Node]bool
 	predeclared map[*ast.Node]bool
 	hoistedFunc map[*ast.Node]bool
+	objSelf     map[*ast.Node]string
 }
 
 // New prepares an emitter for one module of the plan.
@@ -98,6 +99,7 @@ func New(plan *Plan, m *Module) *Emitter {
 		inChain:       map[*ast.Node]bool{},
 		predeclared:   map[*ast.Node]bool{},
 		hoistedFunc:   map[*ast.Node]bool{},
+		objSelf:       map[*ast.Node]string{},
 	}
 	e.m = &typeMapper{
 		c:         plan.c,

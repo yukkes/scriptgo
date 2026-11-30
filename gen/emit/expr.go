@@ -2,6 +2,7 @@ package emit
 
 import (
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -44,6 +45,8 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 	switch {
 	case want == "" || x.t == want:
 		return x.c
+	case x.c == "nil" && nilable(want):
+		return "nil"
 	case want == "rt.Void" && x.t == "":
 		return "func() rt.Void { " + x.c + "; return rt.Void{} }()"
 	case want == "rt.Void":
@@ -138,7 +141,7 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			return "rt.Map[rt.Value, " + toEl + "](" + x.c + ", func(_e rt.Value, _ float64) " + toEl + " { return " + e.coerce(expr{c: "_e", t: Dyn}, toEl, n) + " })"
 		}
 		if toEl == Dyn {
-			return "rt.NewArray[rt.Value](rt.ToValues(" + x.c + ".Items)...)"
+			return "rt.ArrayAsValues(" + x.c + ")"
 		}
 		if fromSt, toSt := e.plan.structOf(fromEl), e.plan.structOf(toEl); fromSt != nil && toSt != nil {
 			return "rt.Map[" + fromEl + ", " + toEl + "](" + x.c + ", func(_e " + fromEl + ", _ float64) " + toEl + " { return " + e.plan.structConv(fromSt, toSt) + "(_e) })"
@@ -204,6 +207,17 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 	}
 	if x.t == "*rt.Promise["+want+"]" {
 		return "rt.Await(" + x.c + ")"
+	}
+	if _, _, ok := mapTypeArgs(x.t); ok {
+		if _, _, ok := mapTypeArgs(want); ok {
+			return e.plan.convertFieldExpr(x.c, x.t, want)
+		}
+	}
+	if hasPrefix(x.t, "*rt.Record[") && hasPrefix(want, "*rt.Record[") {
+		return e.plan.convertFieldExpr(x.c, x.t, want)
+	}
+	if hasPrefix(x.t, "*rt.Array[*rt.Array[") && hasPrefix(want, "*rt.Array[*rt.Array[") {
+		return e.plan.convertFieldExpr(x.c, x.t, want)
 	}
 	if hasPrefix(x.t, "func(") && hasPrefix(want, "func(") {
 		if adapted, ok := e.adaptFunc(x, want, n); ok {
@@ -401,6 +415,11 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 	case n.Kind == ast.KindNullKeyword:
 		return expr{c: "rt.Null", t: Dyn}
 	case n.Kind == ast.KindThisKeyword:
+		if ol := thisObjectLiteral(n); ol != nil {
+			if name, ok := e.objSelf[ol]; ok {
+				return expr{c: name, t: Dyn}
+			}
+		}
 		// In a class's own methods, this is the struct pointer the method
 		// receives, even when the class is held through its interface.
 		if cls := enclosingClass(n); cls != nil && e.plan.classes[cls] != "" && len(cls.TypeParameters()) == 0 {
@@ -569,6 +588,11 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		if t == "" {
 			t = Dyn
 		}
+		// A Node built-in function taken as a value: its Go signature
+		// (variadic options, loose types) differs from the TS function type.
+		if e.isNodeBuiltinSpec(ref.spec) && strings.HasPrefix(t, "func(") && !isCallee(n) {
+			return expr{c: "rt.AdaptFunc[" + t + "](" + goId + ")", t: t}
+		}
 		return expr{c: goId, t: t}
 	}
 	if s != nil {
@@ -581,6 +605,9 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 				}
 			}
 		}
+	}
+	if x, ok := e.moduleNamespaceValue(n, s); ok {
+		return x
 	}
 	if n.Text() == "process" && e.isLib(s) {
 		e.useAlias("node_process", "scriptgo/rt/node/process")
@@ -600,7 +627,7 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	if n.Text() == "Object" && e.isLib(s) {
 		return expr{c: "rt.ObjectConstructor", t: Dyn}
 	}
-	if e.isLib(s) || s == nil {
+	if e.isLib(s) || s == nil || e.onlyAmbient(s) {
 		switch n.Text() {
 		case "Reflect":
 			return expr{c: "rt.Reflect", t: Dyn}
@@ -737,6 +764,14 @@ func isInsideSpreadAssignment(n *ast.Node) bool {
 func (e *Emitter) objectLiteral(n *ast.Node) expr {
 	if isInsideSpreadAssignment(n) {
 		return e.dynamicObjectLiteral(n)
+	}
+	// Methods that use `this` refer to the object itself: build it as a
+	// dynamic object bound to a variable they capture.
+	if usesOwnThis(n) {
+		self := e.fresh("self")
+		e.objSelf[n] = self
+		obj := e.dynamicObjectLiteral(n)
+		return expr{c: "func() rt.Value { var " + self + " rt.Value; " + self + " = " + obj.c + "; return " + self + " }()", t: Dyn}
 	}
 	ctxType := e.c.GetContextualType(n, checker.ContextFlagsNone)
 	if ctxType != nil && ctxType.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
@@ -1939,4 +1974,133 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 		return "func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " }", true
 	}
 	return "func(" + fnVar + " " + x.t + ") " + want + " { return func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " } }(" + x.c + ")", true
+}
+
+// onlyAmbient reports whether every declaration of s is in a declaration file
+// (globals such as Blob that @types/node and undici-types both declare).
+func (e *Emitter) onlyAmbient(s *ast.Symbol) bool {
+	if s == nil || len(s.Declarations) == 0 {
+		return false
+	}
+	for _, d := range s.Declarations {
+		f := ast.GetSourceFileOfNode(d)
+		if f == nil || !f.IsDeclarationFile {
+			return false
+		}
+	}
+	return true
+}
+
+// isCallee reports whether n is the function expression of a call.
+func isCallee(n *ast.Node) bool {
+	p := n.Parent
+	for p != nil && ast.IsParenthesizedExpression(p) {
+		n, p = p, p.Parent
+	}
+	return p != nil && ast.IsCallExpression(p) && p.Expression() == n
+}
+
+// moduleNamespaceValue builds the namespace object of a program module
+// imported with `import * as ns` when ns is used as a value (not only as
+// ns.member): an object of the module's exported values.
+func (e *Emitter) moduleNamespaceValue(n *ast.Node, s *ast.Symbol) (expr, bool) {
+	if s == nil || s.Flags&ast.SymbolFlagsAlias == 0 {
+		return expr{}, false
+	}
+	if p := n.Parent; p != nil && ast.IsPropertyAccessExpression(p) && p.Expression() == n {
+		return expr{}, false
+	}
+	mod := e.c.GetAliasedSymbol(s)
+	d := e.plan.declarationOf(s)
+	if mod == nil || d == nil || !ast.IsSourceFile(d) {
+		return expr{}, false
+	}
+	if jm := e.plan.byFile[d.AsSourceFile()]; jm == nil || jm.IsJSON {
+		return expr{}, false
+	}
+	type kv struct{ k, v string }
+	var props []kv
+	for _, ex := range e.c.GetExportsOfModule(mod) {
+		target := ex
+		if ex.Flags&ast.SymbolFlagsAlias != 0 {
+			if t := e.c.GetAliasedSymbol(ex); t != nil {
+				target = t
+			}
+		}
+		if target.Flags&ast.SymbolFlagsValue == 0 {
+			continue
+		}
+		decl := e.plan.declarationOf(target)
+		if decl == nil || e.plan.external(decl) {
+			continue
+		}
+		name := e.plan.nameOf(decl)
+		if name == "" {
+			continue
+		}
+		switch {
+		case ast.IsClassDeclaration(decl):
+			if len(decl.TypeParameters()) > 0 {
+				continue
+			}
+			name = "New" + name
+		case ast.IsFunctionDeclaration(decl):
+			if len(decl.TypeParameters()) > 0 {
+				continue
+			}
+		case ast.IsVariableDeclaration(decl):
+		default:
+			continue
+		}
+		props = append(props, kv{ex.Name, name})
+	}
+	sort.Slice(props, func(i, j int) bool { return props[i].k < props[j].k })
+	parts := make([]string, 0, 2*len(props))
+	for _, p := range props {
+		parts = append(parts, strconv.Quote(p.k), "rt.Value("+p.v+")")
+	}
+	return expr{c: "rt.NewObject(" + strings.Join(parts, ", ") + ")", t: Dyn}, true
+}
+
+// thisObjectLiteral returns the object literal whose method `this` (n) is
+// evaluated in, or nil when this belongs to a class or function.
+func thisObjectLiteral(n *ast.Node) *ast.Node {
+	for p := n.Parent; p != nil; p = p.Parent {
+		switch {
+		case ast.IsArrowFunction(p):
+			continue
+		case ast.IsMethodDeclaration(p) || ast.IsGetAccessorDeclaration(p) || ast.IsSetAccessorDeclaration(p):
+			if p.Parent != nil && ast.IsObjectLiteralExpression(p.Parent) {
+				return p.Parent
+			}
+			return nil
+		case ast.IsFunctionExpression(p):
+			if q := p.Parent; q != nil && ast.IsPropertyAssignment(q) && q.Parent != nil && ast.IsObjectLiteralExpression(q.Parent) {
+				return q.Parent
+			}
+			return nil
+		case ast.IsFunctionDeclaration(p) || ast.IsClassDeclaration(p) || ast.IsClassExpression(p) || ast.IsConstructorDeclaration(p):
+			return nil
+		}
+	}
+	return nil
+}
+
+// usesOwnThis reports whether a method of object literal ol uses `this`.
+func usesOwnThis(ol *ast.Node) bool {
+	found := false
+	var visit func(n *ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if found {
+			return true
+		}
+		if n.Kind == ast.KindThisKeyword && thisObjectLiteral(n) == ol {
+			found = true
+			return true
+		}
+		n.ForEachChild(visit)
+		return found
+	}
+	ol.ForEachChild(visit)
+	return found
 }

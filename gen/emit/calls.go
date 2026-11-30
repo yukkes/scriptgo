@@ -411,7 +411,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 			}
 		}
 		if obj.t == "*rt.Float32Array" && method == "fill" {
-			return expr{c: obj.c + ".Fill(" + e.coerce(e.expr(args[0]), "float64", args[0]) + ")", t: "*rt.Float32Array"}
+			return expr{c: obj.c + ".Fill(" + e.variadicArgs(args, "float64", n) + ")", t: "*rt.Float32Array"}
 		}
 		if obj.t == "*rt.Error" && method == "toString" {
 			return expr{c: obj.c + ".JSString()", t: "string"}
@@ -577,7 +577,10 @@ func (e *Emitter) callWSFunc(calleeExpr string, wsSig *wsFuncSigInfo, args []*as
 }
 
 func (e *Emitter) callGenericDecl(calleeExpr string, fnDecl *ast.Node, args []*ast.Node, sig *checker.Signature, n *ast.Node, instRet string) expr {
-	if !e.funcKeepsGenerics(fnDecl) {
+	// Nested functions are Go closures, which cannot be generic: they are
+	// emitted with erased type parameters.
+	nested := ast.IsFunctionDeclaration(fnDecl) && !ast.IsSourceFile(fnDecl.Parent) && !ast.IsModuleBlock(fnDecl.Parent)
+	if nested || !e.funcKeepsGenerics(fnDecl) {
 		savedErase := e.m.eraseTypeParams
 		e.m.eraseTypeParams = true
 		declSig := e.signature(fnDecl)
@@ -615,6 +618,25 @@ func (e *Emitter) callGenericDecl(calleeExpr string, fnDecl *ast.Node, args []*a
 	if !hasTP(declSig.ret) {
 		ret = declSig.ret
 	}
+	// A type parameter seen only as a callback result that is void here
+	// (fn: () => T with () => {...}) cannot be inferred by Go: instantiate
+	// it as rt.Void explicitly and give the callback that result.
+	if len(tps) == 1 {
+		tp := GoName(tps[0].Name().Text())
+		for i, dt := range declSig.types {
+			if dt == "func() "+tp && merged[i] == "func()" {
+				merged[i] = "func() rt.Void"
+				if ret == "" || ret == tp {
+					ret = "rt.Void"
+				}
+				call := calleeExpr + "[rt.Void](" + e.typedArguments(args, merged, sig, n) + ")"
+				if instRet == "" {
+					return expr{c: "func() { _ = " + call + " }()", t: ""}
+				}
+				return expr{c: call, t: ret}
+			}
+		}
+	}
 	return expr{c: calleeExpr + "(" + e.typedArguments(args, merged, sig, n) + ")", t: ret}
 }
 
@@ -651,6 +673,15 @@ func (e *Emitter) boundCall(callee *ast.Node, args []*ast.Node, n *ast.Node, ret
 	method := callee.Name().Text()
 	if ast.IsIdentifier(object) {
 		if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(object)]; ok {
+			// A variable imported from another workspace package is an
+			// ordinary value: call its method like any other value's.
+			if ref.spec.workspace && !ref.isNamespace && !ref.isDefault {
+				if s := e.c.GetSymbolAtLocation(object); s != nil {
+					if t := e.c.GetAliasedSymbol(s); t != nil && t.Flags&ast.SymbolFlagsVariable != 0 && t.Flags&(ast.SymbolFlagsClass|ast.SymbolFlagsNamespace|ast.SymbolFlagsEnum) == 0 {
+						return expr{}, false
+					}
+				}
+			}
 			e.useAlias(ref.spec.Alias, ref.spec.Package)
 			sig := e.c.GetResolvedSignature(n)
 			rtT := retType(sig, "")
@@ -663,6 +694,9 @@ func (e *Emitter) boundCall(callee *ast.Node, args []*ast.Node, n *ast.Node, ret
 				target := ref.spec.Alias + "." + GoExportName(method)
 				if !ref.isNamespace && !ref.isDefault {
 					target = ref.spec.Alias + "." + ref.goIdent() + "." + GoExportName(method)
+					if e.isStaticMember(callee.Name()) {
+						target = ref.spec.Alias + "." + ref.goIdent() + "_" + GoExportName(method)
+					}
 				}
 				if sym := e.c.GetSymbolAtLocation(callee.Name()); sym != nil {
 					if sym.Flags&ast.SymbolFlagsAlias != 0 {
@@ -682,7 +716,11 @@ func (e *Emitter) boundCall(callee *ast.Node, args []*ast.Node, n *ast.Node, ret
 			if ref.isNamespace || ref.isDefault {
 				return expr{c: ref.spec.Alias + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}, true
 			}
-			return expr{c: ref.spec.Alias + "." + ref.goIdent() + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}, true
+			sep := "."
+			if e.isNodeBuiltinSpec(ref.spec) && e.isStaticMember(callee.Name()) {
+				sep = "_"
+			}
+			return expr{c: ref.spec.Alias + "." + ref.goIdent() + sep + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}, true
 		}
 	}
 	if object.Kind == ast.KindSuperKeyword {
@@ -839,6 +877,7 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 	if sig == nil {
 		e.fail(n, "unresolved call")
 	}
+	sig = e.implementationSignature(sig)
 	var out []string
 	params := sig.Parameters()
 	for i, param := range params {
@@ -885,17 +924,27 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 			e.fail(args[i], "spread argument")
 		}
 		if i < len(args) && !(pd.Initializer != nil && isUndefinedLiteral(args[i])) {
-			val := e.coerce(e.expr(args[i]), t, args[i])
 			if pd.Initializer != nil && !e.callerSafe(pd.Initializer) {
-				val = "rt.Some(" + val + ")"
+				// The callee declares rt.Opt[D] with D its own (possibly
+				// erased) parameter type, not this call's instantiation.
+				dt := e.paramType(decl)
+				if inner, ok := isOptType(dt); ok {
+					dt = inner
+				}
+				out = append(out, "rt.Some["+dt+"]("+e.coerce(e.expr(args[i]), dt, args[i])+")")
+				continue
 			}
-			out = append(out, val)
+			out = append(out, e.coerce(e.expr(args[i]), t, args[i]))
 			continue
 		}
 		switch {
 		case pd.Initializer != nil:
 			if !e.callerSafe(pd.Initializer) {
-				out = append(out, "rt.None["+t+"]()")
+				dt := e.paramType(decl)
+				if inner, ok := isOptType(dt); ok {
+					dt = inner
+				}
+				out = append(out, "rt.None["+dt+"]()")
 			} else {
 				out = append(out, e.coerce(e.expr(pd.Initializer), t, pd.Initializer))
 			}
@@ -1441,7 +1490,14 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 					inner = res[len("*rt.Promise[") : len(res)-1]
 				}
 				if inner == "rt.Void" {
-					return expr{c: "rt.PromiseResolveVoid()", t: "*rt.Promise[rt.Void]"}, true
+					switch {
+					case v.t == "*rt.Promise[rt.Void]":
+						return expr{c: v.c, t: v.t}, true
+					case v.t == "" || v.t == "rt.Void":
+						// A void call: run it, then resolve.
+						return expr{c: "func() *rt.Promise[rt.Void] { " + v.c + "; return rt.PromiseResolveVoid() }()", t: "*rt.Promise[rt.Void]"}, true
+					}
+					return expr{c: "rt.PromiseResolveVoidFrom(" + e.coerce(v, Dyn, args[0]) + ")", t: "*rt.Promise[rt.Void]"}, true
 				}
 				return expr{c: "rt.PromiseResolve[" + inner + "](" + e.coerce(v, inner, args[0]) + ")", t: "*rt.Promise[" + inner + "]"}, true
 			case "reject":
@@ -1988,6 +2044,13 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		arrObj := e.expr(object)
 		if arrObj.t == Dyn {
 			arrObj = expr{c: e.coerce(arrObj, arrGoT, object), t: arrGoT}
+		} else if arrGoT == "*rt.Array[rt.Value]" && hasPrefix(arrObj.t, "*rt.Array[") {
+			// Narrowed to any[] (Array.isArray): the Go array keeps its
+			// element type.
+			arrGoT = arrObj.t
+		} else if arrObj.t != arrGoT && hasPrefix(arrObj.t, "*rt.Array[*rt.Array[") && hasPrefix(arrGoT, "*rt.Array[*rt.Array[") {
+			// Tuples from a runtime helper (Object.entries) typed per the TS view.
+			arrObj = expr{c: e.coerce(arrObj, arrGoT, object), t: arrGoT}
 		}
 		arr := arrObj.c
 		elem := arrGoT[len("*rt.Array[") : len(arrGoT)-1]
@@ -2358,10 +2421,7 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 		case "TextEncoder":
 			return expr{c: "rt.NewTextEncoder()", t: "*rt.TextEncoder"}
 		case "TextDecoder":
-			if len(args) > 0 {
-				return expr{c: "rt.NewTextDecoder(" + e.coerce(e.expr(args[0]), "string", args[0]) + ")", t: "*rt.TextDecoder"}
-			}
-			return expr{c: "rt.NewTextDecoder()", t: "*rt.TextDecoder"}
+			return expr{c: "rt.NewTextDecoder(" + e.variadicArgs(args, Dyn, n) + ")", t: "*rt.TextDecoder"}
 		case "Promise":
 			t := e.goTypeOf(n)
 			if strings.Contains(t, Dyn) {
@@ -3034,4 +3094,43 @@ func (e *Emitter) isNodeBuiltinSpec(spec *BindingSpec) bool {
 func isRestParam(p *ast.Symbol) bool {
 	d := p.ValueDeclaration
 	return d != nil && ast.IsParameterDeclaration(d) && d.AsParameterDeclaration().DotDotDotToken != nil
+}
+
+// isStaticMember reports whether a member name refers to a static class member.
+func (e *Emitter) isStaticMember(name *ast.Node) bool {
+	s := e.c.GetSymbolAtLocation(name)
+	if s == nil {
+		return false
+	}
+	for _, d := range s.Declarations {
+		if ast.HasSyntacticModifier(d, ast.ModifierFlagsStatic) {
+			return true
+		}
+	}
+	return false
+}
+
+// implementationSignature maps a call resolved to an overload signature onto
+// the implementation the Go function is emitted from. Arguments bind to the
+// implementation's parameters by position, as in JavaScript.
+func (e *Emitter) implementationSignature(sig *checker.Signature) *checker.Signature {
+	d := sig.Declaration()
+	if d == nil || d.Body() != nil || d.Name() == nil {
+		return sig
+	}
+	if !ast.IsFunctionDeclaration(d) && !ast.IsMethodDeclaration(d) && !ast.IsConstructorDeclaration(d) {
+		return sig
+	}
+	s := e.c.GetSymbolAtLocation(d.Name())
+	if s == nil {
+		return sig
+	}
+	for _, other := range s.Declarations {
+		if other != d && other.Kind == d.Kind && other.Body() != nil {
+			if impl := e.c.GetSignatureFromDeclaration(other); impl != nil {
+				return impl
+			}
+		}
+	}
+	return sig
 }

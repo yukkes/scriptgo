@@ -319,5 +319,16 @@ func AsyncYieldAll[T any](yield func(T), src any) {
 		for _, v := range s.Items {
 			yield(v)
 		}
+	default:
+		// Streams and other async iterables of any element type.
+		if it := asAnyAsyncIter(src); it != nil {
+			for {
+				v, ok := it.nextAny()
+				if !ok {
+					return
+				}
+				yield(As[T](v))
+			}
+		}
 	}
 }
