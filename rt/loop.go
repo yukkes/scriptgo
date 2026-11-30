@@ -284,7 +284,11 @@ func Async[T any](fn func() (T, error)) *Promise[T] {
 		loop.ioDone <- func() {
 			loop.pendingIO--
 			if err != nil {
-				p.Reject(NewError(err.Error()))
+				if th, ok := err.(*Thrown); ok {
+					p.Reject(th.Value)
+				} else {
+					p.Reject(NewError(err.Error()))
+				}
 			} else {
 				p.Resolve(v)
 			}

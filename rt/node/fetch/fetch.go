@@ -67,6 +67,61 @@ func (h *Headers) Entries() *rt.Iter[*rt.Array[string]] {
 	return rt.NewIter(out)
 }
 
+func (h *Headers) GetField(name string) (rt.Value, bool) {
+	switch name {
+	case "get":
+		return func(k rt.Value) rt.Value { return h.Get(rt.ToString(k)) }, true
+	case "has":
+		return func(k rt.Value) rt.Value { return h.Has(rt.ToString(k)) }, true
+	case "set":
+		return func(k, v rt.Value) rt.Value { h.Set(rt.ToString(k), rt.ToString(v)); return rt.Undefined }, true
+	case "append":
+		return func(k, v rt.Value) rt.Value { h.Append(rt.ToString(k), rt.ToString(v)); return rt.Undefined }, true
+	case "delete":
+		return func(k rt.Value) rt.Value { h.Delete(rt.ToString(k)); return rt.Undefined }, true
+	case "entries":
+		return func() rt.Value { return h.Entries() }, true
+	}
+	return nil, false
+}
+func (h *Headers) SetField(string, rt.Value) bool { return false }
+func (h *Headers) HasMethod(name string) bool {
+	_, ok := h.GetField(name)
+	return ok
+}
+func (h *Headers) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
+	switch name {
+	case "get":
+		if len(args) > 0 {
+			return h.Get(rt.ToString(args[0])), true
+		}
+		return rt.Null, true
+	case "has":
+		if len(args) > 0 {
+			return h.Has(rt.ToString(args[0])), true
+		}
+		return false, true
+	case "set":
+		if len(args) >= 2 {
+			h.Set(rt.ToString(args[0]), rt.ToString(args[1]))
+		}
+		return rt.Undefined, true
+	case "append":
+		if len(args) >= 2 {
+			h.Append(rt.ToString(args[0]), rt.ToString(args[1]))
+		}
+		return rt.Undefined, true
+	case "delete":
+		if len(args) > 0 {
+			h.Delete(rt.ToString(args[0]))
+		}
+		return rt.Undefined, true
+	case "entries":
+		return h.Entries(), true
+	}
+	return nil, false
+}
+
 // NewResponse constructs a Fetch Response from a body and optional init object.
 func NewResponse(args ...rt.Value) *Response {
 	status := 200.0
@@ -105,6 +160,51 @@ func NewResponse(args ...rt.Value) *Response {
 		Headers:    hdrs,
 		rawBody:    io.NopCloser(bytes.NewReader(body)),
 	}
+}
+
+// FromHTTPResponse wraps a live *http.Response (preserving streaming body) as a Fetch Response.
+func FromHTTPResponse(resp *http.Response) *Response {
+	if resp == nil {
+		return NewResponse()
+	}
+	return &Response{
+		Status:     float64(resp.StatusCode),
+		StatusText: resp.Status,
+		Ok:         resp.StatusCode >= 200 && resp.StatusCode < 300,
+		Headers:    &Headers{h: resp.Header.Clone()},
+		rawBody:    resp.Body,
+	}
+}
+
+func (r *Response) GetField(name string) (rt.Value, bool) {
+	switch name {
+	case "status":
+		return r.Status, true
+	case "statusText":
+		return r.StatusText, true
+	case "ok":
+		return r.Ok, true
+	case "headers":
+		return r.Headers, true
+	case "body":
+		return r.BodyStream(), true
+	}
+	return nil, false
+}
+func (r *Response) SetField(string, rt.Value) bool { return false }
+func (r *Response) HasMethod(name string) bool {
+	return name == "text" || name == "json" || name == "arrayBuffer"
+}
+func (r *Response) CallMethod(name string, _ ...rt.Value) (rt.Value, bool) {
+	switch name {
+	case "text":
+		return r.Text(), true
+	case "json":
+		return r.Json(), true
+	case "arrayBuffer":
+		return r.ArrayBuffer(), true
+	}
+	return nil, false
 }
 
 // FormData implements a minimal Web Fetch FormData container.
@@ -147,6 +247,21 @@ type Response struct {
 	Url        string
 	Headers    *Headers
 	rawBody    io.ReadCloser
+}
+
+// ArrayBuffer reads the entire body as *rt.Bytes asynchronously.
+func (r *Response) ArrayBuffer() *rt.Promise[*rt.Bytes] {
+	return rt.Async(func() (*rt.Bytes, error) {
+		if r.rawBody == nil {
+			return rt.BytesFromSlice(nil, false), nil
+		}
+		defer r.rawBody.Close()
+		b, err := io.ReadAll(r.rawBody)
+		if err != nil {
+			return nil, err
+		}
+		return rt.BytesFromSlice(b, false), nil
+	})
 }
 
 // Text reads the entire body as UTF-8 text asynchronously.

@@ -2,9 +2,18 @@ package rt
 
 import "os"
 
-// Thrown carries a JavaScript exception through a Go panic.
+// Thrown carries a JavaScript exception through a Go panic or Async rejection.
 type Thrown struct {
 	Value Value
+}
+
+// Error implements Go's error interface so custom JS error objects can be
+// returned directly from rt.Async callbacks without losing their JS type/fields.
+func (t *Thrown) Error() string {
+	if t == nil {
+		return ""
+	}
+	return ToString(t.Value)
 }
 
 // Throw is the throw statement.

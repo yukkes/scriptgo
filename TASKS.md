@@ -142,14 +142,14 @@ PiG と同じ Go ライブラリを薄いアダプタ経由でつなぐ仕組み
 
 - [x] **`[pi-scriptgo]` 全 4 パッケージの `scan` と `bindgen` 断面確定**
   - Pi 1.7.0 の `coding-agent` 依存閉包となる全 8 ワークスペースパッケージ（`schema`, `telemetry`, `tui`, `mcp`, `codemode`, `ai`, `agent`, `coding-agent`）全 633 ファイル・9,274 トップレベル文に対して未対応構文 **0 件（100.00% 通過）** を達成し、`scriptgo bindgen` で全外部 npm 依存の使用 API 断面（`pi-scriptgo/deps/BINDGEN_SURFACE.txt`）を確定。
-- [ ] **`[pi-scriptgo]` 分類 A（Go 定番ライブラリ）のアダプタ作成と単体比較テスト**
-  - `proper-lockfile`（`gofrs/flock`）、`@silvia-odwyer/photon`（`golang.org/x/image`）、`quickjs-wasi`（`tetratelabs/wazero`）、Bedrock SDK（`aws-sdk-go-v2`）、HTTP プロキシ（`net/http`）のアダプタを実装する。
-- [ ] **`[pi-scriptgo]` 分類 B（PiG の純 Go 実装パッケージ）の取り込み自動化とアダプタ作成**
-  - コミットハッシュ・LICENSE・各ファイルの SHA-256（`SOURCE`）を記録して PiG から機械的に同期するスクリプトを作り、`yaml`、`minimatch`、`diff`、`semver`、`ignore`、`cross-spawn`、`hosted-git-info`、`lovely-mermaid`、`typebox`（検証部 + スキーマ構築アダプタ）、`partial-json` を束縛して Node 版との比較テストを通す。
-- [ ] **`[pi-scriptgo]` 分類 C（LLM プロバイダ SDK）の自作 HTTP/SSE アダプタ実装**
-  - `openai`、`@anthropic-ai/sdk`、`@google/genai` について、公式 Go SDK は使わず PiG と同じ `net/http`＋共通 SSE パーサで `bindgen` 抽出断面（POST＋SSE ストリーム）だけを薄く自作し、モック SSE サーバーで Node 版とイベント列を比較する。
-- [ ] **`[pi-scriptgo]` 分類 D（`jiti` 実行時拡張）のホストブリッジ実装**
-  - PiG と同じ Node 子プロセスブリッジを既定実装し、単一バイナリ完結用の `goja` 組み込みオプション（ビルドタグ切替・低優先度）を併設する。
+- [x] **`[pi-scriptgo]` 分類 A（Go 定番ライブラリ）のアダプタ作成と単体比較テスト**
+  - `proper-lockfile`（`gofrs/flock`）、`@silvia-odwyer/photon-node`（`golang.org/x/image`）、`quickjs-wasi`（`tetratelabs/wazero`）、Bedrock SDK（`aws-sdk-go-v2` SigV4 + `eventstream`）、HTTP プロキシ（`http-proxy-agent` / `https-proxy-agent` / `undici` → `net/http`）のアダプタを実装し、`TestCategoryAAdapters` 全 5 スイート通過を確認。
+- [x] **`[pi-scriptgo]` 分類 B（PiG の純 Go 実装パッケージ）の取り込み自動化とアダプタ作成**
+  - コミットハッシュ・LICENSE・各ファイルの SHA-256（`SOURCE`）を記録して PiG（`3fa677f2`）から 194 ファイルを機械同期（`scripts/sync-pig.mjs`）し、`yaml`、`minimatch`、`diff`、`semver`、`ignore`、`cross-spawn`、`hosted-git-info`、`lovely-mermaid`、`typebox` / `typebox/compile`、`partial-json`、`chalk`、`highlight.js`（`chroma/v2`）のアダプタを作成、`TestCategoryBParityWithNode` で Node 24 との完全一致を確認。
+- [x] **`[pi-scriptgo]` 分類 C（LLM プロバイダ SDK）の自作 HTTP/SSE アダプタ実装**
+  - `openai`、`@anthropic-ai/sdk`、`@google/genai` について公式 Go SDK を使わず PiG と同じ `net/http`＋共通 SSE パーサ（`deps/llmsse`）で薄く自作し、`TestCategoryCMockSSEAdapters` でモック SSE サーバー（OpenAI / Anthropic + `APIError` / Gemini）のイベント列・ヘッダ・エラーを検証済み。
+- [x] **`[pi-scriptgo]` 分類 D（`jiti` 実行時拡張）のホストブリッジ実装**
+  - PiG と同じ Node 子プロセスブリッジ（`deps/jiti/jiti_node.go`）を既定実装し、単一バイナリ完結用の `goja` 組み込みオプション（`//go:build goja`、`deps/jiti/jiti_goja.go`）を併設して両ビルドタグで `TestJitiExtensionLoader` 通過を確認。
 - [ ] **`[pi-scriptgo]` マイルストーン 2 検証: Pi 全体の E2E テストと性能・サイズ計測**
   - 完了条件:
     1. Pi 本体のパッチ 0 で単一バイナリ `pi` が生成される。
