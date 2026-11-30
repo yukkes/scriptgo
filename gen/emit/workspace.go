@@ -70,9 +70,9 @@ type WorkspaceTypes struct {
 
 func NewWorkspaceTypes() *WorkspaceTypes {
 	return &WorkspaceTypes{
-		BySym:    map[*ast.Symbol]WorkspaceTypeEntry{},
-		ByName:   map[string]WorkspaceTypeEntry{},
-		FuncSigs: map[*ast.Symbol]WorkspaceFuncEntry{},
+		BySym:       map[*ast.Symbol]WorkspaceTypeEntry{},
+		ByName:      map[string]WorkspaceTypeEntry{},
+		FuncSigs:    map[*ast.Symbol]WorkspaceFuncEntry{},
 		Names:       map[*ast.Symbol]string{},
 		ModuleInits: map[string]string{},
 	}

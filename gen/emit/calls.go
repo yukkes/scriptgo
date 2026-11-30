@@ -2136,6 +2136,13 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: "rt.Map[" + elem + ", " + out + "](" + arr + ", " + arrCb(args[0], out) + ")", t: result}, true
 		case "flatMap":
 			out := result[len("*rt.Array[") : len(result)-1]
+			// A callback returning T | T[] (not always an array) flattens
+			// at run time.
+			if sigs := e.c.GetSignaturesOfType(e.typeOf(args[0]), checker.SignatureKindCall); len(sigs) > 0 {
+				if rt := e.m.goType(e.c.GetReturnTypeOfSignature(sigs[0])); !hasPrefix(rt, "*rt.Array[") {
+					return expr{c: "rt.FlatMapAny[" + elem + ", " + out + "](" + arr + ", " + arrCb(args[0], Dyn) + ", func(_v rt.Value) " + out + " { return " + e.coerce(expr{c: "_v", t: Dyn}, out, args[0]) + " })", t: result}, true
+				}
+			}
 			return expr{c: "rt.FlatMap[" + elem + ", " + out + "](" + arr + ", " + arrCb(args[0], result) + ")", t: result}, true
 		case "filter":
 			if hasPrefix(result, "*rt.Array[") {

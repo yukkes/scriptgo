@@ -45,6 +45,15 @@ type Plan struct {
 	structOrder   []string
 	structBySym   map[*ast.Symbol]string
 	structByShape map[string]string
+	// openShapes are anonymous object types narrowed by type guards
+	// (`(m: { role: string }) => m is SystemMessage`): values typed by them
+	// are wider objects, so they stay dynamic instead of being copied into a
+	// struct that would drop the other properties.
+	openShapes     map[string]bool
+	openShapesDone bool
+	// openSyms are named types implemented by object literals with get/set
+	// accessors: a struct copy would lose the accessors' live behavior.
+	openSyms map[*ast.Symbol]bool
 	resolving     map[*checker.Type]bool
 	anonSeq       int
 	unions        map[string]*unionInfo

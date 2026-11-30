@@ -198,7 +198,7 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			ks = append(ks, strconv.Quote(f.tsName))
 			vs = append(vs, e.coerce(expr{c: v + "." + f.goName, t: f.typ}, valT, n))
 		}
-		return "func(" + v + " *" + fromSt.name + ") " + want + " { return rt.NewRecord[" + valT + "]([]string{" + strings.Join(ks, ", ") + "}, []" + valT + "{" + strings.Join(vs, ", ") + "}) }(" + x.c + ")"
+		return "func(" + v + " *" + fromSt.name + ") " + want + " { if " + v + " == nil { return nil }; return rt.NewRecord[" + valT + "]([]string{" + strings.Join(ks, ", ") + "}, []" + valT + "{" + strings.Join(vs, ", ") + "}) }(" + x.c + ")"
 	}
 	if hasPrefix(x.t, "*rt.Record[") {
 		if toSt := e.plan.structOf(want); toSt != nil {
@@ -2010,7 +2010,9 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 	if isBoundFn {
 		return "func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " }", true
 	}
-	return "func(" + fnVar + " " + x.t + ") " + want + " { return func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " } }(" + x.c + ")", true
+	// An absent (nil) function stays absent instead of becoming a wrapper
+	// that would call nil.
+	return "func(" + fnVar + " " + x.t + ") " + want + " { if " + fnVar + " == nil { return nil }; return func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " } }(" + x.c + ")", true
 }
 
 // onlyAmbient reports whether every declaration of s is in a declaration file

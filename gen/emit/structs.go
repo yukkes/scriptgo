@@ -126,6 +126,16 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 		}
 	}
 
+	p.isOpenShape(t) // ensures openSyms is computed
+	if namedSym != nil && p.openSyms[namedSym] {
+		return ""
+	}
+	if al := t.Alias(); al != nil && p.openSyms[al.Symbol()] {
+		return ""
+	}
+	if s := t.Symbol(); s != nil && p.openSyms[s] {
+		return ""
+	}
 	if namedSym != nil {
 		if name, ok := p.structBySym[namedSym]; ok {
 			return name
@@ -139,6 +149,9 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 		return name
 	}
 
+	if p.isOpenShape(t) {
+		return ""
+	}
 	// Guard against recursive anonymous object types.
 	if p.resolving[t] {
 		return ""
@@ -926,4 +939,138 @@ func (p *Plan) npmDeclared(s *ast.Symbol) bool {
 		}
 	}
 	return true
+}
+
+// isOpenShape reports whether t is an anonymous object type that a type
+// guard narrows (see Plan.openShapes).
+func (p *Plan) isOpenShape(t *checker.Type) bool {
+	if !p.openShapesDone {
+		p.openShapesDone = true
+		p.openShapes = map[string]bool{}
+		p.openSyms = map[*ast.Symbol]bool{}
+		for _, m := range p.Modules {
+			var visit func(n *ast.Node) bool
+			visit = func(n *ast.Node) bool {
+				if ast.IsObjectLiteralExpression(n) && hasAccessorMember(n) {
+					if ct := p.c.GetContextualType(n, checker.ContextFlagsNone); ct != nil {
+						p.markOpenType(ct)
+					}
+				}
+				if ast.IsFunctionLike(n) && n.Type() != nil && n.Type().Kind == ast.KindTypePredicate {
+					pred := n.Type().AsTypePredicateNode()
+					if pred.ParameterName != nil && ast.IsIdentifier(pred.ParameterName) {
+						for _, param := range n.Parameters() {
+							if ast.IsIdentifier(param.Name()) && param.Name().Text() == pred.ParameterName.Text() {
+								pt := p.c.GetTypeAtLocation(param.Name())
+								if key := p.literalShapeKey(pt); key != "" {
+									p.openShapes[key] = true
+								}
+							}
+						}
+					}
+				}
+				n.ForEachChild(visit)
+				return false
+			}
+			m.File.AsNode().ForEachChild(visit)
+		}
+	}
+	if len(p.openShapes) == 0 {
+		return false
+	}
+	key := p.literalShapeKey(t)
+	return key != "" && p.openShapes[key]
+}
+
+// literalShapeKey identifies an anonymous object type (a type literal) by its
+// properties, or "" for other types. Separate `{ role: string }` literals are
+// distinct checker types with the same key.
+func (p *Plan) literalShapeKey(t *checker.Type) string {
+	s := t.Symbol()
+	if t.Flags()&checker.TypeFlagsObject == 0 || s == nil || s.Flags&ast.SymbolFlagsTypeLiteral == 0 {
+		return ""
+	}
+	var parts []string
+	for _, prop := range p.c.GetPropertiesOfType(t) {
+		opt := ""
+		if prop.Flags&ast.SymbolFlagsOptional != 0 {
+			opt = "?"
+		}
+		parts = append(parts, prop.Name+opt+":"+p.c.TypeToString(p.c.GetTypeOfSymbol(prop)))
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ";")
+}
+
+func hasAccessorMember(ol *ast.Node) bool {
+	for _, m := range ol.AsObjectLiteralExpression().Properties.Nodes {
+		if ast.IsGetAccessorDeclaration(m) || ast.IsSetAccessorDeclaration(m) {
+			return true
+		}
+	}
+	return false
+}
+
+// markOpenType records the named types an accessor-backed object stands
+// for: its alias or interface, and the interfaces that alias is built from
+// (Omit<AgentState, ...> & {...} marks AgentState too).
+func (p *Plan) markOpenType(t *checker.Type) {
+	var syms []*ast.Symbol
+	if al := t.Alias(); al != nil && al.Symbol() != nil {
+		syms = append(syms, al.Symbol())
+	}
+	if s := t.Symbol(); s != nil && s.Flags&(ast.SymbolFlagsInterface|ast.SymbolFlagsTypeAlias) != 0 {
+		syms = append(syms, s)
+	}
+	for _, s := range syms {
+		if p.openSyms[s] {
+			continue
+		}
+		p.openSyms[s] = true
+		for _, d := range s.Declarations {
+			if ast.IsTypeAliasDeclaration(d) {
+				p.markTopRefs(d.Type())
+			}
+		}
+	}
+}
+
+func (p *Plan) markTopRefs(tn *ast.Node) {
+	if tn == nil {
+		return
+	}
+	switch {
+	case tn.Kind == ast.KindParenthesizedType:
+		p.markTopRefs(tn.AsParenthesizedTypeNode().Type)
+	case tn.Kind == ast.KindIntersectionType:
+		for _, x := range tn.AsIntersectionTypeNode().Types.Nodes {
+			p.markTopRefs(x)
+		}
+	case tn.Kind == ast.KindTypeReference:
+		ref := tn.AsTypeReferenceNode()
+		s := p.c.GetSymbolAtLocation(ref.TypeName)
+		if s == nil {
+			return
+		}
+		if s.Flags&ast.SymbolFlagsAlias != 0 {
+			if t := p.c.GetAliasedSymbol(s); t != nil {
+				s = t
+			}
+		}
+		switch s.Name {
+		case "Omit", "Pick", "Partial", "Readonly", "Required":
+			if ref.TypeArguments != nil && len(ref.TypeArguments.Nodes) > 0 {
+				p.markTopRefs(ref.TypeArguments.Nodes[0])
+			}
+			return
+		}
+		if !p.openSyms[s] && s.Flags&(ast.SymbolFlagsInterface|ast.SymbolFlagsTypeAlias) != 0 {
+			p.openSyms[s] = true
+			for _, d := range s.Declarations {
+				if ast.IsTypeAliasDeclaration(d) {
+					p.markTopRefs(d.Type())
+				}
+			}
+		}
+	}
 }

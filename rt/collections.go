@@ -694,3 +694,20 @@ func ItemsOf[T any](a *Array[T]) []T {
 	}
 	return a.Items
 }
+
+// FlatMapAny is Array.prototype.flatMap for callbacks whose result may be an
+// array (flattened one level) or a single value (kept as one element).
+func FlatMapAny[T, U any](a *Array[T], f func(T, float64) Value, conv func(Value) U) *Array[U] {
+	var out []U
+	for i, v := range a.Items {
+		r := f(v, float64(i))
+		if al, ok := r.(arrayLike); ok && !isNilPointer(r) {
+			for _, x := range al.inspectValues() {
+				out = append(out, conv(x))
+			}
+			continue
+		}
+		out = append(out, conv(r))
+	}
+	return &Array[U]{Items: out}
+}

@@ -2,9 +2,11 @@ package rt
 
 import (
 	"strings"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // Strings are Go strings holding UTF-8. JavaScript measures and indexes them
@@ -12,12 +14,41 @@ import (
 // take the fast path.
 
 func isASCII(s string) bool {
+	if len(s) >= strCacheMin {
+		return cachedStr(s).ascii
+	}
+	return scanASCII(s)
+}
+
+func scanASCII(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] >= utf8.RuneSelf {
 			return false
 		}
 	}
 	return true
+}
+
+// strCacheMin is the length from which a string's ASCII-ness and UTF-16
+// form are cached, so loops of s.length / s.charCodeAt(i) / s.slice(...)
+// over one long string stay linear.
+const strCacheMin = 256
+
+type strInfo struct {
+	s     string // keeps the backing array alive, so identity is stable
+	ascii bool
+	u     []uint16
+}
+
+var lastStr atomic.Pointer[strInfo]
+
+func cachedStr(s string) *strInfo {
+	if c := lastStr.Load(); c != nil && len(c.s) == len(s) && unsafe.StringData(c.s) == unsafe.StringData(s) {
+		return c
+	}
+	c := &strInfo{s: s, ascii: scanASCII(s)}
+	lastStr.Store(c)
+	return c
 }
 
 // StrLen is the length property of a string.
@@ -32,7 +63,17 @@ func StrLen(s string) float64 {
 	return float64(n)
 }
 
-func units(s string) []uint16 { return utf16.Encode([]rune(s)) }
+func units(s string) []uint16 {
+	if len(s) >= strCacheMin {
+		c := cachedStr(s)
+		if c.u == nil {
+			// Callers only read the slice.
+			c.u = utf16.Encode([]rune(s))
+		}
+		return c.u
+	}
+	return utf16.Encode([]rune(s))
+}
 
 func fromUnits(u []uint16) string { return string(utf16.Decode(u)) }
 
@@ -147,6 +188,13 @@ func StrLastIndexOf(s, sub string, from ...float64) float64 {
 
 // StrCharCodeAt is String.prototype.charCodeAt.
 func StrCharCodeAt(s string, i float64) float64 {
+	if isASCII(s) {
+		n := int(i)
+		if n < 0 || n >= len(s) {
+			return nan()
+		}
+		return float64(s[n])
+	}
 	u := units(s)
 	n := int(i)
 	if n < 0 || n >= len(u) {

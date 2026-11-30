@@ -332,3 +332,20 @@ func AsyncYieldAll[T any](yield func(T), src any) {
 		}
 	}
 }
+
+// adoptAsyncIterable makes the zero AsyncGenerator g yield src's values,
+// converted to T. It lets rt.As view any async iterable (a class with
+// [Symbol.asyncIterator]) as the AsyncGenerator a typed slot expects.
+func (g *AsyncGenerator[T]) adoptAsyncIterable(src anyAsyncIter) {
+	g.body = func(yield func(T)) {
+		for {
+			v, ok := src.nextAny()
+			if !ok {
+				return
+			}
+			yield(As[T](v))
+		}
+	}
+}
+
+type asyncAdopter interface{ adoptAsyncIterable(anyAsyncIter) }

@@ -475,6 +475,11 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			if p.Flags&ast.SymbolFlagsOptional != 0 && (pt == "float64" || pt == "string" || pt == "bool") {
 				pt = "rt.Opt[" + pt + "]"
 			}
+			// A rest parameter is a Go variadic, as in function literals.
+			if d := p.ValueDeclaration; d != nil && ast.IsParameterDeclaration(d) && d.AsParameterDeclaration().DotDotDotToken != nil &&
+				strings.HasPrefix(pt, "*rt.Array[") && strings.HasSuffix(pt, "]") {
+				pt = "..." + pt[len("*rt.Array[") : len(pt)-1]
+			}
 			params = append(params, pt)
 		}
 		ret := m.goType(m.c.GetReturnTypeOfSignature(sig))

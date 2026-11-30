@@ -54,6 +54,16 @@ func As[T any](v Value) T {
 	if out, ok := convertPromise(v, reflect.TypeOf((*T)(nil)).Elem()); ok {
 		return out.Interface().(T)
 	}
+	// An async iterable object where an AsyncGenerator is expected.
+	if t := reflect.TypeOf((*T)(nil)).Elem(); t.Kind() == reflect.Pointer {
+		if it := asAnyAsyncIter(v); it != nil {
+			nv := reflect.New(t.Elem())
+			if ad, ok := nv.Interface().(asyncAdopter); ok {
+				ad.adoptAsyncIterable(it)
+				return nv.Interface().(T)
+			}
+		}
+	}
 	return v.(T)
 }
 
