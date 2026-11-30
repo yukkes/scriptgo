@@ -287,7 +287,7 @@ func Async[T any](fn func() (T, error)) *Promise[T] {
 				if th, ok := err.(*Thrown); ok {
 					p.Reject(th.Value)
 				} else {
-					p.Reject(NewError(err.Error()))
+					p.Reject(ErrorFromGo(err))
 				}
 			} else {
 				p.Resolve(v)

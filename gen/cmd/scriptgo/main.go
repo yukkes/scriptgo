@@ -274,8 +274,9 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 	defer release()
 
 	failed := 0
+	wsTypes := emit.NewWorkspaceTypes()
 	for i, w := range cfg.Workspace {
-		plan := emit.NewPackagePlan(program, c, cfg, i)
+		plan := emit.NewPackagePlan(program, c, cfg, i, wsTypes)
 		var diags []*ast.Diagnostic
 		for _, m := range plan.Modules {
 			diags = append(diags, program.GetSyntacticDiagnostics(ctx, m.File)...)
@@ -334,6 +335,7 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 				return 1
 			}
 		}
+		plan.ExportWorkspaceTypes(w.Name, wsTypes)
 	}
 	if failed > 0 {
 		return 3

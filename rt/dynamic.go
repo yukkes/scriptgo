@@ -240,6 +240,35 @@ func CallMethod(v Value, name string, args ...Value) Value {
 	if name == "toString" {
 		return ToString(v)
 	}
+	if isFuncValue(v) {
+		switch name {
+		case "bind":
+			// this is not modelled for plain Go funcs; only bound arguments apply.
+			bound := []Value(nil)
+			if len(args) > 1 {
+				bound = append(bound, args[1:]...)
+			}
+			if len(bound) == 0 {
+				return v
+			}
+			return func(rest ...Value) Value {
+				return CallDynamic(v, append(append([]Value(nil), bound...), rest...)...)
+			}
+		case "call":
+			if len(args) > 0 {
+				args = args[1:]
+			}
+			return CallDynamic(v, args...)
+		case "apply":
+			var list []Value
+			if len(args) > 1 && !IsNullish(args[1]) {
+				if al, ok := args[1].(arrayLike); ok {
+					list = al.inspectValues()
+				}
+			}
+			return CallDynamic(v, list...)
+		}
+	}
 	if fn := GetProp(v, name); !IsNullish(fn) {
 		return CallDynamic(fn, args...)
 	}

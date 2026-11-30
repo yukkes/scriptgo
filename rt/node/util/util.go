@@ -66,3 +66,18 @@ func Format(args ...rt.Value) string {
 	}
 	return b.String()
 }
+
+// TextDecoder re-exports the global TextDecoder.
+type TextDecoder = rt.TextDecoder
+
+func NewTextDecoder(encoding ...rt.Value) *rt.TextDecoder {
+	enc := "utf-8"
+	if len(encoding) > 0 && !rt.IsNullish(encoding[0]) {
+		enc = rt.ToString(encoding[0])
+	}
+	return rt.NewTextDecoder(enc)
+}
+
+type TextEncoder = rt.TextEncoder
+
+func NewTextEncoder() *rt.TextEncoder { return rt.NewTextEncoder() }

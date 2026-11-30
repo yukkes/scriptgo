@@ -14,7 +14,7 @@ import (
 func hasPrefix(s, p string) bool { return strings.HasPrefix(s, p) }
 
 func nilable(t string) bool {
-	return hasPrefix(t, "*") || hasPrefix(t, "func(") || isClassInterface(t)
+	return hasPrefix(t, "*") || hasPrefix(t, "func(") || isClassInterface(t) || (hasPrefix(t, "ws_") && strings.Contains(t, "."))
 }
 
 // isClassInterface reports whether t is the interface of a class in a
@@ -551,20 +551,33 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		if ref.isNamespace {
 			return expr{c: "rt.NewObject()", t: Dyn}
 		}
-		goId := ref.spec.Alias + "." + GoExportName(ref.exportName)
+		goId := ref.spec.Alias + "." + ref.goIdent()
 		if ref.spec.dynSet[ref.exportName] {
 			return expr{c: goId, t: Dyn}
+		}
+		if strings.HasPrefix(ref.spec.Alias, "ws_") {
+			sym := s
+			if sym.Flags&ast.SymbolFlagsAlias != 0 {
+				if aliased := e.c.GetAliasedSymbol(sym); aliased != nil {
+					sym = aliased
+				}
+			}
+			if wsSig := e.plan.wsFuncSigs[sym]; wsSig != nil && len(wsSig.typeParams) == 0 {
+				return expr{c: goId, t: "func(" + strings.Join(wsSig.paramTypes, ", ") + ")" + retSuffix(wsSig.retType)}
+			}
 		}
 		if t == "" {
 			t = Dyn
 		}
 		return expr{c: goId, t: t}
 	}
-	if s != nil && s.ValueDeclaration != nil {
-		if ic := s.ValueDeclaration; ast.IsImportClause(ic) && ic.Parent != nil && ast.IsImportDeclaration(ic.Parent) {
-			if spec := ic.Parent.AsImportDeclaration().ModuleSpecifier; spec != nil {
-				if jm := e.plan.moduleOf(spec); jm != nil && jm.IsJSON {
-					return expr{c: jm.JSONVar, t: Dyn}
+	if s != nil {
+		for _, decl := range s.Declarations {
+			if ast.IsImportClause(decl) && decl.Parent != nil && ast.IsImportDeclaration(decl.Parent) {
+				if spec := decl.Parent.AsImportDeclaration().ModuleSpecifier; spec != nil {
+					if jm := e.plan.moduleOf(spec); jm != nil && jm.IsJSON {
+						return expr{c: jm.JSONVar, t: Dyn}
+					}
 				}
 			}
 		}
@@ -587,6 +600,16 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	if n.Text() == "Object" && e.isLib(s) {
 		return expr{c: "rt.ObjectConstructor", t: Dyn}
 	}
+	if e.isLib(s) || s == nil {
+		switch n.Text() {
+		case "Reflect":
+			return expr{c: "rt.Reflect", t: Dyn}
+		case "Blob":
+			return expr{c: "rt.Value(rt.BlobConstructor)", t: Dyn}
+		case "encodeURIComponent", "decodeURIComponent", "encodeURI", "decodeURI":
+			return expr{c: "rt." + GoExportName(n.Text()), t: "func(string) string"}
+		}
+	}
 	if d := e.plan.declarationOf(s); d != nil {
 		if top := e.plan.nameOf(d); top != "" {
 			name = top
@@ -604,8 +627,25 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			if d.Parent != nil && ast.IsCatchClause(d.Parent) {
 				declT = Dyn
 			}
-			if e.plan.unions[declT] != nil && t != declT && e.plan.structOf(t) != nil {
-				return expr{c: name + ".(" + t + ")", t: t}
+			if u := e.plan.unions[declT]; u != nil && t != declT {
+				// Prefer the union's own variant struct matched by the narrowed
+				// discriminant literal so cross-package workspace unions assert to
+				// their actual variant type (e.g. *ws_ai.Obj10) instead of a local Obj.
+				if nt := e.typeOf(n); nt != nil {
+					if prop := e.c.GetPropertyOfType(nt, u.tagProp); prop != nil {
+						if pt := e.c.GetTypeOfSymbol(prop); pt != nil && pt.IsStringLiteral() {
+							if tagVal, ok := pt.AsLiteralType().Value().(string); ok {
+								if vst := u.variants[tagVal]; vst != nil {
+									vt := "*" + vst.name
+									return expr{c: name + ".(" + vt + ")", t: vt}
+								}
+							}
+						}
+					}
+				}
+				if e.plan.structOf(t) != nil && !strings.Contains(declT, ".") {
+					return expr{c: name + ".(" + t + ")", t: t}
+				}
 			}
 			t = declT
 		}
@@ -1862,7 +1902,31 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 			callArgs = append(callArgs, zeroOf(fromP[i]))
 		}
 	}
-	call := fnVar + "(" + strings.Join(callArgs, ", ") + ")"
+	// If n is a bound Node/adapter function (whose Go signature may use
+	// variadics for optional trailing params), invoke it directly inside the
+	// wrapper instead of binding it to TS's inferred fixed-arity func type.
+	isBoundFn := (strings.HasPrefix(x.c, "node_") || strings.HasPrefix(x.c, "bind_")) && !strings.ContainsAny(x.c, " ()[]{}+-*/=")
+	if !isBoundFn && n != nil {
+		if ast.IsIdentifier(n) {
+			if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(n)]; ok && !strings.HasPrefix(ref.spec.Alias, "ws_") {
+				isBoundFn = true
+			}
+		} else if ast.IsPropertyAccessExpression(n) && ast.IsIdentifier(n.Expression()) {
+			if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(n.Expression())]; ok && !strings.HasPrefix(ref.spec.Alias, "ws_") {
+				isBoundFn = true
+			}
+		}
+	}
+	var call string
+	if isBoundFn {
+		var fwd []string
+		for i := range toP {
+			fwd = append(fwd, callArgs[i])
+		}
+		call = x.c + "(" + strings.Join(fwd, ", ") + ")"
+	} else {
+		call = fnVar + "(" + strings.Join(callArgs, ", ") + ")"
+	}
 	var body string
 	if toR == "" {
 		body = call
@@ -1870,6 +1934,9 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 		body = call + "; return " + zeroOf(toR)
 	} else {
 		body = "return " + e.coerce(expr{c: call, t: fromR}, toR, n)
+	}
+	if isBoundFn {
+		return "func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " }", true
 	}
 	return "func(" + fnVar + " " + x.t + ") " + want + " { return func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " } }(" + x.c + ")", true
 }

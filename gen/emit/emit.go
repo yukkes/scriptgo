@@ -54,30 +54,31 @@ type Emitter struct {
 	TypedExprs  int
 	DynExprs    int
 
-	program    *compiler.Program
-	plan       *Plan
-	module     *Module
-	c          *checker.Checker
-	sf         *ast.SourceFile
-	m          *typeMapper
+	program       *compiler.Program
+	plan          *Plan
+	module        *Module
+	c             *checker.Checker
+	sf            *ast.SourceFile
+	m             *typeMapper
 	lines         []string
 	pkgLines      []string
 	indent        int
 	imports       map[string]bool
 	importAliases map[string]string // alias -> goPkgPath
 	refs          map[*ast.Symbol]int
-	topLevel   map[*ast.Symbol]bool
-	returnType   []string
-	tryStack     []*tryCtx
-	genYieldType string
-	genAsync     bool
-	tmp          int
+	topLevel      map[*ast.Symbol]bool
+	returnType    []string
+	tryStack      []*tryCtx
+	genYieldType  string
+	genAsync      bool
+	tmp           int
 	// preset holds the value an optional chain already evaluated for a node,
 	// and plainRoot the `?.` nodes inside the chain being translated.
 	preset      map[*ast.Node]expr
 	plainRoot   map[*ast.Node]bool
 	inChain     map[*ast.Node]bool
 	predeclared map[*ast.Node]bool
+	hoistedFunc map[*ast.Node]bool
 }
 
 // New prepares an emitter for one module of the plan.
@@ -96,6 +97,7 @@ func New(plan *Plan, m *Module) *Emitter {
 		plainRoot:     map[*ast.Node]bool{},
 		inChain:       map[*ast.Node]bool{},
 		predeclared:   map[*ast.Node]bool{},
+		hoistedFunc:   map[*ast.Node]bool{},
 	}
 	e.m = &typeMapper{
 		c:         plan.c,
@@ -314,6 +316,14 @@ func (e *Emitter) EmitFile(entry bool) string {
 	for i := range e.imports {
 		imports = append(imports, "\t\""+i+"\"")
 	}
+	// Types of other workspace packages (e.g. shared object shapes) can be
+	// named without an import having been recorded; the body check below keeps
+	// only those actually referenced.
+	for _, spec := range e.plan.wsDirBindings {
+		if _, ok := e.importAliases[spec.Alias]; !ok {
+			e.importAliases[spec.Alias] = spec.Package
+		}
+	}
 	for alias, pkg := range e.importAliases {
 		if strings.Contains(bodyText, alias+".") {
 			imports = append(imports, "\t"+alias+" \""+pkg+"\"")
@@ -508,24 +518,7 @@ func (e *Emitter) functionDeclaration(n *ast.Node) {
 		e.fail(n, "function without name")
 	}
 	tps := n.TypeParameters()
-	keepGeneric := false
-	if len(tps) > 0 {
-		// Keep Go generics only when every type parameter appears in the Go parameter
-		// types so Go can infer them at call sites without explicit type arguments.
-		pop := e.pushTypeParams(n)
-		probe := e.signature(n)
-		pop()
-		allInParams := true
-		paramStr := strings.Join(probe.types, " ")
-		for _, tp := range tps {
-			name := GoName(tp.Name().Text())
-			if !containsGoIdent(paramStr, name) {
-				allInParams = false
-				break
-			}
-		}
-		keepGeneric = allInParams
-	}
+	keepGeneric := e.funcKeepsGenerics(n)
 	var tp string
 	if keepGeneric {
 		defer e.pushTypeParams(n)()
@@ -536,10 +529,44 @@ func (e *Emitter) functionDeclaration(n *ast.Node) {
 		defer func() { e.m.eraseTypeParams = savedErase }()
 	}
 	sig := e.signature(n)
-	e.line("func %s%s(%s)%s {", e.plan.nameOf(n), tp, sig.params, retSuffix(sig.ret))
+	goFnName := e.plan.nameOf(n)
+	if e.plan.Exported && isExportedGoIdent(goFnName) && n.Name() != nil {
+		if sym := e.c.GetSymbolAtLocation(n.Name()); sym != nil {
+			var tpNames []string
+			if keepGeneric {
+				for _, tparam := range tps {
+					tpNames = append(tpNames, GoName(tparam.Name().Text()))
+				}
+			}
+			e.plan.exportedFuncs[sym] = emittedFuncSig{
+				paramTypes: append([]string(nil), sig.types...),
+				retType:    sig.ret,
+				typeParams: tpNames,
+			}
+		}
+	}
+	e.line("func %s%s(%s)%s {", goFnName, tp, sig.params, retSuffix(sig.ret))
 	e.emitFuncBody(n, n.Body(), sig)
 	e.line("}")
 	e.line("")
+}
+
+func (e *Emitter) funcKeepsGenerics(n *ast.Node) bool {
+	tps := n.TypeParameters()
+	if len(tps) == 0 {
+		return false
+	}
+	pop := e.pushTypeParams(n)
+	probe := e.signature(n)
+	pop()
+	paramStr := strings.Join(probe.types, " ")
+	for _, tp := range tps {
+		name := GoName(tp.Name().Text())
+		if !containsGoIdent(paramStr, name) {
+			return false
+		}
+	}
+	return true
 }
 
 func containsGoIdent(s, ident string) bool {
@@ -551,7 +578,8 @@ func containsGoIdent(s, ident string) bool {
 	}
 	for i := 0; i+len(ident) <= len(s); i++ {
 		if s[i:i+len(ident)] == ident {
-			leftOk := i == 0 || !isId(s[i-1])
+			// A qualified name (rt.Value) is not the bare identifier.
+			leftOk := i == 0 || (!isId(s[i-1]) && s[i-1] != '.')
 			rightOk := i+len(ident) == len(s) || !isId(s[i+len(ident)])
 			if leftOk && rightOk {
 				return true
@@ -611,7 +639,10 @@ func (e *Emitter) emitFuncBody(n, body *ast.Node, sig signature) {
 		inner = sig.ret[len("*rt.Promise[") : len(sig.ret)-1]
 	}
 	e.indent++
-	if inner == "rt.Void" {
+	if sig.ret == "" {
+		innerSig.ret = ""
+		e.line("_ = rt.RunAsyncVoid(func() {")
+	} else if inner == "rt.Void" {
 		innerSig.ret = ""
 		e.line("return rt.RunAsyncVoid(func() {")
 	} else {

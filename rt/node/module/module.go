@@ -13,6 +13,11 @@ func (r *RequireFunc) Resolve(id string) string {
 	return ""
 }
 
+func (r *RequireFunc) Call(id string) rt.Value {
+	rt.Throw(rt.NewError("Dynamic require is not available in scriptgo: " + id))
+	return rt.Undefined
+}
+
 func CreateRequire(url rt.Value) *RequireFunc {
 	return &RequireFunc{BaseURL: rt.ToString(url)}
 }

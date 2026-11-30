@@ -145,6 +145,20 @@ func StrictEquals(a, b Value) bool {
 	if isUndefined(a) {
 		return isUndefined(b)
 	}
+	if isFuncValue(a) || isFuncValue(b) {
+		return SameFunc(a, b)
+	}
+	return safeEqual(a, b)
+}
+
+// safeEqual is a == b that treats uncomparable dynamic types (slices, maps,
+// structs holding them) by identity instead of panicking.
+func safeEqual(a, b Value) (eq bool) {
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
 	return a == b
 }
 

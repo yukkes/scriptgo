@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/big"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -328,7 +329,7 @@ func (a *BigInt) Pow(b *BigInt) *BigInt {
 	}
 	return &BigInt{V: new(big.Int).Exp(a.V, b.V, nil)}
 }
-func (a *BigInt) Neg() *BigInt          { return &BigInt{V: new(big.Int).Neg(a.V)} }
+func (a *BigInt) Neg() *BigInt             { return &BigInt{V: new(big.Int).Neg(a.V)} }
 func (a *BigInt) BitAnd(b *BigInt) *BigInt { return &BigInt{V: new(big.Int).And(a.V, b.V)} }
 func (a *BigInt) BitOr(b *BigInt) *BigInt  { return &BigInt{V: new(big.Int).Or(a.V, b.V)} }
 func (a *BigInt) BitXor(b *BigInt) *BigInt { return &BigInt{V: new(big.Int).Xor(a.V, b.V)} }
@@ -346,7 +347,7 @@ func NewWeakMap[K any, V any]() *WeakMap[K, V] {
 	return &WeakMap[K, V]{m: NewMap[K, V]()}
 }
 
-func (w *WeakMap[K, V]) Get(k K) V         { return w.m.Get(k) }
+func (w *WeakMap[K, V]) Get(k K) V          { return w.m.Get(k) }
 func (w *WeakMap[K, V]) GetValue(k K) Value { return w.m.GetValue(k) }
 func (w *WeakMap[K, V]) Set(k K, v V) *WeakMap[K, V] {
 	w.m.Set(k, v)
@@ -633,9 +634,20 @@ func NewUint16Array(arg ...Value) *Uint16Array {
 	return &Uint16Array{Data: out}
 }
 
-func (u *Uint16Array) Length() float64          { return float64(len(u.Data)) }
-func (u *Uint16Array) At(i float64) float64     { idx := int(i); if idx < 0 || idx >= len(u.Data) { return 0 }; return float64(u.Data[idx]) }
-func (u *Uint16Array) Set(i float64, v float64) { idx := int(i); if idx >= 0 && idx < len(u.Data) { u.Data[idx] = uint16(v) } }
+func (u *Uint16Array) Length() float64 { return float64(len(u.Data)) }
+func (u *Uint16Array) At(i float64) float64 {
+	idx := int(i)
+	if idx < 0 || idx >= len(u.Data) {
+		return 0
+	}
+	return float64(u.Data[idx])
+}
+func (u *Uint16Array) Set(i float64, v float64) {
+	idx := int(i)
+	if idx >= 0 && idx < len(u.Data) {
+		u.Data[idx] = uint16(v)
+	}
+}
 
 // Blob is a minimal Web/Node Blob container.
 type Blob struct {
@@ -673,9 +685,11 @@ func NewBlob(parts ...Value) *Blob {
 	return &Blob{Data: data, Type: typ, Size: float64(len(data))}
 }
 
-func (b *Blob) Text() *Promise[string]         { return PromiseResolve(string(b.Data)) }
-func (b *Blob) ArrayBuffer() *Promise[*Bytes]  { return PromiseResolve(BytesFromSlice(append([]byte(nil), b.Data...), false)) }
-func (b *Blob) Bytes() *Promise[*Bytes]        { return b.ArrayBuffer() }
+func (b *Blob) Text() *Promise[string] { return PromiseResolve(string(b.Data)) }
+func (b *Blob) ArrayBuffer() *Promise[*Bytes] {
+	return PromiseResolve(BytesFromSlice(append([]byte(nil), b.Data...), false))
+}
+func (b *Blob) Bytes() *Promise[*Bytes] { return b.ArrayBuffer() }
 
 // NumberToPrecision implements Number.prototype.toPrecision(digits?).
 func NumberToPrecision(n float64, digits ...float64) string {
@@ -716,7 +730,7 @@ type WeakSet[T any] struct {
 	s *OrderedSet[T]
 }
 
-func NewWeakSet[T any]() *WeakSet[T]     { return &WeakSet[T]{s: NewSet[T]()} }
+func NewWeakSet[T any]() *WeakSet[T]      { return &WeakSet[T]{s: NewSet[T]()} }
 func (w *WeakSet[T]) Add(v T) *WeakSet[T] { w.s.Add(v); return w }
 func (w *WeakSet[T]) Has(v T) bool        { return w.s.Has(v) }
 func (w *WeakSet[T]) Delete(v T) bool     { return w.s.Delete(v) }
@@ -745,9 +759,20 @@ func NewFloat32Array(arg ...Value) *Float32Array {
 	return &Float32Array{Data: out}
 }
 
-func (f *Float32Array) Length() float64             { return float64(len(f.Data)) }
-func (f *Float32Array) At(i float64) float64        { idx := int(i); if idx < 0 || idx >= len(f.Data) { return 0 }; return float64(f.Data[idx]) }
-func (f *Float32Array) Set(i float64, v float64)    { idx := int(i); if idx >= 0 && idx < len(f.Data) { f.Data[idx] = float32(v) } }
+func (f *Float32Array) Length() float64 { return float64(len(f.Data)) }
+func (f *Float32Array) At(i float64) float64 {
+	idx := int(i)
+	if idx < 0 || idx >= len(f.Data) {
+		return 0
+	}
+	return float64(f.Data[idx])
+}
+func (f *Float32Array) Set(i float64, v float64) {
+	idx := int(i)
+	if idx >= 0 && idx < len(f.Data) {
+		f.Data[idx] = float32(v)
+	}
+}
 func (f *Float32Array) Fill(v float64) *Float32Array {
 	fv := float32(v)
 	for i := range f.Data {
@@ -782,7 +807,18 @@ func AsyncIterValues(v Value) *AsyncGenerator[Value] {
 				yield(r.Value)
 			}
 		}
-		if g, ok := v.(interface{ AsyncIterator() *AsyncGenerator[string] }); ok {
+		if it := asAnyAsyncIter(v); it != nil {
+			for {
+				val, ok := it.nextAny()
+				if !ok {
+					return
+				}
+				yield(val)
+			}
+		}
+		if g, ok := v.(interface {
+			AsyncIterator() *AsyncGenerator[string]
+		}); ok {
 			ag := g.AsyncIterator()
 			for {
 				r := Await(ag.Next())
@@ -906,6 +942,42 @@ func ObjectKeysAny(v Value) []string {
 			ks[i] = NumberToString(float64(i))
 		}
 		return ks
+	}
+	return nil
+}
+
+// ArrayBufferIsView implements ArrayBuffer.isView(arg).
+func ArrayBufferIsView(v Value) bool {
+	switch v.(type) {
+	case *Bytes, *Int32Array, *Float32Array, *Uint16Array, *DataView:
+		return true
+	}
+	return false
+}
+
+// anyAsyncIter is an AsyncGenerator of any element type.
+type anyAsyncIter interface{ nextAny() (Value, bool) }
+
+func (g *AsyncGenerator[T]) nextAny() (Value, bool) {
+	r := Await(g.Next())
+	if r.Done {
+		return nil, false
+	}
+	return r.Value, true
+}
+
+// asAnyAsyncIter returns v as an async iterator when it is an AsyncGenerator
+// or has an AsyncIterator() method returning one (streams, readline).
+func asAnyAsyncIter(v Value) anyAsyncIter {
+	if it, ok := v.(anyAsyncIter); ok {
+		return it
+	}
+	m := reflect.ValueOf(v).MethodByName("AsyncIterator")
+	if !m.IsValid() || m.Type().NumIn() != 0 || m.Type().NumOut() != 1 {
+		return nil
+	}
+	if it, ok := m.Call(nil)[0].Interface().(anyAsyncIter); ok {
+		return it
 	}
 	return nil
 }

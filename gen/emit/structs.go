@@ -87,9 +87,12 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 		return ""
 	}
 	if s := t.Symbol(); s != nil {
-		if s.Flags&ast.SymbolFlagsClass != 0 || m.isLib(s) || p.implemented[s] {
+		if s.Flags&ast.SymbolFlagsClass != 0 || m.isLib(s) || p.implemented[s] || p.npmDeclared(s) {
 			return ""
 		}
+	}
+	if al := t.Alias(); al != nil && p.npmDeclared(al.Symbol()) {
+		return ""
 	}
 	props := p.c.GetPropertiesOfType(t)
 	if len(props) == 0 {
@@ -179,6 +182,10 @@ func (p *Plan) allocStructName(sym *ast.Symbol) string {
 		}
 	}
 	name := stem + "_" + sym.Name
+	if p.Exported {
+		// Other workspace packages may need to name this type.
+		name = GoExportName(stem) + "_" + sym.Name
+	}
 	for p.usedNames[name] {
 		name += "_"
 	}
@@ -253,7 +260,7 @@ func (p *Plan) structConv(from, to *structInfo) string {
 	if fn, ok := p.convNames[key]; ok {
 		return fn
 	}
-	fn := "conv_" + from.name + "_to_" + to.name
+	fn := "conv_" + strings.ReplaceAll(from.name, ".", "_") + "_to_" + strings.ReplaceAll(to.name, ".", "_")
 	p.convNames[key] = fn
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("func %s(v *%s) *%s {\n", fn, from.name, to.name))
@@ -279,7 +286,7 @@ func (p *Plan) structFromDyn(to *structInfo) string {
 	if fn, ok := p.convNames[key]; ok {
 		return fn
 	}
-	fn := "as_" + to.name
+	fn := "as_" + strings.ReplaceAll(to.name, ".", "_")
 	p.convNames[key] = fn
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("func %s(v rt.Value) *%s {\n", fn, to.name))
@@ -320,6 +327,28 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 	}
 	if fromSt, toSt := p.structOf(fromType), p.structOf(toType); fromSt != nil && toSt != nil {
 		return p.structConv(fromSt, toSt) + "(" + src + ")"
+	}
+	if p.unions[fromType] != nil {
+		if toSt := p.structOf(toType); toSt != nil {
+			return "func(_u rt.Value) " + toType + " { if _x, ok := _u.(" + toType + "); ok { return _x }; return " + p.structFromDyn(toSt) + "(_u) }(" + src + ")"
+		}
+		if toU := p.unions[toType]; toU != nil {
+			return p.unionFromDyn(toU) + "(" + src + ")"
+		}
+	}
+	if strings.HasPrefix(fromType, "*rt.Record[") {
+		if toSt := p.structOf(toType); toSt != nil {
+			return p.structFromDyn(toSt) + "(" + src + ")"
+		}
+	}
+	if strings.HasPrefix(toType, "*rt.Record[") && (p.structOf(fromType) != nil || fromType == Dyn) {
+		valT := toType[len("*rt.Record[") : len(toType)-1]
+		return "rt.RecordFromDyn[" + valT + "](" + src + ", func(_v rt.Value) " + valT + " { return " + p.convertFieldExpr("_v", Dyn, valT) + " })"
+	}
+	if strings.HasPrefix(fromType, "*rt.Promise[") && strings.HasPrefix(toType, "*rt.Promise[") {
+		fromEl := fromType[len("*rt.Promise[") : len(fromType)-1]
+		toEl := toType[len("*rt.Promise[") : len(toType)-1]
+		return "rt.PromiseMap[" + fromEl + ", " + toEl + "](" + src + ", func(_v " + fromEl + ") " + toEl + " { return " + p.convertFieldExpr("_v", fromEl, toEl) + " })"
 	}
 	if strings.HasPrefix(fromType, "*rt.Array[") && strings.HasPrefix(toType, "*rt.Array[") {
 		fromEl := fromType[len("*rt.Array[") : len(fromType)-1]
@@ -669,14 +698,28 @@ func (p *Plan) resolveDiscriminatedUnion(t *checker.Type, m *typeMapper) string 
 	if len(members) < 2 {
 		return ""
 	}
-	// Resolve every branch to a struct first.
+	// Resolve every branch to a struct first (preferring already-bound workspace structs).
 	branchStructs := make([]*structInfo, len(members))
 	for i, b := range members {
-		stName := p.resolveStruct(b, m)
-		if stName == "" {
-			return ""
+		var st *structInfo
+		if s := b.Symbol(); s != nil {
+			if bi := p.lookupBoundType(s); bi != nil {
+				if found := p.structOf(bi.goType); found != nil {
+					if m.onBoundUse != nil {
+						m.onBoundUse(bi.spec)
+					}
+					st = found
+				}
+			}
 		}
-		branchStructs[i] = p.structs[stName]
+		if st == nil {
+			stName := p.resolveStruct(b, m)
+			if stName == "" {
+				return ""
+			}
+			st = p.structs[stName]
+		}
+		branchStructs[i] = st
 	}
 	// Find a candidate tag property present with distinct string literals across all branches.
 	candidates := []string{"type", "kind", "role", "tag"}
@@ -731,6 +774,19 @@ func (p *Plan) resolveDiscriminatedUnion(t *checker.Type, m *typeMapper) string 
 	if name, ok := p.unionByKey[key]; ok {
 		return name
 	}
+	if bi, ok := p.wsUnionsByKey[key]; ok {
+		if m.onBoundUse != nil {
+			m.onBoundUse(bi.spec)
+		}
+		return bi.goType
+	}
+	// Do not define a new local discriminated union over foreign package structs
+	// (Go forbids defining methods on types from another package).
+	for _, st := range branchStructs {
+		if strings.Contains(st.name, ".") {
+			return ""
+		}
+	}
 
 	var name string
 	if al := t.Alias(); al != nil && al.Symbol() != nil && len(al.TypeArguments()) == 0 && !m.isLib(al.Symbol()) {
@@ -748,7 +804,7 @@ func (p *Plan) resolveDiscriminatedUnion(t *checker.Type, m *typeMapper) string 
 	u := &unionInfo{
 		name:      name,
 		tagProp:   tagProp,
-		tagMethod: "tag_" + fieldGoName(tagProp),
+		tagMethod: "Tag_" + fieldGoName(tagProp),
 		variants:  map[string]*structInfo{},
 	}
 	for i, st := range branchStructs {
@@ -766,6 +822,9 @@ func (p *Plan) resolveDiscriminatedUnion(t *checker.Type, m *typeMapper) string 
 		}
 	}
 	p.unionByKey[key] = name
+	if al := t.Alias(); al != nil && al.Symbol() != nil && len(al.TypeArguments()) == 0 && !m.isLib(al.Symbol()) {
+		p.unionBySym[al.Symbol()] = name
+	}
 	p.unions[name] = u
 	p.unionOrder = append(p.unionOrder, name)
 	return name
@@ -777,7 +836,7 @@ func (p *Plan) unionFromDyn(u *unionInfo) string {
 	if fn, ok := p.convNames[key]; ok {
 		return fn
 	}
-	fn := "as_" + u.name
+	fn := "as_" + strings.ReplaceAll(u.name, ".", "_")
 	p.convNames[key] = fn
 	var tags []string
 	for tag := range u.variants {
@@ -797,4 +856,24 @@ func (p *Plan) unionFromDyn(u *unionInfo) string {
 	p.convOrder = append(p.convOrder, key)
 	p.convBodies[key] = b.String()
 	return fn
+}
+
+// npmDeclared reports whether every declaration of s lives in a third-party npm
+// package (outside @types). Such object types are owned by a bound Go adapter,
+// which exchanges them as dynamic values rather than scriptgo-shaped structs.
+func (p *Plan) npmDeclared(s *ast.Symbol) bool {
+	if s == nil || len(s.Declarations) == 0 {
+		return false
+	}
+	for _, d := range s.Declarations {
+		f := ast.GetSourceFileOfNode(d)
+		if f == nil {
+			return false
+		}
+		name := f.FileName()
+		if !strings.Contains(name, "/node_modules/") || strings.Contains(name, "/node_modules/@types/") {
+			return false
+		}
+	}
+	return true
 }

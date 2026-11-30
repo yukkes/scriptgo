@@ -3,18 +3,12 @@ package rt
 // Must unwraps a Go (T, error) return value for a binding adapter, throwing
 // a JavaScript Error when err is non-nil.
 func Must[T any](v T, err error) T {
-	if err != nil {
-		Throw(NewError(err.Error()))
-	}
+	ThrowGo(err)
 	return v
 }
 
 // Must0 converts a Go error into a JavaScript Error throw when non-nil.
-func Must0(err error) {
-	if err != nil {
-		Throw(NewError(err.Error()))
-	}
-}
+func Must0(err error) { ThrowGo(err) }
 
 // FromSlice wraps a Go slice into a JavaScript *Array[T] without copying.
 func FromSlice[T any](items []T) *Array[T] {

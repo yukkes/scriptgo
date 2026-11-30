@@ -20,6 +20,16 @@ func (e *Emitter) memberPropGoName(nameNode *ast.Node) string {
 	if ast.IsPrivateIdentifier(nameNode) {
 		return privateGoName(nameNode.Text())
 	}
+	// Members inherited from a class of another workspace package carry that
+	// package's exported member names.
+	if s := e.c.GetSymbolAtLocation(nameNode); s != nil && s.ValueDeclaration != nil {
+		if f := ast.GetSourceFileOfNode(s.ValueDeclaration); f != nil && e.plan.byFile[f] == nil {
+			// Also Error's name/message/stack on classes extending Error.
+			if !f.IsDeclarationFile || e.program.IsSourceFileDefaultLibrary(f.Path()) {
+				return GoExportName(nameNode.Text())
+			}
+		}
+	}
 	return e.plan.memberGoName(nameNode.Text())
 }
 
@@ -38,7 +48,7 @@ func (e *Emitter) dynamicImport(args []*ast.Node, n *ast.Node) expr {
 					if exports := e.c.GetExportsOfModule(sym); exports != nil {
 						for _, exp := range exports {
 							ed := e.plan.declarationOf(exp)
-							if ed == nil {
+							if ed == nil || ast.IsClassDeclaration(ed) {
 								continue
 							}
 							goName := e.plan.nameOf(ed)
@@ -125,6 +135,22 @@ func (e *Emitter) call(n *ast.Node) expr {
 			sig := e.c.GetResolvedSignature(n)
 			return expr{c: fn.c + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, fn.t)}
 		}
+		// X.prototype.m.call(obj, ...args) invokes obj's own m dynamically.
+		if name := callee.Name().Text(); (name == "call" || name == "apply") && len(args) > 0 &&
+			ast.IsPropertyAccessExpression(callee.Expression()) {
+			inner := callee.Expression()
+			if ast.IsPropertyAccessExpression(inner.Expression()) && inner.Expression().Name().Text() == "prototype" {
+				target := e.coerce(e.expr(args[0]), Dyn, args[0])
+				m := strconv.Quote(inner.Name().Text())
+				if name == "apply" {
+					if len(args) > 1 {
+						return expr{c: "rt.CallMethod(" + target + ", " + m + ", rt.IterValues(" + e.coerce(e.expr(args[1]), Dyn, args[1]) + ")...)", t: Dyn}
+					}
+					return expr{c: "rt.CallMethod(" + target + ", " + m + ")", t: Dyn}
+				}
+				return expr{c: "rt.CallMethod(" + target + ", " + m + commaList(e.variadicArgs(args[1:], Dyn, n)) + ")", t: Dyn}
+			}
+		}
 		if x, ok := e.boundCall(callee, args, n, retType); ok {
 			return x
 		}
@@ -178,7 +204,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 				target := obj.c
 				if isClassInterface(obj.t) {
 					if decl := e.declaringClass(sym); decl != nil {
-						target = obj.c + ".as" + e.plan.nameOf(decl) + "()"
+						target = obj.c + ".As" + e.plan.nameOf(decl) + "()"
 					}
 				}
 				return expr{c: target + "." + e.memberPropGoName(callee.Name()) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
@@ -255,6 +281,9 @@ func (e *Emitter) call(n *ast.Node) expr {
 				rtT = rtOverride
 			} else if spec.dynSet[method] {
 				rtT = Dyn
+			}
+			if strings.HasPrefix(spec.Alias, "ws_") {
+				return expr{c: obj.c + "." + GoExportName(method) + "(" + e.arguments(args, sig, n) + ")", t: rtT}
 			}
 			return expr{c: obj.c + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}
 		}
@@ -402,7 +431,22 @@ func (e *Emitter) call(n *ast.Node) expr {
 			} else if ref.spec.dynSet[ref.exportName] {
 				rtT = Dyn
 			}
-			return expr{c: ref.spec.Alias + "." + GoExportName(ref.exportName) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}
+			if strings.HasPrefix(ref.spec.Alias, "ws_") {
+				target := ref.spec.Alias + "." + ref.goIdent()
+				if sym := e.c.GetSymbolAtLocation(callee); sym != nil {
+					if aliased := e.c.GetAliasedSymbol(sym); aliased != nil {
+						sym = aliased
+					}
+					if wsSig := e.plan.wsFuncSigs[sym]; wsSig != nil {
+						return e.callWSFunc(target, wsSig, args, sig, n, rtT)
+					}
+				}
+				if sig != nil && sig.Declaration() != nil && len(sig.Declaration().TypeParameters()) > 0 {
+					return e.callGenericDecl(target, sig.Declaration(), args, sig, n, rtT)
+				}
+				return expr{c: target + "(" + e.arguments(args, sig, n) + ")", t: rtT}
+			}
+			return expr{c: ref.spec.Alias + "." + ref.goIdent() + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}
 		}
 		if name, lib := e.libIdentifier(callee); lib {
 			return e.globalFunction(name, args, n)
@@ -424,13 +468,16 @@ func (e *Emitter) call(n *ast.Node) expr {
 			}
 		}
 		sig := e.c.GetResolvedSignature(n)
-		isFnDecl := false
+		var fnDecl *ast.Node
 		if sym := e.c.GetSymbolAtLocation(callee); sym != nil {
 			if d := e.plan.declarationOf(sym); d != nil && ast.IsFunctionDeclaration(d) {
-				isFnDecl = true
+				fnDecl = d
 			}
 		}
-		if !isFnDecl && hasPrefix(target.t, "func(") {
+		if fnDecl != nil && len(fnDecl.TypeParameters()) > 0 {
+			return e.callGenericDecl(target.c, fnDecl, args, sig, n, retType(sig, target.t))
+		}
+		if fnDecl == nil && hasPrefix(target.t, "func(") {
 			hasSpread := false
 			for _, a := range args {
 				if ast.IsSpreadElement(a) {
@@ -462,13 +509,16 @@ func (e *Emitter) call(n *ast.Node) expr {
 			}
 		}
 		sig := e.c.GetResolvedSignature(n)
-		isFnDecl := false
+		var fnDecl *ast.Node
 		if sym := e.c.GetSymbolAtLocation(callee); sym != nil {
 			if d := e.plan.declarationOf(sym); d != nil && ast.IsFunctionDeclaration(d) {
-				isFnDecl = true
+				fnDecl = d
 			}
 		}
-		if !isFnDecl && hasPrefix(target.t, "func(") {
+		if fnDecl != nil && len(fnDecl.TypeParameters()) > 0 {
+			return e.callGenericDecl(target.c, fnDecl, args, sig, n, retType(sig, target.t))
+		}
+		if fnDecl == nil && hasPrefix(target.t, "func(") {
 			hasSpread := false
 			for _, a := range args {
 				if ast.IsSpreadElement(a) {
@@ -490,6 +540,82 @@ func (e *Emitter) call(n *ast.Node) expr {
 	}
 	e.fail(n, "call of "+callee.Kind.String())
 	return expr{}
+}
+
+func (e *Emitter) callWSFunc(calleeExpr string, wsSig *wsFuncSigInfo, args []*ast.Node, sig *checker.Signature, n *ast.Node, instRet string) expr {
+	hasTP := func(t string) bool {
+		for _, tp := range wsSig.typeParams {
+			if containsGoIdent(t, tp) {
+				return true
+			}
+		}
+		return false
+	}
+	merged := make([]string, len(wsSig.paramTypes))
+	var instParams []*ast.Symbol
+	if sig != nil {
+		instParams = sig.Parameters()
+	}
+	for i, dt := range wsSig.paramTypes {
+		if !hasTP(dt) {
+			merged[i] = dt
+		} else if i < len(instParams) {
+			pt := e.m.goType(e.c.GetTypeOfSymbol(instParams[i]))
+			if pt == "" {
+				pt = Dyn
+			}
+			merged[i] = pt
+		} else {
+			merged[i] = Dyn
+		}
+	}
+	ret := instRet
+	if !hasTP(wsSig.retType) {
+		ret = wsSig.retType
+	}
+	return expr{c: calleeExpr + "(" + e.typedArguments(args, merged, sig, n) + ")", t: ret}
+}
+
+func (e *Emitter) callGenericDecl(calleeExpr string, fnDecl *ast.Node, args []*ast.Node, sig *checker.Signature, n *ast.Node, instRet string) expr {
+	if !e.funcKeepsGenerics(fnDecl) {
+		savedErase := e.m.eraseTypeParams
+		e.m.eraseTypeParams = true
+		declSig := e.signature(fnDecl)
+		e.m.eraseTypeParams = savedErase
+		return expr{c: calleeExpr + "(" + e.typedArguments(args, declSig.types, sig, n) + ")", t: declSig.ret}
+	}
+	pop := e.pushTypeParams(fnDecl)
+	declSig := e.signature(fnDecl)
+	pop()
+	tps := fnDecl.TypeParameters()
+	hasTP := func(t string) bool {
+		for _, tp := range tps {
+			if containsGoIdent(t, GoName(tp.Name().Text())) {
+				return true
+			}
+		}
+		return false
+	}
+	merged := make([]string, len(declSig.types))
+	instParams := sig.Parameters()
+	for i, dt := range declSig.types {
+		if !hasTP(dt) {
+			merged[i] = dt
+		} else if i < len(instParams) {
+			pt := e.m.goType(e.c.GetTypeOfSymbol(instParams[i]))
+			if pt == "" {
+				pt = Dyn
+			}
+			merged[i] = pt
+		} else {
+			merged[i] = Dyn
+		}
+	}
+	ret := instRet
+	if !hasTP(declSig.ret) {
+		ret = declSig.ret
+	}
+	return expr{c: calleeExpr + "(" + e.typedArguments(args, merged, sig, n) + ")", t: ret}
 }
 
 func commaList(s string) string {
@@ -533,10 +659,30 @@ func (e *Emitter) boundCall(callee *ast.Node, args []*ast.Node, n *ast.Node, ret
 			} else if ref.spec.dynSet[method] {
 				rtT = Dyn
 			}
+			if strings.HasPrefix(ref.spec.Alias, "ws_") {
+				target := ref.spec.Alias + "." + GoExportName(method)
+				if !ref.isNamespace && !ref.isDefault {
+					target = ref.spec.Alias + "." + ref.goIdent() + "." + GoExportName(method)
+				}
+				if sym := e.c.GetSymbolAtLocation(callee.Name()); sym != nil {
+					if sym.Flags&ast.SymbolFlagsAlias != 0 {
+						if aliased := e.c.GetAliasedSymbol(sym); aliased != nil {
+							sym = aliased
+						}
+					}
+					if wsSig := e.plan.wsFuncSigs[sym]; wsSig != nil {
+						return e.callWSFunc(target, wsSig, args, sig, n, rtT), true
+					}
+				}
+				if sig != nil && sig.Declaration() != nil && len(sig.Declaration().TypeParameters()) > 0 {
+					return e.callGenericDecl(target, sig.Declaration(), args, sig, n, rtT), true
+				}
+				return expr{c: target + "(" + e.arguments(args, sig, n) + ")", t: rtT}, true
+			}
 			if ref.isNamespace || ref.isDefault {
 				return expr{c: ref.spec.Alias + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}, true
 			}
-			return expr{c: ref.spec.Alias + "." + GoExportName(ref.exportName) + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}, true
+			return expr{c: ref.spec.Alias + "." + ref.goIdent() + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}, true
 		}
 	}
 	if object.Kind == ast.KindSuperKeyword {
@@ -556,6 +702,9 @@ func (e *Emitter) boundCall(callee *ast.Node, args []*ast.Node, n *ast.Node, ret
 			rtT = rtOverride
 		} else if spec.dynSet[method] {
 			rtT = Dyn
+		}
+		if strings.HasPrefix(spec.Alias, "ws_") {
+			return expr{c: obj.c + "." + GoExportName(method) + "(" + e.arguments(args, sig, n) + ")", t: rtT}, true
 		}
 		return expr{c: obj.c + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}, true
 	}
@@ -646,6 +795,19 @@ func (e *Emitter) typedArguments(args []*ast.Node, paramTypes []string, sig *che
 				out = append(out, rest)
 			}
 			return strings.Join(out, ", ")
+		}
+		// A rest parameter held as an array parameter (func(*rt.Array[T]))
+		// receives the remaining arguments packed into one array.
+		if i == len(paramTypes)-1 && i < len(sigParams) && hasPrefix(pt, "*rt.Array[") && isRestParam(sigParams[i]) {
+			el := pt[len("*rt.Array[") : len(pt)-1]
+			hasSpread := false
+			for _, a := range args[min(i, len(args)):] {
+				hasSpread = hasSpread || ast.IsSpreadElement(a)
+			}
+			if !hasSpread {
+				out = append(out, "rt.NewArray["+el+"]("+e.variadicArgs(args[min(i, len(args)):], el, n)+")")
+				return strings.Join(out, ", ")
+			}
 		}
 		if i < len(args) {
 			if isUndefinedLiteral(args[i]) {
@@ -912,6 +1074,38 @@ func (e *Emitter) callback(arg *ast.Node, paramTypes []string, retType string) s
 	want := "func(" + strings.Join(paramTypes, ", ") + ")" + retSuffix(retType)
 	if fn.t == want {
 		return fn.c
+	}
+	if fnGoParams, fnGoRet, ok := parseGoFuncSig(fn.t); ok {
+		var decls, callArgs []string
+		for i, pt := range paramTypes {
+			if i < len(fnGoParams) && !strings.HasPrefix(fnGoParams[i], "...") {
+				p := e.fresh("p")
+				decls = append(decls, p+" "+pt)
+				callArgs = append(callArgs, e.coerce(expr{c: p, t: pt}, fnGoParams[i], arg))
+			} else if len(fnGoParams) > 0 && strings.HasPrefix(fnGoParams[len(fnGoParams)-1], "...") {
+				p := e.fresh("p")
+				decls = append(decls, p+" "+pt)
+				el := fnGoParams[len(fnGoParams)-1][3:]
+				callArgs = append(callArgs, e.coerce(expr{c: p, t: pt}, el, arg))
+			} else {
+				decls = append(decls, "_ "+pt)
+			}
+		}
+		for i := len(callArgs); i < len(fnGoParams); i++ {
+			if strings.HasPrefix(fnGoParams[i], "...") {
+				break
+			}
+			callArgs = append(callArgs, zeroOf(fnGoParams[i]))
+		}
+		call := fn.c + "(" + strings.Join(callArgs, ", ") + ")"
+		if retType == "" {
+			return "func(" + strings.Join(decls, ", ") + ") { " + call + " }"
+		}
+		res := e.coerce(expr{c: call, t: fnGoRet}, retType, arg)
+		if retType == "bool" && fnGoRet != "bool" {
+			res = e.truthy(expr{c: call, t: fnGoRet}, arg)
+		}
+		return "func(" + strings.Join(decls, ", ") + ") " + retType + " { return " + res + " }"
 	}
 	sigs := e.c.GetSignaturesOfType(e.typeOf(arg), checker.SignatureKindCall)
 	if len(sigs) == 0 {
@@ -1357,6 +1551,9 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			case "entries":
 				if len(args) == 1 {
 					r := e.expr(args[0])
+					if r.t == "*rt.Record[string]" {
+						return expr{c: "rt.StringEntries(" + r.c + ")", t: "*rt.Array[*rt.Array[string]]"}, true
+					}
 					if hasPrefix(r.t, "*rt.Record[") {
 						return expr{c: r.c + ".Entries()", t: "*rt.Array[*rt.Array[rt.Value]]"}, true
 					}
@@ -1413,6 +1610,11 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				}
 			}
 			e.fail(n, "Object."+method)
+		case "ArrayBuffer":
+			if method == "isView" && len(args) == 1 {
+				return expr{c: "rt.ArrayBufferIsView(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "bool"}, true
+			}
+			e.fail(n, "ArrayBuffer."+method)
 		}
 	}
 	if object.Kind == ast.KindSuperKeyword {
@@ -1572,7 +1774,7 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		}
 	}
 	if e.m.goType(objType) == "*node_fetch.Headers" {
-		h := e.expr(object).c
+		h := e.coerce(e.expr(object), "*node_fetch.Headers", object)
 		switch method {
 		case "get":
 			return expr{c: h + ".Get(" + strArg(0) + ")", t: Dyn}, true
@@ -1646,16 +1848,17 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		if len(args) == 0 {
 			return expr{c: `""`, t: "string"}, true
 		}
-		return expr{c: e.expr(object).c + ".Decode(" + e.coerce(e.expr(args[0]), "*rt.Bytes", args[0]) + ")", t: "string"}, true
+		return expr{c: e.coerce(e.expr(object), "*rt.TextDecoder", object) + ".Decode(" + e.coerce(e.expr(args[0]), "*rt.Bytes", args[0]) + ")", t: "string"}, true
 	}
 	if e.m.goType(objType) == "*rt.AbortController" && method == "abort" {
+		acObj := e.coerce(e.expr(object), "*rt.AbortController", object)
 		if len(args) > 0 {
-			return expr{c: e.expr(object).c + ".Abort(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")"}, true
+			return expr{c: acObj + ".Abort(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")"}, true
 		}
-		return expr{c: e.expr(object).c + ".Abort()"}, true
+		return expr{c: acObj + ".Abort()"}, true
 	}
 	if e.m.goType(objType) == "*rt.AbortSignal" {
-		sigObj := e.expr(object).c
+		sigObj := e.coerce(e.expr(object), "*rt.AbortSignal", object)
 		switch method {
 		case "throwIfAborted":
 			return expr{c: sigObj + ".ThrowIfAborted()"}, true
@@ -1864,6 +2067,13 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			out := result[len("*rt.Array[") : len(result)-1]
 			return expr{c: "rt.FlatMap[" + elem + ", " + out + "](" + arr + ", " + arrCb(args[0], result) + ")", t: result}, true
 		case "filter":
+			if hasPrefix(result, "*rt.Array[") {
+				dstEl := result[len("*rt.Array[") : len(result)-1]
+				if dstEl != elem && dstEl != "" {
+					conv := e.plan.convertFieldExpr("_e", elem, dstEl)
+					return expr{c: "rt.FilterAs[" + elem + ", " + dstEl + "](" + arr + ", " + arrCb(args[0], "bool") + ", func(_e " + elem + ") " + dstEl + " { return " + conv + " })", t: result}, true
+				}
+			}
 			return expr{c: arr + ".Filter(" + arrCb(args[0], "bool") + ")", t: "*rt.Array[" + elem + "]"}, true
 		case "forEach":
 			return expr{c: arr + ".ForEach(" + arrCb(args[0], "") + ")"}, true
@@ -2050,7 +2260,16 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 				goType = ref.spec.Alias + "." + custom
 			}
 		}
-		return expr{c: ref.spec.Alias + ".New" + goName + "(" + e.boundArguments(args, sig, n) + ")", t: goType}
+		argList := e.boundArguments(args, sig, n)
+		if ref.spec.workspace {
+			// Workspace classes are emitted by scriptgo itself: their
+			// constructors take every declared parameter, like local ones.
+			argList = e.arguments(args, sig, n)
+			if t := e.goTypeOf(n); strings.HasPrefix(t, goType+"[") {
+				return expr{c: ref.spec.Alias + ".New" + goName + t[len(goType):] + "(" + argList + ")", t: t}
+			}
+		}
+		return expr{c: ref.spec.Alias + ".New" + goName + "(" + argList + ")", t: goType}
 	}
 	name, lib := e.libIdentifier(ne.Expression)
 	if lib {
@@ -2412,7 +2631,15 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 			if ref.isNamespace || ref.isDefault {
 				return expr{c: ref.spec.Alias + "." + GoExportName(prop), t: t}
 			}
-			return expr{c: ref.spec.Alias + "." + GoExportName(ref.exportName) + "." + GoExportName(prop), t: t}
+			if e.isNodeBuiltinSpec(ref.spec) || ref.spec.workspace {
+				// A static member of an imported class is a package-level
+				// Class_member, as scriptgo emits static members.
+				if ps := e.c.GetSymbolAtLocation(n.Name()); ps != nil && ps.ValueDeclaration != nil &&
+					ast.HasSyntacticModifier(ps.ValueDeclaration, ast.ModifierFlagsStatic) {
+					return expr{c: ref.spec.Alias + "." + ref.goIdent() + "_" + GoExportName(prop), t: t}
+				}
+			}
+			return expr{c: ref.spec.Alias + "." + ref.goIdent() + "." + GoExportName(prop), t: t}
 		}
 	}
 	name := n.Name().Text()
@@ -2581,9 +2808,38 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		}
 		return expr{c: "rt.GetProp(" + obj.c + ", " + strconv.Quote(name) + ")", t: Dyn}
 	case e.plan.isBoundType(obj.t) != nil:
-		t := e.goTypeOf(n)
+		var t string
+		if s := e.c.GetSymbolAtLocation(n.Name()); s != nil {
+			t = e.m.goType(e.c.GetTypeOfSymbol(s))
+		}
+		if t == "" {
+			t = e.goTypeOf(n)
+		}
 		if t == "" {
 			t = Dyn
+		}
+		if spec := e.plan.isBoundType(obj.t); !spec.workspace && e.isNodeBuiltinSpec(spec) {
+			// A Node built-in method read as a value (to save, bind or
+			// compare it) goes through the object's dynamic properties, so
+			// a replacement assigned to it is observed.
+			if s := e.c.GetSymbolAtLocation(n.Name()); s != nil && s.Flags&ast.SymbolFlagsMethod != 0 {
+				return expr{c: "rt.GetProp(" + obj.c + ", " + strconv.Quote(name) + ")", t: Dyn}
+			}
+			// Runtime fields may be held more loosely (rt.Value) than the
+			// overload-dependent TS type: convert to the TS type explicitly.
+			if t != Dyn && !strings.HasPrefix(t, "func(") {
+				field := expr{c: obj.c + "." + GoExportName(name), t: Dyn}
+				return expr{c: e.coerce(field, t, n), t: t}
+			}
+		}
+		if spec := e.plan.isBoundType(obj.t); spec.workspace {
+			s := e.c.GetSymbolAtLocation(n.Name())
+			if s != nil && s.Flags&ast.SymbolFlagsGetAccessor != 0 {
+				return expr{c: obj.c + ".Get_" + name + "()", t: t}
+			}
+			if recv := e.wsFieldReceiver(obj, s); recv != "" {
+				return expr{c: recv + "." + GoExportName(name), t: t}
+			}
 		}
 		return expr{c: obj.c + "." + GoExportName(name), t: t}
 	case isClassPointer(obj.t) || isClassInterface(obj.t):
@@ -2594,7 +2850,7 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 			if object.Kind == ast.KindThisKeyword {
 				target = e.virtualThis(n.Name())
 			}
-			getName := "get_" + name
+			getName := "Get_" + name
 			if ast.IsPrivateIdentifier(n.Name()) {
 				getName = "get_" + privateGoName(n.Name().Text())
 			}
@@ -2621,7 +2877,7 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		if isClassInterface(obj.t) {
 			// A field is read through the declaring class's struct.
 			if decl := e.declaringClass(s); decl != nil {
-				return expr{c: obj.c + ".as" + e.plan.nameOf(decl) + "()." + goProp, t: t}
+				return expr{c: obj.c + ".As" + e.plan.nameOf(decl) + "()." + goProp, t: t}
 			}
 			return expr{c: "rt.GetProp(" + obj.c + ", " + strconv.Quote(name) + ")", t: Dyn}
 		}
@@ -2734,4 +2990,48 @@ func enclosingClass(n *ast.Node) *ast.Node {
 		}
 	}
 	return nil
+}
+
+// wsFieldReceiver returns the receiver through which a field of a class owned
+// by another workspace package is reached when obj is held through that
+// class's hierarchy interface (pkg.XLike): obj.AsDecl(). It returns "" when obj
+// is not such an interface or s is not a field.
+func (e *Emitter) wsFieldReceiver(obj expr, s *ast.Symbol) string {
+	if s == nil || s.ValueDeclaration == nil || !strings.HasSuffix(obj.t, "Like") || strings.HasPrefix(obj.t, "*") {
+		return ""
+	}
+	if !ast.IsPropertyDeclaration(s.ValueDeclaration) && !ast.IsParameterDeclaration(s.ValueDeclaration) {
+		return ""
+	}
+	decl := e.declaringClass(s)
+	if decl == nil || decl.Name() == nil {
+		return ""
+	}
+	cs := e.c.GetSymbolAtLocation(decl.Name())
+	if cs == nil {
+		return ""
+	}
+	info := e.plan.boundTypes[cs]
+	if info == nil {
+		return ""
+	}
+	gt := strings.TrimPrefix(info.goType, "*")
+	if i := strings.IndexByte(gt, '['); i >= 0 {
+		gt = gt[:i]
+	}
+	if i := strings.LastIndexByte(gt, '.'); i >= 0 {
+		gt = gt[i+1:]
+	}
+	return obj.c + ".As" + strings.TrimSuffix(gt, "Like") + "()"
+}
+
+// isNodeBuiltinSpec reports whether spec binds a Node.js built-in module.
+func (e *Emitter) isNodeBuiltinSpec(spec *BindingSpec) bool {
+	return spec != nil && strings.HasPrefix(spec.Package, "scriptgo/rt/node/")
+}
+
+// isRestParam reports whether a signature parameter is a ...rest parameter.
+func isRestParam(p *ast.Symbol) bool {
+	d := p.ValueDeclaration
+	return d != nil && ast.IsParameterDeclaration(d) && d.AsParameterDeclaration().DotDotDotToken != nil
 }

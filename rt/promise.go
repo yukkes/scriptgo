@@ -534,3 +534,13 @@ func PromiseRaceDyn(items Value) *Promise[Value] {
 	}
 	return out
 }
+
+// PromiseMap maps a fulfilled Promise[A] to Promise[B], propagating rejections.
+func PromiseMap[A, B any](p *Promise[A], conv func(A) B) *Promise[B] {
+	if p == nil {
+		return nil
+	}
+	return RunAsync[B](func() B {
+		return conv(Await(p))
+	})
+}

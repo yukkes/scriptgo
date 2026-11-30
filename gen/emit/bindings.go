@@ -26,12 +26,12 @@ type Config struct {
 
 // WorkspacePkg describes one npm workspace package to emit as its own Go package.
 type WorkspacePkg struct {
-	Name      string   `json:"name"`              // npm package name, e.g. "@pi/tui"
-	Dir       string   `json:"dir"`               // TS source root relative to scriptgo.json
-	GoPackage string   `json:"goPackage"`         // Go import path, e.g. "pi-scriptgo/gen/tui"
-	OutDir    string   `json:"outDir"`            // Output directory relative to -o
-	Entry     string   `json:"entry"`             // Optional entry TS file (marks package main)
-	Exclude   []string `json:"exclude,omitempty"` // Relative paths/prefixes under Dir to skip
+	Name      string   `json:"name"`               // npm package name, e.g. "@pi/tui"
+	Dir       string   `json:"dir"`                // TS source root relative to scriptgo.json
+	GoPackage string   `json:"goPackage"`          // Go import path, e.g. "pi-scriptgo/gen/tui"
+	OutDir    string   `json:"outDir"`             // Output directory relative to -o
+	Entry     string   `json:"entry"`              // Optional entry TS file (marks package main)
+	Exclude   []string `json:"exclude,omitempty"`  // Relative paths/prefixes under Dir to skip
 	Subpaths  []string `json:"subpaths,omitempty"` // Extra subdir patterns for wildcard imports (e.g. "providers", "components")
 }
 
@@ -44,6 +44,9 @@ type BindingSpec struct {
 	RetTypes map[string]string `json:"retTypes,omitempty"`
 	Dynamic  []string          `json:"dynamic,omitempty"`
 	dynSet   map[string]bool
+	// workspace marks the synthetic binding of another workspace package,
+	// whose Go API follows scriptgo's own emission conventions.
+	workspace bool
 }
 
 // UnmarshalJSON accepts either a Go package path string or a full object.
@@ -162,12 +165,22 @@ type boundImportRef struct {
 	exportName  string // "default" for default import, "*" for namespace import, or exported name
 	isNamespace bool
 	isDefault   bool
+	goName      string // emitted Go name in another workspace package, when known
+}
+
+// goIdent is the Go identifier the imported binding has in its package.
+func (r *boundImportRef) goIdent() string {
+	if r.goName != "" {
+		return r.goName
+	}
+	return GoExportName(r.exportName)
 }
 
 type boundClassInfo struct {
-	spec    *BindingSpec
-	goType  string // e.g. "*bind_mini_util.Formatter"
-	newFunc string // e.g. "bind_mini_util.NewFormatter"
+	spec           *BindingSpec
+	goType         string // e.g. "*bind_mini_util.Formatter"
+	newFunc        string // e.g. "bind_mini_util.NewFormatter"
+	typeParamCount int    // > 0 for generic workspace classes (e.g. EventStream[T, R])
 }
 
 // defaultNodeBindings returns the built-in Node.js module bindings. Programs
@@ -185,13 +198,15 @@ func defaultNodeBindings() map[string]*BindingSpec {
 		"util":   {Package: "scriptgo/rt/node/util"},
 		"fs": {
 			Package: "scriptgo/rt/node/fs",
-			Types:   map[string]string{"Stats": "*Stats"},
-			Dynamic: []string{"readFileSync", "readdirSync"},
+			Types: map[string]string{"Stats": "*Stats", "Dirent": "*Dirent", "ReadStream": "*ReadStream",
+				"WriteStream": "*WriteStream", "FSWatcher": "*FSWatcher"},
+			Dynamic: []string{"readFileSync", "readdirSync", "mkdirSync"},
 		},
 		"fs/promises": {
-			Package:  "scriptgo/rt/node/fspromises",
-			Types:    map[string]string{"Stats": "*Stats"},
-			RetTypes: map[string]string{"readFile": "*rt.Promise[rt.Value]"},
+			Package: "scriptgo/rt/node/fspromises",
+			Types:   map[string]string{"Stats": "*Stats", "FileHandle": "*FileHandle"},
+			RetTypes: map[string]string{"readFile": "*rt.Promise[rt.Value]", "readdir": "*rt.Promise[rt.Value]",
+				"mkdir": "*rt.Promise[rt.Value]"},
 		},
 		"process": {Package: "scriptgo/rt/node/process"},
 		"child_process": {
@@ -207,9 +222,9 @@ func defaultNodeBindings() map[string]*BindingSpec {
 			Types:   map[string]string{"Hash": "*Hash"},
 			Dynamic: []string{"digest"},
 		},
-		"zlib":   {Package: "scriptgo/rt/node/zlib"},
-		"http":   {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
-		"https":  {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
+		"zlib":              {Package: "scriptgo/rt/node/zlib"},
+		"http":              {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
+		"https":             {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
 		"buffer":            {Package: "scriptgo/rt/node/buffer", Types: map[string]string{"Buffer": "*rt.Bytes"}},
 		"module":            {Package: "scriptgo/rt/node/module", Types: map[string]string{"RequireFunc": "*RequireFunc"}},
 		"perf_hooks":        {Package: "scriptgo/rt/node/perfhooks"},
@@ -321,8 +336,20 @@ func (p *Plan) collectBoundImports() {
 							orig = is.PropertyName.Text()
 						}
 						if sym := p.c.GetSymbolAtLocation(is.Name()); sym != nil {
-							p.boundSyms[sym] = &boundImportRef{spec: spec, pkgName: pkgName, exportName: orig}
+							ref := &boundImportRef{spec: spec, pkgName: pkgName, exportName: orig}
+							p.boundSyms[sym] = ref
 							if target := p.c.GetAliasedSymbol(sym); target != nil {
+								if spec.workspace {
+									ref.goName = p.wsNames[target]
+									// A workspace package re-exporting an npm
+									// binding: bind straight to that adapter.
+									if npm := p.npmSpecForSymbol(target); npm != nil {
+										ref.spec, ref.goName = npm, ""
+										ref.exportName = target.Name
+										p.registerBoundType(target, npm, target.Name)
+										continue
+									}
+								}
 								p.registerBoundType(target, spec, orig)
 							}
 						}
@@ -336,6 +363,23 @@ func (p *Plan) collectBoundImports() {
 func (p *Plan) registerBoundType(target *ast.Symbol, spec *BindingSpec, exportName string) *boundClassInfo {
 	if target == nil || target.Flags&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) == 0 {
 		return nil
+	}
+	if existing, ok := p.boundTypes[target]; ok {
+		return existing
+	}
+	_, hasExplicit := spec.Types[exportName]
+	isWS := strings.HasPrefix(spec.Alias, "ws_")
+	if isWS {
+		// Workspace package interfaces/unions are seeded from the owning package's
+		// actually-emitted types via WorkspaceTypes; only register classes lazily.
+		if target.Flags&ast.SymbolFlagsClass == 0 && !hasExplicit {
+			return nil
+		}
+	} else {
+		// External npm/Node interfaces are TS-only unless explicitly listed in spec.Types.
+		if target.Flags&ast.SymbolFlagsClass == 0 && !hasExplicit {
+			return nil
+		}
 	}
 	goName := GoExportName(exportName)
 	goType := "*" + spec.Alias + "." + goName
@@ -732,4 +776,31 @@ func CheckBindingDir(surf PackageSurface, dir string) ([]string, error) {
 		}
 	}
 	return missing, nil
+}
+
+// npmSpecForSymbol returns the binding of the npm package that declares s, or
+// nil when s is not declared under node_modules or that package is not bound.
+func (p *Plan) npmSpecForSymbol(s *ast.Symbol) *BindingSpec {
+	if s == nil || len(s.Declarations) == 0 {
+		return nil
+	}
+	f := ast.GetSourceFileOfNode(s.Declarations[0])
+	if f == nil {
+		return nil
+	}
+	name := filepath.ToSlash(f.FileName())
+	i := strings.LastIndex(name, "/node_modules/")
+	if i < 0 {
+		return nil
+	}
+	rest := name[i+len("/node_modules/"):]
+	parts := strings.Split(rest, "/")
+	pkg := parts[0]
+	if strings.HasPrefix(pkg, "@") && len(parts) > 1 {
+		pkg += "/" + parts[1]
+	}
+	if pkg == "@types" && len(parts) > 1 {
+		pkg = parts[1]
+	}
+	return p.lookupBinding(pkg)
 }

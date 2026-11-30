@@ -34,6 +34,12 @@ func (m *IncomingMessage) SetField(string, rt.Value) bool { return false }
 
 // Server wraps Go's net/http.Server for lightweight local HTTP servers (e.g.,
 // OAuth callbacks or mock servers in tests).
+type Agent struct{}
+
+func NewAgent(opts ...rt.Value) *Agent {
+	return &Agent{}
+}
+
 type Server struct {
 	*node_events.EventEmitter
 	srv      *http.Server
@@ -144,7 +150,7 @@ func (s *Server) Listen(args ...rt.Value) *Server {
 	}
 	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", host, port))
 	if err != nil {
-		s.Emit("error", rt.NewError(err.Error()))
+		s.Emit("error", rt.ErrorFromGo(err))
 		return s
 	}
 	s.listener = ln
@@ -177,7 +183,7 @@ func (s *Server) Close(cb ...rt.Value) *Server {
 	var errVal rt.Value = rt.Undefined
 	if s.srv != nil {
 		if err := s.srv.Shutdown(context.Background()); err != nil {
-			errVal = rt.NewError(err.Error())
+			errVal = rt.ErrorFromGo(err)
 		}
 	}
 	if len(cb) > 0 && cb[0] != nil && cb[0] != rt.Undefined {

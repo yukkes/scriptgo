@@ -3,8 +3,10 @@ package nodezlib
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
+	"hash/crc32"
 	"io"
 
 	"scriptgo/rt"
@@ -55,4 +57,27 @@ func InflateSync(data rt.Value) *rt.Bytes {
 	out, err := io.ReadAll(r)
 	rt.Must0(err)
 	return rt.BytesFromSlice(out, true)
+}
+
+func DeflateRawSync(data rt.Value, _ ...rt.Value) *rt.Bytes {
+	var buf bytes.Buffer
+	w, _ := flate.NewWriter(&buf, flate.DefaultCompression)
+	_, _ = w.Write(toBytes(data))
+	_ = w.Close()
+	return rt.BytesFromSlice(buf.Bytes(), true)
+}
+
+func InflateRawSync(data rt.Value, _ ...rt.Value) *rt.Bytes {
+	out, err := io.ReadAll(flate.NewReader(bytes.NewReader(toBytes(data))))
+	rt.ThrowGo(err)
+	return rt.BytesFromSlice(out, true)
+}
+
+// Crc32 is zlib.crc32(data, value?).
+func Crc32(data rt.Value, value ...float64) float64 {
+	var seed uint32
+	if len(value) > 0 {
+		seed = uint32(value[0])
+	}
+	return float64(crc32.Update(seed, crc32.IEEETable, toBytes(data)))
 }

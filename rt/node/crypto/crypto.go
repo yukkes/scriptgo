@@ -141,7 +141,7 @@ var webCryptoObj = func() *rt.Object {
 // WebCrypto returns the global Web Crypto object (`globalThis.crypto`).
 func WebCrypto() *rt.Object { return webCryptoObj }
 
-func RandomUUID() string {
+func RandomUUID(_ ...rt.Value) string {
 	var u [16]byte
 	_, err := rand.Read(u[:])
 	rt.Must0(err)

@@ -141,7 +141,7 @@ func (m *typeMapper) generatorElement(t *checker.Type) (*checker.Type, bool) {
 		if args := m.c.GetTypeArguments(t); len(args) >= 1 {
 			return args[0], false
 		}
-	case "AsyncGenerator", "AsyncIterableIterator", "AsyncIterable":
+	case "AsyncGenerator", "AsyncIterableIterator", "AsyncIterable", "AsyncIterator":
 		if args := m.c.GetTypeArguments(t); len(args) >= 1 {
 			return args[0], true
 		}
@@ -196,7 +196,7 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			}
 		}
 		inner := m.goType(stripped)
-		if strings.HasPrefix(inner, "*") || strings.HasPrefix(inner, "func(") || isClassInterface(inner) || (m.plan != nil && m.plan.unions[inner] != nil) {
+		if nilable(inner) || (m.plan != nil && m.plan.unions[inner] != nil) {
 			return inner
 		}
 		if !hasNull && (inner == "float64" || inner == "string" || inner == "bool") {
@@ -220,6 +220,14 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			return "float64"
 		}
 		if m.plan != nil {
+			if al := t.Alias(); al != nil && al.Symbol() != nil && len(al.TypeArguments()) == 0 {
+				if bi := m.plan.lookupBoundType(al.Symbol()); bi != nil {
+					if m.onBoundUse != nil && !strings.HasPrefix(bi.goType, "*rt.") && !strings.HasPrefix(bi.goType, "rt.") {
+						m.onBoundUse(bi.spec)
+					}
+					return bi.goType
+				}
+			}
 			if u := m.plan.resolveDiscriminatedUnion(t, m); u != "" {
 				return u
 			}
@@ -305,6 +313,32 @@ func (m *typeMapper) goType(t *checker.Type) string {
 	if m.plan != nil {
 		if s := t.Symbol(); s != nil {
 			if bi := m.plan.lookupBoundType(s); bi != nil {
+				if m.onBoundUse != nil && !strings.HasPrefix(bi.goType, "*rt.") && !strings.HasPrefix(bi.goType, "rt.") {
+					m.onBoundUse(bi.spec)
+				}
+				if bi.typeParamCount > 0 {
+					var args []string
+					if t.ObjectFlags()&checker.ObjectFlagsReference != 0 {
+						if ta := m.c.GetTypeArguments(t); len(ta) > 0 {
+							for _, a := range ta {
+								gt := m.goType(a)
+								if gt == "" {
+									gt = Dyn
+								}
+								args = append(args, gt)
+							}
+						}
+					}
+					for len(args) < bi.typeParamCount {
+						args = append(args, Dyn)
+					}
+					return bi.goType + "[" + strings.Join(args[:bi.typeParamCount], ", ") + "]"
+				}
+				return bi.goType
+			}
+		}
+		if al := t.Alias(); al != nil && al.Symbol() != nil && len(al.TypeArguments()) == 0 {
+			if bi := m.plan.lookupBoundType(al.Symbol()); bi != nil {
 				if m.onBoundUse != nil && !strings.HasPrefix(bi.goType, "*rt.") && !strings.HasPrefix(bi.goType, "rt.") {
 					m.onBoundUse(bi.spec)
 				}

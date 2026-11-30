@@ -145,3 +145,12 @@ func (r *Record[V]) setIndexDyn(k Value, val Value) {
 	}
 }
 
+
+func StringEntries(r *Record[string]) *Array[*Array[string]] {
+	ks := r.keys()
+	out := make([]*Array[string], len(ks))
+	for i, k := range ks {
+		out[i] = NewArray[string](k, r.m.Get(k))
+	}
+	return &Array[*Array[string]]{Items: out}
+}

@@ -248,6 +248,11 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	name := e.plan.nameOf(n)
 	hier := e.plan.inHierarchy(n)
 	base := e.plan.base[n]
+	// A base class from another workspace package that is itself held through
+	// an interface (pkg.BaseLike): the subclass embeds it, initializes it in
+	// place and points its self at the subclass, so the base's own calls reach
+	// overrides here.
+	wsBaseLike, wsBaseName := e.workspaceHierBase(boundBase)
 	defer e.pushTypeParams(n)()
 	fields, ctor := e.fields(n)
 	sfields := e.staticFields(n)
@@ -271,7 +276,10 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		if base != nil {
 			e.line("\t%sLike%s", e.plan.nameOf(base), baseTA)
 		}
-		e.line("\tas%s() *%s%s", name, name, tpUse)
+		if wsBaseLike != "" {
+			e.line("\t%s", wsBaseLike)
+		}
+		e.line("\tAs%s() *%s%s", name, name, tpUse)
 		for _, m := range n.Members() {
 			if method, sig, ok := e.instanceMethod(n, m); ok {
 				if base != nil && e.hasBaseMethod(base, method) {
@@ -284,14 +292,16 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		e.line("")
 	}
 	e.line("type %s%s struct {", name, tp)
-	switch {
-	case base != nil:
+	if base != nil {
 		e.line("\t%s%s", e.plan.nameOf(base), baseTA)
-	case boundBase != nil:
-		e.line("\t%s", boundBase.goType)
-	case hier:
-		// The most derived object: methods called on this dispatch through it.
-		e.line("\tself %sLike%s", name, tpUse)
+	} else {
+		if boundBase != nil {
+			e.line("\t%s", boundBase.goType)
+		}
+		if hier {
+			// The most derived object: methods called on this dispatch through it.
+			e.line("\tself %sLike%s", name, tpUse)
+		}
 	}
 	for _, f := range fields {
 		e.line("\t%s %s", f.name, f.typ)
@@ -299,8 +309,13 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	e.line("}")
 	e.line("")
 	if hier {
-		e.line("func (this *%s%s) as%s() *%s%s { return this }", name, tpUse, name, name, tpUse)
+		e.line("func (this *%s%s) As%s() *%s%s { return this }", name, tpUse, name, name, tpUse)
 		e.line("")
+		if base == nil {
+			// Subclasses in other packages set the most derived object.
+			e.line("func (this *%s%s) SetSelf_(s %sLike%s) { this.self = s }", name, tpUse, name, tpUse)
+			e.line("")
+		}
 	}
 	if tp != "" {
 		e.line("type is_%s interface { is_%s() }", name, name)
@@ -312,11 +327,11 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	// base's init at super(...) and then this class's field initializers.
 	runs := e.constructorOf(n)
 	sig := signature{}
-	implicitErrorCtor := false
+	implicitBoundCtor := false
 	if runs != nil {
 		sig = e.signature(runs)
-	} else if ctor == nil && boundBase != nil && boundBase.goType == "*rt.Error" {
-		implicitErrorCtor = true
+	} else if ctor == nil && boundBase != nil {
+		implicitBoundCtor = true
 		sig.params = "args_rest ...rt.Value"
 		sig.names = []string{"args"}
 		sig.types = []string{"...rt.Value"}
@@ -327,13 +342,17 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	if hier {
 		e.line("this.self = this")
 	}
-	e.line("this.init_%s(%s)", name, callArgs(sig))
+	if wsBaseLike != "" {
+		e.line("this.%s = &%s{}", boundBaseField, strings.TrimPrefix(boundBase.goType, "*"))
+		e.line("this.%s.SetSelf_(this)", boundBaseField)
+	}
+	e.line("this.Init_%s(%s)", name, callArgs(sig))
 	e.line("return this")
 	e.indent--
 	e.line("}")
 	e.line("")
 
-	e.line("func (this *%s%s) init_%s(%s) {", name, tpUse, name, sig.params)
+	e.line("func (this *%s%s) Init_%s(%s) {", name, tpUse, name, sig.params)
 	e.indent++
 	for _, l := range sig.prologue {
 		e.line("%s", l)
@@ -362,14 +381,18 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	switch {
 	case ctor == nil && base != nil:
 		// The implicit constructor passes its arguments on to the base.
-		e.line("this.%s.init_%s(%s)", e.plan.nameOf(base), e.plan.nameOf(base), callArgs(sig))
+		e.line("this.%s.Init_%s(%s)", e.plan.nameOf(base), e.plan.nameOf(base), callArgs(sig))
 		initFields()
 	case ctor == nil && boundBase != nil:
-		if implicitErrorCtor {
+		if implicitBoundCtor && boundBase.goType == "*rt.Error" {
 			e.line("var _msg string")
 			e.line("if len(args_rest) > 0 && !rt.IsNullish(args_rest[0]) { _msg = rt.ToString(args_rest[0]) }")
 			e.line("if len(args_rest) > 1 { this.%s = %s(_msg, args_rest[1:]...) } else { this.%s = %s(_msg) }", boundBaseField, boundBase.newFunc, boundBaseField, boundBase.newFunc)
 			e.line("this.%s.Name = %q", boundBaseField, name)
+		} else if wsBaseLike != "" {
+			e.line("this.%s.Init_%s()", boundBaseField, wsBaseName)
+		} else if implicitBoundCtor {
+			e.line("this.%s = %s(args_rest...)", boundBaseField, boundBase.newFunc)
 		} else if boundBase.goType == "*rt.Error" {
 			e.line("this.%s = %s(\"\")", boundBaseField, boundBase.newFunc)
 		} else {
@@ -389,7 +412,10 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 			}
 			if isSuperCall(s) {
 				call := s.Expression()
-				if boundBase != nil {
+				if wsBaseLike != "" {
+					e.line("this.%s.Init_%s(%s)", boundBaseField, wsBaseName,
+						e.arguments(call.Arguments(), e.c.GetResolvedSignature(call), call))
+				} else if boundBase != nil {
 					if boundBase.goType == "*rt.Error" && len(call.Arguments()) == 0 {
 						e.line("this.%s = %s(\"\")", boundBaseField, boundBase.newFunc)
 					} else {
@@ -397,7 +423,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 							e.boundArguments(call.Arguments(), e.c.GetResolvedSignature(call), call))
 					}
 				} else {
-					e.line("this.%s.init_%s(%s)", e.plan.nameOf(base), e.plan.nameOf(base),
+					e.line("this.%s.Init_%s(%s)", e.plan.nameOf(base), e.plan.nameOf(base),
 						e.arguments(call.Arguments(), e.c.GetResolvedSignature(call), call))
 				}
 				initFields()
@@ -542,29 +568,76 @@ func (e *Emitter) methodSignature(cls, member *ast.Node) signature {
 		return sig
 	}
 	baseCount, ok := e.plan.varOverrideArity(cls, member.Name().Text())
-	if !ok {
-		return sig
+	if ok {
+		var newNames, newTypes, parts, extraPrologue []string
+		for i := 0; i < baseCount && i < len(sig.names); i++ {
+			newNames = append(newNames, sig.names[i])
+			newTypes = append(newTypes, sig.types[i])
+			parts = append(parts, sig.names[i]+" "+sig.types[i])
+		}
+		newNames = append(newNames, "_extra")
+		newTypes = append(newTypes, "...rt.Value")
+		parts = append(parts, "_extra ...rt.Value")
+		for i := baseCount; i < len(sig.names); i++ {
+			idx := i - baseCount
+			pn := sig.names[i]
+			pt := sig.types[i]
+			extraPrologue = append(extraPrologue, "var "+pn+" "+pt)
+			extraPrologue = append(extraPrologue, "if len(_extra) > "+strconv.Itoa(idx)+" && !rt.IsNullish(_extra["+strconv.Itoa(idx)+"]) { "+pn+" = "+e.plan.convertFieldExpr("_extra["+strconv.Itoa(idx)+"]", Dyn, pt)+" }")
+		}
+		sig.names = newNames
+		sig.types = newTypes
+		sig.params = strings.Join(parts, ", ")
+		sig.prologue = append(extraPrologue, sig.prologue...)
 	}
-	var newNames, newTypes, parts, extraPrologue []string
-	for i := 0; i < baseCount && i < len(sig.names); i++ {
-		newNames = append(newNames, sig.names[i])
-		newTypes = append(newTypes, sig.types[i])
-		parts = append(parts, sig.names[i]+" "+sig.types[i])
+	// If this derived method overrides a base method whose Go parameter type is
+	// broader (e.g. base generic optional `result?: R` -> `rt.Value`, while
+	// derived narrows to `*AssistantMessage`), match the base parameter type
+	// and convert in the prologue so Go interface implementation succeeds.
+	if base := e.plan.base[cls]; base != nil {
+		goMethod := e.methodName(member)
+		var baseSig signature
+		foundBase := false
+		for b := base; b != nil && !foundBase; b = e.plan.base[b] {
+			pop := e.pushTypeParams(b)
+			for _, bm := range b.Members() {
+				if mn, bs, ok := e.instanceMethod(b, bm); ok && mn == goMethod {
+					baseSig = bs
+					foundBase = true
+					break
+				}
+			}
+			pop()
+		}
+		if foundBase {
+			changed := false
+			var parts, convPrologue []string
+			newNames := append([]string(nil), sig.names...)
+			newTypes := append([]string(nil), sig.types...)
+			for i := 0; i < len(newNames); i++ {
+				if i < len(baseSig.types) && baseSig.types[i] == Dyn && newTypes[i] != Dyn && !strings.HasPrefix(newTypes[i], "...") {
+					origName := newNames[i]
+					origType := newTypes[i]
+					rawName := origName + "_raw"
+					newNames[i] = rawName
+					newTypes[i] = Dyn
+					convPrologue = append(convPrologue, "var "+origName+" "+origType+" = "+e.plan.convertFieldExpr(rawName, Dyn, origType))
+					changed = true
+				}
+				if strings.HasPrefix(newTypes[i], "...") {
+					parts = append(parts, newNames[i]+" "+newTypes[i])
+				} else {
+					parts = append(parts, newNames[i]+" "+newTypes[i])
+				}
+			}
+			if changed {
+				sig.names = newNames
+				sig.types = newTypes
+				sig.params = strings.Join(parts, ", ")
+				sig.prologue = append(convPrologue, sig.prologue...)
+			}
+		}
 	}
-	newNames = append(newNames, "_extra")
-	newTypes = append(newTypes, "...rt.Value")
-	parts = append(parts, "_extra ...rt.Value")
-	for i := baseCount; i < len(sig.names); i++ {
-		idx := i - baseCount
-		pn := sig.names[i]
-		pt := sig.types[i]
-		extraPrologue = append(extraPrologue, "var "+pn+" "+pt)
-		extraPrologue = append(extraPrologue, "if len(_extra) > "+strconv.Itoa(idx)+" && !rt.IsNullish(_extra["+strconv.Itoa(idx)+"]) { "+pn+" = "+e.plan.convertFieldExpr("_extra["+strconv.Itoa(idx)+"]", Dyn, pt)+" }")
-	}
-	sig.names = newNames
-	sig.types = newTypes
-	sig.params = strings.Join(parts, ", ")
-	sig.prologue = append(extraPrologue, sig.prologue...)
 	return sig
 }
 
@@ -599,9 +672,9 @@ func (e *Emitter) methodName(m *ast.Node) string {
 	}
 	switch {
 	case ast.IsGetAccessorDeclaration(m):
-		return "get_" + m.Name().Text()
+		return "Get_" + m.Name().Text()
 	case ast.IsSetAccessorDeclaration(m):
-		return "set_" + m.Name().Text()
+		return "Set_" + m.Name().Text()
 	}
 	return e.plan.memberGoName(m.Name().Text())
 }
@@ -632,4 +705,21 @@ func (e *Emitter) declaringClass(s *ast.Symbol) *ast.Node {
 		d = d.Parent
 	}
 	return d
+}
+
+// workspaceHierBase returns the interface type (pkg.BaseLike) and Go name of a
+// base class emitted by another workspace package in a class hierarchy, or
+// "" when bi is not such a class.
+func (e *Emitter) workspaceHierBase(bi *boundClassInfo) (string, string) {
+	if bi == nil || bi.spec == nil || !bi.spec.workspace || !strings.HasPrefix(bi.goType, "*") {
+		return "", ""
+	}
+	qual := strings.TrimPrefix(bi.goType, "*")
+	like := qual + "Like"
+	for _, info := range e.plan.boundTypes {
+		if info.goType == like {
+			return like, qual[strings.LastIndexByte(qual, '.')+1:]
+		}
+	}
+	return "", ""
 }

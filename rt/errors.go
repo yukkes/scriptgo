@@ -213,4 +213,15 @@ func Run(body func()) {
 		ErrorLog("Uncaught " + Inspect(uncaught))
 		os.Exit(1)
 	}
+	if ExitHook != nil {
+		code := ExitHook()
+		loop.drain()
+		if code != 0 {
+			os.Exit(code)
+		}
+	}
 }
+
+// ExitHook, when set (by node:process), runs once the event loop is empty; it
+// emits process "beforeExit"/"exit" and returns process.exitCode.
+var ExitHook func() int

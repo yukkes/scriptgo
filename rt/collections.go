@@ -234,6 +234,17 @@ func (a *Array[T]) Filter(f func(T, float64) bool) *Array[T] {
 	return &Array[T]{Items: out}
 }
 
+// FilterAs is Array.prototype.filter with a TypeScript type predicate narrowing T -> U.
+func FilterAs[T, U any](a *Array[T], f func(T, float64) bool, conv func(T) U) *Array[U] {
+	out := []U{}
+	for i, v := range a.Items {
+		if f(v, float64(i)) {
+			out = append(out, conv(v))
+		}
+	}
+	return &Array[U]{Items: out}
+}
+
 // ForEach is Array.prototype.forEach.
 func (a *Array[T]) ForEach(f func(T, float64)) {
 	for i, v := range a.Items {

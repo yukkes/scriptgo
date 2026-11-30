@@ -26,3 +26,26 @@ func (*bufferNS) ByteLength(v rt.Value, encoding ...string) float64 {
 func (*bufferNS) IsBuffer(v rt.Value) bool {
 	return rt.BufferIsBuffer(v)
 }
+
+// ConstantsNS is buffer.constants.
+type ConstantsNS struct {
+	MAX_LENGTH        float64
+	MAX_STRING_LENGTH float64
+}
+
+// Constants mirrors Node 24 on 64-bit platforms.
+var Constants = &ConstantsNS{MAX_LENGTH: 9007199254740991, MAX_STRING_LENGTH: 536870888}
+
+func (c *ConstantsNS) GetField(name string) (rt.Value, bool) {
+	switch name {
+	case "MAX_LENGTH":
+		return c.MAX_LENGTH, true
+	case "MAX_STRING_LENGTH":
+		return c.MAX_STRING_LENGTH, true
+	}
+	return nil, false
+}
+func (c *ConstantsNS) SetField(string, rt.Value) bool { return false }
+
+// Blob is the global Blob re-exported by node:buffer.
+var Blob = rt.NewBlob

@@ -50,6 +50,7 @@ type Plan struct {
 	unions        map[string]*unionInfo
 	unionOrder    []string
 	unionByKey    map[string]string
+	unionBySym    map[*ast.Symbol]string
 	structUnions  map[string][]*unionInfo
 	convNames     map[string]string
 	convBodies    map[string]string
@@ -68,6 +69,10 @@ type Plan struct {
 	typesImports  map[string]string       // alias -> goPkgPath used in scriptgo_types.go
 	wsDirBindings map[string]*BindingSpec
 	wsDepInits    map[*Module][]*BindingSpec
+	wsFuncSigs    map[*ast.Symbol]*wsFuncSigInfo
+	wsNames       map[*ast.Symbol]string
+	wsUnionsByKey map[string]*boundClassInfo
+	exportedFuncs map[*ast.Symbol]emittedFuncSig
 }
 
 // SetConfig attaches a scriptgo.json configuration to the plan and indexes
@@ -96,6 +101,7 @@ func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		resolving:     map[*checker.Type]bool{},
 		unions:        map[string]*unionInfo{},
 		unionByKey:    map[string]string{},
+		unionBySym:    map[*ast.Symbol]string{},
 		structUnions:  map[string][]*unionInfo{},
 		convNames:     map[string]string{},
 		convBodies:    map[string]string{},
@@ -111,6 +117,9 @@ func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		typesImports:  map[string]string{},
 		wsDirBindings: map[string]*BindingSpec{},
 		wsDepInits:    map[*Module][]*BindingSpec{},
+		wsFuncSigs:    map[*ast.Symbol]*wsFuncSigInfo{},
+		wsUnionsByKey: map[string]*boundClassInfo{},
+		exportedFuncs: map[*ast.Symbol]emittedFuncSig{},
 	}
 }
 
@@ -332,6 +341,10 @@ func (p *Plan) assignNames() {
 		// A class takes two names, the struct and its constructor New<Name>.
 		if count[name] > 1 || (d.name == "default" && !p.Exported) {
 			name = d.m.Stem + "_" + d.name
+			if p.Exported && d.exported {
+				// Still reachable from other workspace packages.
+				name = GoExportName(d.m.Stem) + "_" + d.name
+			}
 		}
 		p.names[d.node] = name
 		p.usedNames[name] = true
@@ -351,6 +364,16 @@ func (p *Plan) declarationOf(s *ast.Symbol) *ast.Node {
 	if s.Flags&ast.SymbolFlagsAlias != 0 {
 		if target := p.c.GetAliasedSymbol(s); target != nil {
 			s = target
+		}
+	}
+	if s.ValueDeclaration != nil {
+		if !ast.IsFunctionDeclaration(s.ValueDeclaration) || s.ValueDeclaration.Body() != nil {
+			return s.ValueDeclaration
+		}
+	}
+	for _, d := range s.Declarations {
+		if ast.IsFunctionDeclaration(d) && d.Body() != nil {
+			return d
 		}
 	}
 	if s.ValueDeclaration != nil {

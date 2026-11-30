@@ -100,10 +100,21 @@ func (e *Emitter) memberOf(value expr, key string, pattern, el *ast.Node) expr {
 			return expr{c: value.c + "." + f.goName, t: f.typ}
 		}
 		return expr{c: "rt.GetProp(" + value.c + ", " + strconv.Quote(key) + ")", t: Dyn}
+	case e.plan.isBoundType(value.t) != nil:
+		if spec := e.plan.isBoundType(value.t); spec.workspace {
+			s := e.c.GetPropertyOfType(e.typeOf(pattern), key)
+			if s != nil && s.Flags&ast.SymbolFlagsGetAccessor != 0 {
+				return expr{c: value.c + ".Get_" + key + "()", t: e.paramType(el)}
+			}
+			if recv := e.wsFieldReceiver(value, s); recv != "" {
+				return expr{c: recv + "." + GoExportName(key), t: e.paramType(el)}
+			}
+		}
+		return expr{c: value.c + "." + GoExportName(key), t: e.paramType(el)}
 	case isClassPointer(value.t):
 		s := e.c.GetPropertyOfType(e.typeOf(pattern), key)
 		if s != nil && s.Flags&ast.SymbolFlagsGetAccessor != 0 {
-			return expr{c: value.c + ".get_" + key + "()", t: e.paramType(el)}
+			return expr{c: value.c + ".Get_" + key + "()", t: e.paramType(el)}
 		}
 		return expr{c: value.c + "." + GoName(key), t: e.paramType(el)}
 	case value.t == "*rt.SegmentData":

@@ -43,9 +43,8 @@ func (e *EventEmitter) Once(event string, fn rt.Value) *EventEmitter {
 
 func (e *EventEmitter) Off(event string, fn rt.Value) *EventEmitter {
 	ls := e.events[event]
-	target := reflect.ValueOf(fn)
 	for i, l := range ls {
-		if reflect.ValueOf(l.fn).Pointer() == target.Pointer() {
+		if rt.SameFunc(l.fn, fn) || rt.StrictEquals(l.fn, fn) {
 			e.events[event] = append(ls[:i], ls[i+1:]...)
 			break
 		}
@@ -134,3 +133,42 @@ func (e *EventEmitter) Emit(event string, args ...rt.Value) bool {
 	}
 	return true
 }
+
+func (e *EventEmitter) PrependListener(event string, fn rt.Value) *EventEmitter {
+	if e.events == nil {
+		e.events = map[string][]*listener{}
+	}
+	e.events[event] = append([]*listener{{fn: fn}}, e.events[event]...)
+	return e
+}
+
+func (e *EventEmitter) PrependOnceListener(event string, fn rt.Value) *EventEmitter {
+	if e.events == nil {
+		e.events = map[string][]*listener{}
+	}
+	e.events[event] = append([]*listener{{fn: fn, once: true}}, e.events[event]...)
+	return e
+}
+
+func (e *EventEmitter) Listeners(event string) *rt.Array[rt.Value] {
+	out := make([]rt.Value, 0, len(e.events[event]))
+	for _, l := range e.events[event] {
+		out = append(out, l.fn)
+	}
+	return rt.FromSlice(out)
+}
+
+func (e *EventEmitter) RawListeners(event string) *rt.Array[rt.Value] { return e.Listeners(event) }
+
+func (e *EventEmitter) EventNames() *rt.Array[string] {
+	var out []string
+	for name, ls := range e.events {
+		if len(ls) > 0 {
+			out = append(out, name)
+		}
+	}
+	return rt.FromSlice(out)
+}
+
+func (e *EventEmitter) SetMaxListeners(float64) *EventEmitter { return e }
+func (e *EventEmitter) GetMaxListeners() float64              { return 10 }
