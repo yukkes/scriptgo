@@ -194,6 +194,22 @@ func (e *Emitter) call(n *ast.Node) expr {
 			}
 		}
 	}
+	// x[Symbol.asyncIterator]() on a class instance: its AsyncIterator method.
+	if ast.IsElementAccessExpression(callee) && len(args) == 0 && !ast.IsOptionalChain(callee) {
+		if key := callee.AsElementAccessExpression().ArgumentExpression; ast.IsPropertyAccessExpression(key) &&
+			key.Name().Text() == "asyncIterator" && ast.IsIdentifier(key.Expression()) && key.Expression().Text() == "Symbol" {
+			// (the class pointer, or its EventStreamLike-style interface)
+			obj := e.expr(callee.Expression())
+			if obj.t != Dyn && !strings.HasPrefix(obj.t, "*rt.") && !strings.HasPrefix(obj.t, "rt.") && e.plan.structOf(obj.t) == nil &&
+				e.hasAsyncIterMethod(callee.Expression()) {
+				t := e.goTypeOf(n)
+				if t == "" {
+					t = Dyn
+				}
+				return expr{c: obj.c + ".AsyncIterator()", t: t}
+			}
+		}
+	}
 	// C.prototype.m.call(obj, ...args) / .apply(obj, args): m called on obj.
 	if ast.IsPropertyAccessExpression(callee) && len(args) > 0 {
 		if how := callee.Name().Text(); how == "call" || how == "apply" {
@@ -3091,6 +3107,21 @@ func (e *Emitter) mentionsTypeParam(param *ast.Node) bool {
 		}
 		if ast.IsSourceFile(p) {
 			break
+		}
+	}
+	return false
+}
+
+// hasAsyncIterMethod reports a class (or interface) value whose type
+// declares [Symbol.asyncIterator] as a method: emitted as AsyncIterator().
+func (e *Emitter) hasAsyncIterMethod(x *ast.Node) bool {
+	for _, p := range e.c.GetPropertiesOfType(e.typeOf(x)) {
+		if strings.Contains(p.Name, "@asyncIterator") {
+			for _, d := range p.Declarations {
+				if ast.IsMethodDeclaration(d) || ast.IsMethodSignatureDeclaration(d) {
+					return true
+				}
+			}
 		}
 	}
 	return false

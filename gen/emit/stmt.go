@@ -1060,6 +1060,13 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 		}
 		obj := e.expr(target.Expression())
 		prop := target.Name().Text()
+		// (x as T).p = v on a dynamic x: written to x itself, not to the
+		// struct copy the assertion would make.
+		if inner := skipAssertions(target.Expression()); inner != target.Expression() {
+			if in := e.expr(inner); in.t == Dyn {
+				return "rt.SetProp(" + in.c + ", " + strconv.Quote(prop) + ", " + e.withStoreT(Dyn, value)("rt.GetProp("+in.c+", "+strconv.Quote(prop)+")") + ")"
+			}
+		}
 		if st := e.plan.structOf(obj.t); st != nil {
 			if f, ok := st.fieldMap[prop]; ok {
 				fieldRef := obj.c + "." + f.goName
@@ -1375,4 +1382,12 @@ func (e *Emitter) refersTo(n *ast.Node, sym *ast.Symbol) bool {
 	}
 	visit(n)
 	return found
+}
+
+// skipAssertions strips parentheses and type assertions (x as T, <T>x, x!).
+func skipAssertions(x *ast.Node) *ast.Node {
+	for ast.IsParenthesizedExpression(x) || ast.IsAsExpression(x) || x.Kind == ast.KindTypeAssertionExpression || ast.IsNonNullExpression(x) {
+		x = x.Expression()
+	}
+	return x
 }
