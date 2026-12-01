@@ -168,4 +168,4 @@ func (m *MockTracker) CallMethod(name string, args ...rt.Value) (rt.Value, bool)
 	return nil, false
 }
 func (m *MockTracker) GetField(string) (rt.Value, bool) { return nil, false }
-func (m *MockTracker) SetField(string, rt.Value) bool  { return false }
+func (m *MockTracker) SetField(string, rt.Value) bool   { return false }

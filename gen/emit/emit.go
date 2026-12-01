@@ -53,7 +53,7 @@ type Emitter struct {
 	// missingLocals caches missingElementLocal per declaration.
 	missingLocals map[*ast.Node]bool
 	// rawMissing: an identifier is read as the raw value (undefined test).
-	rawMissing bool
+	rawMissing  bool
 	Unsupported []Unsupported
 	TypedExprs  int
 	DynExprs    int

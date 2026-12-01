@@ -8,6 +8,7 @@ package rt
 // conversion to a wider type gets those properties back.
 
 // UndeclaredProps collects the own properties of src that dst does not declare.
+//
 //go:noinline
 func UndeclaredProps(src Value, dst Fields) *Object {
 	var rest *Object
@@ -40,6 +41,7 @@ func UndeclaredProps(src Value, dst Fields) *Object {
 }
 
 // RestGet reads an undeclared property.
+//
 //go:noinline
 func RestGet(rest *Object, name string) (Value, bool) {
 	if rest == nil || !rest.Has(name) {
@@ -49,6 +51,7 @@ func RestGet(rest *Object, name string) (Value, bool) {
 }
 
 // RestPut stores an undeclared property, creating the bag on first use.
+//
 //go:noinline
 func RestPut(rest *Object, name string, v Value) *Object {
 	if rest == nil {
@@ -59,6 +62,7 @@ func RestPut(rest *Object, name string, v Value) *Object {
 }
 
 // AppendRest appends the undeclared properties for InspectFields.
+//
 //go:noinline
 func AppendRest(rest *Object, ks []string, vs []Value) ([]string, []Value) {
 	if rest == nil {
@@ -78,6 +82,7 @@ func AppendRest(rest *Object, ks []string, vs []Value) ([]string, []Value) {
 // RestPutDefined is RestPut for a property copied from a declared field of
 // another struct type: an absent optional (undefined or a nil pointer) is
 // not a property.
+//
 //go:noinline
 func RestPutDefined(rest *Object, name string, v Value) *Object {
 	if v == nil || v == Undefined || isNilPointer(v) {
@@ -88,6 +93,7 @@ func RestPutDefined(rest *Object, name string, v Value) *Object {
 
 // CopyRest gives dst the undeclared properties of a struct of another type:
 // those dst declares go to its fields, the others to its own X_rest.
+//
 //go:noinline
 func CopyRest(rest *Object, dst Fields) {
 	if rest == nil {
@@ -99,6 +105,7 @@ func CopyRest(rest *Object, dst Fields) {
 }
 
 // MergeRest is a new bag with the properties of a, then those of b.
+//
 //go:noinline
 func MergeRest(a, b *Object) *Object {
 	if a == nil && b == nil {

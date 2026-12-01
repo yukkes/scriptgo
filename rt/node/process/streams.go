@@ -8,8 +8,8 @@ import (
 	"golang.org/x/term"
 
 	"scriptgo/rt"
-	"scriptgo/rt/node/stream"
 	nodeevents "scriptgo/rt/node/events"
+	"scriptgo/rt/node/stream"
 )
 
 // StreamWriter is process.stdout / process.stderr. Its write member is a

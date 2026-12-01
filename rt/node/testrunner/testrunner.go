@@ -121,9 +121,9 @@ func (TestFn) Only(args ...rt.Value) { addTest(flags{only: true}, args) }
 
 var (
 	Describe SuiteFn = func(args ...rt.Value) { describe(flags{}, args) }
-	Suite             = Describe
+	Suite            = Describe
 	It       TestFn  = func(args ...rt.Value) { addTest(flags{}, args) }
-	Test              = It
+	Test             = It
 )
 
 // Default is the default export: test.
@@ -150,7 +150,12 @@ func call(fn rt.Value, args ...rt.Value) (err rt.Value) {
 	}()
 	rt.Try(func() {
 		rt.AwaitValue(rt.CallDynamic(fn, args...))
-	}, func(e rt.Value) { err = e; if err == nil { err = rt.Undefined } }, nil)
+	}, func(e rt.Value) {
+		err = e
+		if err == nil {
+			err = rt.Undefined
+		}
+	}, nil)
 	return err
 }
 

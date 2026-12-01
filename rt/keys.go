@@ -86,6 +86,7 @@ func presentKeys(s Inspectable) []string {
 
 // KeyTouch is called before property name of s is assigned: a property the
 // object does not have yet goes after all those it has.
+//
 //go:noinline
 func KeyTouch(s Ordered, name string) {
 	keys, decl := s.XKeys()
@@ -104,6 +105,7 @@ func KeyTouch(s Ordered, name string) {
 
 // KeyDelete is called when property name is deleted: added again, it goes
 // last.
+//
 //go:noinline
 func KeyDelete(s Ordered, name string) {
 	keys, _ := s.XKeys()
@@ -131,6 +133,7 @@ func keysOf(src Value) []string {
 }
 
 // KeysFrom gives s, converted from the object src, src's property order.
+//
 //go:noinline
 func KeysFrom[T Ordered](s T, src Value) T {
 	if o, ok := src.(Ordered); ok {
@@ -166,11 +169,13 @@ func sameOrder(src Ordered, decl *FieldOrder) bool {
 }
 
 // KeysSpreadStart lists the properties s has before a spread into it.
+//
 //go:noinline
 func KeysSpreadStart(s Ordered) []string { return presentKeys(s) }
 
 // KeysSpread records the property order after spreading src into s, which
 // had the properties before: src's new properties go after them.
+//
 //go:noinline
 func KeysSpread(s Ordered, before []string, src Value) {
 	names := append([]string(nil), before...)
@@ -197,6 +202,7 @@ type LitKeys struct {
 }
 
 // WithLit gives s, built by an object literal, the literal's key order.
+//
 //go:noinline
 func WithLit[T Ordered](s T, lit *LitKeys) T {
 	keys, decl := s.XKeys()
@@ -207,6 +213,7 @@ func WithLit[T Ordered](s T, lit *LitKeys) T {
 
 // OrderKeys lists InspectFields' keys and values in the order keys gives;
 // properties keys does not list keep their place after those it does.
+//
 //go:noinline
 func OrderKeys(keys *Keys, ks []string, vs []Value) ([]string, []Value) {
 	if keys == nil || len(ks) < 2 {
