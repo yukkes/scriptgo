@@ -29,7 +29,7 @@ func (f ExpectFn) Call(args ...rt.Value) rt.Value { return f(args...) }
 func newAssertion(args ...rt.Value) rt.Value {
 	a := &Assertion{actual: rt.Undefined}
 	if len(args) > 0 {
-		a.actual = args[0]
+		a.actual = norm(args[0])
 	}
 	if len(args) > 1 {
 		if s, ok := args[1].(string); ok {
@@ -343,4 +343,13 @@ func (notAsym) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
 		m.not = true
 	}
 	return v, true
+}
+
+// norm reads a typed nil (a Go nil pointer standing for a missing object)
+// as undefined.
+func norm(v rt.Value) rt.Value {
+	if _, isNull := v.(rt.NullType); !isNull && rt.IsNullish(v) {
+		return rt.Undefined
+	}
+	return v
 }

@@ -63,7 +63,7 @@ func toReflect(v Value, t reflect.Type) reflect.Value {
 	case reflect.Bool:
 		return reflect.ValueOf(Truthy(v))
 	case reflect.Func:
-		if rv.Kind() == reflect.Func {
+		if _, ok := v.(Callable); rv.Kind() == reflect.Func || ok {
 			return adaptFunc(v, t)
 		}
 	case reflect.Pointer:
@@ -75,6 +75,10 @@ func toReflect(v Value, t reflect.Type) reflect.Value {
 			if pt, ok := reflect.Zero(t).Interface().(promiseTarget); ok {
 				return reflect.ValueOf(pt.adopt(src))
 			}
+		}
+		if at, ok := reflect.Zero(t).Interface().(arrayTarget); ok && IsArray(v) {
+			// An array of other elements: each converted.
+			return reflect.ValueOf(at.adoptArray(v))
 		}
 		if r, ok := reshape(v, t); ok {
 			return r
@@ -194,6 +198,14 @@ type fieldInspector interface {
 // field by field: erased generics and anonymous object literals give one
 // TypeScript type several Go structs.
 func reshape(v Value, t reflect.Type) (reflect.Value, bool) {
+	if o, ok := v.(*Object); ok && t.Kind() == reflect.Pointer {
+		// A plain object as Record<string, unknown>: a view of it.
+		if rv, ok := reflect.Zero(t).Interface().(recordView); ok {
+			if r := rv.viewObject(o); r != nil {
+				return reflect.ValueOf(r), true
+			}
+		}
+	}
 	if t.Kind() != reflect.Pointer || t.Elem().Kind() != reflect.Struct {
 		return reflect.Value{}, false
 	}
@@ -241,3 +253,14 @@ type Callable interface{ Call(args ...Value) Value }
 // AssignAs stores v, converted to the type of *p, in *p (a dynamic write
 // of a field whose Go type the caller does not spell).
 func AssignAs[T any](p *T, v Value) { *p = As[T](v) }
+
+type arrayTarget interface{ adoptArray(v Value) Value }
+
+func (*Array[T]) adoptArray(v Value) Value {
+	items := IterValues(v)
+	out := &Array[T]{Items: make([]T, len(items))}
+	for i, x := range items {
+		out.Items[i] = As[T](x)
+	}
+	return out
+}

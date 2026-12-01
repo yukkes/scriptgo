@@ -248,6 +248,7 @@ func callsText(v rt.Value) string {
 // matchObject is toMatchObject: every property of the expected object is
 // present and matches, recursively; arrays match element-wise.
 func matchObject(v, exp rt.Value) bool {
+	v, exp = norm(v), norm(exp)
 	if m, ok := exp.(*Asym); ok {
 		return m.match(v)
 	}

@@ -97,10 +97,9 @@ func SpreadRecord[V any](parts ...*Record[V]) *Record[V] {
 		if p == nil {
 			continue
 		}
-		p.m.Entries(func(k string, v V) bool {
-			out.Set(k, v)
-			return true
-		})
+		for _, k := range p.keys() {
+			out.Set(k, p.get(k))
+		}
 	}
 	return out
 }
@@ -145,12 +144,11 @@ func OmitRecord[V any](src *Record[V], omit ...string) *Record[V] {
 	}
 	out := NewRecord[V](nil, nil)
 	if src != nil {
-		src.m.Entries(func(k string, v V) bool {
+		for _, k := range src.keys() {
 			if !skip[k] {
-				out.Set(k, v)
+				out.Set(k, src.get(k))
 			}
-			return true
-		})
+		}
 	}
 	return out
 }

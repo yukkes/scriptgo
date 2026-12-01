@@ -11,6 +11,39 @@ import (
 // insertion order.
 type Record[V any] struct {
 	m *OrderedMap[string, V]
+	// obj, when set, is the plain object this record views: a dynamic
+	// object used as Record<string, unknown> stays one object, so writes
+	// through either are seen by both (JavaScript has only the one).
+	obj *Object
+}
+
+// viewObject is a Record[Value] over o (nil for other element types).
+func (*Record[V]) viewObject(o *Object) Value {
+	var r any = &Record[Value]{obj: o}
+	if t, ok := r.(*Record[V]); ok {
+		return t
+	}
+	return nil
+}
+
+type recordView interface{ viewObject(o *Object) Value }
+
+func (r *Record[V]) get(k string) V {
+	if r.obj != nil {
+		v := r.obj.Get(k)
+		if x, ok := v.(V); ok {
+			return x
+		}
+		return As[V](v)
+	}
+	return r.m.Get(k)
+}
+
+func (r *Record[V]) has(k string) bool {
+	if r.obj != nil {
+		return r.obj.Has(k)
+	}
+	return r.m.Has(k)
 }
 
 // NewRecord builds a record from an object literal's keys and values.
@@ -23,14 +56,14 @@ func NewRecord[V any](keys []string, values []V) *Record[V] {
 }
 
 // Get reads r[k]; a missing key yields the zero value of V.
-func (r *Record[V]) Get(k string) V { return r.m.Get(k) }
+func (r *Record[V]) Get(k string) V { return r.get(k) }
 
 // Elem reads r[k] where the program tests the result for undefined.
 func (r *Record[V]) Elem(k string) Value {
-	if !r.m.Has(k) {
+	if !r.has(k) {
 		return Undefined
 	}
-	v := any(r.m.Get(k))
+	v := any(r.get(k))
 	if o, ok := v.(optValuer); ok {
 		return o.OptValue()
 	}
@@ -38,23 +71,32 @@ func (r *Record[V]) Elem(k string) Value {
 }
 
 // Has is the in operator.
-func (r *Record[V]) Has(k string) bool { return r.m.Has(k) }
+func (r *Record[V]) Has(k string) bool { return r.has(k) }
 
 // Set writes r[k] = v.
-func (r *Record[V]) Set(k string, v V) { r.m.Set(k, v) }
+func (r *Record[V]) Set(k string, v V) {
+	if r.obj != nil {
+		r.obj.Put(k, v)
+		return
+	}
+	r.m.Set(k, v)
+}
 
 // Delete is the delete operator.
 func (r *Record[V]) Delete(k string) bool {
+	if r.obj != nil {
+		return r.obj.Delete(k)
+	}
 	r.m.Delete(k)
 	return true
 }
 
 // GetField implements Fields so rt.GetProp reads entries from a typed Record.
 func (r *Record[V]) GetField(name string) (Value, bool) {
-	if r == nil || !r.m.Has(name) {
+	if r == nil || !r.has(name) {
 		return Undefined, false
 	}
-	v := any(r.m.Get(name))
+	v := any(r.get(name))
 	if o, ok := v.(optValuer); ok {
 		return o.OptValue(), true
 	}
@@ -67,7 +109,7 @@ func (r *Record[V]) SetField(name string, v Value) bool {
 		return false
 	}
 	if x, ok := v.(V); ok {
-		r.m.Set(name, x)
+		r.Set(name, x)
 		return true
 	}
 	return false
@@ -84,14 +126,23 @@ func arrayIndex(k string) (uint64, bool) {
 // keys lists the keys in JavaScript's property order.
 func (r *Record[V]) keys() []string {
 	var ints, rest []string
-	r.m.Entries(func(k string, _ V) bool {
+	add := func(k string) {
 		if _, ok := arrayIndex(k); ok {
 			ints = append(ints, k)
 		} else {
 			rest = append(rest, k)
 		}
-		return true
-	})
+	}
+	if r.obj != nil {
+		for _, k := range r.obj.keys {
+			add(k)
+		}
+	} else {
+		r.m.Entries(func(k string, _ V) bool {
+			add(k)
+			return true
+		})
+	}
 	sort.Slice(ints, func(i, j int) bool {
 		a, _ := arrayIndex(ints[i])
 		b, _ := arrayIndex(ints[j])
@@ -108,7 +159,7 @@ func (r *Record[V]) Values() *Array[V] {
 	keys := r.keys()
 	out := make([]V, len(keys))
 	for i, k := range keys {
-		out[i] = r.m.Get(k)
+		out[i] = r.get(k)
 	}
 	return &Array[V]{Items: out}
 }
@@ -118,7 +169,7 @@ func (r *Record[V]) Entries() *Array[*Array[Value]] {
 	keys := r.keys()
 	out := make([]*Array[Value], len(keys))
 	for i, k := range keys {
-		out[i] = NewArray[Value](k, r.m.Get(k))
+		out[i] = NewArray[Value](k, r.get(k))
 	}
 	return &Array[*Array[Value]]{Items: out}
 }
@@ -127,7 +178,7 @@ func (r *Record[V]) inspectRecord() ([]string, []Value) {
 	keys := r.keys()
 	values := make([]Value, len(keys))
 	for i, k := range keys {
-		values[i] = r.m.Get(k)
+		values[i] = r.get(k)
 	}
 	return keys, values
 }

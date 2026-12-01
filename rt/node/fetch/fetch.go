@@ -368,6 +368,13 @@ func (r *Response) newBodyStream() *rt.AsyncGenerator[*rt.Bytes] {
 
 // Fetch performs an HTTP request off the JS event loop via rt.Async.
 func Fetch(rawURL string, init ...rt.Value) *rt.Promise[*Response] {
+	if f := rt.GlobalThis.Get("fetch"); rt.TypeOf(f) == "function" {
+		// globalThis.fetch replaced (a test's vi.stubGlobal("fetch", ...)).
+		args := append([]rt.Value{rawURL}, init...)
+		return rt.RunAsync(func() *Response {
+			return rt.As[*Response](rt.AwaitValue(rt.CallDynamic(f, args...)))
+		})
+	}
 	method := "GET"
 	ctx := context.Background()
 	hdr := http.Header{}

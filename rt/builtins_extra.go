@@ -576,6 +576,11 @@ func RecordFromDyn[V any](v Value, conv func(Value) V) *Record[V] {
 	if r, ok := v.(*Record[V]); ok {
 		return r
 	}
+	if o, ok := v.(*Object); ok {
+		if r, ok := (*Record[V])(nil).viewObject(o).(*Record[V]); ok {
+			return r
+		}
+	}
 	out := NewRecord[V](nil, nil)
 	for _, k := range ObjectKeysAny(v) {
 		out.Set(k, conv(GetProp(v, k)))
@@ -971,7 +976,7 @@ var Reflect = &reflectNS{}
 
 func (*reflectNS) HasMethod(name string) bool {
 	switch name {
-	case "get", "set", "has", "ownKeys", "apply", "deleteProperty", "getPrototypeOf", "defineProperty":
+	case "get", "set", "has", "ownKeys", "apply", "deleteProperty", "getPrototypeOf", "defineProperty", "construct":
 		return true
 	}
 	return false
@@ -987,6 +992,9 @@ func (*reflectNS) CallMethod(name string, args ...Value) (Value, bool) {
 	switch name {
 	case "get":
 		return GetIndex(arg(0), arg(1)), true
+	case "construct":
+		// A class value is its constructor function.
+		return CallDynamic(arg(0), IterValues(arg(1))...), true
 	case "set":
 		SetIndex(arg(0), arg(1), arg(2))
 		return true, true
