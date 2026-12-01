@@ -30,6 +30,7 @@ var ObjectPrototype = NewObject(
 
 // ObjectConstructor represents the global Object value (with .prototype, .keys, etc.).
 var ObjectConstructor = NewObject(
+	"name", "Object",
 	"prototype", ObjectPrototype,
 	"keys", func(args ...Value) Value {
 		if len(args) > 0 {
@@ -1055,4 +1056,26 @@ func ImportModule(specifier string) *Promise[Value] {
 	e := NewError("Cannot find module '" + specifier + "'")
 	e.Code = "ERR_MODULE_NOT_FOUND"
 	return PromiseReject[Value](e)
+}
+
+// ImportModuleAmong is import(specifier) of a computed specifier the
+// converter traced to a set of program modules: pairs of a module's file URL
+// and its loader. A .js specifier names its .ts source.
+func ImportModuleAmong(specifier string, cands ...any) *Promise[Value] {
+	norm := func(s string) string {
+		s = strings.TrimPrefix(s, "file://")
+		if i := strings.LastIndexByte(s, '.'); i > strings.LastIndexByte(s, '/') {
+			s = s[:i]
+		}
+		return s
+	}
+	want := norm(specifier)
+	for i := 0; i+1 < len(cands); i += 2 {
+		if url, ok := cands[i].(string); ok && norm(url) == want {
+			if load, ok := cands[i+1].(func() *Promise[Value]); ok {
+				return load()
+			}
+		}
+	}
+	return ImportModule(specifier)
 }

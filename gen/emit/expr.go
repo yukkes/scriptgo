@@ -504,6 +504,9 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 	case n.Kind == ast.KindDeleteExpression:
 		return e.deleteExpr(n)
 	case n.Kind == ast.KindTypeOfExpression:
+		if c, ok := e.typeofCastProp(n.Expression()); ok {
+			return expr{c: "rt.TypeOf(" + c + ")", t: "string"}
+		}
 		return expr{c: "rt.TypeOf(" + e.expr(n.Expression()).c + ")", t: "string"}
 	case n.Kind == ast.KindMetaProperty:
 		return expr{c: "rt.NewObject(\"url\", " + strconv.Quote("file://"+e.sf.FileName()) + ", \"filename\", " + strconv.Quote(e.sf.FileName()) + ", \"dirname\", " + strconv.Quote(filepath.Dir(e.sf.FileName())) + ")", t: Dyn}
@@ -2137,6 +2140,10 @@ func (e *Emitter) exprReturn(body *ast.Node, ret string) {
 		e.line("return %s", zeroOf(ret))
 		return
 	}
+	if v.t == Dyn && inAsyncFunction(body) && e.mayBePromise(body) {
+		// An async arrow's result adopts a promise it is given.
+		v = expr{c: "rt.AdoptValue(" + v.c + ")", t: Dyn}
+	}
 	e.line("return %s", e.coerce(adoptPromise(v, ret), ret, body))
 }
 
@@ -2203,4 +2210,24 @@ func presentCond(x string, f structField) string {
 		return "!rt.IsUndefined(" + x + ")"
 	}
 	return ""
+}
+
+// typeofCastProp handles `typeof (v as T).p` on a dynamic v (a type guard
+// over unknown data): the property is read from v itself, since converting v
+// to T's struct would give an absent property its field's zero value.
+func (e *Emitter) typeofCastProp(n *ast.Node) (string, bool) {
+	if n.Kind != ast.KindPropertyAccessExpression {
+		return "", false
+	}
+	pa := n.AsPropertyAccessExpression()
+	obj := ast.SkipParentheses(pa.Expression)
+	if obj.Kind != ast.KindAsExpression && obj.Kind != ast.KindTypeAssertionExpression {
+		return "", false
+	}
+	inner := ast.SkipParentheses(obj.Expression())
+	src := e.expr(inner)
+	if src.t != Dyn {
+		return "", false
+	}
+	return "rt.GetProp(" + src.c + ", " + strconv.Quote(pa.Name().Text()) + ")", true
 }

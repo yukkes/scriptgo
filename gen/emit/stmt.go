@@ -52,7 +52,8 @@ func (e *Emitter) statement(n *ast.Node) {
 		}
 		e.emitContinue()
 	case ast.IsThrowStatement(n):
-		e.line("rt.Throw(%s)", e.expr(n.Expression()).c)
+		// A thrown class instance is read dynamically where it is caught.
+		e.line("rt.Throw(%s)", e.coerce(e.expr(n.Expression()), Dyn, n.Expression()))
 	case ast.IsTryStatement(n):
 		e.tryStatement(n)
 	case ast.IsSwitchStatement(n):
@@ -1098,6 +1099,10 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 				fieldRef := obj.c + "." + f.goName
 				return fieldRef + " = " + e.withStoreT(f.typ, value)(fieldRef)
 			}
+		}
+		if obj.t == "*node_url.URL" {
+			// A URL property setter updates href and the other parts.
+			return obj.c + ".Set(" + strconv.Quote(prop) + ", " + e.withStoreT("string", value)(obj.c+"."+GoExportName(prop)) + ")"
 		}
 		if spec := e.plan.isBoundType(obj.t); spec != nil && spec.dynMember[prop] {
 			return "rt.SetProp(" + obj.c + ", " + strconv.Quote(prop) + ", " + e.withStoreT(Dyn, value)("rt.GetProp("+obj.c+", "+strconv.Quote(prop)+")") + ")"

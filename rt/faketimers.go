@@ -47,8 +47,9 @@ func FakeTimersInstall() {
 	if fake.active {
 		return
 	}
+	now := nowTime()
 	fake.active = true
-	fake.now = nowTime()
+	fake.now = now
 	fake.timers = nil
 }
 

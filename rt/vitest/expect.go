@@ -188,6 +188,12 @@ func isA(v, ctor rt.Value) bool {
 	case "Error":
 		_, ok := rt.ErrorOf(v)
 		return ok
+	case "AbortSignal":
+		_, ok := v.(*rt.AbortSignal)
+		return ok
+	case "AbortController":
+		_, ok := v.(*rt.AbortController)
+		return ok
 	}
 	if strings.HasSuffix(name, "Error") {
 		if e, ok := rt.ErrorOf(v); ok {

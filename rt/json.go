@@ -100,6 +100,23 @@ func JSONStringify(v Value, args ...Value) Value {
 			indent = sp
 		}
 	}
+	if len(args) >= 1 && !IsNullish(args[0]) {
+		// A replacer function or an allowlist of property names: the value
+		// is rebuilt through it first.
+		r := unwrapOpt(args[0])
+		if TypeOf(r) == "function" {
+			v = replaceJSON("", v, r, nil)
+		} else if IsArray(r) {
+			allow := map[string]bool{}
+			for _, k := range IterValues(r) {
+				switch k.(type) {
+				case string, float64:
+					allow[ToString(k)] = true
+				}
+			}
+			v = replaceJSON("", v, nil, allow)
+		}
+	}
 	var buf bytes.Buffer
 	ok := writeJSON(&buf, v, indent, 0)
 	if !ok {
@@ -258,4 +275,53 @@ func writeJSONString(buf *bytes.Buffer, s string) {
 		}
 	}
 	buf.WriteByte('"')
+}
+
+// replaceJSON is JSON.stringify's SerializeJSONProperty walk with a replacer:
+// fn is called with each key and value (after toJSON), and the objects and
+// arrays the result holds are walked the same way, keeping only the keys in
+// allow when it is set.
+func replaceJSON(key string, v Value, fn Value, allow map[string]bool) Value {
+	v = unwrapOpt(v)
+	if m, ok := v.(Methods); ok && m.HasMethod("toJSON") {
+		v, _ = m.CallMethod("toJSON", key)
+	} else if d, ok := v.(*Date); ok {
+		v = d.ToISOString()
+	}
+	if fn != nil {
+		v = unwrapOpt(CallDynamic(fn, key, v))
+	}
+	if isNilPointer(v) || isFuncValue(v) {
+		return v
+	}
+	object := func(keys []string, at func(int) Value) Value {
+		out := NewObject()
+		for i, k := range keys {
+			if allow != nil && !allow[k] {
+				continue
+			}
+			out.Put(k, replaceJSON(k, at(i), fn, allow))
+		}
+		return out
+	}
+	switch x := v.(type) {
+	case nil, UndefinedType, NullType, bool, float64, string, Func, *Symbol:
+		return v
+	case arrayLike:
+		items := x.inspectValues()
+		out := make([]Value, len(items))
+		for i, it := range items {
+			out[i] = replaceJSON(strconv.Itoa(i), it, fn, allow)
+		}
+		return NewArray[Value](out...)
+	case *Object:
+		return object(x.keys, func(i int) Value { return x.Get(x.keys[i]) })
+	case interface{ inspectRecord() ([]string, []Value) }:
+		ks, vs := x.inspectRecord()
+		return object(ks, func(i int) Value { return vs[i] })
+	case Inspectable:
+		_, ks, vs := x.InspectFields()
+		return object(ks, func(i int) Value { return vs[i] })
+	}
+	return v
 }

@@ -104,35 +104,8 @@ func (e *Emitter) dynamicImport(args []*ast.Node, n *ast.Node) expr {
 		// Resolve local program module via checker's module symbol if present.
 		if sym := e.c.GetSymbolAtLocation(args[0]); sym != nil {
 			if d := e.plan.declarationOf(sym); d != nil && ast.IsSourceFile(d) {
-				if r, ok := e.foreignDynamicImport(sym, d.AsSourceFile()); ok {
+				if r, ok := e.moduleNamespace(sym, d.AsSourceFile()); ok {
 					return r
-				}
-				if mod := e.plan.byFile[d.AsSourceFile()]; mod != nil {
-					var kv []string
-					if exports := e.c.GetExportsOfModule(sym); exports != nil {
-						for _, exp := range exports {
-							ed := e.plan.declarationOf(exp)
-							if ed == nil {
-								continue
-							}
-							goName := e.plan.nameOf(ed)
-							if goName == "" {
-								continue
-							}
-							if ast.IsClassDeclaration(ed) {
-								// A class export is its constructor.
-								if len(ed.TypeParameters()) > 0 {
-									continue
-								}
-								goName = "rt.Value(New" + e.plan.classes[ed] + ")"
-							}
-							kv = append(kv, strconv.Quote(exp.Name), goName)
-						}
-					}
-					return expr{
-						c: "func() *rt.Promise[rt.Value] { " + mod.InitFunc + "(); return rt.PromiseResolve[rt.Value](rt.NewObject(" + strings.Join(kv, ", ") + ")) }()",
-						t: "*rt.Promise[rt.Value]",
-					}
 				}
 			}
 		}
@@ -143,7 +116,104 @@ func (e *Emitter) dynamicImport(args []*ast.Node, n *ast.Node) expr {
 		return expr{c: "rt.ImportModule(" + strconv.Quote(specStr) + ")", t: "*rt.Promise[rt.Value]"}
 	}
 	pathExpr := e.coerce(e.expr(args[0]), "string", args[0])
+	if cands := e.dynamicImportCandidates(n); len(cands) > 0 {
+		return expr{c: "rt.ImportModuleAmong(" + pathExpr + ", " + strings.Join(cands, ", ") + ")", t: "*rt.Promise[rt.Value]"}
+	}
 	return expr{c: "rt.ImportModule(" + pathExpr + ")", t: "*rt.Promise[rt.Value]"}
+}
+
+// moduleNamespace is import() of a program module: its initialized
+// namespace object.
+func (e *Emitter) moduleNamespace(sym *ast.Symbol, sf *ast.SourceFile) (expr, bool) {
+	if r, ok := e.foreignDynamicImport(sym, sf); ok {
+		return r, true
+	}
+	mod := e.plan.byFile[sf]
+	if mod == nil {
+		return expr{}, false
+	}
+	var kv []string
+	for _, exp := range e.c.GetExportsOfModule(sym) {
+		ed := e.plan.declarationOf(exp)
+		if ed == nil {
+			continue
+		}
+		goName := e.plan.nameOf(ed)
+		if goName == "" {
+			continue
+		}
+		if ast.IsClassDeclaration(ed) {
+			// A class export is its constructor.
+			if len(ed.TypeParameters()) > 0 {
+				continue
+			}
+			goName = "rt.Value(New" + e.plan.classes[ed] + ")"
+		}
+		kv = append(kv, strconv.Quote(exp.Name), goName)
+	}
+	return expr{
+		c: "func() *rt.Promise[rt.Value] { " + mod.InitFunc + "(); return rt.PromiseResolve[rt.Value](rt.NewObject(" + strings.Join(kv, ", ") + ")) }()",
+		t: "*rt.Promise[rt.Value]",
+	}, true
+}
+
+// dynamicImportCandidates finds the modules an import() of a computed
+// specifier can load when the specifier comes from the enclosing function's
+// callers: `const load = (spec) => import(new URL(spec, import.meta.url).href)`
+// called as load("./x.ts") in the same file. Each candidate is its file URL
+// and a loader; the runtime picks the one the specifier names.
+func (e *Emitter) dynamicImportCandidates(n *ast.Node) []string {
+	fn := n.Parent
+	for fn != nil && !ast.IsFunctionLike(fn) {
+		fn = fn.Parent
+	}
+	if fn == nil {
+		return nil
+	}
+	var name *ast.Node
+	switch {
+	case fn.Name() != nil:
+		name = fn.Name()
+	case fn.Parent != nil && ast.IsVariableDeclaration(fn.Parent):
+		name = fn.Parent.Name()
+	}
+	if name == nil || !ast.IsIdentifier(name) {
+		return nil
+	}
+	fnSym := e.c.GetSymbolAtLocation(name)
+	if fnSym == nil {
+		return nil
+	}
+	dir := filepath.Dir(e.sf.FileName())
+	seen := map[string]bool{}
+	var out []string
+	var visit func(x *ast.Node) bool
+	visit = func(x *ast.Node) bool {
+		if ast.IsCallExpression(x) {
+			call := x.AsCallExpression()
+			if ast.IsIdentifier(call.Expression) && call.Arguments != nil && len(call.Arguments.Nodes) > 0 &&
+				ast.IsStringLiteral(call.Arguments.Nodes[0]) && e.c.GetSymbolAtLocation(call.Expression) == fnSym {
+				target := filepath.Join(dir, call.Arguments.Nodes[0].Text())
+				if !seen[target] {
+					seen[target] = true
+					for sf := range e.plan.byFile {
+						if sf.FileName() != target {
+							continue
+						}
+						if sym := sf.AsNode().Symbol(); sym != nil {
+							if r, ok := e.moduleNamespace(sym, sf); ok {
+								out = append(out, strconv.Quote("file://"+target), "func() *rt.Promise[rt.Value] { return "+r.c+" }")
+							}
+						}
+					}
+				}
+			}
+		}
+		x.ForEachChild(visit)
+		return false
+	}
+	e.sf.AsNode().ForEachChild(visit)
+	return out
 }
 
 func splitTopLevelComma(s string) (string, string) {
@@ -1379,6 +1449,10 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				return expr{c: "node_perf_hooks.Performance.Now()", t: "float64"}, true
 			}
 			e.fail(n, "performance."+method)
+		case "Uint8Array":
+			if method == "of" {
+				return expr{c: "rt.NewUint8Array(rt.NewArray[float64](" + e.variadicArgs(args, "float64", n) + "))", t: "*rt.Bytes"}, true
+			}
 		case "ArrayBuffer":
 			if method == "isView" && len(args) == 1 {
 				return expr{c: "rt.IsArrayBufferView(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "bool"}, true

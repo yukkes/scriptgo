@@ -31,6 +31,7 @@ var errnoNames = map[syscall.Errno][2]string{
 	syscall.EROFS:        {"EROFS", "read-only file system"},
 	syscall.ENOSPC:       {"ENOSPC", "no space left on device"},
 	syscall.EBADF:        {"EBADF", "bad file descriptor"},
+	syscall.EADDRINUSE:   {"EADDRINUSE", "address already in use"},
 }
 
 // nodeSyscall names the libuv operation Node reports for a Go os operation.
@@ -117,5 +118,26 @@ func ErrorFromGo(err error) *Error {
 	if path2 != "" {
 		e.SetField("dest", path2)
 	}
+	return e
+}
+
+// ListenError is the error Node's server.listen() emits: "listen
+// EADDRINUSE: address already in use 127.0.0.1:8080" with code, errno,
+// syscall, address and port.
+func ListenError(err error, host string, port float64) *Error {
+	var errno syscall.Errno
+	names, known := [2]string{}, false
+	if errors.As(err, &errno) {
+		names, known = errnoNames[errno]
+	}
+	if !known {
+		return ErrorFromGo(err)
+	}
+	e := NewError("listen " + names[0] + ": " + names[1] + " " + host + ":" + NumberToString(port))
+	e.Code = names[0]
+	e.SetField("errno", -float64(errno))
+	e.SetField("syscall", "listen")
+	e.SetField("address", host)
+	e.SetField("port", port)
 	return e
 }

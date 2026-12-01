@@ -331,6 +331,11 @@ func (p *Plan) buildFields(props []*ast.Symbol, m *typeMapper) []structField {
 		if opt && (ft == "float64" || ft == "string" || ft == "bool") {
 			ft = "rt.Opt[" + ft + "]"
 		}
+		if opt && strings.HasPrefix(ft, "*") && hasNullMember(pt) {
+			// `x?: T | null`: absent and null mean different things (a
+			// nil pointer could hold only one of them).
+			ft = Dyn
+		}
 		gn := fieldGoName(prop.Name)
 		if p.Exported {
 			gn = GoExportName(gn)
@@ -1367,4 +1372,16 @@ func fieldCaseKey(f structField) string {
 		return "rt.ToString(" + f.keyExpr + ")"
 	}
 	return fmt.Sprintf("%q", f.tsName)
+}
+
+func hasNullMember(t *checker.Type) bool {
+	if t == nil || !t.IsUnion() {
+		return false
+	}
+	for _, m := range t.Types() {
+		if m.Flags()&checker.TypeFlagsNull != 0 {
+			return true
+		}
+	}
+	return false
 }

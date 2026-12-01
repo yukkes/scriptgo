@@ -2,6 +2,7 @@
 package nodeurl
 
 import (
+	"fmt"
 	neturl "net/url"
 	"path/filepath"
 	"sort"
@@ -60,6 +61,13 @@ func NewURLSearchParams(init ...rt.Value) *URLSearchParams {
 			p.entries = append(p.entries, searchEntry{key: k, val: rt.ToString(vs[i])})
 		}
 	default:
+		if rt.TypeOf(init[0]) == "object" && !rt.IsArray(init[0]) && !isIterable(init[0]) {
+			// A record: its own keys and values.
+			for _, k := range rt.ObjectKeys(init[0]).Items {
+				p.entries = append(p.entries, searchEntry{key: k, val: rt.ToString(rt.GetProp(init[0], k))})
+			}
+			return p
+		}
 		if items := rt.IterValues(init[0]); len(items) > 0 {
 			for _, item := range items {
 				pair := rt.IterValues(item)
@@ -248,7 +256,7 @@ func URLCanParse(raw rt.Value, base ...rt.Value) bool {
 }
 
 func NewURL(raw rt.Value, base ...rt.Value) *URL {
-	rawStr := rt.ToString(raw)
+	rawStr := whatwgPreprocess(rt.ToString(raw))
 	var parsed *neturl.URL
 	var err error
 	if len(base) > 0 && !rt.IsNullish(base[0]) {
@@ -343,3 +351,132 @@ func (u *URL) rebuildHref() {
 
 func (u *URL) ToString() string { return u.Href }
 func (u *URL) JSString() string { return u.Href }
+
+// Set is the setter of a URL property (url.search = "?a=1"): the URL is
+// rebuilt from its parts with the one changed, as the WHATWG setters do.
+func (u *URL) Set(name, v string) {
+	parts := *u
+	switch name {
+	case "href":
+		u.assign(NewURL(v))
+		return
+	case "search":
+		v = strings.TrimPrefix(v, "?")
+		if v != "" {
+			v = "?" + v
+		}
+		parts.Search = v
+	case "hash":
+		v = strings.TrimPrefix(v, "#")
+		if v != "" {
+			v = "#" + v
+		}
+		parts.Hash = v
+	case "pathname":
+		if !strings.HasPrefix(v, "/") {
+			v = "/" + v
+		}
+		parts.Pathname = v
+	case "protocol":
+		parts.Protocol = strings.TrimSuffix(v, ":") + ":"
+	case "host":
+		parts.Host = v
+	case "hostname":
+		parts.Host = v
+		if u.Port != "" {
+			parts.Host = v + ":" + u.Port
+		}
+	case "port":
+		parts.Host = u.Hostname
+		if v != "" {
+			parts.Host += ":" + v
+		}
+	case "username":
+		parts.Username = v
+	case "password":
+		parts.Password = v
+	default:
+		return
+	}
+	parts.rebuildHref()
+	var next *URL
+	rt.Try(func() { next = NewURL(parts.Href) }, func(rt.Value) {}, nil)
+	if next != nil {
+		u.assign(next)
+	}
+}
+
+// assign copies the parts of n into u, keeping u's searchParams object.
+func (u *URL) assign(n *URL) {
+	sp := u.SearchParams
+	*u = *n
+	if sp != nil {
+		sp.entries = n.SearchParams.entries
+		sp.owner = u
+		u.SearchParams = sp
+	}
+}
+
+func (u *URL) GetField(name string) (rt.Value, bool) {
+	switch name {
+	case "href":
+		return u.Href, true
+	case "protocol":
+		return u.Protocol, true
+	case "username":
+		return u.Username, true
+	case "password":
+		return u.Password, true
+	case "host":
+		return u.Host, true
+	case "hostname":
+		return u.Hostname, true
+	case "port":
+		return u.Port, true
+	case "pathname":
+		return u.Pathname, true
+	case "search":
+		return u.Search, true
+	case "searchParams":
+		return u.SearchParams, true
+	case "hash":
+		return u.Hash, true
+	case "origin":
+		return u.Origin, true
+	}
+	return nil, false
+}
+
+func (u *URL) SetField(name string, v rt.Value) bool {
+	switch name {
+	case "href", "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash":
+		u.Set(name, rt.ToString(v))
+		return true
+	}
+	return false
+}
+
+// whatwgPreprocess does what the WHATWG URL parser does with control
+// characters before parsing: leading and trailing C0 controls and spaces are
+// stripped, tabs and newlines removed, and other controls percent-encoded
+// (Go's parser rejects them).
+func whatwgPreprocess(s string) string {
+	s = strings.TrimFunc(s, func(r rune) bool { return r <= 0x20 })
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\t' || c == '\n' || c == '\r':
+		case c < 0x20 || c == 0x7f:
+			b.WriteString(fmt.Sprintf("%%%02X", c))
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func isIterable(v rt.Value) bool {
+	_, ok := v.(interface{ IteratorDyn() rt.DynIter })
+	return ok
+}

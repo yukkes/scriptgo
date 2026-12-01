@@ -697,3 +697,24 @@ func ToValueArray[T any](a *Array[T]) *Array[Value] {
 	}
 	return NewArray[Value](ToValues(a.Items)...)
 }
+
+// valueIter is a DynIter over a fixed list (a non-generic Iter, for
+// built-in iterables such as Headers).
+type valueIter struct {
+	items []Value
+	pos   int
+}
+
+func (it *valueIter) nextDyn() (Value, bool) {
+	if it.pos >= len(it.items) {
+		return nil, false
+	}
+	v := it.items[it.pos]
+	it.pos++
+	return v, true
+}
+
+func (it *valueIter) closeDyn() {}
+
+// NewValueIter iterates items dynamically.
+func NewValueIter(items []Value) DynIter { return &valueIter{items: items} }

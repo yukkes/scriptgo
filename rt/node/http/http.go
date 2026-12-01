@@ -203,7 +203,7 @@ func (s *Server) Listen(args ...rt.Value) *Server {
 	}
 	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", host, port))
 	if err != nil {
-		s.Emit("error", rt.ErrorFromGo(err))
+		s.Emit("error", rt.ListenError(err, host, float64(port)))
 		return s
 	}
 	s.listener = ln

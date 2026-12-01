@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -57,6 +58,18 @@ type Headers struct {
 func NewHeaders(init ...rt.Value) *Headers {
 	hd := &Headers{h: http.Header{}}
 	if len(init) > 0 && !rt.IsNullish(init[0]) {
+		switch src := init[0].(type) {
+		case *Headers:
+			hd.h = src.h.Clone()
+			return hd
+		}
+		if rt.IsArray(init[0]) {
+			// [[name, value], ...]
+			for _, pair := range rt.IterValues(init[0]) {
+				hd.Append(rt.ToString(rt.GetIndex(pair, 0.0)), rt.ToString(rt.GetIndex(pair, 1.0)))
+			}
+			return hd
+		}
 		ks := rt.ObjectKeys(init[0])
 		for _, k := range ks.Items {
 			hd.Set(k, rt.ToString(rt.GetProp(init[0], k)))
@@ -78,11 +91,23 @@ func (h *Headers) Set(name, val string)    { h.h.Set(name, val) }
 func (h *Headers) Append(name, val string) { h.h.Add(name, val) }
 func (h *Headers) Delete(name string)      { h.h.Del(name) }
 func (h *Headers) Entries() *rt.Iter[*rt.Array[string]] {
+	// Sorted by lower-cased name, values of a name joined, as Headers
+	// iterates.
+	names := make([]string, 0, len(h.h))
+	for k := range h.h {
+		names = append(names, k)
+	}
+	sort.Slice(names, func(i, j int) bool { return strings.ToLower(names[i]) < strings.ToLower(names[j]) })
 	var out []*rt.Array[string]
-	for k, vs := range h.h {
-		out = append(out, rt.NewArray(strings.ToLower(k), strings.Join(vs, ", ")))
+	for _, k := range names {
+		out = append(out, rt.NewArray(strings.ToLower(k), strings.Join(h.h[k], ", ")))
 	}
 	return rt.NewIter(out)
+}
+
+// IteratorDyn makes Headers iterable (for...of, Object.fromEntries).
+func (h *Headers) IteratorDyn() rt.DynIter {
+	return rt.NewValueIter(rt.ToValues(h.Entries().Items))
 }
 
 func (h *Headers) GetField(name string) (rt.Value, bool) {
