@@ -5,6 +5,7 @@ package testrunner
 
 import (
 	"fmt"
+	"os"
 	"runtime/debug"
 	"strings"
 
@@ -24,6 +25,7 @@ type test struct {
 	name             string
 	fn               rt.Value
 	skip, todo, only bool
+	fails            bool
 }
 
 // Result is the outcome of one test.
@@ -47,7 +49,18 @@ var Exclude = map[string]string{}
 // Reset forgets all registered tests (between test files).
 func Reset() { root = &suite{}; current = root; anyOnly = false }
 
-type flags struct{ skip, todo, only bool }
+type flags struct{ skip, todo, only, fails bool }
+
+// Flags mark a registered test or suite (vitest's modifiers).
+type Flags struct{ Skip, Todo, Only, Fails bool }
+
+func (f Flags) internal() flags { return flags{f.Skip, f.Todo, f.Only, f.Fails} }
+
+// Register registers a test (name?, options?, fn?) with flags.
+func Register(f Flags, args ...rt.Value) { addTest(f.internal(), args) }
+
+// RegisterSuite registers a suite (name?, options?, fn?) with flags.
+func RegisterSuite(f Flags, args ...rt.Value) { describe(f.internal(), args) }
 
 // parse reads (name?, options?, fn?) as node:test does.
 func parse(args []rt.Value, f flags) (string, rt.Value, flags) {
@@ -102,7 +115,7 @@ func addTest(f flags, args []rt.Value) {
 	if fn == nil && !f.skip {
 		f.todo = true
 	}
-	current.children = append(current.children, &test{name: name, fn: fn, skip: f.skip, todo: f.todo, only: f.only})
+	current.children = append(current.children, &test{name: name, fn: fn, skip: f.skip, todo: f.todo, only: f.only, fails: f.fails})
 }
 
 // SuiteFn is describe / suite: callable, with .skip, .todo and .only.
@@ -136,7 +149,15 @@ func AfterEach(fn rt.Value, _ ...rt.Value)  { current.afterEach = append(current
 
 // call runs a test function or hook, awaiting what it returns, and returns
 // what it throws.
-func call(fn rt.Value, args ...rt.Value) (err rt.Value) {
+func call(fn rt.Value, args ...rt.Value) rt.Value {
+	_, err := callResult(fn, args...)
+	return err
+}
+
+// OnTestEnd runs after every test (vitest restores its stubs there).
+var OnTestEnd []func()
+
+func callResult(fn rt.Value, args ...rt.Value) (res rt.Value, err rt.Value) {
 	defer func() {
 		// A Go runtime error (a nil dereference in converted code) fails
 		// the test rather than the run.
@@ -149,14 +170,14 @@ func call(fn rt.Value, args ...rt.Value) (err rt.Value) {
 		}
 	}()
 	rt.Try(func() {
-		rt.AwaitValue(rt.CallDynamic(fn, args...))
+		res = awaitWithTimeout(rt.CallDynamic(fn, args...))
 	}, func(e rt.Value) {
 		err = e
 		if err == nil {
 			err = rt.Undefined
 		}
 	}, nil)
-	return err
+	return res, err
 }
 
 // Run runs the registered tests in order and returns their results. It
@@ -193,9 +214,12 @@ func runSuite(s *suite, path []string, skipped bool, out *[]Result) {
 	skipped = skipped || s.skip || s.todo
 	if !skipped {
 		for _, h := range s.before {
-			if err := call(h); err != nil {
+			res, err := callResult(h)
+			if err != nil {
 				*out = append(*out, Result{Name: strings.Join(append(path, "before"), " > "), Err: err})
 				skipped = true
+			} else if rt.TypeOf(res) == "function" {
+				s.after = append([]rt.Value{res}, s.after...)
 			}
 		}
 	}
@@ -245,16 +269,37 @@ func eachHooks(s *suite, after bool) []rt.Value {
 	return hooks
 }
 
+// unhandled collects rejections nobody handled while a test ran: they fail
+// it, as vitest and node --test report them.
+var unhandled []rt.Value
+
+func init() {
+	rt.OnUnhandledRejection = func(reason rt.Value) { unhandled = append(unhandled, reason) }
+}
+
 func runTest(s *suite, t *test, name string) Result {
 	ctx := newContext(t.name)
+	unhandled = nil
 	var err rt.Value
 	for _, h := range eachHooks(s, false) {
-		if err = call(h, ctx); err != nil {
+		var res rt.Value
+		if res, err = callResult(h, ctx); err != nil {
 			break
+		}
+		if rt.TypeOf(res) == "function" {
+			// vitest: a beforeEach may return its cleanup.
+			ctx.after = append([]rt.Value{res}, ctx.after...)
 		}
 	}
 	if err == nil {
 		err = call(t.fn, ctx)
+		if t.fails {
+			if err == nil {
+				err = rt.NewError("Expect test to fail")
+			} else {
+				err = nil
+			}
+		}
 	}
 	for _, h := range ctx.after {
 		if e := call(h); e != nil && err == nil {
@@ -267,9 +312,16 @@ func runTest(s *suite, t *test, name string) Result {
 		}
 	}
 	ctx.Mock.RestoreAll()
+	for _, f := range OnTestEnd {
+		f()
+	}
 	if ctx.skipped {
 		return Result{Name: name, Skipped: true}
 	}
+	if err == nil && len(unhandled) > 0 && !t.fails {
+		err = unhandled[0]
+	}
+	unhandled = nil
 	return Result{Name: name, Err: err}
 }
 
@@ -325,4 +377,31 @@ func (c *Context) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
 		}), true
 	}
 	return nil, false
+}
+
+// Timeout is how long a test or hook may take (ms), as vitest's testTimeout.
+var Timeout = 10000.0
+
+func init() {
+	if v := os.Getenv("UPSTREAM_TIMEOUT"); v != "" {
+		fmt.Sscan(v, &Timeout)
+	}
+}
+
+// awaitWithTimeout awaits v; a promise still pending after Timeout fails
+// with vitest's timeout error (the test's own work is left behind).
+func awaitWithTimeout(v rt.Value) rt.Value {
+	if !isPromise(v) {
+		return v
+	}
+	timeout := rt.NewPromise[rt.Value]()
+	id := rt.SetTimeout(func() {
+		timeout.Reject(rt.NewError(fmt.Sprintf("Test timed out in %vms.", Timeout)))
+	}, Timeout)
+	defer rt.ClearTimeout(id)
+	return rt.AwaitValue(rt.PromiseRaceDyn(rt.NewArray[rt.Value](v, timeout)))
+}
+
+func isPromise(v rt.Value) bool {
+	return strings.HasPrefix(fmt.Sprintf("%T", v), "*rt.Promise[")
 }

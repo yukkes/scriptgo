@@ -447,6 +447,17 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 	if fromType == toType {
 		return src
 	}
+	if hasPrefix(fromType, "*rt.Promise[") && hasPrefix(toType, "*rt.Promise[") {
+		// A promise of one shape for a promise of another: converted when it
+		// settles.
+		from, to := fromType[len("*rt.Promise["):len(fromType)-1], toType[len("*rt.Promise["):len(toType)-1]
+		if conv := p.convertFieldExpr("_x", from, to); conv != "_x" || from == Dyn || to == Dyn {
+			if conv == "_x" {
+				conv = "rt.As[" + to + "](_x)"
+			}
+			return "rt.Then(" + src + ", func(_x " + from + ") " + to + " { return " + conv + " })"
+		}
+	}
 	if toType == "rt.Void" {
 		return "func() rt.Void { _ = " + src + "; return rt.Void{} }()"
 	}
@@ -768,6 +779,11 @@ func (p *Plan) EmitTypesFile() string {
 
 		b.WriteString(fmt.Sprintf("func (s *%s) SetField(name string, v rt.Value) bool {\n\tswitch name {\n", clsName))
 		for _, f := range fields {
+			if strings.Contains(f.goName, ".") {
+				// Inherited from a base, maybe generic: the field's own type.
+				b.WriteString(fmt.Sprintf("\tcase %s:\n\t\trt.AssignAs(&s.%s, v)\n\t\treturn true\n", fieldCaseKey(f), f.goName))
+				continue
+			}
 			conv := p.convertFieldExpr("v", Dyn, f.typ)
 			b.WriteString(fmt.Sprintf("\tcase %s:\n\t\ts.%s = %s\n\t\treturn true\n", fieldCaseKey(f), f.goName, conv))
 		}
@@ -896,6 +912,21 @@ func (p *Plan) markDynClass(goType string) {
 	case isClassInterface(goType):
 		cls = strings.TrimSuffix(goType, "Like")
 	default:
+		return
+	}
+	if alias, local, ok := strings.Cut(cls, "."); ok {
+		if i := strings.IndexByte(local, '['); i > 0 {
+			// A generic class has its own GetField/SetField.
+			return
+		}
+		// A class of another workspace package: its owner emits the methods.
+		if p.ws != nil {
+			for _, o := range p.ws.plans {
+				if o.wsAlias == alias {
+					o.markDynClass("*" + local)
+				}
+			}
+		}
 		return
 	}
 	if p.structs[cls] != nil {

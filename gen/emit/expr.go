@@ -2,6 +2,7 @@ package emit
 
 import (
 	"math"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -503,7 +504,7 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 	case n.Kind == ast.KindTypeOfExpression:
 		return expr{c: "rt.TypeOf(" + e.expr(n.Expression()).c + ")", t: "string"}
 	case n.Kind == ast.KindMetaProperty:
-		return expr{c: "rt.NewObject(\"url\", " + strconv.Quote("file://"+e.sf.FileName()) + ")", t: Dyn}
+		return expr{c: "rt.NewObject(\"url\", " + strconv.Quote("file://"+e.sf.FileName()) + ", \"filename\", " + strconv.Quote(e.sf.FileName()) + ", \"dirname\", " + strconv.Quote(filepath.Dir(e.sf.FileName())) + ")", t: Dyn}
 	case n.Kind == ast.KindVoidExpression:
 		return expr{c: "func() rt.Value { " + e.simpleStatement(n.Expression()) + "; return rt.Undefined }()", t: Dyn}
 	case n.Kind == ast.KindYieldExpression:
@@ -574,6 +575,15 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			return expr{c: "rt.NewObject()", t: Dyn}
 		}
 		goId := ref.spec.Alias + "." + GoExportName(ref.exportName)
+		if strings.HasPrefix(ref.spec.Alias, "ws_") {
+			// A class of another workspace package used as a value: its
+			// constructor function.
+			if target := e.c.GetAliasedSymbol(s); target != nil && target.Flags&ast.SymbolFlagsClass != 0 {
+				if d := e.plan.declarationOf(target); d != nil && len(d.TypeParameters()) == 0 {
+					return expr{c: "rt.Value(" + ref.spec.Alias + ".New" + ref.exportName + ")", t: Dyn}
+				}
+			}
+		}
 		if ref.spec.dynSet[ref.exportName] {
 			return expr{c: goId, t: Dyn}
 		}
@@ -628,6 +638,16 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	}
 	if n.Text() == "Object" && e.isLib(s) {
 		return expr{c: "rt.ObjectConstructor", t: Dyn}
+	}
+	if e.isLib(s) {
+		switch n.Text() {
+		case "String", "Number", "Boolean", "Array", "Function", "Date", "RegExp", "Map", "Set", "WeakMap", "WeakSet",
+			"Promise", "Symbol", "BigInt", "Uint8Array", "ArrayBuffer", "Error", "TypeError", "RangeError", "SyntaxError",
+			"ReferenceError", "EvalError", "URIError", "AggregateError":
+			// A built-in constructor used as a value (expect.any(Number),
+			// toBeInstanceOf(Error)): an object naming it.
+			return expr{c: "rt.Value(rt.NewObject(\"name\", " + strconv.Quote(n.Text()) + "))", t: Dyn}
+		}
 	}
 	if d := e.plan.declarationOf(s); d != nil {
 		if top := e.plan.nameOf(d); top != "" {

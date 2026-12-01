@@ -9,11 +9,32 @@ import "math"
 // the same own enumerable properties of equal values, compared through
 // cycles.
 func DeepEqual(a, b Value, strict bool) bool {
-	return deepEq(unwrapOpt(a), unwrapOpt(b), strict, map[[2]any]bool{})
+	return DeepEqualOpts(a, b, DeepOpts{Strict: strict})
 }
 
-func deepEq(a, b Value, strict bool, seen map[[2]any]bool) bool {
+// DeepOpts tune DeepEqualOpts for test frameworks.
+type DeepOpts struct {
+	Strict bool
+	// IgnoreUndefined treats a property holding undefined as absent
+	// (vitest's toEqual).
+	IgnoreUndefined bool
+	// Custom decides a pair first when it returns ok (asymmetric matchers).
+	Custom func(a, b Value) (equal, ok bool)
+}
+
+// DeepEqualOpts is DeepEqual with options.
+func DeepEqualOpts(a, b Value, o DeepOpts) bool {
+	return deepEq(a, b, &o, map[[2]any]bool{})
+}
+
+func deepEq(a, b Value, o *DeepOpts, seen map[[2]any]bool) bool {
+	strict := o.Strict
 	a, b = unwrapOpt(a), unwrapOpt(b)
+	if o.Custom != nil {
+		if eq, ok := o.Custom(a, b); ok {
+			return eq
+		}
+	}
 	if isNilPointer(a) {
 		a = Undefined
 	}
@@ -72,7 +93,7 @@ func deepEq(a, b Value, strict bool, seen map[[2]any]bool) bool {
 			return false
 		}
 		for i := range xs {
-			if !deepEq(xs[i], ys[i], strict, seen) {
+			if !deepEq(xs[i], ys[i], o, seen) {
 				return false
 			}
 		}
@@ -94,7 +115,7 @@ func deepEq(a, b Value, strict bool, seen map[[2]any]bool) bool {
 	outer:
 		for i := range xk {
 			for j := range yk {
-				if deepEq(xk[i], yk[j], strict, seen) && deepEq(xv[i], yv[j], strict, seen) {
+				if deepEq(xk[i], yk[j], o, seen) && deepEq(xv[i], yv[j], o, seen) {
 					continue outer
 				}
 			}
@@ -114,7 +135,7 @@ func deepEq(a, b Value, strict bool, seen map[[2]any]bool) bool {
 	outerSet:
 		for _, v := range xv {
 			for _, w := range yv {
-				if deepEq(v, w, strict, seen) {
+				if deepEq(v, w, o, seen) {
 					continue outerSet
 				}
 			}
@@ -134,7 +155,7 @@ func deepEq(a, b Value, strict bool, seen map[[2]any]bool) bool {
 	}
 	ka, kb := ObjectKeysAny(a), ObjectKeysAny(b)
 	// Undefined-valued fields of a struct are absent; of an object, present.
-	ka, kb = definedKeys(a, ka), definedKeys(b, kb)
+	ka, kb = definedKeys(a, ka, o.IgnoreUndefined), definedKeys(b, kb, o.IgnoreUndefined)
 	if len(ka) != len(kb) {
 		return false
 	}
@@ -143,7 +164,7 @@ func deepEq(a, b Value, strict bool, seen map[[2]any]bool) bool {
 		has[k] = true
 	}
 	for _, k := range ka {
-		if !has[k] || !deepEq(GetProp(a, k), GetProp(b, k), strict, seen) {
+		if !has[k] || !deepEq(GetProp(a, k), GetProp(b, k), o, seen) {
 			return false
 		}
 	}
@@ -157,8 +178,8 @@ func deepEq(a, b Value, strict bool, seen map[[2]any]bool) bool {
 
 // definedKeys drops the keys of v whose value is undefined when v is not a
 // plain object (a struct cannot tell an absent field from an undefined one).
-func definedKeys(v Value, ks []string) []string {
-	if _, ok := v.(*Object); ok {
+func definedKeys(v Value, ks []string, always bool) []string {
+	if _, ok := v.(*Object); ok && !always {
 		return ks
 	}
 	out := ks[:0:0]

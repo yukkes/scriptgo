@@ -186,6 +186,10 @@ func (e *Emitter) fields(n *ast.Node) (fields []field, ctor *ast.Node) {
 			if ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
 				continue
 			}
+			if ast.HasSyntacticModifier(member, ast.ModifierFlagsAmbient) && member.Initializer() == nil && !ast.IsIdentifier(member.Name()) {
+				// `declare readonly [BRAND]?: T`: a type-only member.
+				continue
+			}
 			if ast.IsIdentifier(member.Name()) {
 				fields = append(fields, field{name: e.plan.memberGoName(member.Name().Text()), tsName: member.Name().Text(), typ: e.paramType(member), init: member.Initializer()})
 			} else if ast.IsPrivateIdentifier(member.Name()) {
@@ -533,6 +537,37 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	e.line("\treturn %q, []string{%s}, []rt.Value{%s}", displayName, strings.Join(names, ", "), strings.Join(values, ", "))
 	e.line("}")
 	e.line("")
+	if tp != "" {
+		// A generic class is not in the plan's dynamic-class tables: its
+		// fields are readable dynamically (rt.GetProp) from here.
+		e.line("func (this *%s%s) GetField(name string) (rt.Value, bool) {", name, tpUse)
+		e.line("	switch name {")
+		for _, f := range cfields {
+			if f.keyExpr != "" {
+				continue
+			}
+			e.line("	case %q:", f.tsName)
+			e.line("		return this.%s, true", f.goName)
+		}
+		e.line("	}")
+		e.line("	return nil, false")
+		e.line("}")
+		e.line("")
+		e.line("func (this *%s%s) SetField(name string, v rt.Value) bool {", name, tpUse)
+		e.line("\tswitch name {")
+		for _, f := range cfields {
+			if f.keyExpr != "" || strings.Contains(f.goName, ".") {
+				continue
+			}
+			e.line("\tcase %q:", f.tsName)
+			e.line("\t\tthis.%s = rt.As[%s](v)", f.goName, f.typ)
+			e.line("\t\treturn true")
+		}
+		e.line("\t}")
+		e.line("\treturn false")
+		e.line("}")
+		e.line("")
+	}
 }
 
 func (e *Emitter) recordClassMethods(n *ast.Node, clsName string) {

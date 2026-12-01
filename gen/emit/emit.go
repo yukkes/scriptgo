@@ -192,6 +192,10 @@ func (e *Emitter) useAlias(alias, pkg string) {
 func (e *Emitter) countReferences(root *ast.Node) {
 	var visit func(n *ast.Node) bool
 	visit = func(n *ast.Node) bool {
+		if ast.IsTypeNode(n) && !ast.IsExpressionWithTypeArguments(n) {
+			// A use in a type (typeof x) does not use the Go variable.
+			return false
+		}
 		if ast.IsIdentifier(n) {
 			p := n.Parent
 			isDeclName := p != nil && (ast.IsVariableDeclaration(p) || ast.IsParameterDeclaration(p) || ast.IsBindingElement(p)) && p.Name() == n

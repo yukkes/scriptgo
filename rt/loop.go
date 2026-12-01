@@ -155,6 +155,10 @@ func ClearImmediate(id float64) {
 	}
 }
 
+// OnUnhandledRejection, when set, receives unhandled rejections instead of
+// the process exiting (a test runner reports them and goes on).
+var OnUnhandledRejection func(reason Value)
+
 func (l *eventLoop) drainMicrotasks() {
 	for len(l.microtasks) > 0 {
 		fn := l.microtasks[0]
@@ -166,6 +170,10 @@ func (l *eventLoop) drainMicrotasks() {
 		l.unhandled = nil
 		for _, u := range pending {
 			if !*u.handled {
+				if OnUnhandledRejection != nil {
+					OnUnhandledRejection(u.reason)
+					continue
+				}
 				ErrorLog("UnhandledPromiseRejection:", Inspect(u.reason))
 				Exit(1)
 			}
@@ -315,7 +323,7 @@ func RunAsync[T any](body func() T) *Promise[T] {
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				if t, ok := r.(*Thrown); ok {
+				if t, ok := AsThrown(r); ok {
 					p.Reject(t.Value)
 					loop.finishTurn()
 					return

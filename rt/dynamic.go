@@ -771,3 +771,16 @@ func SameFunc(a, b Value) bool {
 }
 
 func (a *Array[T]) isNil() bool { return a == nil }
+
+// SetPropOK is SetProp reporting whether the property could be written (a
+// Go method of a struct cannot be replaced).
+func SetPropOK(v Value, name string, value Value) bool {
+	switch x := v.(type) {
+	case *Object:
+		x.Put(name, value)
+		return true
+	case Fields:
+		return x.SetField(name, value)
+	}
+	return false
+}

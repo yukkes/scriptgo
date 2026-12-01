@@ -237,3 +237,7 @@ func RegisterAs[T any](f func(Value) T) {
 // Callable is a function object with properties (a mock function, a
 // function with fields): called through Call.
 type Callable interface{ Call(args ...Value) Value }
+
+// AssignAs stores v, converted to the type of *p, in *p (a dynamic write
+// of a field whose Go type the caller does not spell).
+func AssignAs[T any](p *T, v Value) { *p = As[T](v) }

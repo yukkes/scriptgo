@@ -2,6 +2,7 @@ package rt
 
 import (
 	"os"
+	"runtime"
 	"runtime/debug"
 )
 
@@ -163,7 +164,7 @@ func Try(body func(), catch func(Value), finally func()) {
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				t, ok := r.(*Thrown)
+				t, ok := AsThrown(r)
 				if !ok {
 					panic(r)
 				}
@@ -190,7 +191,7 @@ func TryJump(body func(), catch func(Value), finally func() bool) {
 					stopped = true
 					return
 				}
-				t, ok := r.(*Thrown)
+				t, ok := AsThrown(r)
 				if !ok {
 					panic(r)
 				}
@@ -276,4 +277,20 @@ func Exit(code int) {
 		hooks[i]()
 	}
 	os.Exit(code)
+}
+
+// AsThrown is the JavaScript exception a recovered panic stands for: a
+// thrown value, or a TypeError for a Go runtime error (a nil dereference or
+// an index out of range in converted code, where JavaScript would throw
+// "Cannot read properties of undefined"), with the Go stack in its stack.
+func AsThrown(r any) (*Thrown, bool) {
+	switch x := r.(type) {
+	case *Thrown:
+		return x, true
+	case runtime.Error:
+		e := NewTypeError(x.Error())
+		e.Stack = "TypeError: " + x.Error() + "\n" + string(debug.Stack())
+		return &Thrown{Value: e}, true
+	}
+	return nil, false
 }

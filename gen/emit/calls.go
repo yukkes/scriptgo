@@ -2,6 +2,7 @@ package emit
 
 import (
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -691,6 +692,17 @@ func (e *Emitter) boundCall(callee *ast.Node, args []*ast.Node, n *ast.Node, ret
 	goObjT := e.m.goType(objType)
 	if spec := e.plan.isBoundType(goObjT); spec != nil {
 		obj := e.expr(object)
+		if isWorkspaceType(goObjT) && isClassInterface(obj.t) {
+			// A function-valued field of another package's class
+			// (validator.check(x)) is read through its struct.
+			if sym := e.c.GetSymbolAtLocation(callee.Name()); sym != nil && sym.Flags&ast.SymbolFlagsMethod == 0 && sym.Flags&ast.SymbolFlagsProperty != 0 {
+				if decl := e.declaringClass(sym); decl != nil {
+					e.useAlias(spec.Alias, spec.Package)
+					sig := e.c.GetResolvedSignature(n)
+					return expr{c: obj.c + e.asMethod(decl) + "." + e.memberPropGoName(callee.Name()) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}, true
+				}
+			}
+		}
 		if obj.t == Dyn {
 			return expr{c: "rt.CallMethod(" + obj.c + ", " + strconv.Quote(method) + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}, true
 		}
@@ -2669,8 +2681,15 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	}
 	name := n.Name().Text()
 	object := pa.Expression
-	if object.Kind == ast.KindMetaProperty && name == "url" {
-		return expr{c: strconv.Quote("file://" + e.sf.FileName()), t: "string"}
+	if object.Kind == ast.KindMetaProperty {
+		switch name {
+		case "url":
+			return expr{c: strconv.Quote("file://" + e.sf.FileName()), t: "string"}
+		case "filename":
+			return expr{c: strconv.Quote(e.sf.FileName()), t: "string"}
+		case "dirname":
+			return expr{c: strconv.Quote(filepath.Dir(e.sf.FileName())), t: "string"}
+		}
 	}
 	if id, lib := e.libIdentifier(object); lib && id == "Math" {
 		if c := map[string]string{"PI": "math.Pi", "E": "math.E"}[name]; c != "" {
