@@ -1941,10 +1941,13 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		switch method {
 		case "push":
 			return expr{c: arr + ".Push(" + e.variadicArgs(args, elem, n) + ")", t: "float64"}, true
-		case "pop":
-			return expr{c: arr + ".Pop()", t: elem}, true
-		case "shift":
-			return expr{c: arr + ".Shift()", t: elem}, true
+		case "pop", "shift":
+			goMethod := map[string]string{"pop": "Pop", "shift": "Shift"}[method]
+			if elem == "string" || elem == "float64" || elem == "bool" {
+				// An empty array yields undefined, which a value type cannot hold.
+				return expr{c: arr + "." + goMethod + "Opt()", t: "rt.Opt[" + elem + "]"}, true
+			}
+			return expr{c: arr + "." + goMethod + "()", t: elem}, true
 		case "unshift":
 			return expr{c: arr + ".Unshift(" + e.variadicArgs(args, elem, n) + ")", t: "float64"}, true
 		case "reverse":

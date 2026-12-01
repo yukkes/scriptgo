@@ -276,6 +276,9 @@ func CallMethod(v Value, name string, args ...Value) Value {
 	if fn := GetProp(v, name); !IsNullish(fn) {
 		return CallDynamic(fn, args...)
 	}
+	if traceThrows {
+		ErrorLog(fmt.Sprintf("scriptgo: %T has no method %q", v, name))
+	}
 	Throw(NewTypeError(ToString(v) + "." + name + " is not a function"))
 	return Undefined
 }
@@ -388,6 +391,15 @@ func IterValues(v Value) []Value {
 			out[i] = float64(b)
 		}
 		return out
+	case *Object:
+		// An array-like ({ length: n, 0: ..., ... }), as Array.from reads it.
+		if n, ok := x.Get("length").(float64); ok && n >= 0 && n == n {
+			out := make([]Value, int(n))
+			for i := range out {
+				out[i] = x.Get(NumberToString(float64(i)))
+			}
+			return out
+		}
 	}
 	return nil
 }

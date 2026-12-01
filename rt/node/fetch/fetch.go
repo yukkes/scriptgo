@@ -7,6 +7,7 @@ package fetch
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -15,6 +16,23 @@ import (
 
 	"scriptgo/rt"
 )
+
+// noRedirectClient serves redirect: "manual" (the 3xx response is returned)
+// and errorRedirectClient redirect: "error"; both share defaultClient's
+// transport.
+var noRedirectClient = &http.Client{
+	Transport: defaultClient.Transport,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+var errorRedirectClient = &http.Client{
+	Transport: defaultClient.Transport,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return errors.New("fetch failed: redirect mode is set to error")
+	},
+}
 
 var defaultClient = &http.Client{
 	Transport: &http.Transport{
@@ -345,9 +363,13 @@ func Fetch(rawURL string, init ...rt.Value) *rt.Promise[*Response] {
 	ctx := context.Background()
 	hdr := http.Header{}
 	var bodyBytes []byte
+	redirect := "follow"
 
 	if len(init) > 0 && !rt.IsNullish(init[0]) {
 		opt := init[0]
+		if r := rt.GetProp(opt, "redirect"); !rt.IsNullish(r) {
+			redirect = rt.ToString(r)
+		}
 		if m := rt.GetProp(opt, "method"); !rt.IsNullish(m) {
 			method = strings.ToUpper(rt.ToString(m))
 		}
@@ -389,7 +411,14 @@ func Fetch(rawURL string, init ...rt.Value) *rt.Promise[*Response] {
 			return nil, err
 		}
 		req.Header = hdr
-		resp, err := defaultClient.Do(req)
+		client := defaultClient
+		switch redirect {
+		case "manual":
+			client = noRedirectClient
+		case "error":
+			client = errorRedirectClient
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			return nil, err
 		}

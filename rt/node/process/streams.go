@@ -98,11 +98,80 @@ func (s *StreamWriter) SetField(name string, v rt.Value) bool {
 	return false
 }
 
-func (s *StreamWriter) HasMethod(name string) bool { return name == "write" }
+func (s *StreamWriter) HasMethod(name string) bool {
+	return name == "write" || s.EventEmitter.HasMethod(name)
+}
 
 func (s *StreamWriter) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
-	if name == "write" {
+	switch name {
+	case "write":
 		return rt.CallDynamic(s.write, args...), true
+	case "on", "addListener":
+		return s.On(argStr(args, 0), argVal(args, 1)), true
+	case "once":
+		return s.Once(argStr(args, 0), argVal(args, 1)), true
+	case "off", "removeListener":
+		return s.Off(argStr(args, 0), argVal(args, 1)), true
+	case "getWindowSize":
+		return s.GetWindowSize(), true
+	}
+	if res, ok := s.EventEmitter.CallMethod(name, args...); ok {
+		if res == rt.Value(s.EventEmitter) {
+			res = s
+		}
+		return res, true
+	}
+	return nil, false
+}
+
+func argStr(args []rt.Value, i int) string {
+	if i < len(args) {
+		return rt.ToString(args[i])
+	}
+	return ""
+}
+
+func argVal(args []rt.Value, i int) rt.Value {
+	if i < len(args) {
+		return args[i]
+	}
+	return rt.Undefined
+}
+
+func (s *StreamReader) HasMethod(name string) bool {
+	switch name {
+	case "setRawMode", "setEncoding", "resume", "pause", "ref", "unref":
+		return true
+	}
+	return s.EventEmitter.HasMethod(name)
+}
+
+func (s *StreamReader) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
+	switch name {
+	case "on", "addListener":
+		return s.On(argStr(args, 0), argVal(args, 1)), true
+	case "once":
+		return s.Once(argStr(args, 0), argVal(args, 1)), true
+	case "off", "removeListener":
+		return s.Off(argStr(args, 0), argVal(args, 1)), true
+	case "setRawMode":
+		return s.SetRawMode(rt.Truthy(argVal(args, 0))), true
+	case "setEncoding":
+		return s.SetEncoding(argStr(args, 0)), true
+	case "resume":
+		return s.Resume(), true
+	case "pause":
+		return s.Pause(), true
+	case "ref":
+		return s.Ref(), true
+	case "unref":
+		return s.Unref(), true
+	}
+	if res, ok := s.EventEmitter.CallMethod(name, args...); ok {
+		if res == rt.Value(s.EventEmitter) {
+			res = s
+		}
+		return res, true
 	}
 	return nil, false
 }

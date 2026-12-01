@@ -11,6 +11,7 @@ import (
 )
 
 type structField struct {
+	keyExpr  string // Go expression of a computed (symbol) key, if any
 	tsName   string
 	goName   string
 	typ      string
@@ -594,7 +595,7 @@ func (p *Plan) EmitTypesFile() string {
 		b.WriteString(fmt.Sprintf("func (s *%s) SetField(name string, v rt.Value) bool {\n\tswitch name {\n", st.name))
 		for _, f := range st.fields {
 			conv := p.convertFieldExpr("v", Dyn, f.typ)
-			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\ts.%s = %s\n\t\treturn true\n", f.tsName, f.goName, conv))
+			b.WriteString(fmt.Sprintf("\tcase %s:\n\t\ts.%s = %s\n\t\treturn true\n", fieldCaseKey(f), f.goName, conv))
 		}
 		b.WriteString("\t}\n\treturn false\n}\n\n")
 	}
@@ -641,7 +642,7 @@ func (p *Plan) EmitTypesFile() string {
 			if _, ok := isOptType(f.typ); ok {
 				val += ".OptValue()"
 			}
-			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\treturn %s, true\n", f.tsName, val))
+			b.WriteString(fmt.Sprintf("\tcase %s:\n\t\treturn %s, true\n", fieldCaseKey(f), val))
 		}
 		for _, g := range getters {
 			val := "s." + g.goName + "()"
@@ -650,18 +651,18 @@ func (p *Plan) EmitTypesFile() string {
 			}
 			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\treturn %s, true\n", g.tsName, val))
 		}
-		b.WriteString("\t}\n\treturn nil, false\n}\n\n")
+		b.WriteString("\t}\n" + baseDelegate(p, clsName, "get") + "\treturn nil, false\n}\n\n")
 
 		b.WriteString(fmt.Sprintf("func (s *%s) SetField(name string, v rt.Value) bool {\n\tswitch name {\n", clsName))
 		for _, f := range fields {
 			conv := p.convertFieldExpr("v", Dyn, f.typ)
-			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\ts.%s = %s\n\t\treturn true\n", f.tsName, f.goName, conv))
+			b.WriteString(fmt.Sprintf("\tcase %s:\n\t\ts.%s = %s\n\t\treturn true\n", fieldCaseKey(f), f.goName, conv))
 		}
 		for _, st := range setters {
 			conv := p.convertFieldExpr("v", Dyn, st.typ)
 			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\ts.%s(%s)\n\t\treturn true\n", st.tsName, st.goName, conv))
 		}
-		b.WriteString("\t}\n\treturn false\n}\n\n")
+		b.WriteString("\t}\n" + baseDelegate(p, clsName, "set") + "\treturn false\n}\n\n")
 
 		// Deduplicate methods by tsName, keeping derived.
 		rawMethods := p.classMethods[clsName]
@@ -679,14 +680,14 @@ func (p *Plan) EmitTypesFile() string {
 			b.WriteString(fmt.Sprintf("func (s *%s) HasMethod(name string) bool {\n\tswitch name {\n", clsName))
 			var mnames []string
 			for _, m := range methods {
-				mnames = append(mnames, fmt.Sprintf("%q", m.tsName))
+				mnames = append(mnames, methodCaseKey(m))
 			}
 			b.WriteString("\tcase " + strings.Join(mnames, ", ") + ":\n\t\treturn true\n")
-			b.WriteString("\t}\n\treturn false\n}\n\n")
+			b.WriteString("\t}\n" + baseDelegate(p, clsName, "has") + "\treturn false\n}\n\n")
 
 			b.WriteString(fmt.Sprintf("func (s *%s) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {\n\tswitch name {\n", clsName))
 			for _, m := range methods {
-				b.WriteString(fmt.Sprintf("\tcase %q:\n", m.tsName))
+				b.WriteString(fmt.Sprintf("\tcase %s:\n", methodCaseKey(m)))
 				var callArgs []string
 				variadic := false
 				for i, pt := range m.paramTypes {
@@ -720,7 +721,7 @@ func (p *Plan) EmitTypesFile() string {
 					b.WriteString(fmt.Sprintf("\t\treturn %s, true\n", call))
 				}
 			}
-			b.WriteString("\t}\n\treturn nil, false\n}\n\n")
+			b.WriteString("\t}\n" + baseDelegate(p, clsName, "call") + "\treturn nil, false\n}\n\n")
 		}
 	}
 
@@ -1150,4 +1151,43 @@ func (p *Plan) isAccessorTarget(t *checker.Type) bool {
 		}
 	}
 	return false
+}
+
+// baseDelegate is the fallback of a class's dynamic accessors to the base it
+// embeds (a class of another workspace package or a bound Node class), whose
+// members the class's own switch does not list.
+func baseDelegate(p *Plan, clsName string, kind string) string {
+	bb, ok := p.boundBases[clsName]
+	if !ok || bb.field == "" {
+		return ""
+	}
+	f := "s." + bb.field
+	switch kind {
+	case "get":
+		return "\tif b, ok := any(" + f + ").(rt.Fields); ok && " + f + " != nil {\n\t\treturn b.GetField(name)\n\t}\n"
+	case "set":
+		return "\tif b, ok := any(" + f + ").(rt.Fields); ok && " + f + " != nil {\n\t\treturn b.SetField(name, v)\n\t}\n"
+	case "has":
+		return "\tif b, ok := any(" + f + ").(rt.Methods); ok && " + f + " != nil {\n\t\treturn b.HasMethod(name)\n\t}\n"
+	case "call":
+		return "\tif b, ok := any(" + f + ").(rt.Methods); ok && " + f + " != nil {\n\t\treturn b.CallMethod(name, args...)\n\t}\n"
+	}
+	return ""
+}
+
+// methodCaseKey is the switch case of a method in HasMethod/CallMethod: its
+// name, or the run-time string form of its symbol key.
+func methodCaseKey(m classMethodInfo) string {
+	if m.keyExpr != "" {
+		return "rt.ToString(" + m.keyExpr + ")"
+	}
+	return fmt.Sprintf("%q", m.tsName)
+}
+
+// fieldCaseKey is the switch case of a class field in GetField/SetField.
+func fieldCaseKey(f structField) string {
+	if f.keyExpr != "" {
+		return "rt.ToString(" + f.keyExpr + ")"
+	}
+	return fmt.Sprintf("%q", f.tsName)
 }

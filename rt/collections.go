@@ -74,6 +74,22 @@ func (a *Array[T]) Pop() T {
 	return v
 }
 
+// PopOpt is pop() of an array of a value type: None when empty.
+func (a *Array[T]) PopOpt() Opt[T] {
+	if len(a.Items) == 0 {
+		return Opt[T]{}
+	}
+	return Some(a.Pop())
+}
+
+// ShiftOpt is shift() of an array of a value type: None when empty.
+func (a *Array[T]) ShiftOpt() Opt[T] {
+	if len(a.Items) == 0 {
+		return Opt[T]{}
+	}
+	return Some(a.Shift())
+}
+
 // Shift removes the first element.
 func (a *Array[T]) Shift() T {
 	var zero T

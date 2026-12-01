@@ -21,6 +21,7 @@ type boundBaseRef struct {
 
 type classMethodInfo struct {
 	tsName     string
+	keyExpr    string // Go expression of a computed (symbol) key, if any
 	goName     string
 	paramTypes []string
 	retType    string
@@ -294,7 +295,22 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		// The most derived object: methods called on this dispatch through it.
 		e.line("\tself %sLike%s", name, tpUse)
 	}
+	// A field a program base class already declares with the same Go type
+	// (an abstract field given its value here) is that base field: declaring
+	// it again would leave the base's methods reading their own copy.
+	inherited := map[string]string{}
+	for b := base; b != nil; b = e.plan.base[b] {
+		own, _ := e.fields(b)
+		for _, f := range own {
+			if _, ok := inherited[f.name]; !ok {
+				inherited[f.name] = f.typ
+			}
+		}
+	}
 	for _, f := range fields {
+		if t, ok := inherited[f.name]; ok && t == f.typ {
+			continue
+		}
 		e.line("\t%s %s", f.name, f.typ)
 	}
 	e.line("}")
@@ -479,7 +495,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 			sel := prefix + f.name
 			names = append(names, `"`+f.tsName+`"`)
 			values = append(values, "this."+sel)
-			cfields = append(cfields, structField{tsName: f.tsName, goName: sel, typ: f.typ})
+			cfields = append(cfields, structField{tsName: f.tsName, goName: sel, typ: f.typ, keyExpr: f.computedKey})
 		}
 	}
 	collectFields(n, "")
@@ -516,7 +532,24 @@ func (e *Emitter) recordClassMethods(n *ast.Node, clsName string) {
 	for i := len(chain) - 1; i >= 0; i-- {
 		c := chain[i]
 		for _, m := range c.Members() {
-			if ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) || m.Body() == nil || m.Name() == nil || !ast.IsIdentifier(m.Name()) {
+			if ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) || m.Body() == nil || m.Name() == nil {
+				continue
+			}
+			if !ast.IsIdentifier(m.Name()) {
+				// A method keyed by a symbol variable ([LAYOUT_NODE]() {...})
+				// is found at run time by the symbol's string form.
+				if ast.IsMethodDeclaration(m) && ast.IsComputedPropertyName(m.Name()) && ast.IsIdentifier(m.Name().AsComputedPropertyName().Expression) {
+					if goIdent, keyExpr, ok := e.computedMemberKey(m.Name()); ok {
+						msig := e.methodSignature(c, m)
+						methods = append(methods, classMethodInfo{
+							tsName:     "[" + m.Name().AsComputedPropertyName().Expression.Text() + "]",
+							keyExpr:    keyExpr,
+							goName:     goIdent,
+							paramTypes: msig.types,
+							retType:    msig.ret,
+						})
+					}
+				}
 				continue
 			}
 			tsName := m.Name().Text()
