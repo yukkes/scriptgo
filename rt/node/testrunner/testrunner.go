@@ -47,7 +47,7 @@ var (
 var Exclude = map[string]string{}
 
 // Reset forgets all registered tests (between test files).
-func Reset() { root = &suite{}; current = root; anyOnly = false }
+func Reset() { root = &suite{}; current = root; anyOnly = false; rt.FakeTimersUninstall() }
 
 type flags struct{ skip, todo, only, fails bool }
 
@@ -395,7 +395,7 @@ func awaitWithTimeout(v rt.Value) rt.Value {
 		return v
 	}
 	timeout := rt.NewPromise[rt.Value]()
-	id := rt.SetTimeout(func() {
+	id := rt.SetRealTimeout(func() {
 		timeout.Reject(rt.NewError(fmt.Sprintf("Test timed out in %vms.", Timeout)))
 	}, Timeout)
 	defer rt.ClearTimeout(id)

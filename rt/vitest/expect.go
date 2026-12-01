@@ -327,7 +327,7 @@ func describeErr(e rt.Value) string {
 
 func sleep(ms float64) *rt.Promise[rt.Void] {
 	p := rt.NewPromise[rt.Void]()
-	rt.SetTimeout(func() { p.Resolve(rt.Void{}) }, ms)
+	rt.SetRealTimeout(func() { p.Resolve(rt.Void{}) }, ms)
 	return p
 }
 

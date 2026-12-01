@@ -183,5 +183,3 @@ func (e ExpectFn) Unreachable(args ...rt.Value) rt.Value {
 	return r
 }
 
-// Not is expect.not.
-func (e ExpectFn) Not() rt.Value { return notAsym{} }

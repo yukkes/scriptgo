@@ -253,7 +253,9 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			valT := want[len("*rt.Record[") : len(want)-1]
 			return "rt.RecordFromDyn[" + valT + "](" + x.c + ", func(_v rt.Value) " + valT + " { return " + e.coerce(expr{c: "_v", t: Dyn}, valT, n) + " })"
 		}
-		if nilable(want) {
+		if nilable(want) || e.isTypeParamName(want) {
+			// (a type parameter: the value converted to its type argument,
+			// a struct from a plain object)
 			return "rt.As[" + want + "](" + x.c + ")"
 		}
 		return "any(" + x.c + ").(" + want + ")"

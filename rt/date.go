@@ -10,7 +10,7 @@ type Date struct {
 // NewDate implements new Date(...args).
 func NewDate(args ...Value) *Date {
 	if len(args) == 0 {
-		return &Date{t: time.Now()}
+		return &Date{t: nowTime()}
 	}
 	if len(args) == 1 {
 		switch x := args[0].(type) {
@@ -27,11 +27,11 @@ func NewDate(args ...Value) *Date {
 			}
 		}
 	}
-	return &Date{t: time.Now()}
+	return &Date{t: nowTime()}
 }
 
 // DateNow is Date.now().
-func DateNow() float64 { return float64(time.Now().UnixMilli()) }
+func DateNow() float64 { return float64(nowTime().UnixMilli()) }
 
 func (d *Date) GetTime() float64         { return float64(d.t.UnixMilli()) }
 func (d *Date) GetFullYear() float64     { return float64(d.t.Year()) }

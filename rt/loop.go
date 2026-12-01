@@ -16,6 +16,7 @@ type timerEntry struct {
 	fn       func()
 	canceled bool
 	delay    time.Duration
+	fake     bool   // on the fake clock (faketimers.go)
 	stack    string // creation stack, kept only with SCRIPTGO_TRACE
 }
 
@@ -91,16 +92,21 @@ func SetTimeout(fn func(), delayMs ...float64) float64 {
 	loop.nextID++
 	id := loop.nextID
 	d := time.Duration(ms * float64(time.Millisecond))
-	t := &timerEntry{id: id, due: time.Now().Add(d), fn: fn, delay: d}
+	t := &timerEntry{id: id, fn: fn, delay: d}
 	if traceThrows {
 		t.stack = string(debug.Stack())
 	}
-	loop.timers = append(loop.timers, t)
+	addTimer(t, d)
 	return id
 }
 
 // ClearTimeout is clearTimeout(id).
 func ClearTimeout(id float64) {
+	for _, t := range fake.timers {
+		if t.id == id {
+			t.canceled = true
+		}
+	}
 	for _, t := range loop.timers {
 		if t.id == id {
 			t.canceled = true
@@ -120,8 +126,7 @@ func SetInterval(fn func(), delayMs ...float64) float64 {
 	var entry *timerEntry
 	schedule = func() {
 		entry = &timerEntry{
-			id:  id,
-			due: time.Now().Add(time.Duration(ms * float64(time.Millisecond))),
+			id: id,
 			fn: func() {
 				fn()
 				if !entry.canceled {
@@ -129,7 +134,7 @@ func SetInterval(fn func(), delayMs ...float64) float64 {
 				}
 			},
 		}
-		loop.timers = append(loop.timers, entry)
+		addTimer(entry, time.Duration(ms*float64(time.Millisecond)))
 	}
 	schedule()
 	return id
@@ -299,6 +304,11 @@ func RefreshTimer(id float64) {
 	for _, t := range loop.timers {
 		if t.id == id && !t.canceled {
 			t.due = time.Now().Add(t.delay)
+		}
+	}
+	for _, t := range fake.timers {
+		if t.id == id && !t.canceled {
+			t.due = fake.now.Add(t.delay)
 		}
 	}
 }

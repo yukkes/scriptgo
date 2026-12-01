@@ -366,6 +366,57 @@ func (v *ViObject) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
 		return rt.PromiseResolve[rt.Value](rt.Undefined), true
 	case "runAllTicks":
 		return v, true
+	case "useFakeTimers":
+		rt.FakeTimersInstall()
+		return v, true
+	case "useRealTimers":
+		rt.FakeTimersUninstall()
+		return v, true
+	case "isFakeTimers":
+		return rt.FakeTimersActive(), true
+	case "setSystemTime":
+		t := arg(0)
+		if d, ok := t.(*rt.Date); ok {
+			t = d.GetTime()
+		} else if _, ok := t.(string); ok {
+			t = rt.NewDate(t).GetTime()
+		}
+		rt.FakeSetSystemTime(rt.ToNumber(t))
+		return v, true
+	case "getRealSystemTime":
+		return rt.RealNow(), true
+	case "getTimerCount":
+		return rt.FakeTimerCount(), true
+	case "clearAllTimers":
+		rt.FakeClearAll()
+		return v, true
+	case "advanceTimersByTime":
+		rt.FakeAdvance(rt.ToNumber(arg(0)), false)
+		return v, true
+	case "advanceTimersToNextTimer":
+		rt.FakeNextTimer(false)
+		return v, true
+	case "runAllTimers":
+		rt.FakeRunAll(false)
+		return v, true
+	case "runOnlyPendingTimers":
+		rt.FakeRunPending(false)
+		return v, true
+	case "advanceTimersByTimeAsync", "advanceTimersToNextTimerAsync", "runAllTimersAsync", "runOnlyPendingTimersAsync":
+		ms := rt.ToNumber(arg(0))
+		return rt.RunAsync(func() rt.Value {
+			switch name {
+			case "advanceTimersByTimeAsync":
+				rt.FakeAdvance(ms, true)
+			case "advanceTimersToNextTimerAsync":
+				rt.FakeNextTimer(true)
+			case "runAllTimersAsync":
+				rt.FakeRunAll(true)
+			default:
+				rt.FakeRunPending(true)
+			}
+			return v
+		}), true
 	}
 	fail("vi." + name + " is not supported")
 	return nil, false

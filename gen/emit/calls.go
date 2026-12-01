@@ -2668,6 +2668,10 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 			if ref.spec.dynSet[prop] || t == "" {
 				t = Dyn
 			}
+			if !ref.isNamespace && !ref.isDefault && ref.spec.dynMember[prop] {
+				// A property the binding reads dynamically (expect.not).
+				return expr{c: "rt.GetProp(" + ref.spec.Alias + "." + GoExportName(ref.exportName) + ", " + strconv.Quote(prop) + ")", t: Dyn}
+			}
 			c := ref.spec.Alias + "." + GoExportName(ref.exportName) + "." + GoExportName(prop)
 			if ref.isNamespace || ref.isDefault {
 				c = ref.spec.Alias + "." + GoExportName(prop)
