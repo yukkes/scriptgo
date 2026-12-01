@@ -582,3 +582,15 @@ func AdoptValue(v Value) Value {
 	}
 	return v
 }
+
+// OnSettled calls fn when v, a promise, settles, with its value or
+// rejection reason. It reports false (and does not call fn) when v is not a
+// promise.
+func OnSettled(v Value, fn func(res Value, rejected bool)) bool {
+	pa, ok := v.(promiseAny)
+	if !ok {
+		return false
+	}
+	pa.onSettledAny(func() { fn(pa.settledAny()) })
+	return true
+}

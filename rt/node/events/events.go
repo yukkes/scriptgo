@@ -176,3 +176,21 @@ func (e *EventEmitter) CallMethod(name string, args ...rt.Value) (rt.Value, bool
 	}
 	return nil, false
 }
+
+// GetEventListeners is events.getEventListeners(emitterOrTarget, name).
+func GetEventListeners(target rt.Value, name string) *rt.Array[rt.Value] {
+	switch t := target.(type) {
+	case *EventEmitter:
+		out := rt.NewArray[rt.Value]()
+		for _, l := range t.events[name] {
+			out.Push(l.fn)
+		}
+		return out
+	case *rt.AbortSignal:
+		if name != "abort" {
+			return rt.NewArray[rt.Value]()
+		}
+		return rt.NewArray[rt.Value](t.Listeners()...)
+	}
+	return rt.NewArray[rt.Value]()
+}

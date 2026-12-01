@@ -61,7 +61,7 @@ func (e *Emitter) destructure(pattern *ast.Node, src expr, declare bool) {
 		v := e.coerce(part, t, el)
 		if goName == "_" {
 			e.line("_ = %s", v)
-		} else if declare {
+		} else if declare && !e.predeclared[el] {
 			e.line("var %s %s = %s", goName, t, v)
 			e.line("_ = %s", goName)
 		} else {

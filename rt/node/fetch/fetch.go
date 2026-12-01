@@ -146,12 +146,17 @@ func NewResponse(args ...rt.Value) *Response {
 	statusText := "OK"
 	hdrs := NewHeaders()
 	var body []byte
+	var stream *ReadableStream
 	if len(args) > 0 && !rt.IsNullish(args[0]) {
 		switch b := args[0].(type) {
 		case string:
 			body = []byte(b)
 		case *rt.Bytes:
 			body = b.Data
+		case *ReadableStream:
+			stream = b
+		case *rt.AsyncGenerator[*rt.Bytes]:
+			stream = streamFromGenerator(b)
 		default:
 			body = []byte(rt.ToString(args[0]))
 		}
@@ -171,13 +176,64 @@ func NewResponse(args ...rt.Value) *Response {
 			}
 		}
 	}
+	if _, ok := args0(args).(string); ok && !hdrs.Has("content-type") {
+		hdrs.Set("content-type", "text/plain;charset=UTF-8")
+	}
+	var raw io.ReadCloser = &memBody{bytes.NewReader(body)}
+	if stream != nil {
+		raw = stream
+	}
 	return &Response{
 		Status:     status,
 		StatusText: statusText,
 		Ok:         status >= 200 && status < 300,
 		Headers:    hdrs,
-		rawBody:    io.NopCloser(bytes.NewReader(body)),
+		rawBody:    raw,
 	}
+}
+
+func args0(args []rt.Value) rt.Value {
+	if len(args) == 0 {
+		return rt.Undefined
+	}
+	return args[0]
+}
+
+// ResponseJSON is the static Response.json(data, init).
+func ResponseJSON(data rt.Value, init ...rt.Value) *Response {
+	r := NewResponse(append([]rt.Value{rt.JSONStringify(data)}, init...)...)
+	if len(init) == 0 || rt.IsNullish(init[0]) || !hasHeader(rt.GetProp(init[0], "headers"), "content-type") {
+		r.Headers.Set("content-type", "application/json")
+	}
+	return r
+}
+
+func hasHeader(h rt.Value, name string) bool {
+	if rt.IsNullish(h) {
+		return false
+	}
+	return NewHeaders(h).Has(name)
+}
+
+// ResponseError is the static Response.error().
+func ResponseError() *Response {
+	r := NewResponse(rt.Null, rt.NewObject("status", 200.0))
+	r.Status, r.StatusText, r.Ok, r.Type = 0, "", false, "error"
+	return r
+}
+
+// streamFromGenerator adapts an async generator of chunks to a stream.
+func streamFromGenerator(g *rt.AsyncGenerator[*rt.Bytes]) *ReadableStream {
+	return NewReadableStream(rt.NewObject("pull", func(c *StreamController) *rt.Promise[rt.Void] {
+		return rt.RunAsyncVoid(func() {
+			r := rt.Await(g.Next())
+			if r.Done {
+				c.CallMethod("close")
+				return
+			}
+			c.CallMethod("enqueue", r.Value)
+		})
+	}))
 }
 
 // FromHTTPResponse wraps a live *http.Response (preserving streaming body) as a Fetch Response.
@@ -205,16 +261,38 @@ func (r *Response) GetField(name string) (rt.Value, bool) {
 	case "headers":
 		return r.Headers, true
 	case "body":
+		if st, ok := r.rawBody.(*ReadableStream); ok {
+			return st, true
+		}
 		return r.BodyStream(), true
+	case "url":
+		return r.Url, true
+	case "type":
+		if r.Type == "" {
+			return "default", true
+		}
+		return r.Type, true
+	case "redirected":
+		return false, true
+	case "bodyUsed":
+		return r.used, true
 	}
 	return nil, false
 }
 func (r *Response) SetField(string, rt.Value) bool { return false }
 func (r *Response) HasMethod(name string) bool {
-	return name == "text" || name == "json" || name == "arrayBuffer"
+	switch name {
+	case "text", "json", "arrayBuffer", "bytes", "clone":
+		return true
+	}
+	return false
 }
 func (r *Response) CallMethod(name string, _ ...rt.Value) (rt.Value, bool) {
 	switch name {
+	case "bytes":
+		return r.Bytes(), true
+	case "clone":
+		return r.Clone(), true
 	case "text":
 		return r.Text(), true
 	case "json":
@@ -272,13 +350,22 @@ type Response struct {
 	StatusText string
 	Ok         bool
 	Url        string
+	Type       string
 	Headers    *Headers
 	rawBody    io.ReadCloser
+	used       bool
 	body       *rt.AsyncGenerator[*rt.Bytes]
 }
 
 // ArrayBuffer reads the entire body as *rt.Bytes asynchronously.
 func (r *Response) ArrayBuffer() *rt.Promise[*rt.Bytes] {
+	if r.used {
+		return rt.PromiseReject[*rt.Bytes](rt.NewTypeError("Body is unusable: Body has already been read"))
+	}
+	r.used = true
+	if b, ok := r.memBytes(); ok {
+		return rt.PromiseResolve(rt.BytesFromSlice(b, false))
+	}
 	return rt.Async(func() (*rt.Bytes, error) {
 		if r.rawBody == nil {
 			return rt.BytesFromSlice(nil, false), nil
@@ -294,6 +381,13 @@ func (r *Response) ArrayBuffer() *rt.Promise[*rt.Bytes] {
 
 // Text reads the entire body as UTF-8 text asynchronously.
 func (r *Response) Text() *rt.Promise[string] {
+	if r.used {
+		return rt.PromiseReject[string](rt.NewTypeError("Body is unusable: Body has already been read"))
+	}
+	r.used = true
+	if b, ok := r.memBytes(); ok {
+		return rt.PromiseResolve(string(b))
+	}
 	return rt.Async(func() (string, error) {
 		if r.rawBody == nil {
 			return "", nil
@@ -309,6 +403,15 @@ func (r *Response) Text() *rt.Promise[string] {
 
 // Json reads and parses the body as JSON asynchronously.
 func (r *Response) Json() *rt.Promise[rt.Value] {
+	if _, ok := r.rawBody.(*memBody); ok && !r.used {
+		// An in-memory body settles without leaving the JS thread, as
+		// Node's does within the same tick.
+		txt, _ := r.memBytes()
+		r.used = true
+		p := rt.NewPromise[rt.Value]()
+		rt.Try(func() { p.Resolve(rt.JSONParse(string(txt))) }, func(e rt.Value) { p.Reject(e) }, nil)
+		return p
+	}
 	return rt.RunAsync(func() rt.Value {
 		txt := rt.Await(r.Text())
 		return rt.JSONParse(txt)
@@ -317,6 +420,13 @@ func (r *Response) Json() *rt.Promise[rt.Value] {
 
 // Bytes reads the entire body as *rt.Bytes asynchronously.
 func (r *Response) Bytes() *rt.Promise[*rt.Bytes] {
+	if r.used {
+		return rt.PromiseReject[*rt.Bytes](rt.NewTypeError("Body is unusable: Body has already been read"))
+	}
+	r.used = true
+	if b, ok := r.memBytes(); ok {
+		return rt.PromiseResolve(rt.BytesFromSlice(b, false))
+	}
 	return rt.Async(func() (*rt.Bytes, error) {
 		if r.rawBody == nil {
 			return rt.BytesFromSlice(nil, false), nil
@@ -368,13 +478,18 @@ func (r *Response) newBodyStream() *rt.AsyncGenerator[*rt.Bytes] {
 
 // Fetch performs an HTTP request off the JS event loop via rt.Async.
 func Fetch(rawURL string, init ...rt.Value) *rt.Promise[*Response] {
-	if f := rt.GlobalThis.Get("fetch"); rt.TypeOf(f) == "function" {
+	if f := StubbedFetch(); f != nil {
 		// globalThis.fetch replaced (a test's vi.stubGlobal("fetch", ...)).
 		args := append([]rt.Value{rawURL}, init...)
 		return rt.RunAsync(func() *Response {
 			return rt.As[*Response](rt.AwaitValue(rt.CallDynamic(f, args...)))
 		})
 	}
+	return fetchHTTP(rawURL, init...)
+}
+
+// fetchHTTP performs the request over net/http.
+func fetchHTTP(rawURL string, init ...rt.Value) *rt.Promise[*Response] {
 	method := "GET"
 	ctx := context.Background()
 	hdr := http.Header{}
@@ -461,4 +576,98 @@ func (r *Response) ToHTTPResponse() *http.Response {
 		h = r.Headers.h.Clone()
 	}
 	return &http.Response{StatusCode: int(r.Status), Status: r.StatusText, Header: h, Body: body}
+}
+
+// Clone is response.clone(): the body is read in full and shared.
+func (r *Response) Clone() *Response {
+	if r.used {
+		rt.Throw(rt.NewTypeError("Response.clone: Body has already been consumed."))
+	}
+	var b []byte
+	if r.rawBody != nil {
+		b, _ = io.ReadAll(r.rawBody)
+	}
+	r.rawBody = &memBody{bytes.NewReader(b)}
+	c := *r
+	c.Headers = &Headers{h: r.Headers.h.Clone()}
+	c.rawBody = &memBody{bytes.NewReader(b)}
+	c.body = nil
+	return &c
+}
+
+// FetchAny is fetch(input, init) for an input that is not a string: a URL
+// or a Request.
+func FetchAny(input rt.Value, init ...rt.Value) *rt.Promise[*Response] {
+	if s, ok := input.(string); ok {
+		return Fetch(s, init...)
+	}
+	if f := StubbedFetch(); f != nil {
+		args := append([]rt.Value{input}, init...)
+		return rt.RunAsync(func() *Response {
+			return rt.As[*Response](rt.AwaitValue(rt.CallDynamic(f, args...)))
+		})
+	}
+	return fetchNoStub(input, init...)
+}
+
+// HTTPHeader is h as a Go http.Header (a copy).
+func (h *Headers) HTTPHeader() http.Header { return h.h.Clone() }
+
+// nativeFetch is the fetch function globalThis.fetch holds until a program
+// replaces it (a test's vi.stubGlobal("fetch", ...)).
+type nativeFetch func(args ...rt.Value) rt.Value
+
+func init() {
+	rt.GlobalThis.Put("fetch", nativeFetch(func(args ...rt.Value) rt.Value {
+		if len(args) == 0 {
+			return rt.PromiseReject[*Response](rt.NewTypeError("Failed to parse URL from undefined"))
+		}
+		return fetchNoStub(args[0], args[1:]...)
+	}))
+}
+
+// StubbedFetch is the function a program put in globalThis.fetch in place
+// of the native one, or nil.
+func StubbedFetch() rt.Value {
+	f := rt.GlobalThis.Get("fetch")
+	if _, native := f.(nativeFetch); native || rt.TypeOf(f) != "function" {
+		return nil
+	}
+	return f
+}
+
+// fetchNoStub is fetch without the globalThis.fetch indirection.
+func fetchNoStub(input rt.Value, init ...rt.Value) *rt.Promise[*Response] {
+	if s, ok := input.(string); ok {
+		return fetchHTTP(s, init...)
+	}
+	r := NewRequest(input, init...)
+	opt := rt.NewObject("method", r.Method, "headers", r.Headers, "signal", r.Signal, "redirect", r.Redirect)
+	if r.hasBody {
+		rt.SetProp(opt, "body", rt.BytesFromSlice(r.body, false))
+	}
+	return fetchHTTP(r.Url, opt)
+}
+
+// IsNativeFetch reports whether f is the native fetch (a client given
+// globalThis.fetch as its fetch option uses Go's HTTP client).
+func IsNativeFetch(f rt.Value) bool {
+	_, ok := f.(nativeFetch)
+	return ok
+}
+
+// memBody is a body held in memory (a Response built from a string or
+// bytes): it is read without going off the JS thread.
+type memBody struct{ *bytes.Reader }
+
+func (m *memBody) Close() error { return nil }
+
+// memBytes returns the unread rest of an in-memory body.
+func (r *Response) memBytes() ([]byte, bool) {
+	m, ok := r.rawBody.(*memBody)
+	if !ok {
+		return nil, false
+	}
+	b, _ := io.ReadAll(m)
+	return b, true
 }

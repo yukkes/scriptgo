@@ -198,11 +198,19 @@ func (l *eventLoop) compactTimers() {
 
 // Drain runs the cooperative event loop until all microtasks, timers, and
 // pending background I/O operations complete.
-func Drain() { loop.drain() }
+func Drain() { loop.drain(nil) }
 
-func (l *eventLoop) drain() {
+// DrainUntil runs the event loop like Drain but returns as soon as done
+// reports true, leaving what still keeps the loop alive (a test runner
+// moving on from a file whose server was never closed).
+func DrainUntil(done func() bool) { loop.drain(done) }
+
+func (l *eventLoop) drain(done func() bool) {
 	for {
 		l.drainMicrotasks()
+		if done != nil && done() {
+			return
+		}
 
 		if len(l.immediates) > 0 {
 			im := l.immediates[0]

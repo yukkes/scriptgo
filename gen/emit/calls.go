@@ -701,6 +701,18 @@ func (e *Emitter) boundCall(callee *ast.Node, args []*ast.Node, n *ast.Node, ret
 			return expr{c: ref.spec.Alias + "." + GoExportName(ref.exportName) + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}, true
 		}
 	}
+	if ast.IsPropertyAccessExpression(object) && ast.IsIdentifier(object.Expression()) {
+		// Default.Class.method(...): a static method of a class the bound
+		// package's default export carries (Anthropic.APIError.generate) is
+		// the package function <Class><Method>.
+		if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(object.Expression())]; ok && (ref.isDefault || ref.isNamespace) && !strings.HasPrefix(ref.spec.Alias, "ws_") {
+			if ps := e.c.GetSymbolAtLocation(object.Name()); ps != nil && (ps.Flags&ast.SymbolFlagsClass != 0 || len(e.c.GetSignaturesOfType(e.c.GetTypeOfSymbol(ps), checker.SignatureKindConstruct)) > 0) {
+				e.useAlias(ref.spec.Alias, ref.spec.Package)
+				sig := e.c.GetResolvedSignature(n)
+				return expr{c: ref.spec.Alias + "." + GoExportName(object.Name().Text()) + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: retType(sig, "")}, true
+			}
+		}
+	}
 	if object.Kind == ast.KindSuperKeyword {
 		return expr{}, false
 	}
@@ -895,6 +907,14 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 		}
 		pd := decl.AsParameterDeclaration()
 		t := e.m.goType(e.c.GetTypeOfSymbol(param))
+		if t != "" && e.plan.structOf(t) != nil && decl.Parent != nil && len(decl.Parent.TypeParameters()) > 0 {
+			// A generic function's object parameter mentioning a type
+			// parameter is one Go struct, of its declared (erased) type, not
+			// one per instantiation.
+			if pt := e.paramType(decl); pt != t && e.plan.structOf(pt) != nil {
+				t = pt
+			}
+		}
 		if t == "" {
 			t = e.paramType(decl)
 		} else if pd.QuestionToken != nil && pd.Initializer == nil && pd.DotDotDotToken == nil {
@@ -1248,6 +1268,13 @@ func (e *Emitter) globalFunction(name string, args []*ast.Node, n *ast.Node) exp
 		return expr{c: "rt.ClearImmediate(" + e.coerce(a(0), "float64", args[0]) + ")"}
 	case "fetch":
 		e.useAlias("node_fetch", "scriptgo/rt/node/fetch")
+		if in := a(0); in.t != "string" {
+			init := ""
+			if len(args) > 1 {
+				init = ", " + e.coerce(a(1), Dyn, args[1])
+			}
+			return expr{c: "node_fetch.FetchAny(" + e.coerce(in, Dyn, args[0]) + init + ")", t: "*rt.Promise[*node_fetch.Response]"}
+		}
 		urlStr := e.coerce(a(0), "string", args[0])
 		if len(args) > 1 {
 			return expr{c: "node_fetch.Fetch(" + urlStr + ", " + e.coerce(a(1), Dyn, args[1]) + ")", t: "*rt.Promise[*node_fetch.Response]"}
@@ -1532,6 +1559,19 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				return expr{c: "rt.AbortSignalAny(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "*rt.AbortSignal"}, true
 			}
 			e.fail(n, "AbortSignal."+method)
+		case "Response":
+			e.useAlias("node_fetch", "scriptgo/rt/node/fetch")
+			switch method {
+			case "json":
+				var parts []string
+				for _, a := range args {
+					parts = append(parts, e.coerce(e.expr(a), Dyn, a))
+				}
+				return expr{c: "node_fetch.ResponseJSON(" + strings.Join(parts, ", ") + ")", t: "*node_fetch.Response"}, true
+			case "error":
+				return expr{c: "node_fetch.ResponseError()", t: "*node_fetch.Response"}, true
+			}
+			e.fail(n, "Response."+method)
 		case "URL":
 			if method == "canParse" {
 				e.useAlias("node_url", "scriptgo/rt/node/url")
@@ -2330,6 +2370,22 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 				parts = append(parts, e.coerce(e.expr(a), Dyn, a))
 			}
 			return expr{c: "node_fetch.NewResponse(" + strings.Join(parts, ", ") + ")", t: "*node_fetch.Response"}
+		case "DOMException":
+			msg, nm := "\"\"", ""
+			if len(args) > 0 {
+				msg = e.coerce(e.expr(args[0]), "string", args[0])
+			}
+			if len(args) > 1 {
+				nm = ", " + e.coerce(e.expr(args[1]), "string", args[1])
+			}
+			return expr{c: "rt.NewDOMException(" + msg + nm + ")", t: "*rt.Error"}
+		case "Request", "ReadableStream":
+			e.useAlias("node_fetch", "scriptgo/rt/node/fetch")
+			var parts []string
+			for _, a := range args {
+				parts = append(parts, e.coerce(e.expr(a), Dyn, a))
+			}
+			return expr{c: "node_fetch.New" + name + "(" + strings.Join(parts, ", ") + ")", t: "*node_fetch." + name}
 		case "FormData":
 			e.useAlias("node_fetch", "scriptgo/rt/node/fetch")
 			return expr{c: "node_fetch.NewFormData()", t: "*node_fetch.FormData"}
@@ -2677,7 +2733,9 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		}
 	}
 	if ast.IsIdentifier(pa.Expression) {
-		if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(pa.Expression)]; ok {
+		// A value of another workspace package is read like any value of
+		// its Go type (see identifier), not as a binding member.
+		if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(pa.Expression)]; ok && (ref.isNamespace || ref.isDefault || !strings.HasPrefix(ref.spec.Alias, "ws_")) {
 			e.useAlias(ref.spec.Alias, ref.spec.Package)
 			prop := n.Name().Text()
 			t := e.goTypeOf(n)

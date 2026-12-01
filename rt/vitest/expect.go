@@ -194,6 +194,9 @@ func isA(v, ctor rt.Value) bool {
 			return e.Name == name || classOf(v) == name
 		}
 	}
+	if name != "" && classOf(v) == name {
+		return true
+	}
 	// A program class's constructor function: its result type.
 	if t := reflect.TypeOf(ctor); t != nil && t.Kind() == reflect.Func && t.NumOut() == 1 && v != nil {
 		out := t.Out(0)

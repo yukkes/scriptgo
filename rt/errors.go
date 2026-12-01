@@ -248,7 +248,7 @@ func Run(body func()) {
 			hasUncaught = true
 		}
 	})
-	loop.drain()
+	loop.drain(nil)
 	if hasUncaught {
 		ErrorLog("Uncaught " + Inspect(uncaught))
 		Exit(1)
@@ -293,4 +293,22 @@ func AsThrown(r any) (*Thrown, bool) {
 		return &Thrown{Value: e}, true
 	}
 	return nil, false
+}
+
+// domExceptionCodes are the legacy codes of the DOMException names.
+var domExceptionCodes = map[string]float64{
+	"IndexSizeError": 1, "NotFoundError": 8, "NotSupportedError": 9, "InvalidStateError": 11,
+	"SyntaxError": 12, "InvalidAccessError": 15, "TypeMismatchError": 17, "SecurityError": 18,
+	"NetworkError": 19, "AbortError": 20, "TimeoutError": 23, "DataCloneError": 25,
+}
+
+// NewDOMException is new DOMException(message, name).
+func NewDOMException(message string, name ...string) *Error {
+	e := NewError(message)
+	e.Name = "Error"
+	if len(name) > 0 {
+		e.Name = name[0]
+	}
+	e.Code = domExceptionCodes[e.Name]
+	return e
 }

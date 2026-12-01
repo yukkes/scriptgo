@@ -46,13 +46,13 @@ func (v *ViObject) ResetAllMocks(args ...rt.Value) rt.Value {
 	r, _ := v.CallMethod("resetAllMocks", args...)
 	return r
 }
-func (v *ViObject) WaitFor(args ...rt.Value) rt.Value {
+func (v *ViObject) WaitFor(args ...rt.Value) *rt.Promise[rt.Value] {
 	r, _ := v.CallMethod("waitFor", args...)
-	return r
+	return r.(*rt.Promise[rt.Value])
 }
-func (v *ViObject) WaitUntil(args ...rt.Value) rt.Value {
+func (v *ViObject) WaitUntil(args ...rt.Value) *rt.Promise[rt.Value] {
 	r, _ := v.CallMethod("waitUntil", args...)
-	return r
+	return r.(*rt.Promise[rt.Value])
 }
 func (v *ViObject) Mock(args ...rt.Value) rt.Value { r, _ := v.CallMethod("mock", args...); return r }
 func (v *ViObject) DoMock(args ...rt.Value) rt.Value {
@@ -91,33 +91,33 @@ func (v *ViObject) AdvanceTimersByTime(args ...rt.Value) rt.Value {
 	r, _ := v.CallMethod("advanceTimersByTime", args...)
 	return r
 }
-func (v *ViObject) AdvanceTimersByTimeAsync(args ...rt.Value) rt.Value {
+func (v *ViObject) AdvanceTimersByTimeAsync(args ...rt.Value) *rt.Promise[rt.Value] {
 	r, _ := v.CallMethod("advanceTimersByTimeAsync", args...)
-	return r
+	return r.(*rt.Promise[rt.Value])
 }
 func (v *ViObject) AdvanceTimersToNextTimer(args ...rt.Value) rt.Value {
 	r, _ := v.CallMethod("advanceTimersToNextTimer", args...)
 	return r
 }
-func (v *ViObject) AdvanceTimersToNextTimerAsync(args ...rt.Value) rt.Value {
+func (v *ViObject) AdvanceTimersToNextTimerAsync(args ...rt.Value) *rt.Promise[rt.Value] {
 	r, _ := v.CallMethod("advanceTimersToNextTimerAsync", args...)
-	return r
+	return r.(*rt.Promise[rt.Value])
 }
 func (v *ViObject) RunAllTimers(args ...rt.Value) rt.Value {
 	r, _ := v.CallMethod("runAllTimers", args...)
 	return r
 }
-func (v *ViObject) RunAllTimersAsync(args ...rt.Value) rt.Value {
+func (v *ViObject) RunAllTimersAsync(args ...rt.Value) *rt.Promise[rt.Value] {
 	r, _ := v.CallMethod("runAllTimersAsync", args...)
-	return r
+	return r.(*rt.Promise[rt.Value])
 }
 func (v *ViObject) RunOnlyPendingTimers(args ...rt.Value) rt.Value {
 	r, _ := v.CallMethod("runOnlyPendingTimers", args...)
 	return r
 }
-func (v *ViObject) RunOnlyPendingTimersAsync(args ...rt.Value) rt.Value {
+func (v *ViObject) RunOnlyPendingTimersAsync(args ...rt.Value) *rt.Promise[rt.Value] {
 	r, _ := v.CallMethod("runOnlyPendingTimersAsync", args...)
-	return r
+	return r.(*rt.Promise[rt.Value])
 }
 func (v *ViObject) SetSystemTime(args ...rt.Value) rt.Value {
 	r, _ := v.CallMethod("setSystemTime", args...)

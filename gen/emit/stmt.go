@@ -99,6 +99,13 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 		}
 		for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
 			if !ast.IsIdentifier(d.Name()) {
+				// A destructuring declaration: index each bound name.
+				for _, el := range bindingElements(d.Name()) {
+					if sym := e.c.GetSymbolAtLocation(el.Name()); sym != nil && !e.topLevel[sym] {
+						declIdx[sym] = idx
+						declNode[sym] = el
+					}
+				}
 				continue
 			}
 			sym := e.c.GetSymbolAtLocation(d.Name())
@@ -131,6 +138,15 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 		}
 		for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
 			if !ast.IsIdentifier(d.Name()) {
+				for _, el := range bindingElements(d.Name()) {
+					if !forwardUsed[el] {
+						continue
+					}
+					name := GoName(el.Name().Text())
+					e.line("var %s %s", name, e.paramType(el))
+					e.line("_ = %s", name)
+					e.predeclared[el] = true
+				}
 				continue
 			}
 			sym := e.c.GetSymbolAtLocation(d.Name())
@@ -1051,6 +1067,12 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 	switch {
 	case ast.IsIdentifier(target):
 		name := GoName(target.Text())
+		if d := e.plan.declarationOf(e.c.GetSymbolAtLocation(target)); d != nil {
+			// A module variable renamed to stay unique in its Go package.
+			if top := e.plan.nameOf(d); top != "" {
+				name = top
+			}
+		}
 		// The variable keeps its declared Go type whatever narrowing says.
 		return name + " = " + e.withStoreT(e.expr(target).t, value)(name)
 	case ast.IsPropertyAccessExpression(target):
@@ -1429,4 +1451,21 @@ func (e *Emitter) mayBePromise(x *ast.Node) bool {
 		}
 	}
 	return false
+}
+
+// bindingElements lists the elements of a binding pattern that bind a name,
+// through nested patterns.
+func bindingElements(pattern *ast.Node) []*ast.Node {
+	var out []*ast.Node
+	for _, el := range pattern.AsBindingPattern().Elements.Nodes {
+		if ast.IsOmittedExpression(el) || el.Name() == nil {
+			continue
+		}
+		if ast.IsBindingPattern(el.Name()) {
+			out = append(out, bindingElements(el.Name())...)
+			continue
+		}
+		out = append(out, el)
+	}
+	return out
 }

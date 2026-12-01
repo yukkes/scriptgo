@@ -143,6 +143,11 @@ func FakeAdvance(ms float64, async bool) {
 		return
 	}
 	end := fake.now.Add(time.Duration(ms * float64(time.Millisecond)))
+	if async {
+		// tickAsync lets pending promise callbacks run before the first
+		// timer, so work they schedule falls in this tick.
+		flushAsync()
+	}
 	for fake.active {
 		t := fakeNext(end)
 		if t == nil {
@@ -184,6 +189,9 @@ func FakeRunPending(async bool) {
 			last = t.due
 		}
 	}
+	if async {
+		flushAsync()
+	}
 	pending := map[*timerEntry]bool{}
 	for _, t := range fake.timers {
 		pending[t] = true
@@ -207,6 +215,9 @@ func FakeRunPending(async bool) {
 func FakeNextTimer(async bool) {
 	if !fake.active {
 		return
+	}
+	if async {
+		flushAsync()
 	}
 	if t := fakeNext(time.Time{}); t != nil {
 		fakeFire(t)

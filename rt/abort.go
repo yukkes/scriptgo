@@ -131,3 +131,12 @@ func AbortSignalAny(signals Value) *AbortSignal {
 	}
 	return c.Signal
 }
+
+// Listeners returns the signal's "abort" listeners (events.getEventListeners).
+func (s *AbortSignal) Listeners() []Value {
+	out := make([]Value, len(s.listeners))
+	for i, l := range s.listeners {
+		out[i] = l
+	}
+	return out
+}

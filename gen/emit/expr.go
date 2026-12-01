@@ -589,6 +589,14 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		if ref.spec.dynSet[ref.exportName] {
 			return expr{c: goId, t: Dyn}
 		}
+		if strings.HasPrefix(ref.spec.Alias, "ws_") {
+			// A variable of another workspace package declared dynamic there.
+			if target := e.c.GetAliasedSymbol(s); target != nil {
+				if d := e.plan.declarationOf(target); d != nil && ast.IsVariableDeclaration(d) && ast.IsIdentifier(d.Name()) && e.declaredType(d) == Dyn {
+					return expr{c: goId, t: Dyn}
+				}
+			}
+		}
 		if t == "" {
 			t = Dyn
 		}
@@ -638,6 +646,9 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		e.useAlias("node_perf_hooks", "scriptgo/rt/node/perfhooks")
 		return expr{c: "node_perf_hooks.Performance", t: Dyn}
 	}
+	if n.Text() == "console" && e.isLib(s) {
+		return expr{c: "rt.ConsoleObject()", t: Dyn}
+	}
 	if n.Text() == "Object" && e.isLib(s) {
 		return expr{c: "rt.ObjectConstructor", t: Dyn}
 	}
@@ -645,7 +656,8 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		switch n.Text() {
 		case "String", "Number", "Boolean", "Array", "Function", "Date", "RegExp", "Map", "Set", "WeakMap", "WeakSet",
 			"Promise", "Symbol", "BigInt", "Uint8Array", "ArrayBuffer", "Error", "TypeError", "RangeError", "SyntaxError",
-			"ReferenceError", "EvalError", "URIError", "AggregateError":
+			"ReferenceError", "EvalError", "URIError", "AggregateError", "AbortSignal", "AbortController",
+			"Headers", "Request", "Response", "ReadableStream", "URL", "URLSearchParams", "TextEncoder", "TextDecoder":
 			// A built-in constructor used as a value (expect.any(Number),
 			// toBeInstanceOf(Error)): an object naming it.
 			return expr{c: "rt.Value(rt.NewObject(\"name\", " + strconv.Quote(n.Text()) + "))", t: Dyn}
@@ -1214,9 +1226,9 @@ func (e *Emitter) binary(n *ast.Node) expr {
 			switch s.Name {
 			case "Error", "AggregateError":
 				return expr{c: "rt.IsError(" + v.c + ")", t: "bool"}
-			case "Headers":
+			case "Headers", "Request", "Response", "ReadableStream":
 				e.useAlias("node_fetch", "scriptgo/rt/node/fetch")
-				target = "*node_fetch.Headers"
+				target = "*node_fetch." + s.Name
 			case "TypeError", "RangeError", "SyntaxError":
 				return expr{c: "rt.IsErrorNamed(" + v.c + ", " + strconv.Quote(s.Name) + ")", t: "bool"}
 			case "Date":

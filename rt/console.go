@@ -149,6 +149,13 @@ func (m *OrderedMap[K, V]) inspectEntries() ([]Value, []Value) {
 
 // Log is console.log.
 func Log(args ...Value) {
+	if consoleObj != nil && consoleHook("log", args) {
+		return
+	}
+	logTo(os.Stdout, args)
+}
+
+func logTo(w *os.File, args []Value) {
 	parts := make([]string, len(args))
 	for i, a := range args {
 		if s, ok := a.(string); ok {
@@ -157,20 +164,42 @@ func Log(args ...Value) {
 			parts[i] = Inspect(a)
 		}
 	}
-	fmt.Fprintln(os.Stdout, strings.Join(parts, " "))
+	fmt.Fprintln(w, strings.Join(parts, " "))
 }
 
 // ErrorLog is console.error.
 func ErrorLog(args ...Value) {
-	parts := make([]string, len(args))
-	for i, a := range args {
-		if s, ok := a.(string); ok {
-			parts[i] = s
-		} else {
-			parts[i] = Inspect(a)
-		}
+	if consoleObj != nil && consoleHook("error", args) {
+		return
 	}
-	fmt.Fprintln(os.Stderr, strings.Join(parts, " "))
+	logTo(os.Stderr, args)
+}
+
+// consoleFn is a console method as the console object first holds it.
+type consoleFn func(args ...Value)
+
+// consoleObj is the console object, made when a program uses console as a
+// value (vi.spyOn(console, "error")); console calls go through a method
+// the program replaced on it.
+var consoleObj *Object
+
+// ConsoleObject is console used as a value.
+func ConsoleObject() *Object {
+	if consoleObj == nil {
+		out := consoleFn(func(args ...Value) { logTo(os.Stdout, args) })
+		errOut := consoleFn(func(args ...Value) { logTo(os.Stderr, args) })
+		consoleObj = NewObject("log", out, "info", out, "debug", out, "error", errOut, "warn", errOut)
+	}
+	return consoleObj
+}
+
+func consoleHook(name string, args []Value) bool {
+	f := consoleObj.Get(name)
+	if _, ok := f.(consoleFn); ok || TypeOf(f) != "function" {
+		return false
+	}
+	CallDynamic(f, args...)
+	return true
 }
 
 var identifier = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
