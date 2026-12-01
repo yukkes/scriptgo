@@ -84,7 +84,7 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 	if t == nil || t.Flags()&checker.TypeFlagsObject == 0 {
 		return ""
 	}
-	if p.isPredShape(t) {
+	if p.isPredShape(t) || p.isAccessorTarget(t) {
 		return ""
 	}
 	// A type another workspace package declares is that package's struct.
@@ -1040,6 +1040,112 @@ func (p *Plan) isPredShape(t *checker.Type) bool {
 			sig = p.shapeSig(t)
 		}
 		if q.predShapes[sig] {
+			return true
+		}
+	}
+	return false
+}
+
+func declKey(d *ast.Node) string {
+	f := ast.GetSourceFileOfNode(d)
+	if f == nil {
+		return ""
+	}
+	return f.FileName() + ":" + strconv.Itoa(d.Pos())
+}
+
+// collectAccessorTargets finds the object literals with get/set accessors
+// and marks every workspace interface or type alias they are assignable to
+// (and that shares a property with them). A struct copy of such an object
+// would evaluate its getters once and drop writes through its setters, so
+// those types stay dynamic objects.
+func (p *Plan) collectAccessorTargets() {
+	var lits []*ast.Node
+	var visit func(n *ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if ast.IsObjectLiteralExpression(n) && hasAccessors(n) {
+			lits = append(lits, n)
+		}
+		n.ForEachChild(visit)
+		return false
+	}
+	for _, m := range p.Modules {
+		m.File.AsNode().ForEachChild(visit)
+	}
+	if len(lits) == 0 {
+		return
+	}
+	var decls []*ast.Node
+	for _, sf := range p.program.GetSourceFiles() {
+		if sf.IsDeclarationFile || strings.Contains(sf.FileName(), "/node_modules/") {
+			continue
+		}
+		for _, st := range sf.Statements.Nodes {
+			if ast.IsInterfaceDeclaration(st) || ast.IsTypeAliasDeclaration(st) {
+				decls = append(decls, st)
+			}
+		}
+	}
+	for _, lit := range lits {
+		lt := p.c.GetTypeAtLocation(lit)
+		if lt == nil {
+			continue
+		}
+		var accNames []string
+		for _, m := range lit.AsObjectLiteralExpression().Properties.Nodes {
+			if (ast.IsGetAccessorDeclaration(m) || ast.IsSetAccessorDeclaration(m)) && m.Name() != nil {
+				accNames = append(accNames, m.Name().Text())
+			}
+		}
+		for _, d := range decls {
+			if len(d.TypeParameters()) > 0 {
+				continue
+			}
+			s := p.c.GetSymbolAtLocation(d.Name())
+			if s == nil {
+				continue
+			}
+			dt := p.c.GetDeclaredTypeOfSymbol(s)
+			if dt == nil || dt.Flags()&checker.TypeFlagsObject == 0 {
+				continue
+			}
+			shares := false
+			for _, name := range accNames {
+				if p.c.GetPropertyOfType(dt, name) != nil {
+					shares = true
+					break
+				}
+			}
+			if shares && p.c.IsTypeAssignableTo(lt, dt) {
+				p.accessorTargets[declKey(d)] = true
+			}
+		}
+	}
+}
+
+// isAccessorTarget reports whether t is a named type an accessor object
+// literal is assignable to (see collectAccessorTargets).
+func (p *Plan) isAccessorTarget(t *checker.Type) bool {
+	s := t.Symbol()
+	if a := t.Alias(); a != nil && a.Symbol() != nil {
+		s = a.Symbol()
+	}
+	if s == nil || len(s.Declarations) == 0 {
+		return false
+	}
+	plans := []*Plan{p}
+	if p.ws != nil {
+		plans = p.ws.plans
+	}
+	key := ""
+	for _, q := range plans {
+		if len(q.accessorTargets) == 0 {
+			continue
+		}
+		if key == "" {
+			key = declKey(s.Declarations[0])
+		}
+		if q.accessorTargets[key] {
 			return true
 		}
 	}

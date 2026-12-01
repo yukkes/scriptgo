@@ -43,34 +43,37 @@ type Plan struct {
 	implemented map[*ast.Symbol]bool
 	// predShapes holds the signatures of anonymous object types narrowed by
 	// a type predicate: these stay dynamic (see collectPredicateShapes).
-	predShapes    map[string]bool
-	structs       map[string]*structInfo
-	structOrder   []string
-	structBySym   map[*ast.Symbol]string
-	structByShape map[string]string
-	resolving     map[*checker.Type]bool
-	anonSeq       int
-	unions        map[string]*unionInfo
-	unionOrder    []string
-	unionByKey    map[string]string
-	structUnions  map[string][]*unionInfo
-	convNames     map[string]string
-	convBodies    map[string]string
-	convOrder     []string
-	classFields   map[string][]structField
-	classMethods  map[string][]classMethodInfo
-	classGetters  map[string][]structField
-	classSetters  map[string][]structField
-	dynClasses    map[string]bool
-	dynClassOrder []string
-	config        *Config
-	nodeDefaults  map[string]*BindingSpec
-	boundSyms     map[*ast.Symbol]*boundImportRef
-	boundTypes    map[*ast.Symbol]*boundClassInfo
-	boundBases    map[string]boundBaseRef // className -> embedded bound base
-	typesImports  map[string]string       // alias -> goPkgPath used in scriptgo_types.go
-	wsDirBindings map[string]*BindingSpec
-	wsDepInits    map[*Module][]wsDep
+	predShapes map[string]bool
+	// accessorTargets holds the declarations (file:pos) of named types that
+	// an object literal with accessors is assignable to: they stay dynamic.
+	accessorTargets map[string]bool
+	structs         map[string]*structInfo
+	structOrder     []string
+	structBySym     map[*ast.Symbol]string
+	structByShape   map[string]string
+	resolving       map[*checker.Type]bool
+	anonSeq         int
+	unions          map[string]*unionInfo
+	unionOrder      []string
+	unionByKey      map[string]string
+	structUnions    map[string][]*unionInfo
+	convNames       map[string]string
+	convBodies      map[string]string
+	convOrder       []string
+	classFields     map[string][]structField
+	classMethods    map[string][]classMethodInfo
+	classGetters    map[string][]structField
+	classSetters    map[string][]structField
+	dynClasses      map[string]bool
+	dynClassOrder   []string
+	config          *Config
+	nodeDefaults    map[string]*BindingSpec
+	boundSyms       map[*ast.Symbol]*boundImportRef
+	boundTypes      map[*ast.Symbol]*boundClassInfo
+	boundBases      map[string]boundBaseRef // className -> embedded bound base
+	typesImports    map[string]string       // alias -> goPkgPath used in scriptgo_types.go
+	wsDirBindings   map[string]*BindingSpec
+	wsDepInits      map[*Module][]wsDep
 	// ws links the plans of one workspace build: a type declared in another
 	// workspace package is represented the way its owning package represents
 	// it, so every package agrees on one Go type per TypeScript type.
@@ -93,42 +96,43 @@ func (p *Plan) SetConfig(cfg *Config) {
 
 func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 	return &Plan{
-		PackageName:   "main",
-		program:       program,
-		c:             c,
-		byFile:        map[*ast.SourceFile]*Module{},
-		names:         map[*ast.Node]string{},
-		classes:       map[*ast.Node]string{},
-		base:          map[*ast.Node]*ast.Node{},
-		derived:       map[*ast.Node]bool{},
-		varOverrides:  map[*ast.Node]map[string]int{},
-		usedNames:     map[string]bool{},
-		implemented:   map[*ast.Symbol]bool{},
-		predShapes:    map[string]bool{},
-		structs:       map[string]*structInfo{},
-		structBySym:   map[*ast.Symbol]string{},
-		structByShape: map[string]string{},
-		resolving:     map[*checker.Type]bool{},
-		unions:        map[string]*unionInfo{},
-		unionByKey:    map[string]string{},
-		structUnions:  map[string][]*unionInfo{},
-		convNames:     map[string]string{},
-		convBodies:    map[string]string{},
-		classFields:   map[string][]structField{},
-		classMethods:  map[string][]classMethodInfo{},
-		classGetters:  map[string][]structField{},
-		classSetters:  map[string][]structField{},
-		dynClasses:    map[string]bool{},
-		nodeDefaults:  defaultNodeBindings(),
-		boundSyms:     map[*ast.Symbol]*boundImportRef{},
-		boundTypes:    map[*ast.Symbol]*boundClassInfo{},
-		boundBases:    map[string]boundBaseRef{},
-		typesImports:  map[string]string{},
-		wsDirBindings: map[string]*BindingSpec{},
-		wsDepInits:    map[*Module][]wsDep{},
-		qualStructs:   map[string]*structInfo{},
-		qualUnions:    map[string]*unionInfo{},
-		keepGeneric:   map[*ast.Node]bool{},
+		PackageName:     "main",
+		program:         program,
+		c:               c,
+		byFile:          map[*ast.SourceFile]*Module{},
+		names:           map[*ast.Node]string{},
+		classes:         map[*ast.Node]string{},
+		base:            map[*ast.Node]*ast.Node{},
+		derived:         map[*ast.Node]bool{},
+		varOverrides:    map[*ast.Node]map[string]int{},
+		usedNames:       map[string]bool{},
+		implemented:     map[*ast.Symbol]bool{},
+		predShapes:      map[string]bool{},
+		accessorTargets: map[string]bool{},
+		structs:         map[string]*structInfo{},
+		structBySym:     map[*ast.Symbol]string{},
+		structByShape:   map[string]string{},
+		resolving:       map[*checker.Type]bool{},
+		unions:          map[string]*unionInfo{},
+		unionByKey:      map[string]string{},
+		structUnions:    map[string][]*unionInfo{},
+		convNames:       map[string]string{},
+		convBodies:      map[string]string{},
+		classFields:     map[string][]structField{},
+		classMethods:    map[string][]classMethodInfo{},
+		classGetters:    map[string][]structField{},
+		classSetters:    map[string][]structField{},
+		dynClasses:      map[string]bool{},
+		nodeDefaults:    defaultNodeBindings(),
+		boundSyms:       map[*ast.Symbol]*boundImportRef{},
+		boundTypes:      map[*ast.Symbol]*boundClassInfo{},
+		boundBases:      map[string]boundBaseRef{},
+		typesImports:    map[string]string{},
+		wsDirBindings:   map[string]*BindingSpec{},
+		wsDepInits:      map[*Module][]wsDep{},
+		qualStructs:     map[string]*structInfo{},
+		qualUnions:      map[string]*unionInfo{},
+		keepGeneric:     map[*ast.Node]bool{},
 	}
 }
 
@@ -157,6 +161,7 @@ func NewPlan(program *compiler.Program, c *checker.Checker) *Plan {
 	p.linkClasses()
 	p.collectImplementedInterfaces()
 	p.collectPredicateShapes()
+	p.collectAccessorTargets()
 	p.collectBoundImports()
 	return p
 }

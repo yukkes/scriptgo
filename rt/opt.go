@@ -73,7 +73,7 @@ func SpreadObject(parts ...Value) *Object {
 		switch s := p.(type) {
 		case *Object:
 			for _, k := range s.keys {
-				out.Put(k, s.props[k])
+				out.Put(k, s.Get(k))
 			}
 		case interface{ inspectRecord() ([]string, []Value) }:
 			ks, vs := s.inspectRecord()
@@ -116,7 +116,7 @@ func OmitObject(src Value, omit ...string) *Object {
 	case *Object:
 		for _, k := range s.keys {
 			if !skip[k] {
-				out.Put(k, s.props[k])
+				out.Put(k, s.Get(k))
 			}
 		}
 	case interface{ inspectRecord() ([]string, []Value) }:

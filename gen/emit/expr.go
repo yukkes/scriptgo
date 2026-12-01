@@ -747,7 +747,7 @@ func isInsideSpreadAssignment(n *ast.Node) bool {
 }
 
 func (e *Emitter) objectLiteral(n *ast.Node) expr {
-	if isInsideSpreadAssignment(n) {
+	if isInsideSpreadAssignment(n) || hasAccessors(n) {
 		return e.dynamicObjectLiteral(n)
 	}
 	ctxType := e.c.GetContextualType(n, checker.ContextFlagsNone)
@@ -756,6 +756,11 @@ func (e *Emitter) objectLiteral(n *ast.Node) expr {
 	}
 	t := e.goTypeOf(n)
 	ctx := e.contextualGoType(n)
+	if ctx == Dyn && ctxType != nil {
+		// A literal stored in a dynamic slot (an npm-declared or erased
+		// type) stays a dynamic object: code may add properties to it later.
+		return e.dynamicObjectLiteral(n)
+	}
 	if u := e.plan.unionOf(ctx); u != nil {
 		if st := e.matchUnionVariant(n, u); st != nil {
 			return e.structLiteral(n, st)
@@ -800,13 +805,13 @@ func (e *Emitter) dynamicObjectLiteral(n *ast.Node) expr {
 		// Methods that use this refer to the object being built.
 		selfName := ""
 		for _, p := range props {
-			if (ast.IsMethodDeclaration(p) || ast.IsGetAccessorDeclaration(p)) && usesObjectThis(p) {
+			if (ast.IsMethodDeclaration(p) || ast.IsGetAccessorDeclaration(p) || ast.IsSetAccessorDeclaration(p)) && usesObjectThis(p) {
 				selfName = e.fresh("self")
 				e.objThis[n] = selfName
 				break
 			}
 		}
-		var parts []string
+		var parts, accessors []string
 		for _, p := range props {
 			switch {
 			case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
@@ -823,16 +828,13 @@ func (e *Emitter) dynamicObjectLiteral(n *ast.Node) expr {
 				keyExpr := p.Name().AsComputedPropertyName().Expression
 				fn := e.functionLiteral(p, nil)
 				parts = append(parts, e.coerce(e.expr(keyExpr), "string", keyExpr), fn.c)
-			case ast.IsGetAccessorDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
-				fn := e.functionLiteral(p, nil)
-				parts = append(parts, strconv.Quote(p.Name().Text()), "("+fn.c+")()")
-			case ast.IsSetAccessorDeclaration(p):
-				continue
+			case (ast.IsGetAccessorDeclaration(p) || ast.IsSetAccessorDeclaration(p)) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
+				accessors = append(accessors, e.accessorDef(p))
 			default:
 				e.fail(p, "object literal member")
 			}
 		}
-		obj := "rt.NewObject(" + strings.Join(parts, ", ") + ")"
+		obj := "rt.NewObject(" + strings.Join(parts, ", ") + ")" + strings.Join(accessors, "")
 		if selfName != "" {
 			obj = "func() rt.Value { var " + selfName + " rt.Value; " + selfName + " = " + obj + "; return " + selfName + " }()"
 		}
@@ -1961,7 +1963,7 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 	} else {
 		body = "return " + e.coerce(expr{c: call, t: fromR}, toR, n)
 	}
-	return "func(" + fnVar + " " + x.t + ") " + want + " { return func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " } }(" + x.c + ")", true
+	return "func(" + fnVar + " " + x.t + ") " + want + " { if " + fnVar + " == nil { return nil }; return func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " } }(" + x.c + ")", true
 }
 
 // objectLiteralThis returns the object literal whose method binds the this
@@ -2011,11 +2013,52 @@ func (e *Emitter) exprReturn(body *ast.Node, ret string) {
 		e.line("return %s", zeroOf(ret))
 		return
 	}
-	e.line("return %s", e.coerce(v, ret, body))
+	e.line("return %s", e.coerce(adoptPromise(v, ret), ret, body))
+}
+
+// adoptPromise awaits a promise returned where a plain value is expected:
+// an async function that returns a Promise resolves with its settlement.
+func adoptPromise(v expr, ret string) expr {
+	if hasPrefix(v.t, "*rt.Promise[") && !hasPrefix(ret, "*rt.Promise[") && ret != Dyn && ret != "" {
+		return expr{c: "rt.Await(" + v.c + ")", t: v.t[len("*rt.Promise[") : len(v.t)-1]}
+	}
+	return v
 }
 
 // nilBig reports whether a bigint operand is the conversion of undefined or
 // null: `x === undefined` on a `bigint | undefined` (a *rt.BigInt) is a nil test.
 func nilBig(c string) bool {
 	return c == "rt.BigIntFrom(rt.Undefined)" || c == "rt.BigIntFrom(rt.Null)" || c == "rt.BigIntFrom(nil)" || c == "nil"
+}
+
+// hasAccessors reports whether an object literal defines get or set accessors.
+func hasAccessors(n *ast.Node) bool {
+	for _, p := range n.AsObjectLiteralExpression().Properties.Nodes {
+		if ast.IsGetAccessorDeclaration(p) || ast.IsSetAccessorDeclaration(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// accessorDef emits .DefineAccessor(name, get, set) for one accessor of an
+// object literal.
+func (e *Emitter) accessorDef(p *ast.Node) string {
+	name := strconv.Quote(p.Name().Text())
+	fn := e.functionLiteral(p, nil)
+	if ast.IsGetAccessorDeclaration(p) {
+		retT := Dyn
+		if r, ok := funcReturnType(fn.t); ok && r != "" {
+			retT = r
+		}
+		get := "func() rt.Value { return " + e.coerce(expr{c: "(" + fn.c + ")()", t: retT}, Dyn, p) + " }"
+		return ".DefineAccessor(" + name + ", " + get + ", nil)"
+	}
+	params, _, _ := parseGoFuncSig(fn.t)
+	arg := "_v"
+	if len(params) > 0 {
+		arg = e.coerce(expr{c: "_v", t: Dyn}, params[0], p)
+	}
+	set := "func(_v rt.Value) { (" + fn.c + ")(" + arg + ") }"
+	return ".DefineAccessor(" + name + ", nil, " + set + ")"
 }

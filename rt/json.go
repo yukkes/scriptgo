@@ -110,6 +110,11 @@ func JSONStringify(v Value, args ...Value) Value {
 
 func writeJSON(buf *bytes.Buffer, v Value, indent string, depth int) bool {
 	v = unwrapOpt(v)
+	// A nil Go pointer is an absent (undefined) optional value; a Go function
+	// of any signature is a function. Both are skipped like undefined.
+	if isNilPointer(v) || isFuncValue(v) {
+		return false
+	}
 	switch x := v.(type) {
 	case nil, UndefinedType, Func, *Symbol:
 		return false
@@ -159,7 +164,7 @@ func writeJSON(buf *bytes.Buffer, v Value, indent string, depth int) bool {
 		buf.WriteByte(']')
 		return true
 	case *Object:
-		writeJSONObject(buf, x.keys, func(i int) Value { return x.props[x.keys[i]] }, indent, depth)
+		writeJSONObject(buf, x.keys, func(i int) Value { return x.Get(x.keys[i]) }, indent, depth)
 		return true
 	case interface{ inspectRecord() ([]string, []Value) }:
 		ks, vs := x.inspectRecord()

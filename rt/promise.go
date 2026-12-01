@@ -1,5 +1,7 @@
 package rt
 
+import "reflect"
+
 type promiseState int
 
 const (
@@ -46,21 +48,11 @@ func NewPromiseExecutor[T any](executor func(resolve func(...Value), reject func
 					p.Reject(res)
 					return
 				}
-				if tv, ok := res.(T); ok {
-					p.Resolve(tv)
-				} else {
-					var zero T
-					p.Resolve(zero)
-				}
+				p.Resolve(convertTo[T](res))
 			})
 			return
 		}
-		if tv, ok := v.(T); ok {
-			p.Resolve(tv)
-		} else {
-			var zero T
-			p.Resolve(zero)
-		}
+		p.Resolve(convertTo[T](v))
 	}
 	func() {
 		defer func() {
@@ -554,4 +546,17 @@ func (*Promise[T]) adopt(src promiseAny) Value {
 		p.Resolve(As[T](res))
 	})
 	return p
+}
+
+// convertTo converts a dynamic value to T at a typed boundary (as generated
+// code would): Opt, numbers, strings and reshaped objects included.
+func convertTo[T any](v Value) T {
+	if tv, ok := v.(T); ok {
+		return tv
+	}
+	if v == nil {
+		var zero T
+		return zero
+	}
+	return toReflect(v, reflect.TypeFor[T]()).Interface().(T)
 }

@@ -23,20 +23,58 @@ func NewObject(kv ...Value) *Object {
 	return o
 }
 
-// Get reads a property; a missing one is undefined.
+// accessorProp is an accessor property (get/set in an object literal).
+type accessorProp struct {
+	get func() Value
+	set func(Value)
+}
+
+// Get reads a property; a missing one is undefined. An accessor property
+// calls its getter.
 func (o *Object) Get(k string) Value {
 	if v, ok := o.props[k]; ok {
+		if a, ok := v.(*accessorProp); ok {
+			if a.get == nil {
+				return Undefined
+			}
+			return a.get()
+		}
 		return v
 	}
 	return Undefined
 }
 
-// Put writes a property.
+// Put writes a property. An accessor property calls its setter.
 func (o *Object) Put(k string, v Value) {
-	if _, ok := o.props[k]; !ok {
+	old, ok := o.props[k]
+	if !ok {
 		o.keys = append(o.keys, k)
+	} else if a, isAcc := old.(*accessorProp); isAcc {
+		if a.set != nil {
+			a.set(v)
+		}
+		return
 	}
 	o.props[k] = v
+}
+
+// DefineAccessor defines an accessor property: get and/or set may be nil.
+func (o *Object) DefineAccessor(k string, get func() Value, set func(Value)) *Object {
+	if old, ok := o.props[k]; ok {
+		if a, isAcc := old.(*accessorProp); isAcc {
+			if get != nil {
+				a.get = get
+			}
+			if set != nil {
+				a.set = set
+			}
+			return o
+		}
+	} else {
+		o.keys = append(o.keys, k)
+	}
+	o.props[k] = &accessorProp{get: get, set: set}
+	return o
 }
 
 // Has reports whether k is an own property.
@@ -178,7 +216,7 @@ func inspect(v Value, depth int) string {
 		}
 		return fmt.Sprintf("Map(%d) { %s }", len(ks), strings.Join(parts, ", "))
 	case *Object:
-		return inspectFields("", x.keys, func(i int) Value { return x.props[x.keys[i]] }, depth)
+		return inspectFields("", x.keys, func(i int) Value { return x.Get(x.keys[i]) }, depth)
 	case interface{ inspectRecord() ([]string, []Value) }:
 		keys, values := x.inspectRecord()
 		return inspectFields("", keys, func(i int) Value { return values[i] }, depth)

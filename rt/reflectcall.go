@@ -1,7 +1,9 @@
 package rt
 
 import (
+	"fmt"
 	"reflect"
+	"runtime/debug"
 	"strings"
 )
 
@@ -13,6 +15,8 @@ import (
 // by name does).
 
 var valueType = reflect.TypeOf((*Value)(nil)).Elem()
+
+var bytesType = reflect.TypeOf((*Bytes)(nil))
 
 // fromReflect converts a Go result back to a dynamic value.
 func fromReflect(r reflect.Value) Value {
@@ -57,6 +61,10 @@ func toReflect(v Value, t reflect.Type) reflect.Value {
 			return adaptFunc(v, t)
 		}
 	case reflect.Pointer:
+		if str, ok := v.(string); ok && t == bytesType {
+			// A stream with an encoding delivers strings to a Buffer listener.
+			return reflect.ValueOf(BufferFrom(str))
+		}
 		if src, ok := v.(promiseAny); ok {
 			if pt, ok := reflect.Zero(t).Interface().(promiseTarget); ok {
 				return reflect.ValueOf(pt.adopt(src))
@@ -64,6 +72,9 @@ func toReflect(v Value, t reflect.Type) reflect.Value {
 		}
 		if r, ok := reshape(v, t); ok {
 			return r
+		}
+		if traceThrows {
+			ErrorLog(fmt.Sprintf("scriptgo: toReflect %v of %T\n%s", t, v, debug.Stack()))
 		}
 	case reflect.Struct:
 		// rt.Opt[T]: { V T; Ok bool }
@@ -187,7 +198,12 @@ func reshape(v Value, t reflect.Type) (reflect.Value, bool) {
 	switch x := v.(type) {
 	case *Object:
 		for _, k := range x.keys {
-			dst.SetField(k, x.props[k])
+			dst.SetField(k, x.Get(k))
+		}
+	case interface{ inspectRecord() ([]string, []Value) }:
+		names, vals := x.inspectRecord()
+		for i, k := range names {
+			dst.SetField(k, vals[i])
 		}
 	case fieldInspector:
 		_, names, vals := x.InspectFields()

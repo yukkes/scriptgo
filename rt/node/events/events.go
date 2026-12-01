@@ -96,24 +96,8 @@ func invokeListener(fn rt.Value, args []rt.Value) {
 		f(a, b)
 		return
 	}
-	rv := reflect.ValueOf(fn)
-	if !rv.IsValid() || rv.Kind() != reflect.Func {
-		return
-	}
-	ft := rv.Type()
-	in := make([]reflect.Value, ft.NumIn())
-	for i := 0; i < ft.NumIn(); i++ {
-		pt := ft.In(i)
-		if i < len(args) && args[i] != nil {
-			av := reflect.ValueOf(args[i])
-			if av.Type().AssignableTo(pt) {
-				in[i] = av
-				continue
-			}
-		}
-		in[i] = reflect.Zero(pt)
-	}
-	rv.Call(in)
+	// Any other signature: the runtime's typed-boundary conversion.
+	rt.CallDynamic(fn, args...)
 }
 
 func (e *EventEmitter) Emit(event string, args ...rt.Value) bool {

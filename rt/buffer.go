@@ -341,6 +341,9 @@ func (b *Bytes) ToString(encoding ...string) string {
 
 // JSString formats Buffer/Uint8Array for String(b).
 func (b *Bytes) JSString() string {
+	if b == nil {
+		return "undefined"
+	}
 	if b.IsBuffer {
 		return string(b.Data)
 	}

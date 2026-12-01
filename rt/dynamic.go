@@ -74,7 +74,8 @@ func AsArray[T any](v Value, conv func(Value) T) *Array[T] {
 		}
 		return &Array[T]{Items: out}
 	}
-	return v.(*Array[T])
+	// A single non-array value (a flatMap callback may return either).
+	return &Array[T]{Items: []T{conv(v)}}
 }
 
 // Keys iterates a Map's keys.
@@ -559,7 +560,7 @@ func ObjectValues(v Value) *Array[Value] {
 	case *Object:
 		out := make([]Value, len(x.keys))
 		for i, k := range x.keys {
-			out[i] = x.props[k]
+			out[i] = x.Get(k)
 		}
 		return &Array[Value]{Items: out}
 	case interface{ inspectRecord() ([]string, []Value) }:
@@ -578,7 +579,7 @@ func ObjectEntries(v Value) *Array[*Array[Value]] {
 	case *Object:
 		out := make([]*Array[Value], len(x.keys))
 		for i, k := range x.keys {
-			out[i] = NewArray[Value](k, x.props[k])
+			out[i] = NewArray[Value](k, x.Get(k))
 		}
 		return &Array[*Array[Value]]{Items: out}
 	case interface{ inspectRecord() ([]string, []Value) }:
@@ -608,7 +609,7 @@ func ObjectAssign(target Value, sources ...Value) Value {
 		switch s := src.(type) {
 		case *Object:
 			for _, k := range s.keys {
-				SetProp(target, k, s.props[k])
+				SetProp(target, k, s.Get(k))
 			}
 		case interface{ inspectRecord() ([]string, []Value) }:
 			ks, vs := s.inspectRecord()
@@ -669,7 +670,7 @@ func cloneValue(v Value) Value {
 	case *Object:
 		o := NewObject()
 		for _, k := range x.keys {
-			o.Put(k, cloneValue(x.props[k]))
+			o.Put(k, cloneValue(x.Get(k)))
 		}
 		return o
 	case *Array[Value]:

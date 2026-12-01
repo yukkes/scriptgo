@@ -598,7 +598,7 @@ func (e *Emitter) emitReturn(n *ast.Node) {
 			e.line("%s", v.c)
 			val = zeroOf(ret)
 		} else {
-			val = e.coerce(v, ret, x)
+			val = e.coerce(adoptPromise(v, ret), ret, x)
 		}
 	}
 	e.emitReturnValue(val)
