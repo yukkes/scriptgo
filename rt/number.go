@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"unsafe"
 )
 
 // NumberToString is Number::toString with radix 10 (ECMA-262 6.1.6.1.20).
@@ -319,4 +320,14 @@ func MathHypot(vals ...float64) float64 {
 		sum += v * v
 	}
 	return math.Sqrt(sum)
+}
+
+// isFuncValue reports whether v is a Go function of any signature.
+func isFuncValue(v Value) bool { return reflect.ValueOf(v).Kind() == reflect.Func }
+
+// funcIdentity is the identity of a function value held in an interface: the
+// pointer to its closure object, which a copy of the value shares and a new
+// closure (even of the same code) does not.
+func funcIdentity(v Value) uintptr {
+	return (*[2]uintptr)(unsafe.Pointer(&v))[1]
 }

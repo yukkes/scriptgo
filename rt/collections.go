@@ -658,3 +658,12 @@ func (a *Array[T]) ItemsOrNil() []T {
 	}
 	return a.Items
 }
+
+// ToValueArray converts *Array[T] to *Array[Value]; an undefined (nil) array
+// stays nil.
+func ToValueArray[T any](a *Array[T]) *Array[Value] {
+	if a == nil {
+		return nil
+	}
+	return NewArray[Value](ToValues(a.Items)...)
+}

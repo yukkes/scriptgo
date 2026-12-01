@@ -85,6 +85,9 @@ func TypeOf(v Value) string {
 	if isNilPointer(v) {
 		return "undefined"
 	}
+	if isFuncValue(v) {
+		return "function"
+	}
 	return "object"
 }
 
@@ -144,6 +147,9 @@ func StrictEquals(a, b Value) bool {
 	}
 	if isUndefined(a) {
 		return isUndefined(b)
+	}
+	if isFuncValue(a) {
+		return isFuncValue(b) && funcIdentity(a) == funcIdentity(b)
 	}
 	return a == b
 }

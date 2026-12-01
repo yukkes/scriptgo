@@ -121,6 +121,7 @@ func NewPackagePlan(program *compiler.Program, c *checker.Checker, cfg *Config, 
 	p.assignNames()
 	p.linkClasses()
 	p.collectImplementedInterfaces()
+	p.collectPredicateShapes()
 	p.SetConfig(merged)
 	p.collectWorkspaceImports()
 	return p

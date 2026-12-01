@@ -417,11 +417,8 @@ func GetProp(v Value, name string) Value {
 			return x.LastIndex
 		}
 	case *Error:
-		switch name {
-		case "message":
-			return x.Message
-		case "name":
-			return x.Name
+		if f, ok := x.GetField(name); ok {
+			return f
 		}
 	case string:
 		if name == "length" {
@@ -710,10 +707,6 @@ func cloneValue(v Value) Value {
 func SameFunc(a, b Value) bool {
 	if a == nil || b == nil {
 		return a == b
-	}
-	ra, rb := reflect.ValueOf(a), reflect.ValueOf(b)
-	if ra.Kind() == reflect.Func && rb.Kind() == reflect.Func {
-		return ra.Pointer() == rb.Pointer()
 	}
 	return StrictEquals(a, b)
 }

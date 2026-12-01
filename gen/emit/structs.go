@@ -84,6 +84,9 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 	if t == nil || t.Flags()&checker.TypeFlagsObject == 0 {
 		return ""
 	}
+	if p.isPredShape(t) {
+		return ""
+	}
 	// A type another workspace package declares is that package's struct.
 	if owner := p.foreignOwner(t); owner != nil {
 		if name := p.delegate(owner, func(o *Plan) string { return o.resolveStruct(t, o.mapper()) }); name != "" {
@@ -390,7 +393,7 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 		fromEl := fromType[len("*rt.Array[") : len(fromType)-1]
 		toEl := toType[len("*rt.Array[") : len(toType)-1]
 		if toEl == Dyn {
-			return "rt.NewArray[rt.Value](rt.ToValues(" + src + ".Items)...)"
+			return "rt.ToValueArray(" + src + ")"
 		}
 		return "rt.Map[" + fromEl + ", " + toEl + "](" + src + ", func(_e " + fromEl + ", _ float64) " + toEl + " { return " + p.convertFieldExpr("_e", fromEl, toEl) + " })"
 	}
@@ -955,4 +958,90 @@ func (p *Plan) unionFromDyn(u *unionInfo) string {
 // usable inside a local identifier.
 func localIdent(name string) string {
 	return strings.ReplaceAll(name, ".", "_")
+}
+
+// collectPredicateShapes marks the anonymous object types that a type
+// predicate narrows from (`(m: { role: string }): m is SystemMessage`). Such a
+// type is a structural supertype of other program types: values of those
+// types flow into it and are narrowed back out, so it must stay dynamic (a
+// struct copy would drop every other field).
+func (p *Plan) collectPredicateShapes() {
+	var visit func(n *ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if ast.IsFunctionLike(n) {
+			if tn := n.Type(); tn != nil && ast.IsTypePredicateNode(tn) {
+				pred := tn.AsTypePredicateNode()
+				if pred.Type != nil && pred.ParameterName != nil && ast.IsIdentifier(pred.ParameterName) {
+					for _, prm := range n.Parameters() {
+						if ast.IsIdentifier(prm.Name()) && prm.Name().Text() == pred.ParameterName.Text() {
+							if s := p.c.GetSymbolAtLocation(prm.Name()); s != nil {
+								p.markShape(p.c.GetTypeOfSymbol(s))
+							}
+						}
+					}
+				}
+			}
+		}
+		n.ForEachChild(visit)
+		return false
+	}
+	for _, m := range p.Modules {
+		m.File.AsNode().ForEachChild(visit)
+	}
+}
+
+func (p *Plan) markShape(t *checker.Type) {
+	if t == nil {
+		return
+	}
+	if t.Flags()&checker.TypeFlagsUnion != 0 {
+		for _, u := range t.Types() {
+			p.markShape(u)
+		}
+		return
+	}
+	if s := t.Symbol(); s != nil && s.Flags&ast.SymbolFlagsTypeLiteral != 0 {
+		p.predShapes[p.shapeSig(t)] = true
+	}
+}
+
+// shapeSig is a structural signature of an anonymous object type: its
+// property names and declared types.
+func (p *Plan) shapeSig(t *checker.Type) string {
+	var parts []string
+	for _, prop := range p.c.GetPropertiesOfType(t) {
+		opt := ""
+		if prop.Flags&ast.SymbolFlagsOptional != 0 {
+			opt = "?"
+		}
+		parts = append(parts, prop.Name+opt+":"+p.c.TypeToString(p.c.GetTypeOfSymbol(prop)))
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ";")
+}
+
+// isPredShape reports whether t is an anonymous object type that a type
+// predicate anywhere in the workspace narrows from.
+func (p *Plan) isPredShape(t *checker.Type) bool {
+	s := t.Symbol()
+	if s == nil || s.Flags&ast.SymbolFlagsTypeLiteral == 0 {
+		return false
+	}
+	plans := []*Plan{p}
+	if p.ws != nil {
+		plans = p.ws.plans
+	}
+	var sig string
+	for _, q := range plans {
+		if len(q.predShapes) == 0 {
+			continue
+		}
+		if sig == "" {
+			sig = p.shapeSig(t)
+		}
+		if q.predShapes[sig] {
+			return true
+		}
+	}
+	return false
 }

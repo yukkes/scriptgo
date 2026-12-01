@@ -39,8 +39,11 @@ type Plan struct {
 	derived      map[*ast.Node]bool
 	varOverrides map[*ast.Node]map[string]int // rootBase -> methodName -> minParamCount when overrides differ in arity
 	// structs, unions and converters generated across all modules.
-	usedNames     map[string]bool
-	implemented   map[*ast.Symbol]bool
+	usedNames   map[string]bool
+	implemented map[*ast.Symbol]bool
+	// predShapes holds the signatures of anonymous object types narrowed by
+	// a type predicate: these stay dynamic (see collectPredicateShapes).
+	predShapes    map[string]bool
 	structs       map[string]*structInfo
 	structOrder   []string
 	structBySym   map[*ast.Symbol]string
@@ -101,6 +104,7 @@ func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		varOverrides:  map[*ast.Node]map[string]int{},
 		usedNames:     map[string]bool{},
 		implemented:   map[*ast.Symbol]bool{},
+		predShapes:    map[string]bool{},
 		structs:       map[string]*structInfo{},
 		structBySym:   map[*ast.Symbol]string{},
 		structByShape: map[string]string{},
@@ -152,6 +156,7 @@ func NewPlan(program *compiler.Program, c *checker.Checker) *Plan {
 	p.assignNames()
 	p.linkClasses()
 	p.collectImplementedInterfaces()
+	p.collectPredicateShapes()
 	p.collectBoundImports()
 	return p
 }

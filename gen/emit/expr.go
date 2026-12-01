@@ -151,7 +151,7 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			return "rt.Map[rt.Value, " + toEl + "](" + x.c + ", func(_e rt.Value, _ float64) " + toEl + " { return " + e.coerce(expr{c: "_e", t: Dyn}, toEl, n) + " })"
 		}
 		if toEl == Dyn {
-			return "rt.NewArray[rt.Value](rt.ToValues(" + x.c + ".Items)...)"
+			return "rt.ToValueArray(" + x.c + ")"
 		}
 		if fromSt, toSt := e.plan.structOf(fromEl), e.plan.structOf(toEl); fromSt != nil && toSt != nil {
 			return "rt.Map[" + fromEl + ", " + toEl + "](" + x.c + ", func(_e " + fromEl + ", _ float64) " + toEl + " { return " + e.plan.structConv(fromSt, toSt) + "(_e) })"
@@ -208,7 +208,7 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			ks = append(ks, strconv.Quote(f.tsName))
 			vs = append(vs, e.coerce(expr{c: v + "." + f.goName, t: f.typ}, valT, n))
 		}
-		return "func(" + v + " *" + fromSt.name + ") " + want + " { return rt.NewRecord[" + valT + "]([]string{" + strings.Join(ks, ", ") + "}, []" + valT + "{" + strings.Join(vs, ", ") + "}) }(" + x.c + ")"
+		return "func(" + v + " *" + fromSt.name + ") " + want + " { if " + v + " == nil { return nil }; return rt.NewRecord[" + valT + "]([]string{" + strings.Join(ks, ", ") + "}, []" + valT + "{" + strings.Join(vs, ", ") + "}) }(" + x.c + ")"
 	}
 	if hasPrefix(x.t, "*rt.Record[") {
 		if toSt := e.plan.structOf(want); toSt != nil {
