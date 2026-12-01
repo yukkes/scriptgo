@@ -676,6 +676,10 @@ func (p *Plan) EmitTypesFile() string {
 		b.WriteString(fmt.Sprintf("func (s *%s) InspectFields() (string, []string, []rt.Value) {\n", st.name))
 		b.WriteString("\tvar ks []string\n\tvar vs []rt.Value\n")
 		for _, f := range st.fields {
+			if strings.HasPrefix(f.tsName, "\xfe") {
+				// A unique-symbol key: not a string-keyed property.
+				continue
+			}
 			if f.optional {
 				if _, ok := isOptType(f.typ); ok {
 					b.WriteString(fmt.Sprintf("\tif s.%s.Ok {\n\t\tks = append(ks, %q)\n\t\tvs = append(vs, s.%s.V)\n\t}\n", f.goName, f.tsName, f.goName))

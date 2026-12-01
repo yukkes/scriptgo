@@ -191,6 +191,13 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 			var v string
 			if t == Dyn && e.missingElementLocal(d) {
 				v = e.maybeMissing(init).c
+			} else if e.castWriteLocal(d) {
+				// The asserted object itself, not a converted copy.
+				x := init
+				for ast.IsParenthesizedExpression(x) || ast.IsAsExpression(x) || x.Kind == ast.KindTypeAssertionExpression {
+					x = x.Expression()
+				}
+				v = e.coerce(e.expr(x), Dyn, x)
 			} else {
 				v = e.coerce(e.expr(init), t, init)
 			}

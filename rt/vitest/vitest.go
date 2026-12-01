@@ -164,6 +164,10 @@ func formatTitle(title string, row rt.Value, args []rt.Value, index int) string 
 				}
 				v = rt.GetProp(v, k)
 			}
+			if s, ok := v.(string); ok {
+				// $name shows a string quoted, as vitest's objDisplay does.
+				return "'" + s + "'"
+			}
 			return show(v)
 		}
 		if next >= len(args) {

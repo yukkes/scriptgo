@@ -660,7 +660,7 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		if (ast.IsVariableDeclaration(d) || ast.IsParameterDeclaration(d) || ast.IsBindingElement(d)) && ast.IsIdentifier(d.Name()) {
 			// The Go variable keeps its declared type; narrowing does not change it.
 			declT := e.m.goType(e.c.GetTypeAtLocation(d.Name()))
-			if isProxyVariable(d) {
+			if isProxyVariable(d) || e.castWriteLocal(d) {
 				declT = Dyn
 			}
 			if e.missingElementLocal(d) {

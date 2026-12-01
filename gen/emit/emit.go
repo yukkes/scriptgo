@@ -50,6 +50,8 @@ type tryCtx struct {
 
 // Emitter translates one source file.
 type Emitter struct {
+	// castLocals caches castWriteLocal per declaration.
+	castLocals map[*ast.Node]bool
 	// missingLocals caches missingElementLocal per declaration.
 	missingLocals map[*ast.Node]bool
 	// rawMissing: an identifier is read as the raw value (undefined test).
@@ -390,7 +392,7 @@ func (e *Emitter) guard(n *ast.Node, f func()) {
 }
 
 func (e *Emitter) declaredType(d *ast.Node) string {
-	if isProxyVariable(d) {
+	if isProxyVariable(d) || e.castWriteLocal(d) {
 		return Dyn
 	}
 	if e.missingElementLocal(d) {
@@ -871,6 +873,62 @@ func (e *Emitter) erasedSignature(n *ast.Node) signature {
 // isProxyVariable reports whether d is a variable initialized with
 // new Proxy(...): whatever type it is annotated with, every access goes
 // through the proxy's traps, so it is held dynamically.
+// castWriteLocal reports a const that asserts a dynamic value to an object
+// type (`const m = args as { value: number }`) and then writes its
+// properties: the writes must reach the original object, so the local stays
+// dynamic instead of becoming a struct copy.
+func (e *Emitter) castWriteLocal(d *ast.Node) bool {
+	if d == nil || !ast.IsVariableDeclaration(d) || d.Type() != nil || !ast.IsIdentifier(d.Name()) ||
+		d.Parent == nil || d.Parent.Flags&ast.NodeFlagsConst == 0 {
+		return false
+	}
+	init := d.Initializer()
+	for init != nil && ast.IsParenthesizedExpression(init) {
+		init = init.Expression()
+	}
+	if init == nil || !ast.IsAsExpression(init) && init.Kind != ast.KindTypeAssertionExpression {
+		return false
+	}
+	if e.m.goType(e.typeOf(init.Expression())) != Dyn {
+		return false
+	}
+	if t := e.m.goType(e.c.GetTypeAtLocation(d.Name())); !strings.HasPrefix(t, "*") || strings.HasPrefix(t, "*rt.") {
+		return false
+	}
+	if v, ok := e.castLocals[d]; ok {
+		return v
+	}
+	sym := e.c.GetSymbolAtLocation(d.Name())
+	scope := d.Parent
+	for scope != nil && !ast.IsBlock(scope) && !ast.IsSourceFile(scope) {
+		scope = scope.Parent
+	}
+	found := false
+	if sym != nil && scope != nil {
+		var visit func(x *ast.Node) bool
+		visit = func(x *ast.Node) bool {
+			if found {
+				return true
+			}
+			if ast.IsBinaryExpression(x) && ast.IsAssignmentOperator(x.AsBinaryExpression().OperatorToken.Kind) {
+				l := x.AsBinaryExpression().Left
+				if (ast.IsPropertyAccessExpression(l) || ast.IsElementAccessExpression(l)) && ast.IsIdentifier(l.Expression()) &&
+					e.c.GetSymbolAtLocation(l.Expression()) == sym {
+					found = true
+				}
+			}
+			x.ForEachChild(visit)
+			return found
+		}
+		visit(scope)
+	}
+	if e.castLocals == nil {
+		e.castLocals = map[*ast.Node]bool{}
+	}
+	e.castLocals[d] = found
+	return found
+}
+
 func isProxyVariable(d *ast.Node) bool {
 	if d == nil || !ast.IsVariableDeclaration(d) || d.Initializer() == nil {
 		return false

@@ -181,6 +181,10 @@ func Inspect(v Value) string { return inspect(v, 0) }
 
 func inspect(v Value, depth int) string {
 	v = unwrapOpt(v)
+	if isNilPointer(v) {
+		// A typed nil pointer: a missing object.
+		return "undefined"
+	}
 	switch x := v.(type) {
 	case string:
 		if depth == 0 {

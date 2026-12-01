@@ -293,7 +293,7 @@ func (a *Assertion) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
 				if threw {
 					fail("promise rejected \"" + describeErr(err) + "\" instead of resolving")
 				}
-				b.actual = val
+				b.actual = norm(val)
 			} else {
 				if !threw {
 					fail("promise resolved \"" + show(val) + "\" instead of rejecting")
@@ -348,6 +348,9 @@ func (notAsym) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
 // norm reads a typed nil (a Go nil pointer standing for a missing object)
 // as undefined.
 func norm(v rt.Value) rt.Value {
+	if _, ok := v.(rt.Void); ok {
+		return rt.Undefined
+	}
 	if _, isNull := v.(rt.NullType); !isNull && rt.IsNullish(v) {
 		return rt.Undefined
 	}
