@@ -68,6 +68,17 @@ type Plan struct {
 	typesImports  map[string]string       // alias -> goPkgPath used in scriptgo_types.go
 	wsDirBindings map[string]*BindingSpec
 	wsDepInits    map[*Module][]*BindingSpec
+	// ws links the plans of one workspace build: a type declared in another
+	// workspace package is represented the way its owning package represents
+	// it, so every package agrees on one Go type per TypeScript type.
+	ws          *wsContext
+	wsIndex     int
+	wsAlias     string
+	goPackage   string
+	ownM        *typeMapper
+	qualStructs map[string]*structInfo
+	qualUnions  map[string]*unionInfo
+	keepGeneric map[*ast.Node]bool
 }
 
 // SetConfig attaches a scriptgo.json configuration to the plan and indexes
@@ -111,6 +122,9 @@ func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		typesImports:  map[string]string{},
 		wsDirBindings: map[string]*BindingSpec{},
 		wsDepInits:    map[*Module][]*BindingSpec{},
+		qualStructs:   map[string]*structInfo{},
+		qualUnions:    map[string]*unionInfo{},
+		keepGeneric:   map[*ast.Node]bool{},
 	}
 }
 
@@ -332,6 +346,10 @@ func (p *Plan) assignNames() {
 		// A class takes two names, the struct and its constructor New<Name>.
 		if count[name] > 1 || (d.name == "default" && !p.Exported) {
 			name = d.m.Stem + "_" + d.name
+			if p.Exported && d.exported {
+				// Other packages must be able to name it.
+				name = GoExportName(d.m.Stem) + "_" + d.name
+			}
 		}
 		p.names[d.node] = name
 		p.usedNames[name] = true
@@ -351,6 +369,15 @@ func (p *Plan) declarationOf(s *ast.Symbol) *ast.Node {
 	if s.Flags&ast.SymbolFlagsAlias != 0 {
 		if target := p.c.GetAliasedSymbol(s); target != nil {
 			s = target
+		}
+	}
+	// An overloaded function is emitted from its implementation, the
+	// declaration with a body.
+	if s.Flags&ast.SymbolFlagsFunction != 0 && len(s.Declarations) > 1 {
+		for _, d := range s.Declarations {
+			if ast.IsFunctionDeclaration(d) && d.Body() != nil {
+				return d
+			}
 		}
 	}
 	if s.ValueDeclaration != nil {

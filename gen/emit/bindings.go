@@ -43,7 +43,12 @@ type BindingSpec struct {
 	Types    map[string]string `json:"types,omitempty"`
 	RetTypes map[string]string `json:"retTypes,omitempty"`
 	Dynamic  []string          `json:"dynamic,omitempty"`
-	dynSet   map[string]bool
+	// DynamicMembers are members of the package's types that are always
+	// accessed dynamically (rt.GetProp/SetProp/CallMethod) because programs
+	// replace them at runtime, like process.stdout.write.
+	DynamicMembers []string `json:"dynamicMembers,omitempty"`
+	dynSet         map[string]bool
+	dynMember      map[string]bool
 }
 
 // UnmarshalJSON accepts either a Go package path string or a full object.
@@ -100,6 +105,10 @@ func (c *Config) normalize() {
 		b.dynSet = map[string]bool{}
 		for _, d := range b.Dynamic {
 			b.dynSet[d] = true
+		}
+		b.dynMember = map[string]bool{}
+		for _, d := range b.DynamicMembers {
+			b.dynMember[d] = true
 		}
 	}
 }
@@ -186,14 +195,14 @@ func defaultNodeBindings() map[string]*BindingSpec {
 		"fs": {
 			Package: "scriptgo/rt/node/fs",
 			Types:   map[string]string{"Stats": "*Stats"},
-			Dynamic: []string{"readFileSync", "readdirSync"},
+			Dynamic: []string{"readFileSync", "readdirSync", "mkdirSync"},
 		},
 		"fs/promises": {
 			Package:  "scriptgo/rt/node/fspromises",
 			Types:    map[string]string{"Stats": "*Stats"},
-			RetTypes: map[string]string{"readFile": "*rt.Promise[rt.Value]"},
+			RetTypes: map[string]string{"readFile": "*rt.Promise[rt.Value]", "readdir": "*rt.Promise[rt.Value]", "open": "*rt.Promise[rt.Value]", "mkdir": "*rt.Promise[rt.Value]"},
 		},
-		"process": {Package: "scriptgo/rt/node/process"},
+		"process": {Package: "scriptgo/rt/node/process", DynamicMembers: []string{"write"}},
 		"child_process": {
 			Package: "scriptgo/rt/node/childprocess",
 			Types:   map[string]string{"ChildProcess": "*ChildProcess", "SpawnSyncResult": "*SpawnSyncResult", "SpawnSyncReturns": "*SpawnSyncResult"},
@@ -226,6 +235,10 @@ func defaultNodeBindings() map[string]*BindingSpec {
 		spec.dynSet = map[string]bool{}
 		for _, d := range spec.Dynamic {
 			spec.dynSet[d] = true
+		}
+		spec.dynMember = map[string]bool{}
+		for _, d := range spec.DynamicMembers {
+			spec.dynMember[d] = true
 		}
 		out[name] = spec
 		out["node:"+name] = spec
@@ -336,6 +349,15 @@ func (p *Plan) collectBoundImports() {
 func (p *Plan) registerBoundType(target *ast.Symbol, spec *BindingSpec, exportName string) *boundClassInfo {
 	if target == nil || target.Flags&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) == 0 {
 		return nil
+	}
+	// An interface is a shape, not an adapter type: another workspace
+	// package's interface is that package's struct (see foreignOwner), and an
+	// npm package's interface is mapped structurally from its declaration
+	// unless the binding names a Go type for it.
+	if target.Flags&ast.SymbolFlagsClass == 0 {
+		if _, ok := spec.Types[exportName]; !ok || strings.HasPrefix(spec.Alias, "ws_") {
+			return nil
+		}
 	}
 	goName := GoExportName(exportName)
 	goType := "*" + spec.Alias + "." + goName

@@ -16,3 +16,16 @@ func (r *RequireFunc) Resolve(id string) string {
 func CreateRequire(url rt.Value) *RequireFunc {
 	return &RequireFunc{BaseURL: rt.ToString(url)}
 }
+
+// Call is require(id): native modules cannot be loaded from a compiled
+// binary, so require fails the way a missing module does in Node.
+func (r *RequireFunc) Call(args ...rt.Value) rt.Value {
+	id := ""
+	if len(args) > 0 {
+		id = rt.ToString(args[0])
+	}
+	e := rt.NewError("Cannot find module '" + id + "'")
+	e.Code = "MODULE_NOT_FOUND"
+	rt.Throw(e)
+	return rt.Undefined
+}

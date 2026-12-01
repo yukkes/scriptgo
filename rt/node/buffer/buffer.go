@@ -26,3 +26,23 @@ func (*bufferNS) ByteLength(v rt.Value, encoding ...string) float64 {
 func (*bufferNS) IsBuffer(v rt.Value) bool {
 	return rt.BufferIsBuffer(v)
 }
+
+// ConstantsT is buffer.constants.
+type ConstantsT struct {
+	MAX_LENGTH        float64
+	MAX_STRING_LENGTH float64
+}
+
+// Constants is buffer.constants (V8 limits on 64-bit platforms).
+var Constants = &ConstantsT{MAX_LENGTH: 9007199254740991, MAX_STRING_LENGTH: 536870888}
+
+func (c *ConstantsT) GetField(name string) (rt.Value, bool) {
+	switch name {
+	case "MAX_LENGTH":
+		return c.MAX_LENGTH, true
+	case "MAX_STRING_LENGTH":
+		return c.MAX_STRING_LENGTH, true
+	}
+	return nil, false
+}
+func (c *ConstantsT) SetField(string, rt.Value) bool { return false }

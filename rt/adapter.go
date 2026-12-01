@@ -4,7 +4,7 @@ package rt
 // a JavaScript Error when err is non-nil.
 func Must[T any](v T, err error) T {
 	if err != nil {
-		Throw(NewError(err.Error()))
+		Throw(ErrorFromGo(err))
 	}
 	return v
 }
@@ -12,7 +12,7 @@ func Must[T any](v T, err error) T {
 // Must0 converts a Go error into a JavaScript Error throw when non-nil.
 func Must0(err error) {
 	if err != nil {
-		Throw(NewError(err.Error()))
+		Throw(ErrorFromGo(err))
 	}
 }
 
@@ -30,4 +30,25 @@ func ToSlice[T any](a *Array[T]) []T {
 		return nil
 	}
 	return a.Items
+}
+
+// ArgAt is args[i], or undefined past the end: how a JS function sees a
+// parameter its caller did not pass.
+func ArgAt(args []Value, i int) Value {
+	if i < len(args) {
+		return args[i]
+	}
+	return Undefined
+}
+
+// RestOf converts args[i:] for a rest parameter of element type T.
+func RestOf[T any](args []Value, i int, conv func(Value) T) []T {
+	if i >= len(args) {
+		return nil
+	}
+	out := make([]T, len(args)-i)
+	for j, a := range args[i:] {
+		out[j] = conv(a)
+	}
+	return out
 }

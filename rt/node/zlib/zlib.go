@@ -3,8 +3,10 @@ package nodezlib
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
+	"hash/crc32"
 	"io"
 
 	"scriptgo/rt"
@@ -55,4 +57,31 @@ func InflateSync(data rt.Value) *rt.Bytes {
 	out, err := io.ReadAll(r)
 	rt.Must0(err)
 	return rt.BytesFromSlice(out, true)
+}
+
+// DeflateRawSync is zlib.deflateRawSync: raw DEFLATE without a zlib header.
+func DeflateRawSync(data rt.Value, _ ...rt.Value) *rt.Bytes {
+	var buf bytes.Buffer
+	w, err := flate.NewWriter(&buf, flate.DefaultCompression)
+	rt.Must0(err)
+	_, err = w.Write(toBytes(data))
+	rt.Must0(err)
+	rt.Must0(w.Close())
+	return rt.BytesFromSlice(buf.Bytes(), true)
+}
+
+// InflateRawSync is zlib.inflateRawSync.
+func InflateRawSync(data rt.Value, _ ...rt.Value) *rt.Bytes {
+	out, err := io.ReadAll(flate.NewReader(bytes.NewReader(toBytes(data))))
+	rt.Must0(err)
+	return rt.BytesFromSlice(out, true)
+}
+
+// Crc32 is zlib.crc32(data, value?).
+func Crc32(data rt.Value, value ...float64) float64 {
+	var init uint32
+	if len(value) > 0 {
+		init = uint32(value[0])
+	}
+	return float64(crc32.Update(init, crc32.IEEETable, toBytes(data)))
 }

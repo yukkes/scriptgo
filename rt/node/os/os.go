@@ -53,3 +53,40 @@ func Cpus() *rt.Array[rt.Value] {
 	}
 	return rt.FromSlice(out)
 }
+
+// Release is os.release(): the kernel release.
+func Release() string { return kernelRelease() }
+
+// Version is os.version(): the kernel version string.
+func Version() string { return kernelVersion() }
+
+
+// ConstantsT is os.constants.
+type ConstantsT struct {
+	Signals *rt.Record[float64]
+}
+
+// Constants is os.constants.
+var Constants = &ConstantsT{Signals: signalRecord()}
+
+func (c *ConstantsT) GetField(name string) (rt.Value, bool) {
+	if name == "signals" {
+		return c.Signals, true
+	}
+	return nil, false
+}
+func (c *ConstantsT) SetField(string, rt.Value) bool { return false }
+
+func signalRecord() *rt.Record[float64] {
+	r := rt.NewRecord[float64](nil, nil)
+	for _, s := range []struct {
+		name string
+		num  float64
+	}{{"SIGHUP", 1}, {"SIGINT", 2}, {"SIGQUIT", 3}, {"SIGILL", 4}, {"SIGTRAP", 5}, {"SIGABRT", 6}, {"SIGBUS", 7},
+		{"SIGFPE", 8}, {"SIGKILL", 9}, {"SIGUSR1", 10}, {"SIGSEGV", 11}, {"SIGUSR2", 12}, {"SIGPIPE", 13},
+		{"SIGALRM", 14}, {"SIGTERM", 15}, {"SIGCHLD", 17}, {"SIGCONT", 18}, {"SIGSTOP", 19}, {"SIGTSTP", 20},
+		{"SIGTTIN", 21}, {"SIGTTOU", 22}, {"SIGWINCH", 28}} {
+		r.Set(s.name, s.num)
+	}
+	return r
+}

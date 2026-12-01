@@ -141,7 +141,7 @@ func (m *typeMapper) generatorElement(t *checker.Type) (*checker.Type, bool) {
 		if args := m.c.GetTypeArguments(t); len(args) >= 1 {
 			return args[0], false
 		}
-	case "AsyncGenerator", "AsyncIterableIterator", "AsyncIterable":
+	case "AsyncGenerator", "AsyncIterableIterator", "AsyncIterable", "AsyncIterator":
 		if args := m.c.GetTypeArguments(t); len(args) >= 1 {
 			return args[0], true
 		}
@@ -177,7 +177,7 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		return Dyn
 	}
 	switch {
-	case t.Flags()&checker.TypeFlagsVoid != 0:
+	case t.Flags()&(checker.TypeFlagsVoid|checker.TypeFlagsNever) != 0:
 		return ""
 	case m.isNumber(t):
 		return "float64"
@@ -196,7 +196,7 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			}
 		}
 		inner := m.goType(stripped)
-		if strings.HasPrefix(inner, "*") || strings.HasPrefix(inner, "func(") || isClassInterface(inner) || (m.plan != nil && m.plan.unions[inner] != nil) {
+		if strings.HasPrefix(inner, "*") || strings.HasPrefix(inner, "func(") || isClassInterface(inner) || (m.plan != nil && m.plan.unionOf(inner) != nil) {
 			return inner
 		}
 		if !hasNull && (inner == "float64" || inner == "string" || inner == "bool") {
@@ -301,6 +301,35 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			return base + "[" + strings.Join(args, ", ") + "]"
 		}
 		return base
+	}
+	// A class of another workspace package is that package's Go type; its
+	// type arguments are mapped here, in the package that uses it.
+	if m.plan != nil {
+		if s := t.Symbol(); s != nil && s.Flags&ast.SymbolFlagsClass != 0 {
+			if owner := m.plan.foreignOwner(t); owner != nil {
+				if base := owner.classType(s); base != "" {
+					base = m.plan.qualify(owner, base)
+					if d := owner.declarationOf(s); d != nil && len(d.TypeParameters()) > 0 {
+						var args []string
+						var ta []*checker.Type
+						if t.ObjectFlags()&checker.ObjectFlagsReference != 0 {
+							ta = m.c.GetTypeArguments(t)
+						}
+						for i := range d.TypeParameters() {
+							gt := Dyn
+							if i < len(ta) {
+								if g := m.goType(ta[i]); g != "" {
+									gt = g
+								}
+							}
+							args = append(args, gt)
+						}
+						base += "[" + strings.Join(args, ", ") + "]"
+					}
+					return base
+				}
+			}
+		}
 	}
 	if m.plan != nil {
 		if s := t.Symbol(); s != nil {
@@ -418,7 +447,14 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		gn := GoName(t.Symbol().Name)
 		if m.eraseTypeParams || !m.inScopeTP[gn] {
 			if c := m.c.GetBaseConstraintOfType(t); c != nil && c != t {
-				return m.goType(c)
+				ct := m.goType(c)
+				// An object constraint erases to a dynamic value: a struct of
+				// the constraint's shape would drop the fields of the actual
+				// type argument (T extends Options, called with a subtype).
+				if m.plan != nil && (m.plan.structOf(ct) != nil || m.plan.unionOf(ct) != nil) {
+					return Dyn
+				}
+				return ct
 			}
 			return Dyn
 		}
@@ -432,10 +468,20 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			m.eraseTypeParams = true
 		}
 		var params []string
-		for _, p := range sig.Parameters() {
+		sigParams := sig.Parameters()
+		for i, p := range sigParams {
 			pt := m.goType(m.c.GetTypeOfSymbol(p))
 			if pt == "" {
 				pt = Dyn
+			}
+			// A rest parameter is a Go variadic, as in declared functions.
+			if i == len(sigParams)-1 && sig.HasRestParameter() {
+				if el, ok := strings.CutPrefix(pt, "*rt.Array["); ok {
+					params = append(params, "..."+strings.TrimSuffix(el, "]"))
+				} else {
+					params = append(params, "..."+Dyn)
+				}
+				continue
 			}
 			if p.Flags&ast.SymbolFlagsOptional != 0 && (pt == "float64" || pt == "string" || pt == "bool") {
 				pt = "rt.Opt[" + pt + "]"

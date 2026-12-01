@@ -271,7 +271,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		if base != nil {
 			e.line("\t%sLike%s", e.plan.nameOf(base), baseTA)
 		}
-		e.line("\tas%s() *%s%s", name, name, tpUse)
+		e.line("\tAs_%s() *%s%s", name, name, tpUse)
 		for _, m := range n.Members() {
 			if method, sig, ok := e.instanceMethod(n, m); ok {
 				if base != nil && e.hasBaseMethod(base, method) {
@@ -289,7 +289,8 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		e.line("\t%s%s", e.plan.nameOf(base), baseTA)
 	case boundBase != nil:
 		e.line("\t%s", boundBase.goType)
-	case hier:
+	}
+	if hier && base == nil {
 		// The most derived object: methods called on this dispatch through it.
 		e.line("\tself %sLike%s", name, tpUse)
 	}
@@ -299,7 +300,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	e.line("}")
 	e.line("")
 	if hier {
-		e.line("func (this *%s%s) as%s() *%s%s { return this }", name, tpUse, name, name, tpUse)
+		e.line("func (this *%s%s) As_%s() *%s%s { return this }", name, tpUse, name, name, tpUse)
 		e.line("")
 	}
 	if tp != "" {
@@ -320,6 +321,29 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		sig.params = "args_rest ...rt.Value"
 		sig.names = []string{"args"}
 		sig.types = []string{"...rt.Value"}
+	}
+	// No constructor in the class or its program bases, over an adapter or
+	// another package's class: the implicit constructor passes its arguments
+	// on to that base's constructor.
+	implicitBoundCtor := false
+	if runs == nil && ctor == nil && boundBase != nil && !implicitErrorCtor {
+		implicitBoundCtor = true
+		var bctor *ast.Node
+		if x := e.plan.extendsExpression(n); x != nil {
+			if bdecl := e.plan.declarationOf(e.c.GetSymbolAtLocation(x)); bdecl != nil && e.plan.declaredInWorkspace(bdecl) && ast.IsClassDeclaration(bdecl) {
+				bctor = e.constructorOf(bdecl)
+				if bctor == nil {
+					implicitBoundCtor = false
+				}
+			}
+		}
+		if bctor != nil {
+			sig = e.signature(bctor)
+		} else if implicitBoundCtor {
+			sig.params = "args_rest ...rt.Value"
+			sig.names = []string{"args"}
+			sig.types = []string{"...rt.Value"}
+		}
 	}
 	e.line("func New%s%s(%s) *%s%s {", name, tp, sig.params, name, tpUse)
 	e.indent++
@@ -370,6 +394,8 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 			e.line("if len(args_rest) > 0 && !rt.IsNullish(args_rest[0]) { _msg = rt.ToString(args_rest[0]) }")
 			e.line("if len(args_rest) > 1 { this.%s = %s(_msg, args_rest[1:]...) } else { this.%s = %s(_msg) }", boundBaseField, boundBase.newFunc, boundBaseField, boundBase.newFunc)
 			e.line("this.%s.Name = %q", boundBaseField, name)
+		} else if implicitBoundCtor {
+			e.line("this.%s = %s(%s)", boundBaseField, boundBase.newFunc, callArgs(sig))
 		} else if boundBase.goType == "*rt.Error" {
 			e.line("this.%s = %s(\"\")", boundBaseField, boundBase.newFunc)
 		} else {
@@ -543,7 +569,7 @@ func (e *Emitter) methodSignature(cls, member *ast.Node) signature {
 	}
 	baseCount, ok := e.plan.varOverrideArity(cls, member.Name().Text())
 	if !ok {
-		return sig
+		return e.alignOverride(cls, member, sig)
 	}
 	var newNames, newTypes, parts, extraPrologue []string
 	for i := 0; i < baseCount && i < len(sig.names); i++ {
@@ -591,17 +617,17 @@ func (e *Emitter) methodName(m *ast.Node) string {
 		base := privateGoName(m.Name().Text())
 		switch {
 		case ast.IsGetAccessorDeclaration(m):
-			return "get_" + base
+			return "Get_" + base
 		case ast.IsSetAccessorDeclaration(m):
-			return "set_" + base
+			return "Set_" + base
 		}
 		return base
 	}
 	switch {
 	case ast.IsGetAccessorDeclaration(m):
-		return "get_" + m.Name().Text()
+		return "Get_" + m.Name().Text()
 	case ast.IsSetAccessorDeclaration(m):
-		return "set_" + m.Name().Text()
+		return "Set_" + m.Name().Text()
 	}
 	return e.plan.memberGoName(m.Name().Text())
 }
@@ -632,4 +658,125 @@ func (e *Emitter) declaringClass(s *ast.Symbol) *ast.Node {
 		d = d.Parent
 	}
 	return d
+}
+
+// asMethod is the method that turns a class interface value into a pointer
+// to decl's struct (declared by decl's own package).
+func (e *Emitter) asMethod(decl *ast.Node) string {
+	name := e.plan.nameOf(decl)
+	if name == "" && e.plan.ws != nil {
+		if owner := e.plan.ws.byFile[ast.GetSourceFileOfNode(decl)]; owner != nil {
+			name = owner.nameOf(decl)
+		}
+	}
+	return ".As_" + name + "()"
+}
+
+// alignOverride gives an overriding method the Go signature of the method it
+// overrides, so the class still implements its base's interface: a parameter
+// whose type differs (a narrower TS type, as in `end(result?: Message)`
+// overriding `end(result?: R)`) arrives as the base type and is converted in
+// the prologue, and returns are converted to the base's return type.
+func (e *Emitter) alignOverride(cls, member *ast.Node, sig signature) signature {
+	base := e.plan.base[cls]
+	if base == nil {
+		return sig
+	}
+	goName := e.methodName(member)
+	var baseMember *ast.Node
+	direct := base
+	for b := base; b != nil && baseMember == nil; b = e.plan.base[b] {
+		for _, m := range b.Members() {
+			if mn, _, ok := e.instanceMethod(b, m); ok && mn == goName && ast.IsMethodDeclaration(m) {
+				baseMember, base = m, b
+				break
+			}
+		}
+	}
+	if baseMember == nil {
+		return sig
+	}
+	if base != direct && len(base.TypeParameters()) > 0 {
+		// Type arguments would have to be composed along the chain.
+		return sig
+	}
+	restore := e.pushTypeParams(base)
+	baseSig := e.methodSignature(base, baseMember)
+	restore()
+	if len(baseSig.types) != len(sig.types) || len(sig.defaults) > 0 || len(baseSig.defaults) > 0 {
+		return sig
+	}
+	subst := func(t string) string { return t }
+	if base == direct {
+		subst = e.typeParamSubst(cls, base)
+	}
+	changed := false
+	var parts, prologue []string
+	for i, t := range sig.types {
+		bt := subst(baseSig.types[i])
+		name := sig.names[i]
+		if bt == t || strings.HasPrefix(t, "...") || strings.HasPrefix(bt, "...") {
+			parts = append(parts, name+" "+t)
+			continue
+		}
+		changed = true
+		parts = append(parts, name+"_b "+bt)
+		prologue = append(prologue, "var "+name+" "+t+" = "+e.plan.convertFieldExpr(name+"_b", bt, t))
+		sig.types[i] = bt
+	}
+	if br := subst(baseSig.ret); br != sig.ret {
+		changed = true
+		sig.ret = br
+	}
+	if !changed {
+		return sig
+	}
+	sig.params = strings.Join(parts, ", ")
+	sig.prologue = append(prologue, sig.prologue...)
+	return sig
+}
+
+// typeParamSubst maps Go types written with base's type parameters to the
+// type arguments cls passes to its direct base.
+func (e *Emitter) typeParamSubst(cls, base *ast.Node) func(string) string {
+	tps := base.TypeParameters()
+	ta := strings.TrimSuffix(strings.TrimPrefix(e.baseTypeArgs(cls), "["), "]")
+	if len(tps) == 0 || ta == "" {
+		return func(t string) string { return t }
+	}
+	args := splitTopLevel(ta)
+	m := map[string]string{}
+	for i, tp := range tps {
+		if i < len(args) {
+			m[GoName(tp.Name().Text())] = strings.TrimSpace(args[i])
+		}
+	}
+	return func(t string) string {
+		return identRe.ReplaceAllStringFunc(t, func(id string) string {
+			if r, ok := m[id]; ok {
+				return r
+			}
+			return id
+		})
+	}
+}
+
+// splitTopLevel splits a comma-separated Go type list at depth zero.
+func splitTopLevel(s string) []string {
+	var out []string
+	depth, start := 0, 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(', '[':
+			depth++
+		case ')', ']':
+			depth--
+		case ',':
+			if depth == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(out, s[start:])
 }

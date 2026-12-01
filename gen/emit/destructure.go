@@ -59,11 +59,11 @@ func (e *Emitter) destructure(pattern *ast.Node, src expr, declare bool) {
 			goName = top
 		}
 		v := e.coerce(part, t, el)
-		if declare {
+		if goName == "_" {
+			e.line("_ = %s", v)
+		} else if declare {
 			e.line("var %s %s = %s", goName, t, v)
-			if e.unused(name) {
-				e.line("_ = %s", goName)
-			}
+			e.line("_ = %s", goName)
 		} else {
 			e.line("%s = %s", goName, v)
 		}
@@ -101,11 +101,21 @@ func (e *Emitter) memberOf(value expr, key string, pattern, el *ast.Node) expr {
 		}
 		return expr{c: "rt.GetProp(" + value.c + ", " + strconv.Quote(key) + ")", t: Dyn}
 	case isClassPointer(value.t):
+		if e.plan.isBoundType(value.t) != nil && !isWorkspaceType(value.t) {
+			// An adapter type's field: its Go type is the adapter's.
+			return expr{c: value.c + "." + GoExportName(key), t: Dyn}
+		}
 		s := e.c.GetPropertyOfType(e.typeOf(pattern), key)
 		if s != nil && s.Flags&ast.SymbolFlagsGetAccessor != 0 {
-			return expr{c: value.c + ".get_" + key + "()", t: e.paramType(el)}
+			return expr{c: value.c + ".Get_" + key + "()", t: e.paramType(el)}
 		}
-		return expr{c: value.c + "." + GoName(key), t: e.paramType(el)}
+		name := e.plan.memberGoName(key)
+		if s != nil && len(s.Declarations) > 0 && e.plan.ws != nil {
+			if owner := e.plan.ws.byFile[ast.GetSourceFileOfNode(s.Declarations[0])]; owner != nil {
+				name = owner.memberGoName(key)
+			}
+		}
+		return expr{c: value.c + "." + name, t: e.paramType(el)}
 	case value.t == "*rt.SegmentData":
 		f := map[string]string{"segment": "Segment", "index": "Index", "input": "Input", "isWordLike": "IsWordLike"}[key]
 		t := map[string]string{"segment": "string", "index": "float64", "input": "string", "isWordLike": Dyn}[key]

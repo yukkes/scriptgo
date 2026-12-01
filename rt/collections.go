@@ -216,6 +216,10 @@ func ArrayFromString(s string) *Array[string] {
 
 // Map is Array.prototype.map.
 func Map[T, U any](a *Array[T], f func(T, float64) U) *Array[U] {
+	if a == nil {
+		// Converting an absent (undefined) array keeps it absent.
+		return nil
+	}
 	out := make([]U, len(a.Items))
 	for i, v := range a.Items {
 		out[i] = f(v, float64(i))
@@ -628,6 +632,20 @@ func IterToSlice[T any](v Value, conv func(Value) T) []T {
 	out := make([]T, len(raw))
 	for i, x := range raw {
 		out[i] = conv(x)
+	}
+	return out
+}
+
+// ConvertMap copies a Map converting keys and values (a Map<K, V> seen as a
+// Map of other Go element types).
+func ConvertMap[K1 comparable, V1 any, K2 comparable, V2 any](m *OrderedMap[K1, V1], kc func(K1) K2, vc func(V1) V2) *OrderedMap[K2, V2] {
+	if m == nil {
+		return nil
+	}
+	out := NewMap[K2, V2]()
+	keys := m.KeysArray().Items
+	for _, k := range keys {
+		out.Set(kc(k), vc(m.Get(k)))
 	}
 	return out
 }

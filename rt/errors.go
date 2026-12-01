@@ -1,6 +1,9 @@
 package rt
 
-import "os"
+import (
+	"os"
+	"runtime/debug"
+)
 
 // Thrown carries a JavaScript exception through a Go panic or Async rejection.
 type Thrown struct {
@@ -18,8 +21,15 @@ func (t *Thrown) Error() string {
 
 // Throw is the throw statement.
 func Throw(v Value) {
+	if traceThrows {
+		ErrorLog("scriptgo: throw " + Inspect(v) + "\n" + string(debug.Stack()))
+	}
 	panic(&Thrown{Value: v})
 }
+
+// traceThrows (SCRIPTGO_TRACE=1) prints the Go stack of every throw, to
+// find the TypeScript source of a runtime error in the generated code.
+var traceThrows = os.Getenv("SCRIPTGO_TRACE") != ""
 
 // Error is a JavaScript Error object.
 type Error struct {
@@ -200,7 +210,7 @@ func Run(body func()) {
 	if p.state == promiseRejected {
 		p.handled = true
 		ErrorLog("Uncaught " + Inspect(p.reason))
-		os.Exit(1)
+		Exit(1)
 	}
 	p.onSettled(func() {
 		if p.state == promiseRejected {
@@ -211,6 +221,30 @@ func Run(body func()) {
 	loop.drain()
 	if hasUncaught {
 		ErrorLog("Uncaught " + Inspect(uncaught))
-		os.Exit(1)
+		Exit(1)
 	}
+	code := 0
+	if ExitCodeHook != nil {
+		code = ExitCodeHook()
+	}
+	Exit(code)
+}
+
+// ExitCodeHook, set by node:process, reports process.exitCode when the event
+// loop drains.
+var ExitCodeHook func() int
+
+var atExit []func()
+
+// AtExit registers fn to run before the process exits (terminal restore).
+func AtExit(fn func()) { atExit = append(atExit, fn) }
+
+// Exit runs the AtExit hooks and exits with code.
+func Exit(code int) {
+	hooks := atExit
+	atExit = nil
+	for i := len(hooks) - 1; i >= 0; i-- {
+		hooks[i]()
+	}
+	os.Exit(code)
 }

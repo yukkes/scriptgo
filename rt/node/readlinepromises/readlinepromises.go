@@ -7,6 +7,6 @@ import (
 
 type Interface = nodereadline.Interface
 
-func CreateInterface(opts rt.Value) *Interface {
-	return nodereadline.CreateInterface(opts)
+func CreateInterface(opts ...rt.Value) *Interface {
+	return nodereadline.CreateInterface(opts...)
 }

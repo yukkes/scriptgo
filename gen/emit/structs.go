@@ -72,13 +72,28 @@ func (p *Plan) structOf(t string) *structInfo {
 	if !strings.HasPrefix(t, "*") {
 		return nil
 	}
-	return p.structs[t[1:]]
+	if st := p.structs[t[1:]]; st != nil {
+		return st
+	}
+	return p.foreignStruct(t[1:])
 }
 
 // resolveStruct maps a plain TypeScript object/interface type to a generated
 // Go struct name, or "" if the type should not be a struct.
 func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 	if t == nil || t.Flags()&checker.TypeFlagsObject == 0 {
+		return ""
+	}
+	// A type another workspace package declares is that package's struct.
+	if owner := p.foreignOwner(t); owner != nil {
+		if name := p.delegate(owner, func(o *Plan) string { return o.resolveStruct(t, o.mapper()) }); name != "" {
+			return name
+		}
+	}
+	// An npm package's declared shapes stay dynamic: its runtime values come
+	// from a Go adapter (or JSON), whose Go types the generator does not
+	// know, and .d.ts shapes are not guaranteed to match runtime values.
+	if s := typeOwnerSymbol(t); s != nil && p.declaredInPackage(s) {
 		return ""
 	}
 	if len(p.c.GetSignaturesOfType(t, checker.SignatureKindCall)) > 0 ||
@@ -111,21 +126,34 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 		}
 	}
 
-	// Check if this is a non-generic named interface or type alias in the program.
+	// A named interface or type alias of the program is one Go struct. A
+	// generic one is erased to a single struct over its declared members (type
+	// parameters become their constraints) instead of one struct per
+	// instantiation: one type, one set of methods, whatever the type arguments.
 	var namedSym *ast.Symbol
-	if al := t.Alias(); al != nil && al.Symbol() != nil && len(al.TypeArguments()) == 0 && !m.isLib(al.Symbol()) {
-		if d := p.declarationOf(al.Symbol()); d != nil && ast.IsTypeAliasDeclaration(d) && len(d.TypeParameters()) == 0 && p.byFile[ast.GetSourceFileOfNode(d)] != nil {
+	generic := false
+	if al := t.Alias(); al != nil && al.Symbol() != nil && !m.isLib(al.Symbol()) {
+		if d := p.declarationOf(al.Symbol()); d != nil && ast.IsTypeAliasDeclaration(d) && p.byFile[ast.GetSourceFileOfNode(d)] != nil {
 			namedSym = al.Symbol()
+			generic = len(d.TypeParameters()) > 0
 		}
 	} else if s := t.Symbol(); s != nil && !m.isLib(s) {
-		if d := p.declarationOf(s); d != nil && ast.IsInterfaceDeclaration(d) && len(d.TypeParameters()) == 0 && p.byFile[ast.GetSourceFileOfNode(d)] != nil {
+		if d := p.declarationOf(s); d != nil && ast.IsInterfaceDeclaration(d) && p.byFile[ast.GetSourceFileOfNode(d)] != nil {
 			namedSym = s
+			generic = len(d.TypeParameters()) > 0
 		}
 	}
 
 	if namedSym != nil {
 		if name, ok := p.structBySym[namedSym]; ok {
 			return name
+		}
+		if generic {
+			if dt := p.c.GetDeclaredTypeOfSymbol(namedSym); dt != nil {
+				if dp := p.c.GetPropertiesOfType(dt); len(dp) > 0 {
+					props = dp
+				}
+			}
 		}
 		name := p.allocStructName(namedSym)
 		st := &structInfo{name: name, fieldMap: map[string]structField{}}
@@ -168,6 +196,9 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 func (p *Plan) allocStructName(sym *ast.Symbol) string {
 	d := p.declarationOf(sym)
 	base := GoName(sym.Name)
+	if p.Exported {
+		base = GoExportName(sym.Name)
+	}
 	if !p.usedNames[base] {
 		p.usedNames[base] = true
 		return base
@@ -179,6 +210,9 @@ func (p *Plan) allocStructName(sym *ast.Symbol) string {
 		}
 	}
 	name := stem + "_" + sym.Name
+	if p.Exported {
+		name = GoExportName(stem) + "_" + sym.Name
+	}
 	for p.usedNames[name] {
 		name += "_"
 	}
@@ -253,7 +287,7 @@ func (p *Plan) structConv(from, to *structInfo) string {
 	if fn, ok := p.convNames[key]; ok {
 		return fn
 	}
-	fn := "conv_" + from.name + "_to_" + to.name
+	fn := "conv_" + localIdent(from.name) + "_to_" + localIdent(to.name)
 	p.convNames[key] = fn
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("func %s(v *%s) *%s {\n", fn, from.name, to.name))
@@ -279,7 +313,7 @@ func (p *Plan) structFromDyn(to *structInfo) string {
 	if fn, ok := p.convNames[key]; ok {
 		return fn
 	}
-	fn := "as_" + to.name
+	fn := "as_" + localIdent(to.name)
 	p.convNames[key] = fn
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("func %s(v rt.Value) *%s {\n", fn, to.name))
@@ -300,6 +334,24 @@ func (p *Plan) structFromDyn(to *structInfo) string {
 func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 	if fromType == toType {
 		return src
+	}
+	if toType == "rt.Void" {
+		return "func() rt.Void { _ = " + src + "; return rt.Void{} }()"
+	}
+	if fromType == "rt.Void" {
+		return p.convertFieldExpr("rt.Value(rt.Undefined)", Dyn, toType)
+	}
+	if strings.HasPrefix(fromType, "*rt.Record[") && strings.HasPrefix(toType, "*rt.Record[") {
+		fv, tv := fromType[len("*rt.Record["):len(fromType)-1], toType[len("*rt.Record["):len(toType)-1]
+		return "rt.ConvertRecord[" + fv + ", " + tv + "](" + src + ", func(_v " + fv + ") " + tv + " { return " + p.convertFieldExpr("_v", fv, tv) + " })"
+	}
+	if strings.HasPrefix(fromType, "*rt.OrderedMap[") && strings.HasPrefix(toType, "*rt.OrderedMap[") {
+		fa := splitTopLevel(fromType[len("*rt.OrderedMap[") : len(fromType)-1])
+		ta := splitTopLevel(toType[len("*rt.OrderedMap[") : len(toType)-1])
+		if len(fa) == 2 && len(ta) == 2 {
+			fk, fv, tk, tv := strings.TrimSpace(fa[0]), strings.TrimSpace(fa[1]), strings.TrimSpace(ta[0]), strings.TrimSpace(ta[1])
+			return "rt.ConvertMap[" + fk + ", " + fv + ", " + tk + ", " + tv + "](" + src + ", func(_k " + fk + ") " + tk + " { return " + p.convertFieldExpr("_k", fk, tk) + " }, func(_v " + fv + ") " + tv + " { return " + p.convertFieldExpr("_v", fv, tv) + " })"
+		}
 	}
 	if toType == Dyn {
 		if _, ok := isOptType(fromType); ok {
@@ -332,6 +384,49 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 	if strings.HasPrefix(fromType, "func(") && strings.HasPrefix(toType, "func(") {
 		fromP, fromR, ok1 := parseGoFuncSig(fromType)
 		toP, toR, ok2 := parseGoFuncSig(toType)
+		toVariadic := len(toP) > 0 && strings.HasPrefix(toP[len(toP)-1], "...")
+		fromVariadic := len(fromP) > 0 && strings.HasPrefix(fromP[len(fromP)-1], "...")
+		if ok1 && ok2 && (toVariadic || fromVariadic) {
+			// Adapt across a variadic (rest parameter) boundary through the
+			// arguments as a slice.
+			var decls []string
+			var all []string
+			for i, tp := range toP {
+				pn := fmt.Sprintf("_p%d", i)
+				decls = append(decls, pn+" "+tp)
+				if strings.HasPrefix(tp, "...") {
+					all = append(all, "rt.ToValues("+pn+")...")
+				} else {
+					all = append(all, "rt.Value("+pn+")")
+				}
+			}
+			argsExpr := "_args"
+			pre := "_args := append([]rt.Value{}, " + strings.Join(all, ", ") + "); "
+			if len(all) == 1 && strings.HasSuffix(all[0], "...") {
+				pre = "_args := " + strings.TrimSuffix(all[0], "...") + "; "
+			} else if len(all) == 0 {
+				pre = "var _args []rt.Value; "
+			}
+			var callArgs []string
+			for i, fp := range fromP {
+				if strings.HasPrefix(fp, "...") {
+					el := fp[3:]
+					callArgs = append(callArgs, fmt.Sprintf("rt.RestOf(%s, %d, func(_v rt.Value) %s { return %s })...", argsExpr, i, el, p.convertFieldExpr("_v", Dyn, el)))
+					break
+				}
+				callArgs = append(callArgs, p.convertFieldExpr(fmt.Sprintf("rt.ArgAt(%s, %d)", argsExpr, i), Dyn, fp))
+			}
+			call := "_fn(" + strings.Join(callArgs, ", ") + ")"
+			var body string
+			if toR == "" {
+				body = call
+			} else if fromR == "" {
+				body = call + "; return " + zeroOf(toR)
+			} else {
+				body = "return " + p.convertFieldExpr(call, fromR, toR)
+			}
+			return "func(_fn " + fromType + ") " + toType + " { if _fn == nil { return nil }; return func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + pre + body + " } }(" + src + ")"
+		}
 		if ok1 && ok2 && len(fromP) <= len(toP) {
 			var decls, callArgs []string
 			for i, tp := range toP {
@@ -353,11 +448,26 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 			return "func(_fn " + fromType + ") " + toType + " { if _fn == nil { return nil }; return func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " } }(" + src + ")"
 		}
 	}
+	if fromType != Dyn && toType != Dyn && fromType != toType && fromType != "" && toType != "" &&
+		(p.unionOf(fromType) != nil || p.unionOf(toType) != nil || p.structOf(fromType) != nil || p.structOf(toType) != nil) {
+		// Between a union and a struct (or two unions): through the dynamic
+		// value, which carries the concrete variant.
+		if u := p.unionOf(toType); u != nil {
+			if st := p.structOf(fromType); st != nil {
+				for _, v := range u.variants {
+					if v == st {
+						return src
+					}
+				}
+			}
+		}
+		return p.convertFieldExpr("rt.Value("+src+")", Dyn, toType)
+	}
 	if fromType == Dyn {
 		if toSt := p.structOf(toType); toSt != nil {
 			return p.structFromDyn(toSt) + "(" + src + ")"
 		}
-		if u := p.unions[toType]; u != nil {
+		if u := p.unionOf(toType); u != nil {
 			return p.unionFromDyn(u) + "(" + src + ")"
 		}
 		switch toType {
@@ -417,7 +527,7 @@ func (p *Plan) EmitTypesFile() string {
 			if !emittedTags[u.tagMethod] {
 				emittedTags[u.tagMethod] = true
 				tf := st.fieldMap[u.tagProp]
-				b.WriteString(fmt.Sprintf("func (s *%s) %s() string { return s.%s }\n", st.name, u.tagMethod, tf.goName))
+				b.WriteString(fmt.Sprintf("func (s *%s) %s() string { return %s }\n", st.name, u.tagMethod, p.convertFieldExpr("s."+tf.goName, tf.typ, "string")))
 			}
 		}
 		if len(p.structUnions[st.name]) > 0 {
@@ -606,11 +716,14 @@ func (p *Plan) EmitTypesFile() string {
 		aliases = append(aliases, alias)
 	}
 	sort.Strings(aliases)
+	haveAlias := map[string]bool{"rt": true}
 	for _, alias := range aliases {
-		if strings.Contains(content, alias+".") {
+		if usesQualifier(content, alias) {
 			imports = append(imports, fmt.Sprintf("\t%s %q", alias, p.typesImports[alias]))
+			haveAlias[alias] = true
 		}
 	}
+	imports = append(imports, p.usedAliasImports(content, haveAlias)...)
 	pkgName := p.PackageName
 	if pkgName == "" {
 		pkgName = "main"
@@ -669,11 +782,33 @@ func (p *Plan) resolveDiscriminatedUnion(t *checker.Type, m *typeMapper) string 
 	if len(members) < 2 {
 		return ""
 	}
-	// Resolve every branch to a struct first.
+	// A union alias another workspace package declares is that package's
+	// union; so is an unnamed union all of whose members one earlier package
+	// declares (that package already uses it, e.g. as an array element).
+	var owner *Plan
+	if al := t.Alias(); al != nil && al.Symbol() != nil {
+		owner = p.foreignOwner(t)
+	} else if p.ws != nil {
+		for i, b := range members {
+			o := p.foreignOwner(b)
+			if o == nil || (i > 0 && o != owner) {
+				owner = nil
+				break
+			}
+			owner = o
+		}
+	}
+	if owner != nil {
+		if name := p.delegate(owner, func(o *Plan) string { return o.resolveDiscriminatedUnion(t, o.mapper()) }); name != "" {
+			return name
+		}
+	}
+	// Resolve every branch to a struct first. The union's marker methods are
+	// declared on its variants, so every variant must be this package's own.
 	branchStructs := make([]*structInfo, len(members))
 	for i, b := range members {
 		stName := p.resolveStruct(b, m)
-		if stName == "" {
+		if stName == "" || p.structs[stName] == nil {
 			return ""
 		}
 		branchStructs[i] = p.structs[stName]
@@ -733,7 +868,7 @@ func (p *Plan) resolveDiscriminatedUnion(t *checker.Type, m *typeMapper) string 
 	}
 
 	var name string
-	if al := t.Alias(); al != nil && al.Symbol() != nil && len(al.TypeArguments()) == 0 && !m.isLib(al.Symbol()) {
+	if al := t.Alias(); al != nil && al.Symbol() != nil && len(al.TypeArguments()) == 0 && !m.isLib(al.Symbol()) && p.foreignOwner(t) == nil {
 		name = p.allocStructName(al.Symbol())
 	} else {
 		p.anonSeq++
@@ -748,7 +883,7 @@ func (p *Plan) resolveDiscriminatedUnion(t *checker.Type, m *typeMapper) string 
 	u := &unionInfo{
 		name:      name,
 		tagProp:   tagProp,
-		tagMethod: "tag_" + fieldGoName(tagProp),
+		tagMethod: "Tag_" + fieldGoName(tagProp),
 		variants:  map[string]*structInfo{},
 	}
 	for i, st := range branchStructs {
@@ -777,7 +912,7 @@ func (p *Plan) unionFromDyn(u *unionInfo) string {
 	if fn, ok := p.convNames[key]; ok {
 		return fn
 	}
-	fn := "as_" + u.name
+	fn := "as_" + localIdent(u.name)
 	p.convNames[key] = fn
 	var tags []string
 	for tag := range u.variants {
@@ -797,4 +932,10 @@ func (p *Plan) unionFromDyn(u *unionInfo) string {
 	p.convOrder = append(p.convOrder, key)
 	p.convBodies[key] = b.String()
 	return fn
+}
+
+// localIdent turns a possibly package-qualified Go type name into a fragment
+// usable inside a local identifier.
+func localIdent(name string) string {
+	return strings.ReplaceAll(name, ".", "_")
 }

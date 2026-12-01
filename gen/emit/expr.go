@@ -24,6 +24,10 @@ func isClassInterface(t string) bool {
 	if i := strings.IndexByte(t, '['); i > 0 && strings.HasSuffix(t, "]") {
 		base = t[:i]
 	}
+	// A class interface of another workspace package is "ws_pkg.NameLike".
+	if alias, local, ok := strings.Cut(base, "."); ok && strings.HasPrefix(alias, "ws_") {
+		base = local
+	}
 	return strings.HasSuffix(base, "Like") && !strings.ContainsAny(base, "*[]().")
 }
 
@@ -33,7 +37,7 @@ func (e *Emitter) isTypeParamName(t string) bool {
 	if t == "" || t == "string" || t == "float64" || t == "bool" || t == Dyn || t == "rt.Void" || t == "nil" {
 		return false
 	}
-	if strings.ContainsAny(t, "*[](). ") || isClassInterface(t) || e.plan.unions[t] != nil {
+	if strings.ContainsAny(t, "*[](). ") || isClassInterface(t) || e.plan.unionOf(t) != nil {
 		return false
 	}
 	return true
@@ -44,6 +48,8 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 	switch {
 	case want == "" || x.t == want:
 		return x.c
+	case x.c == "nil" && (nilable(want) || e.plan.unionOf(want) != nil):
+		return "nil"
 	case want == "rt.Void" && x.t == "":
 		return "func() rt.Void { " + x.c + "; return rt.Void{} }()"
 	case want == "rt.Void":
@@ -66,8 +72,8 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		// Go converts a class struct pointer, or a derived class's interface,
 		// to a base class's interface implicitly.
 		return x.c
-	case e.plan.unions[want] != nil && e.plan.structOf(x.t) != nil:
-		u := e.plan.unions[want]
+	case e.plan.unionOf(want) != nil && e.plan.structOf(x.t) != nil:
+		u := e.plan.unionOf(want)
 		st := e.plan.structOf(x.t)
 		for _, v := range u.variants {
 			if v == st {
@@ -75,9 +81,9 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			}
 		}
 		return e.plan.unionFromDyn(u) + "(" + x.c + ")"
-	case e.plan.unions[want] != nil:
-		return e.plan.unionFromDyn(e.plan.unions[want]) + "(" + e.coerce(x, Dyn, n) + ")"
-	case e.plan.unions[x.t] != nil:
+	case e.plan.unionOf(want) != nil:
+		return e.plan.unionFromDyn(e.plan.unionOf(want)) + "(" + e.coerce(x, Dyn, n) + ")"
+	case e.plan.unionOf(x.t) != nil:
 		if toSt := e.plan.structOf(want); toSt != nil {
 			return e.plan.structFromDyn(toSt) + "(" + x.c + ")"
 		}
@@ -112,7 +118,14 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			return "rt.Some(" + x.c + ")"
 		case x.t == Dyn:
 			return "rt.OptFrom[" + inner + "](" + x.c + ")"
+		case x.c == "rt.Undefined" || x.c == "nil":
+			return want + "{}"
 		default:
+			if _, isOpt := isOptType(x.t); !isOpt && x.t != "" && inner != Dyn && (nilable(inner) || e.plan.structOf(inner) != nil) {
+				// A present value converted to the inner type (nil stays absent).
+				v := e.fresh("v")
+				return "func(" + v + " " + inner + ") " + want + " { if " + v + " == nil { return " + want + "{} }; return rt.Some(" + v + ") }(" + e.coerce(x, inner, n) + ")"
+			}
 			return "rt.OptFrom[" + inner + "](" + e.coerce(x, Dyn, n) + ")"
 		}
 	}
@@ -205,19 +218,22 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 	if x.t == "*rt.Promise["+want+"]" {
 		return "rt.Await(" + x.c + ")"
 	}
+	if (hasPrefix(x.t, "*rt.OrderedMap[") && hasPrefix(want, "*rt.OrderedMap[")) || (hasPrefix(x.t, "*rt.Record[") && hasPrefix(want, "*rt.Record[")) {
+		return e.plan.convertFieldExpr(x.c, x.t, want)
+	}
 	if hasPrefix(x.t, "func(") && hasPrefix(want, "func(") {
 		if adapted, ok := e.adaptFunc(x, want, n); ok {
 			return adapted
 		}
 	}
 	if x.t == Dyn {
-		if (x.c == "rt.Null" || x.c == "rt.Undefined") && (nilable(want) || e.plan.unions[want] != nil) {
+		if (x.c == "rt.Null" || x.c == "rt.Undefined") && (nilable(want) || e.plan.unionOf(want) != nil) {
 			return "nil"
 		}
 		if toSt := e.plan.structOf(want); toSt != nil {
 			return e.plan.structFromDyn(toSt) + "(" + x.c + ")"
 		}
-		if u := e.plan.unions[want]; u != nil {
+		if u := e.plan.unionOf(want); u != nil {
 			return e.plan.unionFromDyn(u) + "(" + x.c + ")"
 		}
 		switch want {
@@ -289,7 +305,7 @@ func (e *Emitter) truthy(v expr, n *ast.Node) string {
 		return "(" + v.c + ` != "")`
 	case hasPrefix(v.t, "func(") && strings.Contains(v.c, "."):
 		return "func() bool { _f := " + v.c + "; return _f != nil }()"
-	case nilable(v.t) || e.plan.unions[v.t] != nil:
+	case nilable(v.t) || e.plan.unionOf(v.t) != nil:
 		return "(" + v.c + " != nil)"
 	case v.t == Dyn:
 		return "rt.Truthy(" + v.c + ")"
@@ -401,6 +417,12 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 	case n.Kind == ast.KindNullKeyword:
 		return expr{c: "rt.Null", t: Dyn}
 	case n.Kind == ast.KindThisKeyword:
+		// In a method of an object literal, this is the object itself.
+		if lit := objectLiteralThis(n); lit != nil {
+			if name, ok := e.objThis[lit]; ok {
+				return expr{c: name, t: Dyn}
+			}
+		}
 		// In a class's own methods, this is the struct pointer the method
 		// receives, even when the class is held through its interface.
 		if cls := enclosingClass(n); cls != nil && e.plan.classes[cls] != "" && len(cls.TypeParameters()) == 0 {
@@ -526,7 +548,7 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	switch n.Text() {
 	case "undefined":
 		want := e.contextualGoType(n)
-		if nilable(want) || e.plan.unions[want] != nil {
+		if nilable(want) || e.plan.unionOf(want) != nil {
 			return expr{c: "nil", t: want}
 		}
 		if _, ok := isOptType(want); ok {
@@ -558,10 +580,20 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		if t == "" {
 			t = Dyn
 		}
+		if hasPrefix(t, "func(") && !strings.HasPrefix(ref.spec.Alias, "ws_") {
+			// An adapter function used as a value: its Go signature is the
+			// adapter's, so it is passed dynamically and adapted on use.
+			return expr{c: "rt.Value(" + goId + ")", t: Dyn}
+		}
 		return expr{c: goId, t: t}
 	}
-	if s != nil && s.ValueDeclaration != nil {
-		if ic := s.ValueDeclaration; ast.IsImportClause(ic) && ic.Parent != nil && ast.IsImportDeclaration(ic.Parent) {
+	// A namespace import of a program module used as a value: module
+	// namespace objects are not materialized, so it is an empty object.
+	if s != nil && len(s.Declarations) > 0 && ast.IsNamespaceImport(s.Declarations[0]) {
+		return expr{c: "rt.Value(rt.NewObject())", t: Dyn}
+	}
+	if s != nil && len(s.Declarations) > 0 {
+		if ic := s.Declarations[0]; ast.IsImportClause(ic) && ic.Parent != nil && ast.IsImportDeclaration(ic.Parent) {
 			if spec := ic.Parent.AsImportDeclaration().ModuleSpecifier; spec != nil {
 				if jm := e.plan.moduleOf(spec); jm != nil && jm.IsJSON {
 					return expr{c: jm.JSONVar, t: Dyn}
@@ -572,6 +604,16 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	if n.Text() == "process" && e.isLib(s) {
 		e.useAlias("node_process", "scriptgo/rt/node/process")
 		return expr{c: "node_process.Self()", t: Dyn}
+	}
+	if e.isLib(s) {
+		switch n.Text() {
+		case "encodeURIComponent", "decodeURIComponent", "encodeURI", "decodeURI":
+			// A global function used as a value (e.g. arr.map(encodeURIComponent)).
+			return expr{c: map[string]string{"encodeURIComponent": "rt.EncodeURIComponent", "decodeURIComponent": "rt.DecodeURIComponent", "encodeURI": "rt.EncodeURI", "decodeURI": "rt.DecodeURI"}[n.Text()], t: "func(string) string"}
+		}
+	}
+	if n.Text() == "Reflect" && e.isLib(s) {
+		return expr{c: "rt.Reflect", t: Dyn}
 	}
 	if n.Text() == "globalThis" && (e.isLib(s) || s == nil || len(s.Declarations) == 0) {
 		return expr{c: "rt.GlobalThis", t: Dyn}
@@ -604,13 +646,20 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			if d.Parent != nil && ast.IsCatchClause(d.Parent) {
 				declT = Dyn
 			}
-			if e.plan.unions[declT] != nil && t != declT && e.plan.structOf(t) != nil {
+			if e.plan.unionOf(declT) != nil && t != declT && e.plan.structOf(t) != nil {
 				return expr{c: name + ".(" + t + ")", t: t}
 			}
 			t = declT
 		}
 		if ast.IsFunctionDeclaration(d) {
 			t = e.m.goType(e.c.GetTypeOfSymbolAtLocation(s, n))
+		}
+		// A class used as a value (stored, passed): its constructor.
+		if ast.IsClassDeclaration(d) && e.plan.classes[d] != "" {
+			if len(d.TypeParameters()) == 0 {
+				return expr{c: "rt.Value(New" + e.plan.classes[d] + ")", t: Dyn}
+			}
+			return expr{c: "rt.Value(rt.NewObject(\"name\", " + strconv.Quote(d.Name().Text()) + "))", t: Dyn}
 		}
 	}
 	return expr{c: name, t: t}
@@ -704,7 +753,7 @@ func (e *Emitter) objectLiteral(n *ast.Node) expr {
 	}
 	t := e.goTypeOf(n)
 	ctx := e.contextualGoType(n)
-	if u := e.plan.unions[ctx]; u != nil {
+	if u := e.plan.unionOf(ctx); u != nil {
 		if st := e.matchUnionVariant(n, u); st != nil {
 			return e.structLiteral(n, st)
 		}
@@ -745,6 +794,15 @@ func (e *Emitter) dynamicObjectLiteral(n *ast.Node) expr {
 		}
 	}
 	if !hasSpread {
+		// Methods that use this refer to the object being built.
+		selfName := ""
+		for _, p := range props {
+			if (ast.IsMethodDeclaration(p) || ast.IsGetAccessorDeclaration(p)) && usesObjectThis(p) {
+				selfName = e.fresh("self")
+				e.objThis[n] = selfName
+				break
+			}
+		}
 		var parts []string
 		for _, p := range props {
 			switch {
@@ -771,7 +829,11 @@ func (e *Emitter) dynamicObjectLiteral(n *ast.Node) expr {
 				e.fail(p, "object literal member")
 			}
 		}
-		return expr{c: "rt.NewObject(" + strings.Join(parts, ", ") + ")", t: Dyn}
+		obj := "rt.NewObject(" + strings.Join(parts, ", ") + ")"
+		if selfName != "" {
+			obj = "func() rt.Value { var " + selfName + " rt.Value; " + selfName + " = " + obj + "; return " + selfName + " }()"
+		}
+		return expr{c: obj, t: Dyn}
 	}
 	var segments, curKV []string
 	flushKV := func() {
@@ -978,7 +1040,7 @@ func (e *Emitter) binary(n *ast.Node) expr {
 		switch {
 		case hasPrefix(obj.t, "*rt.Record["):
 			return expr{c: obj.c + ".Has(" + key + ")", t: "bool"}
-		case e.plan.structOf(obj.t) != nil || obj.t == Dyn || isClassPointer(obj.t) || isClassInterface(obj.t) || e.plan.unions[obj.t] != nil || e.isTypeParamName(obj.t):
+		case e.plan.structOf(obj.t) != nil || obj.t == Dyn || isClassPointer(obj.t) || isClassInterface(obj.t) || e.plan.unionOf(obj.t) != nil || e.isTypeParamName(obj.t):
 			return expr{c: "rt.HasProp(" + obj.c + ", " + key + ")", t: "bool"}
 		}
 		e.fail(n, "in on "+obj.t)
@@ -1170,6 +1232,17 @@ func (e *Emitter) binary(n *ast.Node) expr {
 func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) string {
 	numc := func(v expr, x *ast.Node) string { return e.coerce(v, "float64", x) }
 	switch op {
+	case "+", "-", "*", "/", "%", "**", "<", ">", "<=", ">=":
+		// An optional operand is its value or undefined (NaN in arithmetic,
+		// "undefined" in concatenation).
+		if _, ok := isOptType(left.t); ok {
+			left = expr{c: left.c + ".OptValue()", t: Dyn}
+		}
+		if _, ok := isOptType(right.t); ok {
+			right = expr{c: right.c + ".OptValue()", t: Dyn}
+		}
+	}
+	switch op {
 	case "+":
 		if left.t == "float64" && right.t == "float64" {
 			return left.c + " + " + right.c
@@ -1209,7 +1282,7 @@ func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) s
 			eq, ne = ne, eq
 		}
 		_ = ne
-		if other != nil && (nilable(other.t) || e.plan.unions[other.t] != nil) {
+		if other != nil && (nilable(other.t) || e.plan.unionOf(other.t) != nil) {
 			return other.c + " " + eq + " nil"
 		}
 		if other != nil {
@@ -1348,7 +1421,7 @@ func (e *Emitter) logical(n *ast.Node) expr {
 	switch kind {
 	case ast.KindQuestionQuestionToken:
 		switch {
-		case nilable(left.t) || e.plan.unions[left.t] != nil:
+		case nilable(left.t) || e.plan.unionOf(left.t) != nil:
 			test = v + " != nil"
 		case func() bool { _, ok := isOptType(left.t); return ok }():
 			test = v + ".Ok"
@@ -1370,7 +1443,7 @@ func (e *Emitter) logical(n *ast.Node) expr {
 func (e *Emitter) canCoerce(from, want string) bool {
 	if want == "" || from == want || want == Dyn || from == "nil" || from == Dyn ||
 		(isClassInterface(want) && (isClassPointer(from) || isClassInterface(from))) ||
-		e.plan.unions[want] != nil || e.plan.unions[from] != nil ||
+		e.plan.unionOf(want) != nil || e.plan.unionOf(from) != nil ||
 		e.isTypeParamName(from) || e.isTypeParamName(want) ||
 		e.plan.isBoundType(want) != nil || e.plan.isBoundType(from) != nil {
 		return true
@@ -1444,18 +1517,22 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 			for _, p := range sig.patterns {
 				e.destructure(p.pattern, p.arg, true)
 			}
+			ret := "return "
+			if sig.ret == "" {
+				ret = "_ = "
+			}
 			if inner == "rt.Void" {
 				e.returnType = append(e.returnType, "")
-				e.line("return rt.RunAsyncVoid(func() {")
+				e.line("%srt.RunAsyncVoid(func() {", ret)
 				e.indent++
 				e.line("%s", e.simpleStatement(body))
 				e.indent--
 				e.line("})")
 			} else {
 				e.returnType = append(e.returnType, inner)
-				e.line("return rt.RunAsync[%s](func() %s {", inner, inner)
+				e.line("%srt.RunAsync[%s](func() %s {", ret, inner, inner)
 				e.indent++
-				e.line("return %s", e.coerce(e.expr(body), inner, body))
+				e.exprReturn(body, inner)
 				e.indent--
 				e.line("})")
 			}
@@ -1473,7 +1550,7 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 			if sig.ret == "bool" {
 				e.line("return %s", e.condition(body))
 			} else if sig.ret != "" {
-				e.line("return %s", e.coerce(e.expr(body), sig.ret, body))
+				e.exprReturn(body, sig.ret)
 			} else {
 				e.line("%s", e.simpleStatement(body))
 			}
@@ -1534,7 +1611,7 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 	var test string
 	presetVal := expr{c: v, t: obj.t}
 	switch {
-	case nilable(obj.t) || e.plan.unions[obj.t] != nil:
+	case nilable(obj.t) || e.plan.unionOf(obj.t) != nil:
 		test = v + " == nil"
 	case func() bool { _, ok := isOptType(obj.t); return ok }():
 		inner, _ := isOptType(obj.t)
@@ -1576,7 +1653,7 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 	}
 	zero := ""
 	if t != "" {
-		if e.plan.unions[t] != nil {
+		if e.plan.unionOf(t) != nil {
 			zero = " nil"
 		} else {
 			zero = " " + zeroOf(t)
@@ -1872,4 +1949,54 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 		body = "return " + e.coerce(expr{c: call, t: fromR}, toR, n)
 	}
 	return "func(" + fnVar + " " + x.t + ") " + want + " { return func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " } }(" + x.c + ")", true
+}
+
+// objectLiteralThis returns the object literal whose method binds the this
+// keyword n, or nil when this belongs to a class or function.
+func objectLiteralThis(n *ast.Node) *ast.Node {
+	for p := n.Parent; p != nil; p = p.Parent {
+		switch {
+		case ast.IsArrowFunction(p):
+			continue
+		case ast.IsMethodDeclaration(p) || ast.IsGetAccessorDeclaration(p) || ast.IsSetAccessorDeclaration(p):
+			if p.Parent != nil && ast.IsObjectLiteralExpression(p.Parent) {
+				return p.Parent
+			}
+			return nil
+		case ast.IsFunctionLike(p) || ast.IsClassLike(p):
+			return nil
+		}
+	}
+	return nil
+}
+
+// usesObjectThis reports whether an object literal member uses this.
+func usesObjectThis(member *ast.Node) bool {
+	found := false
+	var visit func(x *ast.Node) bool
+	visit = func(x *ast.Node) bool {
+		if found {
+			return true
+		}
+		if x.Kind == ast.KindThisKeyword && objectLiteralThis(x) == member.Parent {
+			found = true
+			return true
+		}
+		x.ForEachChild(visit)
+		return found
+	}
+	member.ForEachChild(visit)
+	return found
+}
+
+// exprReturn emits `return body` for an expression-bodied arrow; a void call
+// (such as process.exit()) runs as a statement and returns undefined.
+func (e *Emitter) exprReturn(body *ast.Node, ret string) {
+	v := e.expr(body)
+	if v.t == "" {
+		e.line("%s", v.c)
+		e.line("return %s", zeroOf(ret))
+		return
+	}
+	e.line("return %s", e.coerce(v, ret, body))
 }

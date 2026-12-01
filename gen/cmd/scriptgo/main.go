@@ -273,9 +273,18 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 	c, release := program.GetTypeChecker(ctx)
 	defer release()
 
+	// Every package's plan exists before any is emitted: a package takes the
+	// Go type of each type another package declares from that package's plan,
+	// and may add types to it, so types files are written last.
+	plans := make([]*emit.Plan, len(cfg.Workspace))
+	for i := range cfg.Workspace {
+		plans[i] = emit.NewPackagePlan(program, c, cfg, i)
+	}
+	emit.LinkWorkspace(plans, cfg)
+
 	failed := 0
 	for i, w := range cfg.Workspace {
-		plan := emit.NewPackagePlan(program, c, cfg, i)
+		plan := plans[i]
 		var diags []*ast.Diagnostic
 		for _, m := range plan.Modules {
 			diags = append(diags, program.GetSyntacticDiagnostics(ctx, m.File)...)
@@ -301,7 +310,16 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 			if filepath.IsAbs(w.Entry) {
 				entryAbs = filepath.Clean(w.Entry)
 			} else {
-				entryAbs = filepath.Clean(filepath.Join(cfg.BaseDir, w.Entry))
+				// Relative to the package's source directory, or else to the
+				// configuration file.
+				dir := w.Dir
+				if !filepath.IsAbs(dir) {
+					dir = filepath.Join(cfg.BaseDir, dir)
+				}
+				entryAbs = filepath.Clean(filepath.Join(dir, w.Entry))
+				if _, err := os.Stat(entryAbs); err != nil {
+					entryAbs = filepath.Clean(filepath.Join(cfg.BaseDir, w.Entry))
+				}
 			}
 		}
 		for _, m := range plan.Modules {
@@ -322,6 +340,10 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 			}
 			failed += len(e.Unsupported)
 		}
+	}
+	for i := len(cfg.Workspace) - 1; i >= 0; i-- {
+		w, plan := cfg.Workspace[i], plans[i]
+		pkgOut := filepath.Join(outRoot, w.OutDir)
 		if typesSrc := plan.EmitTypesFile(); typesSrc != "" {
 			src := []byte(typesSrc)
 			if formatted, err := format.Source(src); err == nil {

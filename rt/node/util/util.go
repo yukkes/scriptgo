@@ -66,3 +66,9 @@ func Format(args ...rt.Value) string {
 	}
 	return b.String()
 }
+
+// TextDecoder is util.TextDecoder (the same class as the global).
+type TextDecoder = rt.TextDecoder
+
+// NewTextDecoder is new util.TextDecoder(label?, options?).
+func NewTextDecoder(label string, _ ...rt.Value) *rt.TextDecoder { return rt.NewTextDecoder(label) }

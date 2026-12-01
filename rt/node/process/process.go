@@ -2,7 +2,6 @@
 package process
 
 import (
-	"io"
 	"os"
 	"runtime"
 	"strings"
@@ -11,72 +10,6 @@ import (
 	"scriptgo/rt"
 	nodeevents "scriptgo/rt/node/events"
 )
-
-// StreamWriter wraps stdout/stderr with Write, Fd, Columns, Rows, IsTTY, and EventEmitter.
-type StreamWriter struct {
-	*nodeevents.EventEmitter
-	w       *os.File
-	Fd      float64
-	Columns float64
-	Rows    float64
-	IsTTY   bool
-}
-
-func newStreamWriter(f *os.File) *StreamWriter {
-	isTTY := false
-	if fi, err := f.Stat(); err == nil {
-		isTTY = fi.Mode()&os.ModeCharDevice != 0
-	}
-	return &StreamWriter{
-		EventEmitter: nodeevents.NewEventEmitter(),
-		w:            f,
-		Fd:           float64(f.Fd()),
-		Columns:      80,
-		Rows:         24,
-		IsTTY:        isTTY,
-	}
-}
-
-func (s *StreamWriter) Write(chunk rt.Value, _ ...rt.Value) bool {
-	switch x := chunk.(type) {
-	case string:
-		_, _ = io.WriteString(s.w, x)
-	case *rt.Bytes:
-		_, _ = s.w.Write(x.Data)
-	default:
-		_, _ = io.WriteString(s.w, rt.ToString(chunk))
-	}
-	return true
-}
-
-// StreamReader wraps stdin with EventEmitter and TTY methods.
-type StreamReader struct {
-	*nodeevents.EventEmitter
-	r     *os.File
-	Fd    float64
-	IsTTY bool
-	IsRaw bool
-}
-
-func newStreamReader(f *os.File) *StreamReader {
-	isTTY := false
-	if fi, err := f.Stat(); err == nil {
-		isTTY = fi.Mode()&os.ModeCharDevice != 0
-	}
-	return &StreamReader{
-		EventEmitter: nodeevents.NewEventEmitter(),
-		r:            f,
-		Fd:           float64(f.Fd()),
-		IsTTY:        isTTY,
-	}
-}
-
-func (s *StreamReader) SetRawMode(_ bool) *StreamReader      { return s }
-func (s *StreamReader) SetEncoding(_ string) *StreamReader   { return s }
-func (s *StreamReader) Resume() *StreamReader                { return s }
-func (s *StreamReader) Pause() *StreamReader                 { return s }
-func (s *StreamReader) Ref() *StreamReader                   { return s }
-func (s *StreamReader) Unref() *StreamReader                 { return s }
 
 var (
 	emitter  = nodeevents.NewEventEmitter()
@@ -138,27 +71,31 @@ func archName() string {
 func Cwd() string {
 	d, err := os.Getwd()
 	if err != nil {
-		rt.Throw(rt.NewError(err.Error()))
+		rt.Throw(rt.ErrorFromGo(err))
 	}
 	return d
 }
 
 func Chdir(dir string) { rt.Must0(os.Chdir(dir)) }
 
-func Exit(code ...float64) {
-	c := 0
-	if len(code) > 0 {
-		c = int(code[0])
+func Exit(code ...rt.Value) {
+	c := exitCodeInt()
+	if len(code) > 0 && !rt.IsNullish(code[0]) {
+		c = int(rt.ToNumber(code[0]))
 	}
-	os.Exit(c)
+	ExitCode = float64(c)
+	rt.Exit(c)
 }
 
-func NextTick(fn func()) { rt.QueueMicrotask(fn) }
+// NextTick is process.nextTick(fn, ...args).
+func NextTick(fn rt.Value, args ...rt.Value) {
+	rt.QueueMicrotask(func() { rt.CallDynamic(fn, args...) })
+}
 
 func Kill(pid float64, sig ...rt.Value) bool {
 	p, err := os.FindProcess(int(pid))
 	if err != nil {
-		rt.Throw(rt.NewError(err.Error()))
+		rt.Throw(rt.ErrorFromGo(err))
 	}
 	s := syscall.SIGTERM
 	if len(sig) > 0 && !rt.IsNullish(sig[0]) {
@@ -185,7 +122,7 @@ func Kill(pid float64, sig ...rt.Value) bool {
 		}
 	}
 	if err := p.Signal(s); err != nil {
-		rt.Throw(rt.NewError(err.Error()))
+		rt.Throw(rt.ErrorFromGo(err))
 	}
 	return true
 }

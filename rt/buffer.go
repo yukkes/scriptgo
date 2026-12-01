@@ -506,6 +506,7 @@ func (e *TextEncoder) Encode(s string) *Bytes {
 // TextDecoder is the Web/Node TextDecoder.
 type TextDecoder struct {
 	Encoding string
+	pending  []byte
 }
 
 func NewTextDecoder(label ...string) *TextDecoder {
@@ -516,9 +517,47 @@ func NewTextDecoder(label ...string) *TextDecoder {
 	return &TextDecoder{Encoding: enc}
 }
 
-func (d *TextDecoder) Decode(b *Bytes) string {
-	if b == nil {
-		return ""
+// Decode is decoder.decode(input?, { stream? }). With stream: true an
+// incomplete UTF-8 sequence at the end is kept for the next call.
+func (d *TextDecoder) Decode(args ...Value) string {
+	var data []byte
+	stream := false
+	if len(args) > 0 {
+		if b, ok := args[0].(*Bytes); ok && b != nil {
+			data = b.Data
+		}
 	}
-	return b.ToString(d.Encoding)
+	if len(args) > 1 && !IsNullish(args[1]) {
+		stream = Truthy(GetProp(args[1], "stream"))
+	}
+	if len(d.pending) > 0 {
+		data = append(append([]byte(nil), d.pending...), data...)
+		d.pending = nil
+	}
+	if stream && (d.Encoding == "" || d.Encoding == "utf-8" || d.Encoding == "utf8") {
+		// Hold back a trailing incomplete UTF-8 sequence.
+		cut := len(data)
+		for i := len(data) - 1; i >= 0 && i >= len(data)-3; i-- {
+			c := data[i]
+			if c&0xC0 == 0x80 {
+				continue
+			}
+			need := 1
+			switch {
+			case c&0xE0 == 0xC0:
+				need = 2
+			case c&0xF0 == 0xE0:
+				need = 3
+			case c&0xF8 == 0xF0:
+				need = 4
+			}
+			if len(data)-i < need {
+				cut = i
+			}
+			break
+		}
+		d.pending = append([]byte(nil), data[cut:]...)
+		data = data[:cut]
+	}
+	return BytesFromSlice(data, true).ToString(d.Encoding)
 }

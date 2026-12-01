@@ -3,6 +3,7 @@ package rt
 import (
 	"iter"
 	"math"
+	"reflect"
 	"strings"
 	"sync"
 )
@@ -24,7 +25,15 @@ func As[T any](v Value) T {
 		var zero T
 		return zero
 	}
-	return v.(T)
+	if t, ok := v.(T); ok {
+		return t
+	}
+	if f, ok := asFunc[T](v); ok {
+		return f
+	}
+	var zero T
+	Throw(NewTypeError("cannot convert " + TypeOf(v) + " to the expected type"))
+	return zero
 }
 
 // AsArray unboxes a dynamic Value into *Array[T]. If v is already *Array[T],
@@ -169,6 +178,9 @@ func CallMethod(v Value, name string, args ...Value) Value {
 		if res, found := m.CallMethod(name, args...); found {
 			return res
 		}
+	}
+	if res, ok := funcMethod(v, name, args); ok {
+		return res
 	}
 	switch x := v.(type) {
 	case string:
@@ -316,6 +328,12 @@ func CallDynamic(fn Value, args ...Value) Value {
 			a = ToNumber(args[0])
 		}
 		return f(a)
+	}
+	if res, ok := callReflect(fn, args); ok {
+		return res
+	}
+	if m, ok := fn.(interface{ Call(...Value) Value }); ok {
+		return m.Call(args...)
 	}
 	Throw(NewTypeError("value is not a function"))
 	return Undefined
@@ -664,4 +682,18 @@ func cloneValue(v Value) Value {
 		return NewRecord(x.Keys().Items, x.Values().Items)
 	}
 	return v
+}
+
+// SameFunc reports whether two listener values are the same function, the
+// way EventEmitter compares listeners. Go func values are compared by code
+// pointer, so two closures of one function literal compare equal.
+func SameFunc(a, b Value) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	ra, rb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if ra.Kind() == reflect.Func && rb.Kind() == reflect.Func {
+		return ra.Pointer() == rb.Pointer()
+	}
+	return StrictEquals(a, b)
 }

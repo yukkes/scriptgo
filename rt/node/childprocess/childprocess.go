@@ -4,8 +4,15 @@ package childprocess
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"os"
 	"os/exec"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
 
 	"scriptgo/rt"
 	nodeevents "scriptgo/rt/node/events"
@@ -14,233 +21,698 @@ import (
 
 // SpawnSyncResult is the return value of spawnSync.
 type SpawnSyncResult struct {
-	Status float64
+	Pid    float64
+	Status rt.Value
+	Signal rt.Value
 	Stdout rt.Value
 	Stderr rt.Value
+	Output rt.Value
 	Error  rt.Value
 }
 
-func extractArgs(args *rt.Array[string]) []string {
-	if args == nil {
+func (r *SpawnSyncResult) GetField(name string) (rt.Value, bool) {
+	switch name {
+	case "pid":
+		return r.Pid, true
+	case "status":
+		return r.Status, true
+	case "signal":
+		return r.Signal, true
+	case "stdout":
+		return r.Stdout, true
+	case "stderr":
+		return r.Stderr, true
+	case "output":
+		return r.Output, true
+	case "error":
+		return r.Error, true
+	}
+	return nil, false
+}
+func (r *SpawnSyncResult) SetField(string, rt.Value) bool { return false }
+
+func extractArgs(args rt.Value) []string {
+	switch a := args.(type) {
+	case nil:
+		return nil
+	case *rt.Array[string]:
+		if a == nil {
+			return nil
+		}
+		return a.Items
+	}
+	if rt.IsNullish(args) {
 		return nil
 	}
-	return args.Items
+	var out []string
+	for _, v := range rt.IterValues(args) {
+		out = append(out, rt.ToString(v))
+	}
+	return out
 }
 
-func applyOpts(cmd *exec.Cmd, opts ...rt.Value) (encoding string) {
-	if len(opts) == 0 || rt.IsNullish(opts[0]) {
-		return ""
+// splitArgs separates the optional args array from the options object in
+// spawn(file, args?, options?) style calls.
+func splitArgs(rest []rt.Value) ([]string, rt.Value) {
+	if len(rest) == 0 {
+		return nil, rt.Undefined
 	}
-	if cwd := rt.GetProp(opts[0], "cwd"); !rt.IsNullish(cwd) {
-		cmd.Dir = rt.ToString(cwd)
+	first := rest[0]
+	if _, isArr := first.(*rt.Array[string]); isArr || isArrayLike(first) {
+		if len(rest) > 1 {
+			return extractArgs(first), rest[1]
+		}
+		return extractArgs(first), rt.Undefined
 	}
-	if enc := rt.GetProp(opts[0], "encoding"); !rt.IsNullish(enc) {
-		encoding = rt.ToString(enc)
+	return nil, first
+}
+
+func isArrayLike(v rt.Value) bool {
+	if rt.IsNullish(v) {
+		return false
 	}
-	if input := rt.GetProp(opts[0], "input"); !rt.IsNullish(input) {
-		switch x := input.(type) {
-		case string:
-			cmd.Stdin = bytes.NewBufferString(x)
-		case *rt.Bytes:
-			cmd.Stdin = bytes.NewReader(x.Data)
+	return rt.IsArray(v)
+}
+
+func prop(opts rt.Value, name string) rt.Value {
+	if rt.IsNullish(opts) {
+		return rt.Undefined
+	}
+	return rt.GetProp(opts, name)
+}
+
+// options are the spawn options the runtime honors.
+type options struct {
+	cwd      string
+	env      []string
+	shell    string
+	detached bool
+	encoding string
+	input    []byte
+	timeout  time.Duration
+	killSig  syscall.Signal
+	stdio    [3]string
+	ctx      context.Context
+}
+
+func parseOptions(opts rt.Value) options {
+	o := options{ctx: context.Background(), killSig: syscall.SIGTERM, stdio: [3]string{"pipe", "pipe", "pipe"}}
+	if rt.IsNullish(opts) {
+		return o
+	}
+	if cwd := prop(opts, "cwd"); !rt.IsNullish(cwd) {
+		o.cwd = rt.ToString(cwd)
+	}
+	if env := prop(opts, "env"); !rt.IsNullish(env) {
+		for _, k := range rt.ObjectKeys(env).Items {
+			v := rt.GetProp(env, k)
+			if rt.IsUndefined(v) {
+				continue
+			}
+			o.env = append(o.env, k+"="+rt.ToString(v))
+		}
+		if o.env == nil {
+			o.env = []string{}
 		}
 	}
-	return encoding
-}
-
-func signalContext(opts ...rt.Value) context.Context {
-	if len(opts) > 0 && !rt.IsNullish(opts[0]) {
-		if sig, ok := rt.GetProp(opts[0], "signal").(*rt.AbortSignal); ok && sig != nil {
-			return sig.Context()
+	switch sh := prop(opts, "shell").(type) {
+	case string:
+		o.shell = sh
+	case bool:
+		if sh {
+			o.shell = defaultShell()
 		}
 	}
-	return context.Background()
+	o.detached = rt.Truthy(prop(opts, "detached"))
+	if enc := prop(opts, "encoding"); !rt.IsNullish(enc) && rt.ToString(enc) != "buffer" {
+		o.encoding = rt.ToString(enc)
+	}
+	switch in := prop(opts, "input").(type) {
+	case string:
+		o.input = []byte(in)
+	case *rt.Bytes:
+		o.input = in.Data
+	}
+	if t := prop(opts, "timeout"); !rt.IsNullish(t) && rt.ToNumber(t) > 0 {
+		o.timeout = time.Duration(rt.ToNumber(t) * float64(time.Millisecond))
+	}
+	if ks := prop(opts, "killSignal"); !rt.IsNullish(ks) {
+		o.killSig = SignalOf(ks)
+	}
+	switch st := prop(opts, "stdio").(type) {
+	case string:
+		o.stdio = [3]string{st, st, st}
+	default:
+		if !rt.IsNullish(st) {
+			for i, v := range rt.IterValues(st) {
+				if i < 3 {
+					if s, ok := v.(string); ok {
+						o.stdio[i] = s
+					} else if rt.IsNullish(v) {
+						o.stdio[i] = "pipe"
+					} else {
+						o.stdio[i] = "inherit"
+					}
+				}
+			}
+		}
+	}
+	if sig, ok := prop(opts, "signal").(*rt.AbortSignal); ok && sig != nil {
+		o.ctx = sig.Context()
+	}
+	return o
 }
 
-func ExecSync(command string, opts ...rt.Value) rt.Value {
-	cmd := exec.CommandContext(signalContext(opts...), "sh", "-c", command)
-	enc := applyOpts(cmd, opts...)
-	out, err := cmd.Output()
-	if err != nil {
-		rt.Throw(rt.NewError(err.Error()))
+func defaultShell() string {
+	if runtime.GOOS == "windows" {
+		return "cmd.exe"
 	}
+	return "/bin/sh"
+}
+
+// command builds the exec.Cmd for file and args under o.
+func (o options) command(file string, args []string) *exec.Cmd {
+	var cmd *exec.Cmd
+	if o.shell != "" {
+		line := strings.Join(append([]string{file}, args...), " ")
+		if runtime.GOOS == "windows" {
+			cmd = exec.Command(o.shell, "/d", "/s", "/c", line)
+		} else {
+			cmd = exec.Command(o.shell, "-c", line)
+		}
+	} else {
+		cmd = exec.Command(file, args...)
+	}
+	cmd.Dir = o.cwd
+	if o.env != nil {
+		cmd.Env = o.env
+	}
+	setProcAttr(cmd, o.detached)
+	return cmd
+}
+
+// SignalOf converts a Node signal (name or number) to a syscall.Signal.
+func SignalOf(v rt.Value) syscall.Signal {
+	if f, ok := v.(float64); ok {
+		return syscall.Signal(int(f))
+	}
+	if rt.IsNullish(v) {
+		return syscall.SIGTERM
+	}
+	if s, ok := signalNums[rt.ToString(v)]; ok {
+		return s
+	}
+	return syscall.SIGTERM
+}
+
+var signalNums = map[string]syscall.Signal{
+	"SIGHUP": syscall.SIGHUP, "SIGINT": syscall.SIGINT, "SIGQUIT": syscall.SIGQUIT, "SIGKILL": syscall.SIGKILL,
+	"SIGTERM": syscall.SIGTERM, "SIGPIPE": syscall.SIGPIPE, "SIGALRM": syscall.SIGALRM, "SIGABRT": syscall.SIGABRT,
+	"SIGUSR1": sigUSR1, "SIGUSR2": sigUSR2, "SIGWINCH": sigWINCH, "SIGCONT": sigCONT, "SIGSTOP": sigSTOP, "SIGTSTP": sigTSTP,
+}
+
+// SignalName is the Node name of a signal, e.g. "SIGTERM".
+func SignalName(s syscall.Signal) string {
+	for name, n := range signalNums {
+		if n == s {
+			return name
+		}
+	}
+	return "SIG" + strings.ToUpper(s.String())
+}
+
+func decode(data []byte, enc string) rt.Value {
 	if enc != "" {
-		return rt.BytesFromSlice(out, true).ToString(enc)
+		return rt.BytesFromSlice(data, true).ToString(enc)
 	}
-	return rt.BytesFromSlice(out, true)
+	return rt.BytesFromSlice(data, true)
 }
+
+// exitStatus extracts (code, signal) from a finished command's state.
+func exitStatus(ps *os.ProcessState) (rt.Value, rt.Value) {
+	if ps == nil {
+		return rt.Null, rt.Null
+	}
+	if ws, ok := ps.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return rt.Null, SignalName(ws.Signal())
+	}
+	return float64(ps.ExitCode()), rt.Null
+}
+
+// ---- spawn -----------------------------------------------------------------
 
 // ChildProcess represents a spawned child process returned by spawn().
 type ChildProcess struct {
 	*nodeevents.EventEmitter
-	Stdin    *nodestream.Writable
-	Stdout   *nodestream.Readable
-	Stderr   *nodestream.Readable
-	cmd      *exec.Cmd
-	Pid      rt.Opt[float64]
-	ExitCode rt.Opt[float64]
-	Killed   bool
+	Stdin      *nodestream.Writable
+	Stdout     *nodestream.Readable
+	Stderr     *nodestream.Readable
+	Pid        rt.Opt[float64]
+	ExitCode   rt.Value
+	SignalCode rt.Value
+	Killed     bool
+	cmd        *exec.Cmd
+	detached   bool
+	exited     bool
+	referenced bool
 }
 
+// Kill sends a signal (default SIGTERM) to the child.
 func (c *ChildProcess) Kill(sig ...rt.Value) bool {
-	if c.cmd == nil || c.cmd.Process == nil {
+	if c.cmd == nil || c.cmd.Process == nil || c.exited {
+		return false
+	}
+	s := syscall.SIGTERM
+	if len(sig) > 0 {
+		s = SignalOf(sig[0])
+	}
+	if err := c.cmd.Process.Signal(s); err != nil {
 		return false
 	}
 	c.Killed = true
-	return c.cmd.Process.Kill() == nil
+	return true
 }
 
-func (c *ChildProcess) Unref() {}
-func (c *ChildProcess) Ref()   {}
+// Unref lets the parent exit while the child is still running.
+func (c *ChildProcess) Unref() {
+	if c.referenced {
+		c.referenced = false
+		rt.UnrefHandle()
+	}
+}
 
-func Spawn(file string, args *rt.Array[string], opts ...rt.Value) *ChildProcess {
-	cmd := exec.CommandContext(signalContext(opts...), file, extractArgs(args)...)
-	applyOpts(cmd, opts...)
-	stdinPipe, _ := cmd.StdinPipe()
+// Ref undoes Unref.
+func (c *ChildProcess) Ref() {
+	if !c.referenced && !c.exited {
+		c.referenced = true
+		rt.RefHandle()
+	}
+}
+
+// The EventEmitter methods return the child so calls chain.
+func (c *ChildProcess) On(event string, fn rt.Value) *ChildProcess {
+	c.EventEmitter.On(event, fn)
+	return c
+}
+func (c *ChildProcess) Once(event string, fn rt.Value) *ChildProcess {
+	c.EventEmitter.Once(event, fn)
+	return c
+}
+func (c *ChildProcess) Off(event string, fn rt.Value) *ChildProcess {
+	c.EventEmitter.Off(event, fn)
+	return c
+}
+func (c *ChildProcess) RemoveListener(event string, fn rt.Value) *ChildProcess {
+	c.EventEmitter.RemoveListener(event, fn)
+	return c
+}
+
+func (c *ChildProcess) GetField(name string) (rt.Value, bool) {
+	switch name {
+	case "stdin":
+		return c.Stdin, true
+	case "stdout":
+		return c.Stdout, true
+	case "stderr":
+		return c.Stderr, true
+	case "pid":
+		return c.Pid.OptValue(), true
+	case "exitCode":
+		return c.ExitCode, true
+	case "signalCode":
+		return c.SignalCode, true
+	case "killed":
+		return c.Killed, true
+	}
+	return nil, false
+}
+func (c *ChildProcess) SetField(string, rt.Value) bool { return false }
+
+// pump streams r into s as "data" events on the JS thread.
+func pump(r io.Reader, s *nodestream.Readable, wg *sync.WaitGroup) {
+	defer wg.Done()
+	buf := make([]byte, 64*1024)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			chunk := append([]byte(nil), buf[:n]...)
+			rt.Post(func() {
+				if s.Encoding != "" {
+					s.Emit("data", rt.BytesFromSlice(chunk, true).ToString(s.Encoding))
+				} else {
+					s.Emit("data", rt.BytesFromSlice(chunk, true))
+				}
+			})
+		}
+		if err != nil {
+			rt.Post(func() {
+				s.Readable = false
+				s.Emit("end")
+				s.Emit("close")
+			})
+			return
+		}
+	}
+}
+
+// Spawn is child_process.spawn(file, args?, options?).
+func Spawn(file string, rest ...rt.Value) *ChildProcess {
+	args, opts := splitArgs(rest)
+	o := parseOptions(opts)
+	cmd := o.command(file, args)
 	cp := &ChildProcess{
 		EventEmitter: nodeevents.NewEventEmitter(),
-		Stdin:        nodestream.NewWritableSink(stdinPipe),
-		Stdout:       nodestream.NewPassThrough(),
-		Stderr:       nodestream.NewPassThrough(),
+		ExitCode:     rt.Null,
+		SignalCode:   rt.Null,
 		cmd:          cmd,
+		detached:     o.detached,
 	}
-	stdoutPipe, err1 := cmd.StdoutPipe()
-	stderrPipe, err2 := cmd.StderrPipe()
-	if err1 != nil || err2 != nil {
+	var stdoutR, stderrR io.ReadCloser
+	var stdinW io.WriteCloser
+	var err error
+	setup := func(i int, inherit *os.File) {
+		switch o.stdio[i] {
+		case "inherit":
+			switch i {
+			case 0:
+				cmd.Stdin = inherit
+			case 1:
+				cmd.Stdout = inherit
+			case 2:
+				cmd.Stderr = inherit
+			}
+		case "ignore":
+		default:
+			switch i {
+			case 0:
+				stdinW, err = cmd.StdinPipe()
+			case 1:
+				stdoutR, err = cmd.StdoutPipe()
+			case 2:
+				stderrR, err = cmd.StderrPipe()
+			}
+		}
+	}
+	setup(0, os.Stdin)
+	setup(1, os.Stdout)
+	setup(2, os.Stderr)
+	if stdinW != nil {
+		cp.Stdin = nodestream.NewWritableSink(stdinW)
+	}
+	if stdoutR != nil {
+		cp.Stdout = nodestream.NewPassThrough()
+	}
+	if stderrR != nil {
+		cp.Stderr = nodestream.NewPassThrough()
+	}
+	if err == nil {
+		err = cmd.Start()
+	}
+	if err != nil {
+		jsErr := rt.ErrorFromGo(err)
+		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+			jsErr = rt.ErrorFromGo(&exec.Error{Name: file, Err: exec.ErrNotFound})
+		}
+		cp.exited = true
+		rt.QueueMicrotask(func() {
+			cp.Emit("error", jsErr)
+			cp.Emit("close", rt.Value(float64(-2)), rt.Null)
+		})
 		return cp
 	}
-	if err := cmd.Start(); err != nil {
-		rt.QueueMicrotask(func() { cp.Emit("error", rt.NewError(err.Error())) })
-		return cp
+	cp.Pid = rt.Some(float64(cmd.Process.Pid))
+	cp.referenced = true
+	rt.RefHandle()
+	var wg sync.WaitGroup
+	if stdoutR != nil {
+		wg.Add(1)
+		go pump(stdoutR, cp.Stdout, &wg)
 	}
-	if cmd.Process != nil {
-		cp.Pid = rt.Some(float64(cmd.Process.Pid))
+	if stderrR != nil {
+		wg.Add(1)
+		go pump(stderrR, cp.Stderr, &wg)
 	}
-	// Run process I/O off the JS thread and deliver chunks/close back onto the event loop.
-	type spawnOut struct {
-		stdout []byte
-		stderr []byte
-		code   float64
-	}
-	p := rt.Async(func() (spawnOut, error) {
-		outBytes, _ := io.ReadAll(stdoutPipe)
-		errBytes, _ := io.ReadAll(stderrPipe)
+	// Abort signal and timeout kill the child like Node does.
+	done := make(chan struct{})
+	go func() {
+		var timeout <-chan time.Time
+		if o.timeout > 0 {
+			timeout = time.After(o.timeout)
+		}
+		select {
+		case <-o.ctx.Done():
+			rt.Post(func() {
+				cp.Kill(rt.Value(float64(o.killSig)))
+				cp.Emit("error", rt.NewError("The operation was aborted", rt.NewObject("cause", rt.Undefined)))
+			})
+		case <-timeout:
+			rt.Post(func() { cp.Kill(rt.Value(float64(o.killSig))) })
+		case <-done:
+		}
+	}()
+	go func() {
 		waitErr := cmd.Wait()
-		code := 0.0
-		if waitErr != nil {
-			if ee, ok := waitErr.(*exec.ExitError); ok {
-				code = float64(ee.ExitCode())
-			} else {
-				code = -1
-			}
+		close(done)
+		wg.Wait()
+		code, sig := exitStatus(cmd.ProcessState)
+		if cmd.ProcessState == nil && waitErr != nil {
+			code = float64(-1)
 		}
-		return spawnOut{stdout: outBytes, stderr: errBytes, code: code}, nil
+		rt.Post(func() {
+			cp.exited = true
+			cp.ExitCode, cp.SignalCode = code, sig
+			cp.Emit("exit", code, sig)
+			cp.Emit("close", code, sig)
+			if cp.referenced {
+				cp.referenced = false
+				rt.UnrefHandle()
+			}
+		})
+	}()
+	return cp
+}
+
+// ---- synchronous variants -------------------------------------------------
+
+func runSync(cmd *exec.Cmd, o options) (stdout, stderr []byte, ps *os.ProcessState, err error) {
+	var outBuf, errBuf bytes.Buffer
+	if o.stdio[1] == "inherit" {
+		cmd.Stdout = os.Stdout
+	} else {
+		cmd.Stdout = &outBuf
+	}
+	if o.stdio[2] == "inherit" {
+		cmd.Stderr = os.Stderr
+	} else {
+		cmd.Stderr = &errBuf
+	}
+	if o.input != nil {
+		cmd.Stdin = bytes.NewReader(o.input)
+	} else if o.stdio[0] == "inherit" {
+		cmd.Stdin = os.Stdin
+	}
+	if err = cmd.Start(); err != nil {
+		return nil, nil, nil, err
+	}
+	timer := (*time.Timer)(nil)
+	if o.timeout > 0 {
+		timer = time.AfterFunc(o.timeout, func() { _ = cmd.Process.Signal(o.killSig) })
+	}
+	err = cmd.Wait()
+	if timer != nil {
+		timer.Stop()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		err = nil
+	}
+	return outBuf.Bytes(), errBuf.Bytes(), cmd.ProcessState, err
+}
+
+// SpawnSync is child_process.spawnSync(file, args?, options?).
+func SpawnSync(file string, rest ...rt.Value) *SpawnSyncResult {
+	args, opts := splitArgs(rest)
+	o := parseOptions(opts)
+	cmd := o.command(file, args)
+	out, errOut, ps, err := runSync(cmd, o)
+	res := &SpawnSyncResult{Status: rt.Null, Signal: rt.Null, Error: rt.Undefined}
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+			err = &exec.Error{Name: file, Err: exec.ErrNotFound}
+		}
+		res.Error = rt.ErrorFromGo(err)
+	}
+	if ps != nil {
+		res.Pid = float64(ps.Pid())
+		res.Status, res.Signal = exitStatus(ps)
+	}
+	res.Stdout, res.Stderr = decode(out, o.encoding), decode(errOut, o.encoding)
+	res.Output = rt.NewArray[rt.Value](rt.Null, res.Stdout, res.Stderr)
+	return res
+}
+
+// commandError is the error execSync/execFileSync throw for a failed child.
+func commandError(file string, args []string, out, errOut []byte, ps *os.ProcessState, enc string) *rt.Error {
+	code, sig := exitStatus(ps)
+	msg := "Command failed: " + strings.Join(append([]string{file}, args...), " ")
+	if len(errOut) > 0 {
+		msg += "\n" + string(errOut)
+	}
+	e := rt.NewError(msg)
+	e.SetField("status", code)
+	e.SetField("signal", sig)
+	e.SetField("stdout", decode(out, enc))
+	e.SetField("stderr", decode(errOut, enc))
+	return e
+}
+
+func failed(ps *os.ProcessState) bool {
+	return ps == nil || !ps.Success()
+}
+
+// ExecFileSync is child_process.execFileSync(file, args?, options?).
+func ExecFileSync(file string, rest ...rt.Value) rt.Value {
+	args, opts := splitArgs(rest)
+	o := parseOptions(opts)
+	if o.stdio[2] == "pipe" && rt.IsNullish(prop(opts, "stdio")) {
+		o.stdio[2] = "inherit"
+	}
+	out, errOut, ps, err := runSync(o.command(file, args), o)
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+			err = &exec.Error{Name: file, Err: exec.ErrNotFound}
+		}
+		rt.Throw(rt.ErrorFromGo(err))
+	}
+	if failed(ps) {
+		rt.Throw(commandError(file, args, out, errOut, ps, o.encoding))
+	}
+	return decode(out, o.encoding)
+}
+
+// ExecSync is child_process.execSync(command, options?): the command runs in
+// the shell.
+func ExecSync(command string, opts ...rt.Value) rt.Value {
+	var o options
+	if len(opts) > 0 {
+		o = parseOptions(opts[0])
+	} else {
+		o = parseOptions(rt.Undefined)
+	}
+	if o.shell == "" {
+		o.shell = defaultShell()
+	}
+	if len(opts) == 0 || rt.IsNullish(prop(opts[0], "stdio")) {
+		o.stdio[2] = "inherit"
+	}
+	out, errOut, ps, err := runSync(o.command(command, nil), o)
+	if err != nil {
+		rt.Throw(rt.ErrorFromGo(err))
+	}
+	if failed(ps) {
+		rt.Throw(commandError(command, nil, out, errOut, ps, o.encoding))
+	}
+	return decode(out, o.encoding)
+}
+
+// ---- asynchronous buffered variants ------------------------------------------
+
+type execResult struct {
+	out, errOut []byte
+	ps          *os.ProcessState
+	err         error
+}
+
+func runAsync(file string, args []string, o options) *rt.Promise[execResult] {
+	cmd := o.command(file, args)
+	return rt.Async(func() (execResult, error) {
+		ctx := o.ctx
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
+		if o.input != nil {
+			cmd.Stdin = bytes.NewReader(o.input)
+		}
+		if err := cmd.Start(); err != nil {
+			return execResult{err: err}, nil
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		var timeout <-chan time.Time
+		if o.timeout > 0 {
+			timeout = time.After(o.timeout)
+		}
+		var err error
+		select {
+		case err = <-done:
+		case <-ctx.Done():
+			_ = cmd.Process.Signal(o.killSig)
+			err = <-done
+		case <-timeout:
+			_ = cmd.Process.Signal(o.killSig)
+			err = <-done
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			err = nil
+		}
+		return execResult{out: outBuf.Bytes(), errOut: errBuf.Bytes(), ps: cmd.ProcessState, err: err}, nil
 	})
-	rt.Then(p, func(res spawnOut) rt.Void {
-		cp.ExitCode = rt.Some(res.code)
-		if len(res.stdout) > 0 {
-			if cp.Stdout.Encoding != "" {
-				cp.Stdout.Emit("data", rt.BytesFromSlice(res.stdout, true).ToString(cp.Stdout.Encoding))
-			} else {
-				cp.Stdout.Emit("data", rt.BytesFromSlice(res.stdout, true))
-			}
+}
+
+// ExecFile is child_process.execFile(file, args?, options?, callback?): the
+// callback receives (error, stdout, stderr).
+func ExecFile(file string, rest ...rt.Value) *ChildProcess {
+	var callback rt.Value
+	if n := len(rest); n > 0 && rt.TypeOf(rest[n-1]) == "function" {
+		callback = rest[n-1]
+		rest = rest[:n-1]
+	}
+	args, opts := splitArgs(rest)
+	o := parseOptions(opts)
+	if o.encoding == "" && (rt.IsNullish(opts) || rt.IsNullish(prop(opts, "encoding"))) {
+		o.encoding = "utf8"
+	}
+	cp := &ChildProcess{EventEmitter: nodeevents.NewEventEmitter(), ExitCode: rt.Null, SignalCode: rt.Null}
+	rt.ThenVoid(runAsync(file, args, o), func(r execResult) {
+		cp.exited = true
+		stdout, stderr := decode(r.out, o.encoding), decode(r.errOut, o.encoding)
+		var errVal rt.Value = rt.Null
+		if r.err != nil {
+			errVal = rt.ErrorFromGo(r.err)
+		} else if failed(r.ps) {
+			e := commandError(file, args, r.out, r.errOut, r.ps, o.encoding)
+			code, _ := exitStatus(r.ps)
+			e.Code = code
+			e.SetField("killed", cp.Killed)
+			errVal = e
 		}
-		cp.Stdout.Emit("end")
-		if len(res.stderr) > 0 {
-			if cp.Stderr.Encoding != "" {
-				cp.Stderr.Emit("data", rt.BytesFromSlice(res.stderr, true).ToString(cp.Stderr.Encoding))
-			} else {
-				cp.Stderr.Emit("data", rt.BytesFromSlice(res.stderr, true))
-			}
+		if r.ps != nil {
+			cp.ExitCode, cp.SignalCode = exitStatus(r.ps)
 		}
-		cp.Stderr.Emit("end")
-		cp.Emit("exit", res.code, rt.Null)
-		cp.Emit("close", res.code, rt.Null)
-		return rt.Void{}
+		if callback != nil {
+			rt.CallDynamic(callback, errVal, stdout, stderr)
+		}
+		cp.Emit("exit", cp.ExitCode, cp.SignalCode)
+		cp.Emit("close", cp.ExitCode, cp.SignalCode)
 	})
 	return cp
 }
 
-func ExecFileSync(file string, args *rt.Array[string], opts ...rt.Value) rt.Value {
-	cmd := exec.CommandContext(signalContext(opts...), file, extractArgs(args)...)
-	enc := applyOpts(cmd, opts...)
-	out, err := cmd.Output()
-	if err != nil {
-		rt.Throw(rt.NewError(err.Error()))
-	}
-	if enc != "" {
-		return rt.BytesFromSlice(out, true).ToString(enc)
-	}
-	return rt.BytesFromSlice(out, true)
-}
-
-func SpawnSync(file string, args *rt.Array[string], opts ...rt.Value) *SpawnSyncResult {
-	cmd := exec.CommandContext(signalContext(opts...), file, extractArgs(args)...)
-	enc := applyOpts(cmd, opts...)
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	err := cmd.Run()
-	status := 0.0
-	var errVal rt.Value = rt.Undefined
-	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			status = float64(ee.ExitCode())
-		} else {
-			status = -1
-			errVal = rt.NewError(err.Error())
+// ExecFileAsync runs a command off the JS thread (the promisified execFile),
+// resolving to { stdout, stderr } or rejecting with the command error.
+func ExecFileAsync(file string, rest ...rt.Value) *rt.Promise[*SpawnSyncResult] {
+	args, opts := splitArgs(rest)
+	o := parseOptions(opts)
+	return rt.ThenPromise(runAsync(file, args, o), func(r execResult) *rt.Promise[*SpawnSyncResult] {
+		if r.err != nil {
+			return rt.PromiseReject[*SpawnSyncResult](rt.ErrorFromGo(r.err))
 		}
-	}
-	var stdout, stderr rt.Value
-	if enc != "" {
-		stdout = rt.BytesFromSlice(outBuf.Bytes(), true).ToString(enc)
-		stderr = rt.BytesFromSlice(errBuf.Bytes(), true).ToString(enc)
-	} else {
-		stdout = rt.BytesFromSlice(outBuf.Bytes(), true)
-		stderr = rt.BytesFromSlice(errBuf.Bytes(), true)
-	}
-	return &SpawnSyncResult{Status: status, Stdout: stdout, Stderr: stderr, Error: errVal}
-}
-
-// ExecFileAsync runs a command off the JS thread via rt.Async, respecting AbortSignal.
-func ExecFileAsync(file string, args *rt.Array[string], opts ...rt.Value) *rt.Promise[*SpawnSyncResult] {
-	ctx := signalContext(opts...)
-	argv := append([]string(nil), extractArgs(args)...)
-	var dir, enc string
-	if len(opts) > 0 && !rt.IsNullish(opts[0]) {
-		if cwd := rt.GetProp(opts[0], "cwd"); !rt.IsNullish(cwd) {
-			dir = rt.ToString(cwd)
+		res := &SpawnSyncResult{Pid: 0, Signal: rt.Null, Error: rt.Undefined}
+		res.Status, res.Signal = exitStatus(r.ps)
+		res.Stdout, res.Stderr = decode(r.out, o.encoding), decode(r.errOut, o.encoding)
+		if failed(r.ps) {
+			return rt.PromiseReject[*SpawnSyncResult](commandError(file, args, r.out, r.errOut, r.ps, o.encoding))
 		}
-		if e := rt.GetProp(opts[0], "encoding"); !rt.IsNullish(e) {
-			enc = rt.ToString(e)
-		}
-	}
-	return rt.Async(func() (*SpawnSyncResult, error) {
-		cmd := exec.CommandContext(ctx, file, argv...)
-		if dir != "" {
-			cmd.Dir = dir
-		}
-		var outBuf, errBuf bytes.Buffer
-		cmd.Stdout = &outBuf
-		cmd.Stderr = &errBuf
-		err := cmd.Run()
-		status := 0.0
-		var errVal rt.Value = rt.Undefined
-		if err != nil {
-			if ee, ok := err.(*exec.ExitError); ok {
-				status = float64(ee.ExitCode())
-			} else {
-				return nil, err
-			}
-		}
-		var stdout, stderr rt.Value
-		if enc != "" {
-			stdout = rt.BytesFromSlice(outBuf.Bytes(), true).ToString(enc)
-			stderr = rt.BytesFromSlice(errBuf.Bytes(), true).ToString(enc)
-		} else {
-			stdout = rt.BytesFromSlice(outBuf.Bytes(), true)
-			stderr = rt.BytesFromSlice(errBuf.Bytes(), true)
-		}
-		return &SpawnSyncResult{Status: status, Stdout: stdout, Stderr: stderr, Error: errVal}, nil
+		return rt.PromiseResolve(res)
 	})
 }

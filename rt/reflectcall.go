@@ -1,0 +1,161 @@
+package rt
+
+import (
+	"reflect"
+	"strings"
+)
+
+// Calling Go functions of any signature with dynamic arguments. Generated
+// code calls statically typed functions directly; these helpers serve values
+// that crossed into rt.Value (callbacks stored in objects, functions passed
+// through `any`, bound functions). They use reflect.Value.Call and MakeFunc,
+// which do not defeat the linker's dead-code elimination (only method lookup
+// by name does).
+
+var valueType = reflect.TypeOf((*Value)(nil)).Elem()
+
+
+// fromReflect converts a Go result back to a dynamic value.
+func fromReflect(r reflect.Value) Value {
+	if !r.IsValid() {
+		return Undefined
+	}
+	if r.Kind() == reflect.Interface && r.IsNil() {
+		return Undefined
+	}
+	v := r.Interface()
+	if o, ok := v.(optValuer); ok {
+		return o.OptValue()
+	}
+	return v
+}
+
+// toReflect converts a dynamic value to a Go value of type t, as generated
+// code would at a typed boundary.
+func toReflect(v Value, t reflect.Type) reflect.Value {
+	if v == nil || v == Undefined || v == Null {
+		if t.Kind() == reflect.Interface && valueType.AssignableTo(t) {
+			if v == nil {
+				v = Undefined
+			}
+			return reflect.ValueOf(&v).Elem().Convert(t)
+		}
+		return reflect.Zero(t)
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Type().AssignableTo(t) {
+		return rv.Convert(t)
+	}
+	switch t.Kind() {
+	case reflect.Float64:
+		return reflect.ValueOf(ToNumber(v))
+	case reflect.String:
+		return reflect.ValueOf(ToString(v))
+	case reflect.Bool:
+		return reflect.ValueOf(Truthy(v))
+	case reflect.Func:
+		if rv.Kind() == reflect.Func {
+			return adaptFunc(v, t)
+		}
+	case reflect.Struct:
+		// rt.Opt[T]: { V T; Ok bool }
+		if strings.HasPrefix(t.Name(), "Opt[") {
+			out := reflect.New(t).Elem()
+			out.Field(0).Set(toReflect(v, t.Field(0).Type))
+			out.Field(1).SetBool(true)
+			return out
+		}
+	}
+	return reflect.Zero(t)
+}
+
+// adaptFunc wraps a function value as a Go function of type t.
+func adaptFunc(fn Value, t reflect.Type) reflect.Value {
+	return reflect.MakeFunc(t, func(in []reflect.Value) []reflect.Value {
+		var args []Value
+		for i, a := range in {
+			if t.IsVariadic() && i == len(in)-1 {
+				for j := 0; j < a.Len(); j++ {
+					args = append(args, fromReflect(a.Index(j)))
+				}
+				continue
+			}
+			args = append(args, fromReflect(a))
+		}
+		res := CallDynamic(fn, args...)
+		if t.NumOut() == 0 {
+			return nil
+		}
+		return []reflect.Value{toReflect(res, t.Out(0))}
+	})
+}
+
+// callReflect calls any Go function value with dynamic arguments.
+func callReflect(fn Value, args []Value) (Value, bool) {
+	rv := reflect.ValueOf(fn)
+	if rv.Kind() != reflect.Func || rv.IsNil() {
+		return nil, false
+	}
+	t := rv.Type()
+	n := t.NumIn()
+	var in []reflect.Value
+	for i := 0; i < n; i++ {
+		if t.IsVariadic() && i == n-1 {
+			el := t.In(i).Elem()
+			for j := i; j < len(args); j++ {
+				in = append(in, toReflect(args[j], el))
+			}
+			break
+		}
+		var a Value = Undefined
+		if i < len(args) {
+			a = args[i]
+		}
+		in = append(in, toReflect(a, t.In(i)))
+	}
+	out := rv.Call(in)
+	if len(out) == 0 {
+		return Undefined, true
+	}
+	return fromReflect(out[0]), true
+}
+
+// funcMethod implements bind, call and apply on a function value.
+func funcMethod(fn Value, name string, args []Value) (Value, bool) {
+	if reflect.ValueOf(fn).Kind() != reflect.Func {
+		return nil, false
+	}
+	switch name {
+	case "bind":
+		var bound []Value
+		if len(args) > 1 {
+			bound = append(bound, args[1:]...)
+		}
+		return func(more ...Value) Value {
+			return CallDynamic(fn, append(append([]Value(nil), bound...), more...)...)
+		}, true
+	case "call":
+		if len(args) > 0 {
+			args = args[1:]
+		}
+		return CallDynamic(fn, args...), true
+	case "apply":
+		if len(args) > 1 {
+			return CallDynamic(fn, IterValues(args[1])...), true
+		}
+		return CallDynamic(fn), true
+	case "toString":
+		return "function () { [native code] }", true
+	}
+	return nil, false
+}
+
+// asFunc converts a dynamic function value to the Go function type of T.
+func asFunc[T any](v Value) (T, bool) {
+	var zero T
+	t := reflect.TypeOf((*T)(nil)).Elem()
+	if t.Kind() != reflect.Func || reflect.ValueOf(v).Kind() != reflect.Func {
+		return zero, false
+	}
+	return adaptFunc(v, t).Interface().(T), true
+}

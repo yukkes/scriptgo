@@ -65,6 +65,11 @@ type Emitter struct {
 	indent        int
 	imports       map[string]bool
 	importAliases map[string]string // alias -> goPkgPath
+	// storeT is the Go type of the current value store passes to its
+	// callback when it is not the target's own type.
+	storeT string
+	// objThis names the variable holding an object literal whose methods use this.
+	objThis map[*ast.Node]string
 	refs          map[*ast.Symbol]int
 	topLevel   map[*ast.Symbol]bool
 	returnType   []string
@@ -90,6 +95,7 @@ func New(plan *Plan, m *Module) *Emitter {
 		sf:            m.File,
 		imports:       map[string]bool{"scriptgo/rt": true},
 		importAliases: map[string]string{},
+		objThis:       map[*ast.Node]string{},
 		refs:          map[*ast.Symbol]int{},
 		topLevel:      map[*ast.Symbol]bool{},
 		preset:        map[*ast.Node]expr{},
@@ -118,18 +124,7 @@ func New(plan *Plan, m *Module) *Emitter {
 
 // isLib reports whether every declaration of s is in a default library or in
 // an @types package: the names the runtime implements.
-func (e *Emitter) isLib(s *ast.Symbol) bool {
-	if s == nil || len(s.Declarations) == 0 {
-		return false
-	}
-	for _, d := range s.Declarations {
-		f := ast.GetSourceFileOfNode(d)
-		if !e.program.IsSourceFileDefaultLibrary(f.Path()) && !strings.Contains(f.FileName(), "/node_modules/@types/") {
-			return false
-		}
-	}
-	return true
-}
+func (e *Emitter) isLib(s *ast.Symbol) bool { return e.plan.isLibSymbol(s) }
 
 // ---- output helpers ---------------------------------------------------
 
@@ -314,11 +309,16 @@ func (e *Emitter) EmitFile(entry bool) string {
 	for i := range e.imports {
 		imports = append(imports, "\t\""+i+"\"")
 	}
+	haveAlias := map[string]bool{"rt": true}
 	for alias, pkg := range e.importAliases {
-		if strings.Contains(bodyText, alias+".") {
+		if usesQualifier(bodyText, alias) {
 			imports = append(imports, "\t"+alias+" \""+pkg+"\"")
+			haveAlias[alias] = true
 		}
 	}
+	// Types taken from another package's plan can name packages this file
+	// never imported itself.
+	imports = append(imports, e.plan.usedAliasImports(bodyText, haveAlias)...)
 	sort.Strings(imports)
 	pkgName := e.plan.PackageName
 	if pkgName == "" {
@@ -350,7 +350,12 @@ func (e *Emitter) guard(n *ast.Node, f func()) {
 				panic(r)
 			}
 			e.lines, e.indent, e.returnType = lines[:mark], indent, e.returnType[:ret]
-			e.line("panic(\"scriptgo: unsupported at %s:%d\")", filepath.Base(e.sf.FileName()), e.lineNumber(n))
+			if e.indent == 0 {
+				// A declaration at file scope: Go has no statement here.
+				e.line("// scriptgo: unsupported at %s:%d", filepath.Base(e.sf.FileName()), e.lineNumber(n))
+			} else {
+				e.line("panic(\"scriptgo: unsupported at %s:%d\")", filepath.Base(e.sf.FileName()), e.lineNumber(n))
+			}
 		}
 	}()
 	f()
@@ -411,7 +416,7 @@ func (e *Emitter) signature(n *ast.Node) signature {
 			parts = append(parts, name+" "+t)
 			if pd.Initializer != nil {
 				initExpr := e.coerce(e.expr(pd.Initializer), t, pd.Initializer)
-				if nilable(t) || e.plan.unions[t] != nil {
+				if nilable(t) || e.plan.unionOf(t) != nil {
 					s.prologue = append(s.prologue, "if "+name+" == nil { "+name+" = "+initExpr+" }")
 				} else if t == Dyn {
 					s.prologue = append(s.prologue, "if rt.IsUndefined("+name+") { "+name+" = "+initExpr+" }")
@@ -447,6 +452,15 @@ func (e *Emitter) signature(n *ast.Node) signature {
 		s.names = append(s.names, name)
 		s.types = append(s.types, t)
 		parts = append(parts, name+" "+t)
+		// An explicit undefined argument also takes the default.
+		if pd.Initializer != nil {
+			initExpr := e.coerce(e.expr(pd.Initializer), t, pd.Initializer)
+			if nilable(t) || e.plan.unionOf(t) != nil {
+				s.prologue = append(s.prologue, "if "+name+" == nil { "+name+" = "+initExpr+" }")
+			} else if t == Dyn {
+				s.prologue = append(s.prologue, "if rt.IsUndefined("+name+") { "+name+" = "+initExpr+" }")
+			}
+		}
 	}
 	s.params = strings.Join(parts, ", ")
 	s.ret = e.m.goType(e.c.GetReturnTypeOfSignature(sig))
@@ -508,24 +522,7 @@ func (e *Emitter) functionDeclaration(n *ast.Node) {
 		e.fail(n, "function without name")
 	}
 	tps := n.TypeParameters()
-	keepGeneric := false
-	if len(tps) > 0 {
-		// Keep Go generics only when every type parameter appears in the Go parameter
-		// types so Go can infer them at call sites without explicit type arguments.
-		pop := e.pushTypeParams(n)
-		probe := e.signature(n)
-		pop()
-		allInParams := true
-		paramStr := strings.Join(probe.types, " ")
-		for _, tp := range tps {
-			name := GoName(tp.Name().Text())
-			if !containsGoIdent(paramStr, name) {
-				allInParams = false
-				break
-			}
-		}
-		keepGeneric = allInParams
-	}
+	keepGeneric := e.keepsGoGenerics(n)
 	var tp string
 	if keepGeneric {
 		defer e.pushTypeParams(n)()
@@ -551,7 +548,7 @@ func containsGoIdent(s, ident string) bool {
 	}
 	for i := 0; i+len(ident) <= len(s); i++ {
 		if s[i:i+len(ident)] == ident {
-			leftOk := i == 0 || !isId(s[i-1])
+			leftOk := i == 0 || (!isId(s[i-1]) && s[i-1] != '.')
 			rightOk := i+len(ident) == len(s) || !isId(s[i+len(ident)])
 			if leftOk && rightOk {
 				return true
@@ -611,12 +608,17 @@ func (e *Emitter) emitFuncBody(n, body *ast.Node, sig signature) {
 		inner = sig.ret[len("*rt.Promise[") : len(sig.ret)-1]
 	}
 	e.indent++
+	// Called where a void callback is expected, the promise is dropped.
+	ret := "return "
+	if sig.ret == "" {
+		ret = "_ = "
+	}
 	if inner == "rt.Void" {
 		innerSig.ret = ""
-		e.line("return rt.RunAsyncVoid(func() {")
+		e.line("%srt.RunAsyncVoid(func() {", ret)
 	} else {
 		innerSig.ret = inner
-		e.line("return rt.RunAsync[%s](func() %s {", inner, inner)
+		e.line("%srt.RunAsync[%s](func() %s {", ret, inner, inner)
 	}
 	e.functionBody(body, innerSig)
 	e.line("})")
@@ -652,7 +654,8 @@ func (e *Emitter) functionBody(body *ast.Node, sig signature) {
 		e.statement(s)
 	}
 	if ret != "" && !endsWithReturn(body) {
-		e.line(`panic("scriptgo: missing return")`)
+		// Falling off the end returns undefined.
+		e.line("return %s", zeroOf(ret))
 	}
 	e.indent--
 	e.tryStack = savedTry
@@ -679,4 +682,58 @@ func endsWithReturn(body *ast.Node) bool {
 		return branch(is.ThenStatement) && branch(is.ElseStatement)
 	}
 	return false
+}
+
+// keepsGoGenerics reports whether a generic function declaration is emitted
+// as a Go generic function: only when every type parameter appears in the Go
+// parameter types, so Go infers them at call sites. Otherwise its type
+// parameters are erased and callers convert to and from the erased types.
+func (e *Emitter) keepsGoGenerics(n *ast.Node) bool {
+	tps := n.TypeParameters()
+	if len(tps) == 0 {
+		return false
+	}
+	// Only top-level functions become Go generic functions; a function
+	// declared in a block is a closure, and closures cannot be generic.
+	if n.Parent == nil || !ast.IsSourceFile(n.Parent) {
+		return false
+	}
+	if v, ok := e.plan.keepGeneric[n]; ok {
+		return v
+	}
+	savedErase := e.m.eraseTypeParams
+	e.m.eraseTypeParams = false
+	pop := e.pushTypeParams(n)
+	probe := e.signature(n)
+	pop()
+	e.m.eraseTypeParams = savedErase
+	// A type parameter seen only as a callback's result (fn: () => T) cannot
+	// be inferred from a callback that returns nothing (T = void): erase it.
+	var inferable []string
+	for _, pt := range probe.types {
+		if ps, _, ok := parseGoFuncSig(strings.TrimPrefix(pt, "...")); ok {
+			inferable = append(inferable, ps...)
+			continue
+		}
+		inferable = append(inferable, pt)
+	}
+	paramStr := strings.Join(inferable, " ")
+	keep := true
+	for _, tp := range tps {
+		if !containsGoIdent(paramStr, GoName(tp.Name().Text())) {
+			keep = false
+			break
+		}
+	}
+	e.plan.keepGeneric[n] = keep
+	return keep
+}
+
+// erasedSignature is the Go signature of a function declaration whose type
+// parameters are erased.
+func (e *Emitter) erasedSignature(n *ast.Node) signature {
+	savedErase, savedTP := e.m.eraseTypeParams, e.m.inScopeTP
+	e.m.eraseTypeParams = true
+	defer func() { e.m.eraseTypeParams, e.m.inScopeTP = savedErase, savedTP }()
+	return e.signature(n)
 }

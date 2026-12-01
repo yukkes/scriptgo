@@ -145,3 +145,16 @@ func (r *Record[V]) setIndexDyn(k Value, val Value) {
 	}
 }
 
+
+// ConvertRecord copies a Record converting its values.
+func ConvertRecord[V1, V2 any](r *Record[V1], vc func(V1) V2) *Record[V2] {
+	if r == nil {
+		return nil
+	}
+	ks := r.Keys().Items
+	vs := make([]V2, len(ks))
+	for i, k := range ks {
+		vs[i] = vc(r.Get(k))
+	}
+	return NewRecord[V2](ks, vs)
+}

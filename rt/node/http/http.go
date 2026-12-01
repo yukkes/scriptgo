@@ -144,7 +144,7 @@ func (s *Server) Listen(args ...rt.Value) *Server {
 	}
 	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", host, port))
 	if err != nil {
-		s.Emit("error", rt.NewError(err.Error()))
+		s.Emit("error", rt.ErrorFromGo(err))
 		return s
 	}
 	s.listener = ln
@@ -177,7 +177,7 @@ func (s *Server) Close(cb ...rt.Value) *Server {
 	var errVal rt.Value = rt.Undefined
 	if s.srv != nil {
 		if err := s.srv.Shutdown(context.Background()); err != nil {
-			errVal = rt.NewError(err.Error())
+			errVal = rt.ErrorFromGo(err)
 		}
 	}
 	if len(cb) > 0 && cb[0] != nil && cb[0] != rt.Undefined {
@@ -190,4 +190,22 @@ func (s *Server) CloseAllConnections() {
 	if s.srv != nil {
 		_ = s.srv.Close()
 	}
+}
+
+// Agent is http.Agent / https.Agent: connection options handed to requests.
+// Proxy agents from adapters embed it so fetch can use their transport.
+type Agent struct {
+	Options rt.Value
+	// Transport, when set, is the round tripper requests through this agent
+	// use (an adapter's proxy agent sets it).
+	Transport any
+}
+
+// NewAgent is new Agent(options?).
+func NewAgent(opts ...rt.Value) *Agent {
+	a := &Agent{Options: rt.Undefined}
+	if len(opts) > 0 {
+		a.Options = opts[0]
+	}
+	return a
 }

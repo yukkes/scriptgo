@@ -1,7 +1,6 @@
 package rt
 
 import (
-	"os"
 	"sort"
 	"time"
 )
@@ -30,6 +29,11 @@ type eventLoop struct {
 	nextID     float64
 	pendingIO  int
 	ioDone     chan func()
+	// unref holds timer ids that do not keep the loop alive (timer.unref()).
+	unref map[float64]bool
+	// handles counts other live handles that keep the loop alive (a stdin
+	// reader, a server), like libuv's referenced handles.
+	handles int
 	unhandled  []*unhandledEntry
 }
 
@@ -158,7 +162,7 @@ func (l *eventLoop) drainMicrotasks() {
 		for _, u := range pending {
 			if !*u.handled {
 				ErrorLog("UnhandledPromiseRejection:", Inspect(u.reason))
-				os.Exit(1)
+				Exit(1)
 			}
 		}
 	}
@@ -218,7 +222,7 @@ func (l *eventLoop) drain() {
 		default:
 		}
 
-		if len(l.timers) == 0 && l.pendingIO == 0 {
+		if l.refTimers() == 0 && l.pendingIO == 0 && l.handles == 0 {
 			return
 		}
 
@@ -240,6 +244,36 @@ func (l *eventLoop) drain() {
 		}
 	}
 }
+
+func (l *eventLoop) refTimers() int {
+	n := 0
+	for _, t := range l.timers {
+		if !t.canceled && !l.unref[t.id] {
+			n++
+		}
+	}
+	return n
+}
+
+// UnrefTimer makes a timer not keep the event loop alive (timeout.unref()).
+func UnrefTimer(id float64) {
+	if loop.unref == nil {
+		loop.unref = map[float64]bool{}
+	}
+	loop.unref[id] = true
+}
+
+// RefTimer undoes UnrefTimer (timeout.ref()).
+func RefTimer(id float64) { delete(loop.unref, id) }
+
+// RefHandle and UnrefHandle count a live handle (such as a stream being
+// read) that keeps the event loop running until it is closed.
+func RefHandle()   { loop.handles++ }
+func UnrefHandle() { loop.handles-- }
+
+// Post schedules fn on the JS thread from any goroutine (an I/O completion
+// that is not tied to a pending Async call, such as data read from stdin).
+func Post(fn func()) { loop.ioDone <- fn }
 
 // RunAsync executes an async function body cooperatively on a goroutine,
 // running synchronously up to its first await before returning its Promise.
@@ -287,7 +321,7 @@ func Async[T any](fn func() (T, error)) *Promise[T] {
 				if th, ok := err.(*Thrown); ok {
 					p.Reject(th.Value)
 				} else {
-					p.Reject(NewError(err.Error()))
+					p.Reject(ErrorFromGo(err))
 				}
 			} else {
 				p.Resolve(v)

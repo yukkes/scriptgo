@@ -70,6 +70,26 @@ func (e *Emitter) statement(n *ast.Node) {
 }
 
 func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
+	// A local function declaration is hoisted in JS: declare its variable
+	// before the block's statements so code above it (in closures) can
+	// refer to it; localFunction assigns it where it is written.
+	for _, s := range stmts {
+		if !ast.IsFunctionDeclaration(s) || s.Body() == nil || s.Name() == nil {
+			continue
+		}
+		if sym := e.c.GetSymbolAtLocation(s.Name()); sym == nil || e.topLevel[sym] {
+			continue
+		}
+		savedErase := e.m.eraseTypeParams
+		if len(s.TypeParameters()) > 0 {
+			e.m.eraseTypeParams = true
+		}
+		sig := e.signature(s)
+		e.m.eraseTypeParams = savedErase
+		e.line("var %s func(%s)%s", GoName(s.Name().Text()), strings.Join(sig.types, ", "), retSuffix(sig.ret))
+		e.line("_ = %s", GoName(s.Name().Text()))
+		e.predeclared[s] = true
+	}
 	// Index all block-local variable declarations by symbol and statement position.
 	declIdx := map[*ast.Symbol]int{}
 	declNode := map[*ast.Symbol]*ast.Node{}
@@ -125,6 +145,7 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 			name := GoName(d.Name().Text())
 			t := e.declaredType(d)
 			e.line("var %s %s", name, t)
+			e.line("_ = %s", name)
 			e.predeclared[d] = true
 		}
 	}
@@ -170,7 +191,9 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 			v := e.coerce(e.expr(init), t, init)
 			if top || e.predeclared[d] {
 				e.line("%s = %s", name, v)
-			} else if ast.IsArrowFunction(init) || ast.IsFunctionExpression(init) {
+			} else if ast.IsArrowFunction(init) || ast.IsFunctionExpression(init) || e.refersTo(init, sym) {
+				// A closure in the initializer may refer to the variable
+				// itself, which Go only allows once it is declared.
 				e.line("var %s %s", name, t)
 				e.line("%s = %s", name, v)
 			} else {
@@ -204,7 +227,9 @@ func (e *Emitter) localFunction(n *ast.Node) {
 	}
 	sig := e.signature(n)
 	name := GoName(n.Name().Text())
-	e.line("var %s func(%s)%s", name, strings.Join(sig.types, ", "), retSuffix(sig.ret))
+	if !e.predeclared[n] {
+		e.line("var %s func(%s)%s", name, strings.Join(sig.types, ", "), retSuffix(sig.ret))
+	}
 	e.line("%s = func(%s)%s {", name, sig.params, retSuffix(sig.ret))
 	e.emitFuncBody(n, n.Body(), sig)
 	e.line("}")
@@ -473,6 +498,11 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 			}
 		}
 		e.line("for %s, %s := range %s.All() {", kv[0], kv[1], src.c)
+		for _, k := range kv {
+			if k != "_" {
+				e.line("\t_ = %s", k)
+			}
+		}
 	case e.m.setElement(iterable) != nil:
 		if !ast.IsIdentifier(target) {
 			e.fail(target, "destructured for-of over Set")
@@ -555,10 +585,21 @@ func (e *Emitter) emitReturn(n *ast.Node) {
 	val := ""
 	switch {
 	case x == nil:
+		// `return;` in a function whose Go result is a value: undefined.
+		if ret != "" {
+			val = zeroOf(ret)
+		}
 	case ret == "":
 		e.line("%s", e.simpleStatement(x))
 	default:
-		val = e.coerce(e.expr(x), ret, x)
+		v := e.expr(x)
+		if v.t == "" {
+			// A void call returned as a value (e.g. `return process.exit()`).
+			e.line("%s", v.c)
+			val = zeroOf(ret)
+		} else {
+			val = e.coerce(v, ret, x)
+		}
 	}
 	e.emitReturnValue(val)
 }
@@ -817,7 +858,22 @@ func (e *Emitter) simpleStatement(x *ast.Node) string {
 			if op == ast.KindMinusMinusToken {
 				delta = "-"
 			}
-			return e.store(operand, func(cur string) string { return cur + " " + delta + " 1" })
+			return e.store(operand, func(cur string) string {
+				t := e.lvalueType(operand)
+				if e.storeT != "" {
+					t = e.storeT
+				}
+				switch {
+				case t == "*rt.BigInt":
+					m := map[string]string{"+": "Add", "-": "Sub"}[delta]
+					return cur + "." + m + "(rt.NewBigInt(\"1\"))"
+				case t == "float64":
+					return cur + " " + delta + " 1"
+				}
+				// undefined++ is NaN; a dynamic or optional number goes through rt.
+				res := "rt.ToNumber(" + e.coerce(expr{c: cur, t: t}, Dyn, operand) + ") " + delta + " 1"
+				return e.coerce(expr{c: res, t: "float64"}, t, operand)
+			})
 		}
 	}
 	if x.Kind == ast.KindDeleteExpression {
@@ -830,7 +886,7 @@ func (e *Emitter) simpleStatement(x *ast.Node) string {
 	if v.t == "" {
 		return v.c
 	}
-	if (ast.IsCallExpression(x) || ast.IsNewExpression(x) || x.Kind == ast.KindAwaitExpression) && !strings.HasPrefix(v.c, "func() ") {
+	if (ast.IsCallExpression(x) || ast.IsNewExpression(x) || x.Kind == ast.KindAwaitExpression) && !strings.HasPrefix(v.c, "func() ") && strings.HasSuffix(v.c, ")") {
 		return v.c
 	}
 	return "_ = " + v.c
@@ -847,18 +903,28 @@ func (e *Emitter) assignment(x *ast.Node) string {
 			return e.objectDestructAssign(be.Left, be.Right)
 		}
 		target := e.lvalueType(be.Left)
-		return e.store(be.Left, func(string) string { return e.coerce(e.expr(be.Right), target, be.Right) })
+		return e.store(be.Left, func(string) string {
+			t := target
+			if e.storeT != "" {
+				t = e.storeT
+			}
+			return e.coerce(e.expr(be.Right), t, be.Right)
+		})
 	}
 	if kind == ast.KindQuestionQuestionEqualsToken || kind == ast.KindBarBarEqualsToken || kind == ast.KindAmpersandAmpersandEqualsToken {
 		target := e.lvalueType(be.Left)
 		return e.store(be.Left, func(cur string) string {
+			target := target
+			if e.storeT != "" {
+				target = e.storeT
+			}
 			v := e.fresh("v")
 			var test string
 			switch kind {
 			case ast.KindQuestionQuestionEqualsToken:
 				if _, ok := isOptType(target); ok {
 					test = "!" + v + ".Ok"
-				} else if nilable(target) || e.plan.unions[target] != nil {
+				} else if nilable(target) || e.plan.unionOf(target) != nil {
 					test = v + " == nil"
 				} else if target == Dyn {
 					test = "rt.IsNullish(" + v + ")"
@@ -881,8 +947,17 @@ func (e *Emitter) assignment(x *ast.Node) string {
 	return e.store(be.Left, func(cur string) string {
 		right := e.expr(be.Right)
 		lvT := e.lvalueType(be.Left)
-		res := e.binaryCode(op, expr{c: cur, t: lvT}, right, be.Left, be.Right, x)
-		return e.coerce(expr{c: res, t: binaryResultType(op, expr{t: lvT}, right)}, lvT, x)
+		if e.storeT != "" {
+			lvT = e.storeT
+		}
+		curX := expr{c: cur, t: lvT}
+		if _, ok := isOptType(lvT); ok {
+			// An optional value is undefined or its value: operate on it as
+			// a dynamic value (undefined + "x" is "undefinedx").
+			curX = expr{c: cur + ".OptValue()", t: Dyn}
+		}
+		res := e.binaryCode(op, curX, right, be.Left, be.Right, x)
+		return e.coerce(expr{c: res, t: binaryResultType(op, curX, right)}, lvT, x)
 	})
 }
 
@@ -898,6 +973,18 @@ func (e *Emitter) lvalueType(target *ast.Node) string {
 	return Dyn
 }
 
+// withStoreT runs value with e.storeT set to t: the Go type of the current
+// value expression store hands it, when that differs from the target's
+// checker type (a dynamic property read is rt.Value).
+func (e *Emitter) withStoreT(t string, value func(string) string) func(string) string {
+	return func(cur string) string {
+		saved := e.storeT
+		e.storeT = t
+		defer func() { e.storeT = saved }()
+		return value(cur)
+	}
+}
+
 // store writes value(current) into target.
 func (e *Emitter) store(target *ast.Node, value func(current string) string) string {
 	for ast.IsParenthesizedExpression(target) || ast.IsNonNullExpression(target) || ast.IsAsExpression(target) {
@@ -906,7 +993,8 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 	switch {
 	case ast.IsIdentifier(target):
 		name := GoName(target.Text())
-		return name + " = " + value(name)
+		// The variable keeps its declared Go type whatever narrowing says.
+		return name + " = " + e.withStoreT(e.expr(target).t, value)(name)
 	case ast.IsPropertyAccessExpression(target):
 		if ast.IsIdentifier(target.Expression()) {
 			if s := e.c.GetSymbolAtLocation(target.Expression()); s != nil && s.Flags&ast.SymbolFlagsClass != 0 && !e.isLib(s) {
@@ -921,10 +1009,13 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 		if st := e.plan.structOf(obj.t); st != nil {
 			if f, ok := st.fieldMap[prop]; ok {
 				fieldRef := obj.c + "." + f.goName
-				return fieldRef + " = " + value(fieldRef)
+				return fieldRef + " = " + e.withStoreT(f.typ, value)(fieldRef)
 			}
 		}
-		if e.plan.isBoundType(obj.t) != nil {
+		if spec := e.plan.isBoundType(obj.t); spec != nil && spec.dynMember[prop] {
+			return "rt.SetProp(" + obj.c + ", " + strconv.Quote(prop) + ", " + e.withStoreT(Dyn, value)("rt.GetProp("+obj.c+", "+strconv.Quote(prop)+")") + ")"
+		}
+		if e.plan.isBoundType(obj.t) != nil && !isWorkspaceType(obj.t) {
 			fieldRef := obj.c + "." + GoExportName(prop)
 			return fieldRef + " = " + value(fieldRef)
 		}
@@ -936,16 +1027,23 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 				if target.Expression().Kind == ast.KindThisKeyword {
 					recv = e.virtualThis(target.Name())
 				}
-				setName, getName := "set_"+prop, "get_"+prop
+				setName, getName := "Set_"+prop, "Get_"+prop
 				if ast.IsPrivateIdentifier(target.Name()) {
 					priv := privateGoName(target.Name().Text())
-					setName, getName = "set_"+priv, "get_"+priv
+					setName, getName = "Set_"+priv, "Get_"+priv
 				}
 				return recv + "." + setName + "(" + value(recv+"."+getName+"()") + ")"
 			}
 			f := obj.c + "." + goProp
 			if isClassInterface(obj.t) {
-				f = obj.c + ".as" + e.plan.nameOf(e.declaringClass(s)) + "()." + goProp
+				f = obj.c + e.asMethod(e.declaringClass(s)) + "." + goProp
+			}
+			fieldT := ""
+			if s != nil && s.ValueDeclaration != nil && (ast.IsPropertyDeclaration(s.ValueDeclaration) || ast.IsParameterDeclaration(s.ValueDeclaration)) {
+				fieldT = e.m.goType(e.c.GetTypeAtLocation(s.ValueDeclaration.Name()))
+			}
+			if fieldT != "" {
+				return f + " = " + e.withStoreT(fieldT, value)(f)
 			}
 			return f + " = " + value(f)
 		}
@@ -972,11 +1070,11 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 			case "code":
 				return obj.c + ".Code = " + value(obj.c+".Code")
 			default:
-				return "rt.SetProp(" + obj.c + ", " + strconv.Quote(prop) + ", " + value("rt.GetProp("+obj.c+", "+strconv.Quote(prop)+")") + ")"
+				return "rt.SetProp(" + obj.c + ", " + strconv.Quote(prop) + ", " + e.withStoreT(Dyn, value)("rt.GetProp("+obj.c+", "+strconv.Quote(prop)+")") + ")"
 			}
 		}
-		if obj.t == Dyn || e.plan.unions[obj.t] != nil || e.isTypeParamName(obj.t) {
-			return "rt.SetProp(" + obj.c + ", \"" + prop + "\", " + value("rt.GetProp("+obj.c+", \""+prop+"\")") + ")"
+		if obj.t == Dyn || e.plan.unionOf(obj.t) != nil || e.isTypeParamName(obj.t) {
+			return "rt.SetProp(" + obj.c + ", \"" + prop + "\", " + e.withStoreT(Dyn, value)("rt.GetProp("+obj.c+", \""+prop+"\")") + ")"
 		}
 		e.fail(target, "property assignment on "+obj.t)
 	case ast.IsElementAccessExpression(target):
@@ -999,7 +1097,7 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 		if obj.t == Dyn || e.plan.structOf(obj.t) != nil || isClassPointer(obj.t) || isClassInterface(obj.t) {
 			arg := target.AsElementAccessExpression().ArgumentExpression
 			key := e.coerce(e.expr(arg), Dyn, arg)
-			return "rt.SetIndex(" + obj.c + ", " + key + ", " + value("rt.GetIndex("+obj.c+", "+key+")") + ")"
+			return "rt.SetIndex(" + obj.c + ", " + key + ", " + e.withStoreT(Dyn, value)("rt.GetIndex("+obj.c+", "+key+")") + ")"
 		}
 		e.fail(target, "element assignment on "+obj.t)
 	}
@@ -1201,4 +1299,26 @@ func (e *Emitter) objectDestructAssign(lhs, rhs *ast.Node) string {
 		stmts = append(stmts, e.store(target, func(string) string { return val }))
 	}
 	return "func() { " + strings.Join(stmts, "; ") + " }()"
+}
+
+// refersTo reports whether n mentions the symbol sym.
+func (e *Emitter) refersTo(n *ast.Node, sym *ast.Symbol) bool {
+	if sym == nil {
+		return false
+	}
+	found := false
+	var visit func(x *ast.Node) bool
+	visit = func(x *ast.Node) bool {
+		if found {
+			return true
+		}
+		if ast.IsIdentifier(x) && x.Text() == sym.Name && e.c.GetSymbolAtLocation(x) == sym {
+			found = true
+			return true
+		}
+		x.ForEachChild(visit)
+		return found
+	}
+	visit(n)
+	return found
 }

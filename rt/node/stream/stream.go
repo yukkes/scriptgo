@@ -22,15 +22,46 @@ type PassThrough struct {
 	ended    bool
 	sink     io.WriteCloser
 	Encoding string
+	// Readable/Writable report whether the stream can still be read from or
+	// written to (stream.readable / stream.writable).
+	Readable  bool
+	Writable  bool
+	Destroyed bool
+}
+
+// The EventEmitter methods return the stream itself so calls chain.
+func (p *PassThrough) On(event string, fn rt.Value) *PassThrough {
+	p.EventEmitter.On(event, fn)
+	return p
+}
+func (p *PassThrough) AddListener(event string, fn rt.Value) *PassThrough {
+	p.EventEmitter.AddListener(event, fn)
+	return p
+}
+func (p *PassThrough) Once(event string, fn rt.Value) *PassThrough {
+	p.EventEmitter.Once(event, fn)
+	return p
+}
+func (p *PassThrough) Off(event string, fn rt.Value) *PassThrough {
+	p.EventEmitter.Off(event, fn)
+	return p
+}
+func (p *PassThrough) RemoveListener(event string, fn rt.Value) *PassThrough {
+	p.EventEmitter.RemoveListener(event, fn)
+	return p
+}
+func (p *PassThrough) RemoveAllListeners(event ...string) *PassThrough {
+	p.EventEmitter.RemoveAllListeners(event...)
+	return p
 }
 
 func NewPassThrough() *PassThrough {
-	return &PassThrough{EventEmitter: events.NewEventEmitter()}
+	return &PassThrough{EventEmitter: events.NewEventEmitter(), Readable: true, Writable: true}
 }
 
 // NewWritableSink wraps an io.WriteCloser (such as a child process stdin pipe).
 func NewWritableSink(w io.WriteCloser) *PassThrough {
-	return &PassThrough{EventEmitter: events.NewEventEmitter(), sink: w}
+	return &PassThrough{EventEmitter: events.NewEventEmitter(), sink: w, Writable: true}
 }
 
 func (p *PassThrough) SetEncoding(enc string) *PassThrough {
@@ -44,6 +75,7 @@ func (p *PassThrough) Destroy(_ ...rt.Value) *PassThrough {
 		p.sink = nil
 	}
 	p.ended = true
+	p.Destroyed, p.Readable, p.Writable = true, false, false
 	p.Emit("close")
 	return p
 }
@@ -65,7 +97,7 @@ func (p *PassThrough) Write(chunk rt.Value, _ ...rt.Value) bool {
 	return true
 }
 
-func (p *PassThrough) End(chunk ...rt.Value) {
+func (p *PassThrough) End(chunk ...rt.Value) *PassThrough {
 	if len(chunk) > 0 && !rt.IsUndefined(chunk[0]) {
 		p.Write(chunk[0])
 	}
@@ -74,8 +106,10 @@ func (p *PassThrough) End(chunk ...rt.Value) {
 		p.sink = nil
 	}
 	p.ended = true
+	p.Writable = false
 	p.Emit("end")
 	p.Emit("finish")
+	return p
 }
 
 // Chunks returns all written chunks as an AsyncGenerator for `for await`.
@@ -100,3 +134,10 @@ func ReadableFrom[T any](items *rt.Array[T]) *rt.AsyncGenerator[T] {
 		}
 	})
 }
+
+// ReadableFromWeb is Readable.fromWeb(webStream): the web stream (an async
+// iterable of chunks) is read as a Node stream.
+func ReadableFromWeb(web rt.Value, _ ...rt.Value) rt.Value { return web }
+
+// ReadableFrom is Readable.from(iterable).
+func ReadableFromIterable(iterable rt.Value, _ ...rt.Value) rt.Value { return rt.AsyncIterValues(iterable) }

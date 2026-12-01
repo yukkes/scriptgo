@@ -909,3 +909,56 @@ func ObjectKeysAny(v Value) []string {
 	}
 	return nil
 }
+
+// reflectNS is the global Reflect object, used dynamically.
+type reflectNS struct{}
+
+// Reflect is the global Reflect namespace.
+var Reflect = &reflectNS{}
+
+func (*reflectNS) HasMethod(name string) bool {
+	switch name {
+	case "get", "set", "has", "ownKeys", "apply", "deleteProperty", "getPrototypeOf", "defineProperty":
+		return true
+	}
+	return false
+}
+
+func (*reflectNS) CallMethod(name string, args ...Value) (Value, bool) {
+	arg := func(i int) Value {
+		if i < len(args) {
+			return args[i]
+		}
+		return Undefined
+	}
+	switch name {
+	case "get":
+		return GetIndex(arg(0), arg(1)), true
+	case "set":
+		SetIndex(arg(0), arg(1), arg(2))
+		return true, true
+	case "has":
+		return HasProp(arg(0), ToString(arg(1))), true
+	case "ownKeys":
+		return NewArray(ToValues(ObjectKeys(arg(0)).Items)...), true
+	case "apply":
+		return CallDynamic(arg(0), IterValues(arg(2))...), true
+	case "deleteProperty":
+		return DeleteProp(arg(0), ToString(arg(1))), true
+	case "getPrototypeOf":
+		return Null, true
+	case "defineProperty":
+		SetProp(arg(0), ToString(arg(1)), GetProp(arg(2), "value"))
+		return true, true
+	}
+	return nil, false
+}
+
+// IsArrayBufferView is ArrayBuffer.isView(v): typed arrays and DataViews.
+func IsArrayBufferView(v Value) bool {
+	switch v.(type) {
+	case *Bytes, *Int32Array, *Float32Array, *Uint16Array, *DataView:
+		return true
+	}
+	return false
+}
