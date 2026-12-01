@@ -32,6 +32,7 @@ type WorkspacePkg struct {
 	OutDir    string   `json:"outDir"`             // Output directory relative to -o
 	Entry     string   `json:"entry"`              // Optional entry TS file (marks package main)
 	Exclude   []string `json:"exclude,omitempty"`  // Relative paths/prefixes under Dir to skip
+	Tests     bool     `json:"tests,omitempty"`    // Include *.test.ts files (a test suite package)
 	Subpaths  []string `json:"subpaths,omitempty"` // Extra subdir patterns for wildcard imports (e.g. "providers", "components")
 }
 
@@ -216,13 +217,18 @@ func defaultNodeBindings() map[string]*BindingSpec {
 			Types:   map[string]string{"Hash": "*Hash"},
 			Dynamic: []string{"digest"},
 		},
-		"zlib":              {Package: "scriptgo/rt/node/zlib"},
-		"http":              {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
-		"https":             {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
-		"buffer":            {Package: "scriptgo/rt/node/buffer", Types: map[string]string{"Buffer": "*rt.Bytes"}},
-		"module":            {Package: "scriptgo/rt/node/module", Types: map[string]string{"RequireFunc": "*RequireFunc"}},
-		"perf_hooks":        {Package: "scriptgo/rt/node/perfhooks"},
-		"assert/strict":     {Package: "scriptgo/rt/node/assertstrict"},
+		"zlib":          {Package: "scriptgo/rt/node/zlib"},
+		"http":          {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
+		"https":         {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
+		"buffer":        {Package: "scriptgo/rt/node/buffer", Types: map[string]string{"Buffer": "*rt.Bytes"}},
+		"module":        {Package: "scriptgo/rt/node/module", Types: map[string]string{"RequireFunc": "*RequireFunc"}},
+		"perf_hooks":    {Package: "scriptgo/rt/node/perfhooks"},
+		"assert/strict": {Package: "scriptgo/rt/node/assertstrict"},
+		"assert":        {Package: "scriptgo/rt/node/assert", Dynamic: []string{"strict"}},
+		"test": {
+			Package: "scriptgo/rt/node/testrunner",
+			Types:   map[string]string{"TestContext": "*Context", "SuiteContext": "*Context", "MockTracker": "*MockTracker", "Mock": "*MockFunction"},
+		},
 		"string_decoder":    {Package: "scriptgo/rt/node/stringdecoder", Types: map[string]string{"StringDecoder": "*StringDecoder"}},
 		"timers/promises":   {Package: "scriptgo/rt/node/timerspromises"},
 		"readline/promises": {Package: "scriptgo/rt/node/readlinepromises", Types: map[string]string{"Interface": "*Interface"}},

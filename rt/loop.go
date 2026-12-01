@@ -15,6 +15,7 @@ type timerEntry struct {
 	due      time.Time
 	fn       func()
 	canceled bool
+	delay    time.Duration
 	stack    string // creation stack, kept only with SCRIPTGO_TRACE
 }
 
@@ -89,11 +90,8 @@ func SetTimeout(fn func(), delayMs ...float64) float64 {
 	}
 	loop.nextID++
 	id := loop.nextID
-	t := &timerEntry{
-		id:  id,
-		due: time.Now().Add(time.Duration(ms * float64(time.Millisecond))),
-		fn:  fn,
-	}
+	d := time.Duration(ms * float64(time.Millisecond))
+	t := &timerEntry{id: id, due: time.Now().Add(d), fn: fn, delay: d}
 	if traceThrows {
 		t.stack = string(debug.Stack())
 	}
@@ -285,6 +283,16 @@ func UnrefTimer(id float64) {
 		loop.unref = map[float64]bool{}
 	}
 	loop.unref[id] = true
+}
+
+// RefreshTimer restarts a pending timeout's delay from now
+// (timeout.refresh()).
+func RefreshTimer(id float64) {
+	for _, t := range loop.timers {
+		if t.id == id && !t.canceled {
+			t.due = time.Now().Add(t.delay)
+		}
+	}
 }
 
 // RefTimer undoes UnrefTimer (timeout.ref()).

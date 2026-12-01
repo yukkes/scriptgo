@@ -188,7 +188,12 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 			name = e.plan.nameOf(d)
 		}
 		if init := d.Initializer(); init != nil {
-			v := e.coerce(e.expr(init), t, init)
+			var v string
+			if t == Dyn && e.missingElementLocal(d) {
+				v = e.maybeMissing(init).c
+			} else {
+				v = e.coerce(e.expr(init), t, init)
+			}
 			if top || e.predeclared[d] {
 				e.line("%s = %s", name, v)
 			} else if ast.IsArrowFunction(init) || ast.IsFunctionExpression(init) || e.refersTo(init, sym) {

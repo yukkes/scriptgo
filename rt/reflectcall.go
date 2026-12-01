@@ -179,7 +179,8 @@ func funcMethod(fn Value, name string, args []Value) (Value, bool) {
 func asFunc[T any](v Value) (T, bool) {
 	var zero T
 	t := reflect.TypeOf((*T)(nil)).Elem()
-	if t.Kind() != reflect.Func || reflect.ValueOf(v).Kind() != reflect.Func {
+	_, callable := v.(Callable)
+	if t.Kind() != reflect.Func || reflect.ValueOf(v).Kind() != reflect.Func && !callable {
 		return zero, false
 	}
 	return adaptFunc(v, t).Interface().(T), true
@@ -232,3 +233,7 @@ func RegisterAs[T any](f func(Value) T) {
 	t := reflect.TypeOf((*T)(nil)).Elem()
 	fromDyn[t] = func(v Value) reflect.Value { return reflect.ValueOf(f(v)) }
 }
+
+// Callable is a function object with properties (a mock function, a
+// function with fields): called through Call.
+type Callable interface{ Call(args ...Value) Value }

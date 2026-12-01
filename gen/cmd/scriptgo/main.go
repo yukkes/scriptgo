@@ -257,7 +257,7 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 				}
 				return nil
 			}
-			if strings.HasSuffix(path, ".ts") && !strings.HasSuffix(path, ".test.ts") {
+			if strings.HasSuffix(path, ".ts") && (w.Tests || !strings.HasSuffix(path, ".test.ts")) {
 				abs, _ := filepath.Abs(path)
 				allFiles = append(allFiles, abs)
 			}

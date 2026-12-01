@@ -643,6 +643,14 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			if isProxyVariable(d) {
 				declT = Dyn
 			}
+			if e.missingElementLocal(d) {
+				// Undefined while it is tested for undefined; elsewhere the
+				// element type TypeScript gives it.
+				if e.rawMissing || declT == "" || declT == Dyn {
+					return expr{c: name, t: Dyn}
+				}
+				return expr{c: e.coerce(expr{c: name, t: Dyn}, declT, n), t: declT}
+			}
 			if declT == "" {
 				declT = Dyn
 			}
@@ -1756,6 +1764,12 @@ func (e *Emitter) maybeMissing(n *ast.Node) expr {
 	for ast.IsParenthesizedExpression(x) {
 		x = x.Expression()
 	}
+	if ast.IsIdentifier(x) {
+		saved := e.rawMissing
+		e.rawMissing = true
+		defer func() { e.rawMissing = saved }()
+		return e.expr(x)
+	}
 	if ast.IsElementAccessExpression(x) && !ast.IsOptionalChain(x) {
 		obj := e.expr(x.Expression())
 		arg := x.AsElementAccessExpression().ArgumentExpression
@@ -1863,39 +1877,37 @@ func (e *Emitter) deleteExpr(n *ast.Node) expr {
 	return expr{}
 }
 
+// templateRaw is the raw text of a template part, as the source spells it
+// (String.raw and a tag's strings.raw): the text between ` or } and ` or
+// ${, with line endings normalized to \n.
+func (e *Emitter) templateRaw(n *ast.Node) string {
+	src := scanner.GetSourceTextOfNodeFromSourceFile(ast.GetSourceFileOfNode(n), n, false)
+	src = strings.TrimPrefix(src, "`")
+	src = strings.TrimPrefix(src, "}")
+	if strings.HasSuffix(src, "${") {
+		src = src[:len(src)-2]
+	} else {
+		src = strings.TrimSuffix(src, "`")
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(src, "\r\n", "\n"), "\r", "\n")
+}
+
 func (e *Emitter) taggedTemplate(n *ast.Node) expr {
 	tt := n.AsTaggedTemplateExpression()
 	var parts, rawParts []string
 	var exprArgs []*ast.Node
 	if tt.Template.Kind == ast.KindNoSubstitutionTemplateLiteral {
 		parts = append(parts, strconv.Quote(tt.Template.Text()))
-		raw := tt.Template.AsNoSubstitutionTemplateLiteral().RawText
-		if raw == "" {
-			raw = tt.Template.Text()
-		}
-		rawParts = append(rawParts, strconv.Quote(raw))
+		rawParts = append(rawParts, strconv.Quote(e.templateRaw(tt.Template)))
 	} else if ast.IsTemplateExpression(tt.Template) {
 		te := tt.Template.AsTemplateExpression()
 		parts = append(parts, strconv.Quote(te.Head.Text()))
-		rawH := te.Head.AsTemplateHead().RawText
-		if rawH == "" {
-			rawH = te.Head.Text()
-		}
-		rawParts = append(rawParts, strconv.Quote(rawH))
+		rawParts = append(rawParts, strconv.Quote(e.templateRaw(te.Head)))
 		for _, span := range te.TemplateSpans.Nodes {
 			sp := span.AsTemplateSpan()
 			exprArgs = append(exprArgs, sp.Expression)
 			parts = append(parts, strconv.Quote(sp.Literal.Text()))
-			var rawL string
-			if sp.Literal.Kind == ast.KindTemplateMiddle {
-				rawL = sp.Literal.AsTemplateMiddle().RawText
-			} else if sp.Literal.Kind == ast.KindTemplateTail {
-				rawL = sp.Literal.AsTemplateTail().RawText
-			}
-			if rawL == "" {
-				rawL = sp.Literal.Text()
-			}
-			rawParts = append(rawParts, strconv.Quote(rawL))
+			rawParts = append(rawParts, strconv.Quote(e.templateRaw(sp.Literal)))
 		}
 	} else {
 		e.fail(n, "tagged template")

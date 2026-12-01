@@ -43,6 +43,57 @@ func (e *Emitter) memberPropGoName(nameNode *ast.Node) string {
 }
 
 // dynamicImport emits `import("...")` as a Promise resolving to a module namespace object.
+// foreignDynamicImport is import() of a module of an earlier workspace
+// package: its namespace object, from that package's exported names.
+func (e *Emitter) foreignDynamicImport(sym *ast.Symbol, sf *ast.SourceFile) (expr, bool) {
+	if e.plan.ws == nil {
+		return expr{}, false
+	}
+	owner := e.plan.ws.byFile[sf]
+	if owner == nil || owner == e.plan || owner.wsIndex > e.plan.wsIndex {
+		return expr{}, false
+	}
+	mod := owner.byFile[sf]
+	if mod == nil {
+		return expr{}, false
+	}
+	e.useAlias(owner.wsAlias, owner.goPackage)
+	var kv []string
+	for _, exp := range e.c.GetExportsOfModule(sym) {
+		ed := owner.declarationOf(exp)
+		if ed == nil {
+			continue
+		}
+		if exp.Flags&ast.SymbolFlagsAlias == 0 {
+		} else if target := e.c.GetAliasedSymbol(exp); target != nil && target != exp {
+			if td := owner.declarationOf(target); td != nil {
+				ed = td
+			}
+		}
+		if e.plan.ws.byFile[ast.GetSourceFileOfNode(ed)] != owner {
+			continue
+		}
+		goName := owner.nameOf(ed)
+		if goName == "" {
+			continue
+		}
+		goName = owner.wsAlias + "." + goName
+		if ast.IsClassDeclaration(ed) {
+			if len(ed.TypeParameters()) > 0 || owner.classes[ed] == "" {
+				continue
+			}
+			goName = "rt.Value(" + owner.wsAlias + ".New" + owner.classes[ed] + ")"
+		} else if ast.IsInterfaceDeclaration(ed) || ast.IsTypeAliasDeclaration(ed) {
+			continue
+		}
+		kv = append(kv, strconv.Quote(exp.Name), goName)
+	}
+	return expr{
+		c: "func() *rt.Promise[rt.Value] { " + owner.wsAlias + "." + mod.InitFunc + "(); return rt.PromiseResolve[rt.Value](rt.NewObject(" + strings.Join(kv, ", ") + ")) }()",
+		t: "*rt.Promise[rt.Value]",
+	}, true
+}
+
 func (e *Emitter) dynamicImport(args []*ast.Node, n *ast.Node) expr {
 	if len(args) == 0 {
 		return expr{c: "rt.PromiseReject[rt.Value](rt.NewError(\"empty dynamic import\"))", t: "*rt.Promise[rt.Value]"}
@@ -52,6 +103,9 @@ func (e *Emitter) dynamicImport(args []*ast.Node, n *ast.Node) expr {
 		// Resolve local program module via checker's module symbol if present.
 		if sym := e.c.GetSymbolAtLocation(args[0]); sym != nil {
 			if d := e.plan.declarationOf(sym); d != nil && ast.IsSourceFile(d) {
+				if r, ok := e.foreignDynamicImport(sym, d.AsSourceFile()); ok {
+					return r
+				}
 				if mod := e.plan.byFile[d.AsSourceFile()]; mod != nil {
 					var kv []string
 					if exports := e.c.GetExportsOfModule(sym); exports != nil {
@@ -120,6 +174,24 @@ func (e *Emitter) call(n *ast.Node) expr {
 	}
 	if callee.Kind == ast.KindImportKeyword {
 		return e.dynamicImport(args, n)
+	}
+	// x[Symbol.iterator]() on a built-in iterable: a generator of its elements.
+	if ast.IsElementAccessExpression(callee) && len(args) == 0 && !ast.IsOptionalChain(callee) {
+		if key := callee.AsElementAccessExpression().ArgumentExpression; ast.IsPropertyAccessExpression(key) &&
+			key.Name().Text() == "iterator" && ast.IsIdentifier(key.Expression()) && key.Expression().Text() == "Symbol" {
+			elem := ""
+			if ret := e.goTypeOf(n); hasPrefix(ret, "*rt.Generator[") {
+				elem = ret[len("*rt.Generator[") : len(ret)-1]
+			} else if ta := e.c.GetTypeArguments(e.typeOf(n)); len(ta) > 0 {
+				elem = e.m.goType(ta[0])
+			}
+			if elem == "" {
+				elem = Dyn
+			}
+			if obj := e.expr(callee.Expression()); e.plan.structOf(obj.t) == nil {
+				return expr{c: "rt.IterGenerator[" + elem + "](" + e.coerce(obj, Dyn, callee.Expression()) + ")", t: "*rt.Generator[" + elem + "]"}
+			}
+		}
 	}
 	// C.prototype.m.call(obj, ...args) / .apply(obj, args): m called on obj.
 	if ast.IsPropertyAccessExpression(callee) && len(args) > 0 {

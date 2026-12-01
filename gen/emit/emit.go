@@ -50,6 +50,10 @@ type tryCtx struct {
 
 // Emitter translates one source file.
 type Emitter struct {
+	// missingLocals caches missingElementLocal per declaration.
+	missingLocals map[*ast.Node]bool
+	// rawMissing: an identifier is read as the raw value (undefined test).
+	rawMissing bool
 	Unsupported []Unsupported
 	TypedExprs  int
 	DynExprs    int
@@ -150,7 +154,20 @@ func (e *Emitter) fail(n *ast.Node, kind string) {
 	panic(unhandled{})
 }
 
-func (e *Emitter) typeOf(n *ast.Node) *checker.Type { return e.c.GetTypeAtLocation(n) }
+func (e *Emitter) typeOf(n *ast.Node) *checker.Type {
+	t := e.c.GetTypeAtLocation(n)
+	if t != nil && t.Flags()&checker.TypeFlagsNever != 0 && (ast.IsPropertyAccessExpression(n) || ast.IsIdentifier(n)) {
+		// Narrowed to never by contradicting assertions (assert.strictEqual
+		// narrows `x.p` to each expected value in turn, and a method call
+		// between them does not reset it): the declared type still holds.
+		if sym := e.c.GetSymbolAtLocation(n); sym != nil && sym.Flags&(ast.SymbolFlagsProperty|ast.SymbolFlagsVariable|ast.SymbolFlagsAccessor) != 0 {
+			if dt := e.c.GetTypeOfSymbol(sym); dt != nil && dt.Flags()&checker.TypeFlagsNever == 0 {
+				return dt
+			}
+		}
+	}
+	return t
+}
 
 func (e *Emitter) goTypeOf(n *ast.Node) string { return e.m.goType(e.typeOf(n)) }
 
@@ -372,10 +389,103 @@ func (e *Emitter) declaredType(d *ast.Node) string {
 	if isProxyVariable(d) {
 		return Dyn
 	}
+	if e.missingElementLocal(d) {
+		return Dyn
+	}
 	if t := e.m.goType(e.c.GetTypeAtLocation(d.Name())); t != "" {
 		return t
 	}
 	return Dyn
+}
+
+// missingElementLocal reports an unannotated variable initialized with an
+// element of a record or array (`const v = map[key]`) that the program then
+// tests for undefined or null: TypeScript types it as the element type, but
+// it holds undefined when the key is absent, so it is a dynamic value
+// initialized through maybeMissing.
+func (e *Emitter) missingElementLocal(d *ast.Node) bool {
+	if !ast.IsVariableDeclaration(d) || d.Type() != nil || !ast.IsIdentifier(d.Name()) ||
+		d.Parent == nil || d.Parent.Flags&ast.NodeFlagsConst == 0 {
+		return false
+	}
+	init := d.Initializer()
+	for init != nil && ast.IsParenthesizedExpression(init) {
+		init = init.Expression()
+	}
+	if init == nil || ast.IsOptionalChain(init) {
+		return false
+	}
+	var obj *ast.Node
+	switch {
+	case ast.IsElementAccessExpression(init):
+		obj = init.Expression()
+		if t := e.m.goType(e.typeOf(obj)); !hasPrefix(t, "*rt.Record[") && !hasPrefix(t, "*rt.Array[") {
+			return false
+		}
+	case ast.IsPropertyAccessExpression(init):
+		obj = init.Expression()
+		if t := e.m.goType(e.typeOf(obj)); !hasPrefix(t, "*rt.Record[") {
+			return false
+		}
+	default:
+		return false
+	}
+	if t := e.m.goType(e.c.GetTypeAtLocation(d.Name())); t == Dyn || t == "" || strings.HasPrefix(t, "*") && !strings.HasPrefix(t, "*rt.") {
+		// Dynamic already, or a pointer whose nil is undefined.
+		return false
+	}
+	sym := e.c.GetSymbolAtLocation(d.Name())
+	scope := d.Parent
+	for scope != nil && !ast.IsBlock(scope) && !ast.IsSourceFile(scope) {
+		scope = scope.Parent
+	}
+	if sym == nil || scope == nil {
+		return false
+	}
+	if v, ok := e.missingLocals[d]; ok {
+		return v
+	}
+	isSym := func(x *ast.Node) bool {
+		for x != nil && ast.IsParenthesizedExpression(x) {
+			x = x.Expression()
+		}
+		return x != nil && ast.IsIdentifier(x) && e.c.GetSymbolAtLocation(x) == sym
+	}
+	isNullish := func(x *ast.Node) bool {
+		return x.Kind == ast.KindNullKeyword || ast.IsIdentifier(x) && x.Text() == "undefined" ||
+			ast.IsVoidExpression(x)
+	}
+	found := false
+	var visit func(x *ast.Node) bool
+	visit = func(x *ast.Node) bool {
+		if found {
+			return true
+		}
+		if ast.IsBinaryExpression(x) {
+			be := x.AsBinaryExpression()
+			switch be.OperatorToken.Kind {
+			case ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken, ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken:
+				if isSym(be.Left) && isNullish(be.Right) || isSym(be.Right) && isNullish(be.Left) {
+					found = true
+				}
+			case ast.KindQuestionQuestionToken:
+				if isSym(be.Left) {
+					found = true
+				}
+			}
+		}
+		if ast.IsTypeOfExpression(x) && isSym(x.Expression()) {
+			found = true
+		}
+		x.ForEachChild(visit)
+		return found
+	}
+	visit(scope)
+	if e.missingLocals == nil {
+		e.missingLocals = map[*ast.Node]bool{}
+	}
+	e.missingLocals[d] = found
+	return found
 }
 
 // ---- declarations -----------------------------------------------------

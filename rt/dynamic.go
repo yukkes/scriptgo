@@ -224,6 +224,21 @@ func CallMethod(v Value, name string, args ...Value) Value {
 		return res
 	}
 	switch x := v.(type) {
+	case float64:
+		// A timer id (setTimeout's result) used as Node's Timeout object.
+		switch name {
+		case "unref":
+			UnrefTimer(x)
+			return x
+		case "ref":
+			RefTimer(x)
+			return x
+		case "hasRef":
+			return !loop.unref[x]
+		case "refresh":
+			RefreshTimer(x)
+			return x
+		}
 	case string:
 		switch name {
 		case "toLowerCase":

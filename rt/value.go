@@ -88,6 +88,9 @@ func TypeOf(v Value) string {
 	if isFuncValue(v) {
 		return "function"
 	}
+	if _, ok := v.(Callable); ok {
+		return "function"
+	}
 	return "object"
 }
 

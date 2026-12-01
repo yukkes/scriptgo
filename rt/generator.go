@@ -471,3 +471,46 @@ func (r *StreamReader[T]) CallMethod(name string, args ...Value) (Value, bool) {
 	}
 	return nil, false
 }
+
+// IterGenerator is v[Symbol.iterator]() on a built-in iterable (an array, a
+// string, Intl segments, a Map or Set, an iterator): a generator of its
+// elements, converted to T.
+func IterGenerator[T any](v Value) *Generator[T] {
+	if g, ok := v.(*Generator[T]); ok {
+		return g
+	}
+	return NewGenerator(func(yield func(T)) {
+		if it, ok := dynIterOf(v, false); ok {
+			defer it.closeDyn()
+			for {
+				x, ok := it.nextDyn()
+				if !ok {
+					return
+				}
+				yield(As[T](x))
+			}
+		}
+		for _, x := range IterValues(v) {
+			yield(As[T](x))
+		}
+	})
+}
+
+func (g *Generator[T]) HasMethod(name string) bool {
+	switch name {
+	case "next", "return":
+		return true
+	}
+	return false
+}
+
+func (g *Generator[T]) CallMethod(name string, args ...Value) (Value, bool) {
+	switch name {
+	case "next":
+		return g.Next(), true
+	case "return":
+		g.Close()
+		return NewObject("value", Undefined, "done", true), true
+	}
+	return nil, false
+}

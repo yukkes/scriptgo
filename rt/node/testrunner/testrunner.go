@@ -1,0 +1,323 @@
+// Package testrunner is node:test: describe/it/test register tests while a
+// test file's top-level code runs, and Run executes them on the event loop
+// in order, as `node --test` does for one file.
+package testrunner
+
+import (
+	"fmt"
+	"runtime/debug"
+	"strings"
+
+	"scriptgo/rt"
+)
+
+type suite struct {
+	name                  string
+	parent                *suite
+	skip, todo, only      bool
+	children              []any // *suite or *test
+	before, after         []rt.Value
+	beforeEach, afterEach []rt.Value
+}
+
+type test struct {
+	name             string
+	fn               rt.Value
+	skip, todo, only bool
+}
+
+// Result is the outcome of one test.
+type Result struct {
+	Name    string // suite names and the test name, joined by " > "
+	Err     rt.Value
+	Skipped bool
+	Todo    bool
+}
+
+var (
+	root    = &suite{}
+	current = root
+	anyOnly bool
+)
+
+// Exclude names tests ("suite > test") not to run, with the reason: they
+// count as skipped.
+var Exclude = map[string]string{}
+
+// Reset forgets all registered tests (between test files).
+func Reset() { root = &suite{}; current = root; anyOnly = false }
+
+type flags struct{ skip, todo, only bool }
+
+// parse reads (name?, options?, fn?) as node:test does.
+func parse(args []rt.Value, f flags) (string, rt.Value, flags) {
+	name := ""
+	var fn rt.Value
+	for _, a := range args {
+		switch x := a.(type) {
+		case string:
+			name = x
+		default:
+			if rt.TypeOf(a) == "function" {
+				fn = a
+				if name == "" {
+					name = rt.ToString(rt.GetProp(a, "name"))
+				}
+			} else if !rt.IsNullish(a) {
+				if v := rt.GetProp(a, "skip"); rt.Truthy(v) {
+					f.skip = true
+				}
+				if v := rt.GetProp(a, "todo"); rt.Truthy(v) {
+					f.todo = true
+				}
+				if v := rt.GetProp(a, "only"); rt.Truthy(v) {
+					f.only = true
+				}
+			}
+		}
+	}
+	return name, fn, f
+}
+
+func describe(f flags, args []rt.Value) {
+	name, fn, f := parse(args, f)
+	s := &suite{name: name, parent: current, skip: f.skip, todo: f.todo, only: f.only}
+	if f.only {
+		anyOnly = true
+	}
+	current.children = append(current.children, s)
+	if fn != nil {
+		prev := current
+		current = s
+		defer func() { current = prev }()
+		rt.AwaitValue(rt.CallDynamic(fn, rt.NewObject()))
+	}
+}
+
+func addTest(f flags, args []rt.Value) {
+	name, fn, f := parse(args, f)
+	if f.only {
+		anyOnly = true
+	}
+	if fn == nil && !f.skip {
+		f.todo = true
+	}
+	current.children = append(current.children, &test{name: name, fn: fn, skip: f.skip, todo: f.todo, only: f.only})
+}
+
+// SuiteFn is describe / suite: callable, with .skip, .todo and .only.
+type SuiteFn func(args ...rt.Value)
+
+func (SuiteFn) Skip(args ...rt.Value) { describe(flags{skip: true}, args) }
+func (SuiteFn) Todo(args ...rt.Value) { describe(flags{todo: true}, args) }
+func (SuiteFn) Only(args ...rt.Value) { describe(flags{only: true}, args) }
+
+// TestFn is it / test: callable, with .skip, .todo and .only.
+type TestFn func(args ...rt.Value)
+
+func (TestFn) Skip(args ...rt.Value) { addTest(flags{skip: true}, args) }
+func (TestFn) Todo(args ...rt.Value) { addTest(flags{todo: true}, args) }
+func (TestFn) Only(args ...rt.Value) { addTest(flags{only: true}, args) }
+
+var (
+	Describe SuiteFn = func(args ...rt.Value) { describe(flags{}, args) }
+	Suite             = Describe
+	It       TestFn  = func(args ...rt.Value) { addTest(flags{}, args) }
+	Test              = It
+)
+
+// Default is the default export: test.
+func Default(args ...rt.Value) { addTest(flags{}, args) }
+
+func Before(fn rt.Value, _ ...rt.Value)     { current.before = append(current.before, fn) }
+func After(fn rt.Value, _ ...rt.Value)      { current.after = append(current.after, fn) }
+func BeforeEach(fn rt.Value, _ ...rt.Value) { current.beforeEach = append(current.beforeEach, fn) }
+func AfterEach(fn rt.Value, _ ...rt.Value)  { current.afterEach = append(current.afterEach, fn) }
+
+// call runs a test function or hook, awaiting what it returns, and returns
+// what it throws.
+func call(fn rt.Value, args ...rt.Value) (err rt.Value) {
+	defer func() {
+		// A Go runtime error (a nil dereference in converted code) fails
+		// the test rather than the run.
+		if r := recover(); r != nil {
+			if th, ok := r.(*rt.Thrown); ok {
+				err = th.Value
+				return
+			}
+			err = rt.NewError(fmt.Sprintf("Go panic: %v\n%s", r, debug.Stack()))
+		}
+	}()
+	rt.Try(func() {
+		rt.AwaitValue(rt.CallDynamic(fn, args...))
+	}, func(e rt.Value) { err = e; if err == nil { err = rt.Undefined } }, nil)
+	return err
+}
+
+// Run runs the registered tests in order and returns their results. It
+// runs on the event loop (inside rt.RunAsync).
+func Run() []Result {
+	var out []Result
+	runSuite(root, nil, false, &out)
+	return out
+}
+
+func hasOnly(s *suite) bool {
+	if s.only {
+		return true
+	}
+	for _, c := range s.children {
+		switch x := c.(type) {
+		case *suite:
+			if hasOnly(x) {
+				return true
+			}
+		case *test:
+			if x.only {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func runSuite(s *suite, path []string, skipped bool, out *[]Result) {
+	if s.name != "" {
+		path = append(append([]string(nil), path...), s.name)
+	}
+	skipped = skipped || s.skip || s.todo
+	if !skipped {
+		for _, h := range s.before {
+			if err := call(h); err != nil {
+				*out = append(*out, Result{Name: strings.Join(append(path, "before"), " > "), Err: err})
+				skipped = true
+			}
+		}
+	}
+	for _, c := range s.children {
+		switch x := c.(type) {
+		case *suite:
+			if anyOnly && !hasOnly(x) && !s.only {
+				continue
+			}
+			runSuite(x, path, skipped, out)
+		case *test:
+			if anyOnly && !x.only && !s.only {
+				continue
+			}
+			name := strings.Join(append(path, x.name), " > ")
+			if _, ex := Exclude[name]; ex || skipped || x.skip || x.todo || x.fn == nil {
+				*out = append(*out, Result{Name: name, Skipped: true, Todo: x.todo})
+				continue
+			}
+			*out = append(*out, runTest(s, x, name))
+		}
+	}
+	if !skipped {
+		for _, h := range s.after {
+			if err := call(h); err != nil {
+				*out = append(*out, Result{Name: strings.Join(append(path, "after"), " > "), Err: err})
+			}
+		}
+	}
+}
+
+func eachHooks(s *suite, after bool) []rt.Value {
+	var chain []*suite
+	for x := s; x != nil; x = x.parent {
+		chain = append(chain, x)
+	}
+	var hooks []rt.Value
+	if after {
+		for _, x := range chain {
+			hooks = append(hooks, x.afterEach...)
+		}
+	} else {
+		for i := len(chain) - 1; i >= 0; i-- {
+			hooks = append(hooks, chain[i].beforeEach...)
+		}
+	}
+	return hooks
+}
+
+func runTest(s *suite, t *test, name string) Result {
+	ctx := newContext(t.name)
+	var err rt.Value
+	for _, h := range eachHooks(s, false) {
+		if err = call(h, ctx); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		err = call(t.fn, ctx)
+	}
+	for _, h := range ctx.after {
+		if e := call(h); e != nil && err == nil {
+			err = e
+		}
+	}
+	for _, h := range eachHooks(s, true) {
+		if e := call(h, ctx); e != nil && err == nil {
+			err = e
+		}
+	}
+	ctx.Mock.RestoreAll()
+	if ctx.skipped {
+		return Result{Name: name, Skipped: true}
+	}
+	return Result{Name: name, Err: err}
+}
+
+// Context is the TestContext a test function receives.
+type Context struct {
+	Name    string
+	Mock    *MockTracker
+	after   []rt.Value
+	skipped bool
+}
+
+func newContext(name string) *Context { return &Context{Name: name, Mock: newMockTracker()} }
+
+func (c *Context) GetField(name string) (rt.Value, bool) {
+	switch name {
+	case "name":
+		return c.Name, true
+	case "mock":
+		return c.Mock, true
+	}
+	return nil, false
+}
+func (c *Context) SetField(string, rt.Value) bool { return false }
+func (c *Context) HasMethod(name string) bool {
+	switch name {
+	case "skip", "todo", "diagnostic", "after", "plan", "test":
+		return true
+	}
+	return false
+}
+func (c *Context) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
+	switch name {
+	case "skip", "todo":
+		c.skipped = true
+		return rt.Undefined, true
+	case "diagnostic", "plan":
+		return rt.Undefined, true
+	case "after":
+		if len(args) > 0 {
+			c.after = append(c.after, args[0])
+		}
+		return rt.Undefined, true
+	case "test":
+		// A subtest runs now, as part of this test.
+		_, fn, f := parse(args, flags{})
+		return rt.RunAsyncVoid(func() {
+			if fn == nil || f.skip || f.todo {
+				return
+			}
+			if err := call(fn, newContext("")); err != nil {
+				rt.Throw(err)
+			}
+		}), true
+	}
+	return nil, false
+}
