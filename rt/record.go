@@ -36,6 +36,10 @@ func (r *Record[V]) get(k string) V {
 		}
 		return As[V](v)
 	}
+	if r.m == nil {
+		var zero V
+		return zero
+	}
 	return r.m.Get(k)
 }
 
@@ -43,7 +47,7 @@ func (r *Record[V]) has(k string) bool {
 	if r.obj != nil {
 		return r.obj.Has(k)
 	}
-	return r.m.Has(k)
+	return r.m != nil && r.m.Has(k)
 }
 
 // NewRecord builds a record from an object literal's keys and values.
@@ -79,6 +83,10 @@ func (r *Record[V]) Set(k string, v V) {
 		r.obj.Put(k, v)
 		return
 	}
+	if r.m == nil {
+		// A zero Record (reflect.New in reshape).
+		r.m = NewMap[string, V]()
+	}
 	r.m.Set(k, v)
 }
 
@@ -87,7 +95,9 @@ func (r *Record[V]) Delete(k string) bool {
 	if r.obj != nil {
 		return r.obj.Delete(k)
 	}
-	r.m.Delete(k)
+	if r.m != nil {
+		r.m.Delete(k)
+	}
 	return true
 }
 
@@ -137,7 +147,7 @@ func (r *Record[V]) keys() []string {
 		for _, k := range r.obj.keys {
 			add(k)
 		}
-	} else {
+	} else if r.m != nil {
 		r.m.Entries(func(k string, _ V) bool {
 			add(k)
 			return true

@@ -448,3 +448,17 @@ func Fetch(rawURL string, init ...rt.Value) *rt.Promise[*Response] {
 		}, nil
 	})
 }
+
+// ToHTTPResponse is r as a *http.Response, for Go code that reads a
+// response a JS fetch function returned (an SDK given a custom fetch).
+func (r *Response) ToHTTPResponse() *http.Response {
+	body := r.rawBody
+	if body == nil {
+		body = io.NopCloser(bytes.NewReader(nil))
+	}
+	h := http.Header{}
+	if r.Headers != nil {
+		h = r.Headers.h.Clone()
+	}
+	return &http.Response{StatusCode: int(r.Status), Status: r.StatusText, Header: h, Body: body}
+}
