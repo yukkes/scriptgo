@@ -182,4 +182,3 @@ func (e ExpectFn) Unreachable(args ...rt.Value) rt.Value {
 	r, _ := e.CallMethod("unreachable", args...)
 	return r
 }
-
