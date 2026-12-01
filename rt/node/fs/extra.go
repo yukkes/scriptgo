@@ -363,3 +363,21 @@ func GlobSync(pattern rt.Value, opts ...rt.Value) *rt.Array[string] {
 	}
 	return rt.FromSlice(out)
 }
+
+var fsModule rt.Value
+
+func init() {
+	rt.RegisterBuiltinModule("fs", func() rt.Value {
+		if fsModule == nil {
+			fsModule = rt.NewObject(
+				"readFileSync", ReadFileSync, "writeFileSync", WriteFileSync, "appendFileSync", AppendFileSync,
+				"existsSync", ExistsSync, "statSync", StatSync, "lstatSync", LstatSync, "readdirSync", ReaddirSync,
+				"mkdirSync", MkdirSync, "rmSync", RmSync, "unlinkSync", UnlinkSync, "renameSync", RenameSync,
+				"realpathSync", RealpathSync, "copyFileSync", CopyFileSync, "accessSync", AccessSync,
+				"openSync", OpenSync, "closeSync", CloseSync, "readSync", ReadSync, "writeSync", WriteSync,
+				"constants", Constants,
+			)
+		}
+		return fsModule
+	})
+}

@@ -162,8 +162,6 @@ func watchResize() {
 	})
 }
 
-
-
 // StreamReader is process.stdin: data is read on a background goroutine
 // while a "data" listener is attached and the stream is not paused.
 type StreamReader struct {

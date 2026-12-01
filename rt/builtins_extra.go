@@ -328,14 +328,19 @@ func (a *BigInt) Pow(b *BigInt) *BigInt {
 	}
 	return &BigInt{V: new(big.Int).Exp(a.V, b.V, nil)}
 }
-func (a *BigInt) Neg() *BigInt          { return &BigInt{V: new(big.Int).Neg(a.V)} }
+func (a *BigInt) Neg() *BigInt             { return &BigInt{V: new(big.Int).Neg(a.V)} }
 func (a *BigInt) BitAnd(b *BigInt) *BigInt { return &BigInt{V: new(big.Int).And(a.V, b.V)} }
 func (a *BigInt) BitOr(b *BigInt) *BigInt  { return &BigInt{V: new(big.Int).Or(a.V, b.V)} }
 func (a *BigInt) BitXor(b *BigInt) *BigInt { return &BigInt{V: new(big.Int).Xor(a.V, b.V)} }
 func (a *BigInt) Lsh(b *BigInt) *BigInt    { return &BigInt{V: new(big.Int).Lsh(a.V, uint(b.V.Uint64()))} }
 func (a *BigInt) Rsh(b *BigInt) *BigInt    { return &BigInt{V: new(big.Int).Rsh(a.V, uint(b.V.Uint64()))} }
 func (a *BigInt) Cmp(b *BigInt) int        { return a.V.Cmp(b.V) }
-func (a *BigInt) Eq(b *BigInt) bool        { return a.V.Cmp(b.V) == 0 }
+func (a *BigInt) Eq(b *BigInt) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.V.Cmp(b.V) == 0
+}
 
 // WeakMap is a minimal JS WeakMap backed by OrderedMap.
 type WeakMap[K any, V any] struct {
@@ -346,7 +351,7 @@ func NewWeakMap[K any, V any]() *WeakMap[K, V] {
 	return &WeakMap[K, V]{m: NewMap[K, V]()}
 }
 
-func (w *WeakMap[K, V]) Get(k K) V         { return w.m.Get(k) }
+func (w *WeakMap[K, V]) Get(k K) V          { return w.m.Get(k) }
 func (w *WeakMap[K, V]) GetValue(k K) Value { return w.m.GetValue(k) }
 func (w *WeakMap[K, V]) Set(k K, v V) *WeakMap[K, V] {
 	w.m.Set(k, v)
@@ -633,9 +638,20 @@ func NewUint16Array(arg ...Value) *Uint16Array {
 	return &Uint16Array{Data: out}
 }
 
-func (u *Uint16Array) Length() float64          { return float64(len(u.Data)) }
-func (u *Uint16Array) At(i float64) float64     { idx := int(i); if idx < 0 || idx >= len(u.Data) { return 0 }; return float64(u.Data[idx]) }
-func (u *Uint16Array) Set(i float64, v float64) { idx := int(i); if idx >= 0 && idx < len(u.Data) { u.Data[idx] = uint16(v) } }
+func (u *Uint16Array) Length() float64 { return float64(len(u.Data)) }
+func (u *Uint16Array) At(i float64) float64 {
+	idx := int(i)
+	if idx < 0 || idx >= len(u.Data) {
+		return 0
+	}
+	return float64(u.Data[idx])
+}
+func (u *Uint16Array) Set(i float64, v float64) {
+	idx := int(i)
+	if idx >= 0 && idx < len(u.Data) {
+		u.Data[idx] = uint16(v)
+	}
+}
 
 // Blob is a minimal Web/Node Blob container.
 type Blob struct {
@@ -673,9 +689,11 @@ func NewBlob(parts ...Value) *Blob {
 	return &Blob{Data: data, Type: typ, Size: float64(len(data))}
 }
 
-func (b *Blob) Text() *Promise[string]         { return PromiseResolve(string(b.Data)) }
-func (b *Blob) ArrayBuffer() *Promise[*Bytes]  { return PromiseResolve(BytesFromSlice(append([]byte(nil), b.Data...), false)) }
-func (b *Blob) Bytes() *Promise[*Bytes]        { return b.ArrayBuffer() }
+func (b *Blob) Text() *Promise[string] { return PromiseResolve(string(b.Data)) }
+func (b *Blob) ArrayBuffer() *Promise[*Bytes] {
+	return PromiseResolve(BytesFromSlice(append([]byte(nil), b.Data...), false))
+}
+func (b *Blob) Bytes() *Promise[*Bytes] { return b.ArrayBuffer() }
 
 // NumberToPrecision implements Number.prototype.toPrecision(digits?).
 func NumberToPrecision(n float64, digits ...float64) string {
@@ -716,7 +734,7 @@ type WeakSet[T any] struct {
 	s *OrderedSet[T]
 }
 
-func NewWeakSet[T any]() *WeakSet[T]     { return &WeakSet[T]{s: NewSet[T]()} }
+func NewWeakSet[T any]() *WeakSet[T]      { return &WeakSet[T]{s: NewSet[T]()} }
 func (w *WeakSet[T]) Add(v T) *WeakSet[T] { w.s.Add(v); return w }
 func (w *WeakSet[T]) Has(v T) bool        { return w.s.Has(v) }
 func (w *WeakSet[T]) Delete(v T) bool     { return w.s.Delete(v) }
@@ -745,9 +763,20 @@ func NewFloat32Array(arg ...Value) *Float32Array {
 	return &Float32Array{Data: out}
 }
 
-func (f *Float32Array) Length() float64             { return float64(len(f.Data)) }
-func (f *Float32Array) At(i float64) float64        { idx := int(i); if idx < 0 || idx >= len(f.Data) { return 0 }; return float64(f.Data[idx]) }
-func (f *Float32Array) Set(i float64, v float64)    { idx := int(i); if idx >= 0 && idx < len(f.Data) { f.Data[idx] = float32(v) } }
+func (f *Float32Array) Length() float64 { return float64(len(f.Data)) }
+func (f *Float32Array) At(i float64) float64 {
+	idx := int(i)
+	if idx < 0 || idx >= len(f.Data) {
+		return 0
+	}
+	return float64(f.Data[idx])
+}
+func (f *Float32Array) Set(i float64, v float64) {
+	idx := int(i)
+	if idx >= 0 && idx < len(f.Data) {
+		f.Data[idx] = float32(v)
+	}
+}
 func (f *Float32Array) Fill(v float64) *Float32Array {
 	fv := float32(v)
 	for i := range f.Data {
@@ -782,7 +811,9 @@ func AsyncIterValues(v Value) *AsyncGenerator[Value] {
 				yield(r.Value)
 			}
 		}
-		if g, ok := v.(interface{ AsyncIterator() *AsyncGenerator[string] }); ok {
+		if g, ok := v.(interface {
+			AsyncIterator() *AsyncGenerator[string]
+		}); ok {
 			ag := g.AsyncIterator()
 			for {
 				r := Await(ag.Next())
@@ -961,4 +992,36 @@ func IsArrayBufferView(v Value) bool {
 		return true
 	}
 	return false
+}
+
+var builtinModules = map[string]func() Value{}
+
+// RegisterBuiltinModule makes a Node built-in module available to require()
+// (registered by the node:* runtime packages a program links).
+func RegisterBuiltinModule(name string, load func() Value) { builtinModules[name] = load }
+
+// BuiltinModule returns the module object of a linked Node built-in.
+func BuiltinModule(name string) (Value, bool) {
+	name = strings.TrimPrefix(name, "node:")
+	if load, ok := builtinModules[name]; ok {
+		return load(), true
+	}
+	return nil, false
+}
+
+// ImportModule is import(specifier) of a module the program does not
+// contain: a linked Node built-in resolves to its module object.
+func ImportModule(specifier string) *Promise[Value] {
+	if m, ok := BuiltinModule(specifier); ok {
+		ns := NewObject("default", m)
+		if o, ok := m.(*Object); ok {
+			for _, k := range o.keys {
+				ns.Put(k, o.Get(k))
+			}
+		}
+		return PromiseResolve[Value](ns)
+	}
+	e := NewError("Cannot find module '" + specifier + "'")
+	e.Code = "ERR_MODULE_NOT_FOUND"
+	return PromiseReject[Value](e)
 }

@@ -45,10 +45,13 @@ func init() {
 	Env = env
 }
 
-func On(event string, fn rt.Value) rt.Value             { emitter.On(event, fn); return rt.Undefined }
-func Once(event string, fn rt.Value) rt.Value           { emitter.Once(event, fn); return rt.Undefined }
-func Off(event string, fn rt.Value) rt.Value            { emitter.Off(event, fn); return rt.Undefined }
-func RemoveListener(event string, fn rt.Value) rt.Value { emitter.RemoveListener(event, fn); return rt.Undefined }
+func On(event string, fn rt.Value) rt.Value   { emitter.On(event, fn); return rt.Undefined }
+func Once(event string, fn rt.Value) rt.Value { emitter.Once(event, fn); return rt.Undefined }
+func Off(event string, fn rt.Value) rt.Value  { emitter.Off(event, fn); return rt.Undefined }
+func RemoveListener(event string, fn rt.Value) rt.Value {
+	emitter.RemoveListener(event, fn)
+	return rt.Undefined
+}
 
 func platformName() string {
 	if runtime.GOOS == "windows" {

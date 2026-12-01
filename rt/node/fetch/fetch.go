@@ -55,10 +55,10 @@ func (h *Headers) Get(name string) rt.Value {
 	return strings.Join(vs, ", ")
 }
 
-func (h *Headers) Has(name string) bool       { return len(h.h.Values(name)) > 0 }
-func (h *Headers) Set(name, val string)       { h.h.Set(name, val) }
-func (h *Headers) Append(name, val string)    { h.h.Add(name, val) }
-func (h *Headers) Delete(name string)         { h.h.Del(name) }
+func (h *Headers) Has(name string) bool    { return len(h.h.Values(name)) > 0 }
+func (h *Headers) Set(name, val string)    { h.h.Set(name, val) }
+func (h *Headers) Append(name, val string) { h.h.Add(name, val) }
+func (h *Headers) Delete(name string)      { h.h.Del(name) }
 func (h *Headers) Entries() *rt.Iter[*rt.Array[string]] {
 	var out []*rt.Array[string]
 	for k, vs := range h.h {
@@ -209,12 +209,18 @@ func (r *Response) CallMethod(name string, _ ...rt.Value) (rt.Value, bool) {
 
 // FormData implements a minimal Web Fetch FormData container.
 type FormData struct {
-	EntriesList []struct{ Name string; Value rt.Value }
+	EntriesList []struct {
+		Name  string
+		Value rt.Value
+	}
 }
 
 func NewFormData() *FormData { return &FormData{} }
 func (f *FormData) Append(name string, val rt.Value, _ ...rt.Value) {
-	f.EntriesList = append(f.EntriesList, struct{ Name string; Value rt.Value }{name, val})
+	f.EntriesList = append(f.EntriesList, struct {
+		Name  string
+		Value rt.Value
+	}{name, val})
 }
 func (f *FormData) Set(name string, val rt.Value, _ ...rt.Value) {
 	f.Delete(name)
@@ -230,7 +236,10 @@ func (f *FormData) Get(name string) rt.Value {
 }
 func (f *FormData) Has(name string) bool { return f.Get(name) != rt.Null }
 func (f *FormData) Delete(name string) {
-	var out []struct{ Name string; Value rt.Value }
+	var out []struct {
+		Name  string
+		Value rt.Value
+	}
 	for _, e := range f.EntriesList {
 		if e.Name != name {
 			out = append(out, e)

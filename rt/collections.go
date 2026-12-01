@@ -649,3 +649,12 @@ func ConvertMap[K1 comparable, V1 any, K2 comparable, V2 any](m *OrderedMap[K1, 
 	}
 	return out
 }
+
+// ItemsOrNil is a.Items, or nil for an undefined (nil) array: new Set(x) and
+// new Map(x) accept undefined.
+func (a *Array[T]) ItemsOrNil() []T {
+	if a == nil {
+		return nil
+	}
+	return a.Items
+}

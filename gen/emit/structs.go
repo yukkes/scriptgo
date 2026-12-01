@@ -96,6 +96,12 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 	if s := typeOwnerSymbol(t); s != nil && p.declaredInPackage(s) {
 		return ""
 	}
+	// The type of imported JSON data (keys are data, not a fixed shape).
+	if s := t.Symbol(); s != nil && len(s.Declarations) > 0 {
+		if f := ast.GetSourceFileOfNode(s.Declarations[0]); f != nil && strings.HasSuffix(f.FileName(), ".json") {
+			return ""
+		}
+	}
 	if len(p.c.GetSignaturesOfType(t, checker.SignatureKindCall)) > 0 ||
 		len(p.c.GetSignaturesOfType(t, checker.SignatureKindConstruct)) > 0 ||
 		len(p.c.GetIndexInfosOfType(t)) > 0 {
@@ -149,11 +155,18 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 			return name
 		}
 		if generic {
-			if dt := p.c.GetDeclaredTypeOfSymbol(namedSym); dt != nil {
-				if dp := p.c.GetPropertiesOfType(dt); len(dp) > 0 {
-					props = dp
-				}
+			// Erasure needs members that do not depend on the type arguments.
+			// A generic mapped type ({ [K in keyof T]: ... }) has a different
+			// set of keys per instantiation: it stays a dynamic object.
+			dt := p.c.GetDeclaredTypeOfSymbol(namedSym)
+			if dt == nil {
+				return ""
 			}
+			dp := p.c.GetPropertiesOfType(dt)
+			if len(dp) == 0 {
+				return ""
+			}
+			props = dp
 		}
 		name := p.allocStructName(namedSym)
 		st := &structInfo{name: name, fieldMap: map[string]structField{}}
@@ -481,6 +494,10 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 		if strings.HasPrefix(toType, "*rt.Array[") {
 			el := toType[len("*rt.Array[") : len(toType)-1]
 			return "rt.AsArray[" + el + "](" + src + ", func(_v rt.Value) " + el + " { return " + p.convertFieldExpr("_v", Dyn, el) + " })"
+		}
+		if strings.HasPrefix(toType, "*rt.Record[") {
+			vt := toType[len("*rt.Record[") : len(toType)-1]
+			return "rt.RecordFromDyn[" + vt + "](" + src + ", func(_v rt.Value) " + vt + " { return " + p.convertFieldExpr("_v", Dyn, vt) + " })"
 		}
 		if nilable(toType) {
 			return "rt.As[" + toType + "](" + src + ")"

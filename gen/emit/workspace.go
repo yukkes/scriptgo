@@ -46,7 +46,12 @@ func NewPackagePlan(program *compiler.Program, c *checker.Checker, cfg *Config, 
 			stem += "_"
 		}
 		stems[stem]++
-		m := &Module{File: sf, Stem: stem, InitFunc: "init_" + stem, IsJSON: isJSON}
+		initFunc := "init_" + stem
+		if p.Exported {
+			// Other packages initialize exactly the modules they import.
+			initFunc = "Init_" + stem
+		}
+		m := &Module{File: sf, Stem: stem, InitFunc: initFunc, IsJSON: isJSON}
 		if isJSON {
 			m.JSONVar = "jsonVal_" + stem
 		}
@@ -140,7 +145,11 @@ func (p *Plan) collectWorkspaceImports() {
 			if spec == nil {
 				continue
 			}
-			p.wsDepInits[m] = append(p.wsDepInits[m], spec)
+			var target *ast.SourceFile
+			if sym := p.c.ResolveExternalModuleName(id.ModuleSpecifier); sym != nil && sym.ValueDeclaration != nil && ast.IsSourceFile(sym.ValueDeclaration) {
+				target = sym.ValueDeclaration.AsSourceFile()
+			}
+			p.wsDepInits[m] = append(p.wsDepInits[m], wsDep{spec: spec, file: target})
 			clause := id.ImportClause
 			if clause == nil {
 				continue
@@ -212,4 +221,10 @@ func (p *Plan) memberGoName(name string) string {
 		return GoExportName(name)
 	}
 	return GoName(name)
+}
+
+// wsDep is an import of another workspace package's module.
+type wsDep struct {
+	spec *BindingSpec
+	file *ast.SourceFile
 }

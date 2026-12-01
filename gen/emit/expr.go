@@ -640,6 +640,9 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		if (ast.IsVariableDeclaration(d) || ast.IsParameterDeclaration(d) || ast.IsBindingElement(d)) && ast.IsIdentifier(d.Name()) {
 			// The Go variable keeps its declared type; narrowing does not change it.
 			declT := e.m.goType(e.c.GetTypeAtLocation(d.Name()))
+			if isProxyVariable(d) {
+				declT = Dyn
+			}
 			if declT == "" {
 				declT = Dyn
 			}
@@ -1219,8 +1222,18 @@ func (e *Emitter) binary(n *ast.Node) expr {
 		case ">>":
 			return expr{c: lb + ".Rsh(" + rb + ")", t: "*rt.BigInt"}
 		case "===", "==":
+			if nilBig(rb) {
+				return expr{c: lb + " == nil", t: "bool"}
+			} else if nilBig(lb) {
+				return expr{c: rb + " == nil", t: "bool"}
+			}
 			return expr{c: lb + ".Eq(" + rb + ")", t: "bool"}
 		case "!==", "!=":
+			if nilBig(rb) {
+				return expr{c: lb + " != nil", t: "bool"}
+			} else if nilBig(lb) {
+				return expr{c: rb + " != nil", t: "bool"}
+			}
 			return expr{c: "!" + lb + ".Eq(" + rb + ")", t: "bool"}
 		case "<", "<=", ">", ">=":
 			return expr{c: lb + ".Cmp(" + rb + ") " + op + " 0", t: "bool"}
@@ -1999,4 +2012,10 @@ func (e *Emitter) exprReturn(body *ast.Node, ret string) {
 		return
 	}
 	e.line("return %s", e.coerce(v, ret, body))
+}
+
+// nilBig reports whether a bigint operand is the conversion of undefined or
+// null: `x === undefined` on a `bigint | undefined` (a *rt.BigInt) is a nil test.
+func nilBig(c string) bool {
+	return c == "rt.BigIntFrom(rt.Undefined)" || c == "rt.BigIntFrom(rt.Null)" || c == "rt.BigIntFrom(nil)" || c == "nil"
 }

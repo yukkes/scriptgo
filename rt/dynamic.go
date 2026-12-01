@@ -1,9 +1,11 @@
 package rt
 
 import (
+	"fmt"
 	"iter"
 	"math"
 	"reflect"
+	"runtime/debug"
 	"strings"
 	"sync"
 )
@@ -31,8 +33,21 @@ func As[T any](v Value) T {
 	if f, ok := asFunc[T](v); ok {
 		return f
 	}
+	if src, ok := v.(promiseAny); ok {
+		var zero T
+		if pt, ok := any(zero).(promiseTarget); ok {
+			return pt.adopt(src).(T)
+		}
+	}
+	if r, ok := reshape(v, reflect.TypeFor[T]()); ok {
+		return r.Interface().(T)
+	}
+	// A TypeScript cast never fails at runtime: a value of another shape is
+	// seen as the zero value of the Go type (traced when debugging).
 	var zero T
-	Throw(NewTypeError("cannot convert " + TypeOf(v) + " to the expected type"))
+	if traceThrows {
+		ErrorLog(fmt.Sprintf("scriptgo: As[%T] of %T\n%s", zero, v, debug.Stack()))
+	}
 	return zero
 }
 
@@ -48,6 +63,11 @@ func AsArray[T any](v Value, conv func(Value) T) *Array[T] {
 	}
 	if a, ok := v.(arrayLike); ok {
 		vals := a.inspectValues()
+		if vals == nil {
+			if n, ok := v.(interface{ isNil() bool }); ok && n.isNil() {
+				return nil
+			}
+		}
 		out := make([]T, len(vals))
 		for i, x := range vals {
 			out[i] = conv(x)
@@ -697,3 +717,5 @@ func SameFunc(a, b Value) bool {
 	}
 	return StrictEquals(a, b)
 }
+
+func (a *Array[T]) isNil() bool { return a == nil }

@@ -140,4 +140,6 @@ func ReadableFrom[T any](items *rt.Array[T]) *rt.AsyncGenerator[T] {
 func ReadableFromWeb(web rt.Value, _ ...rt.Value) rt.Value { return web }
 
 // ReadableFrom is Readable.from(iterable).
-func ReadableFromIterable(iterable rt.Value, _ ...rt.Value) rt.Value { return rt.AsyncIterValues(iterable) }
+func ReadableFromIterable(iterable rt.Value, _ ...rt.Value) rt.Value {
+	return rt.AsyncIterValues(iterable)
+}

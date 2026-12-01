@@ -60,7 +60,6 @@ func Release() string { return kernelRelease() }
 // Version is os.version(): the kernel version string.
 func Version() string { return kernelVersion() }
 
-
 // ConstantsT is os.constants.
 type ConstantsT struct {
 	Signals *rt.Record[float64]

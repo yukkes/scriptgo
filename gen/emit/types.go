@@ -52,9 +52,15 @@ func isOptType(t string) (string, bool) {
 	return "", false
 }
 
-func (m *typeMapper) isNumber(t *checker.Type) bool  { return t.Flags()&checker.TypeFlagsNumberLike != 0 }
-func (m *typeMapper) isString(t *checker.Type) bool  { return t.Flags()&checker.TypeFlagsStringLike != 0 }
-func (m *typeMapper) isBoolean(t *checker.Type) bool { return t.Flags()&checker.TypeFlagsBooleanLike != 0 }
+func (m *typeMapper) isNumber(t *checker.Type) bool {
+	return t.Flags()&checker.TypeFlagsNumberLike != 0
+}
+func (m *typeMapper) isString(t *checker.Type) bool {
+	return t.Flags()&checker.TypeFlagsStringLike != 0
+}
+func (m *typeMapper) isBoolean(t *checker.Type) bool {
+	return t.Flags()&checker.TypeFlagsBooleanLike != 0
+}
 
 // withoutNullish drops undefined and null from a union and reports whether
 // either was present.

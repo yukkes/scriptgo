@@ -522,9 +522,6 @@ func (e *Emitter) recordClassMethods(n *ast.Node, clsName string) {
 			tsName := m.Name().Text()
 			switch {
 			case ast.IsMethodDeclaration(m):
-				if len(m.TypeParameters()) > 0 {
-					continue
-				}
 				msig := e.methodSignature(c, m)
 				methods = append(methods, classMethodInfo{
 					tsName:     tsName,

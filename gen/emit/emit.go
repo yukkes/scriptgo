@@ -54,12 +54,12 @@ type Emitter struct {
 	TypedExprs  int
 	DynExprs    int
 
-	program    *compiler.Program
-	plan       *Plan
-	module     *Module
-	c          *checker.Checker
-	sf         *ast.SourceFile
-	m          *typeMapper
+	program       *compiler.Program
+	plan          *Plan
+	module        *Module
+	c             *checker.Checker
+	sf            *ast.SourceFile
+	m             *typeMapper
 	lines         []string
 	pkgLines      []string
 	indent        int
@@ -69,9 +69,9 @@ type Emitter struct {
 	// callback when it is not the target's own type.
 	storeT string
 	// objThis names the variable holding an object literal whose methods use this.
-	objThis map[*ast.Node]string
-	refs          map[*ast.Symbol]int
-	topLevel   map[*ast.Symbol]bool
+	objThis      map[*ast.Node]string
+	refs         map[*ast.Symbol]int
+	topLevel     map[*ast.Symbol]bool
 	returnType   []string
 	tryStack     []*tryCtx
 	genYieldType string
@@ -272,13 +272,20 @@ func (e *Emitter) EmitFile(entry bool) string {
 	e.line("}")
 	e.line("%s = true", flag)
 	seenWs := map[string]bool{}
-	for _, ws := range e.plan.wsDepInits[e.module] {
-		if seenWs[ws.Alias] {
+	for _, dep := range e.plan.wsDepInits[e.module] {
+		ws := dep.spec
+		call := ws.Alias + ".Init()"
+		if e.plan.ws != nil && dep.file != nil {
+			if owner := e.plan.ws.byFile[dep.file]; owner != nil && owner.byFile[dep.file] != nil {
+				call = ws.Alias + "." + owner.byFile[dep.file].InitFunc + "()"
+			}
+		}
+		if seenWs[call] {
 			continue
 		}
-		seenWs[ws.Alias] = true
+		seenWs[call] = true
 		e.useAlias(ws.Alias, ws.Package)
-		e.line("%s.Init()", ws.Alias)
+		e.line("%s", call)
 	}
 	for _, call := range inits {
 		e.line("%s", call)
@@ -362,6 +369,9 @@ func (e *Emitter) guard(n *ast.Node, f func()) {
 }
 
 func (e *Emitter) declaredType(d *ast.Node) string {
+	if isProxyVariable(d) {
+		return Dyn
+	}
 	if t := e.m.goType(e.c.GetTypeAtLocation(d.Name())); t != "" {
 		return t
 	}
@@ -736,4 +746,18 @@ func (e *Emitter) erasedSignature(n *ast.Node) signature {
 	e.m.eraseTypeParams = true
 	defer func() { e.m.eraseTypeParams, e.m.inScopeTP = savedErase, savedTP }()
 	return e.signature(n)
+}
+
+// isProxyVariable reports whether d is a variable initialized with
+// new Proxy(...): whatever type it is annotated with, every access goes
+// through the proxy's traps, so it is held dynamically.
+func isProxyVariable(d *ast.Node) bool {
+	if d == nil || !ast.IsVariableDeclaration(d) || d.Initializer() == nil {
+		return false
+	}
+	x := d.Initializer()
+	for ast.IsParenthesizedExpression(x) || ast.IsAsExpression(x) || ast.IsSatisfiesExpression(x) {
+		x = x.Expression()
+	}
+	return ast.IsNewExpression(x) && ast.IsIdentifier(x.Expression()) && x.Expression().Text() == "Proxy"
 }

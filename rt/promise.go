@@ -21,6 +21,9 @@ type Promise[T any] struct {
 type promiseAny interface {
 	awaitAny() Value
 	onSettledAny(fn func())
+	// settledAny returns the result of a settled promise without awaiting:
+	// its value, or (reason, true) when rejected.
+	settledAny() (Value, bool)
 }
 
 // NewPromise creates a pending Promise.
@@ -38,16 +41,11 @@ func NewPromiseExecutor[T any](executor func(resolve func(...Value), reject func
 		}
 		if pa, ok := v.(promiseAny); ok {
 			pa.onSettledAny(func() {
-				defer func() {
-					if r := recover(); r != nil {
-						if t, ok := r.(*Thrown); ok {
-							p.Reject(t.Value)
-							return
-						}
-						panic(r)
-					}
-				}()
-				res := pa.awaitAny()
+				res, rejected := pa.settledAny()
+				if rejected {
+					p.Reject(res)
+					return
+				}
 				if tv, ok := res.(T); ok {
 					p.Resolve(tv)
 				} else {
@@ -94,17 +92,13 @@ func (p *Promise[T]) Resolve(v T) {
 	// If T is Value and v is itself a *Promise, adopt its settlement.
 	if pa, ok := any(v).(promiseAny); ok {
 		pa.onSettledAny(func() {
-			defer func() {
-				if r := recover(); r != nil {
-					if t, ok := r.(*Thrown); ok {
-						p.Reject(t.Value)
-						return
-					}
-					panic(r)
-				}
-			}()
-			res := pa.awaitAny()
-			p.Resolve(res.(T))
+			res, rejected := pa.settledAny()
+			if rejected {
+				p.Reject(res)
+				return
+			}
+			tv, _ := res.(T)
+			p.Resolve(tv)
 		})
 		return
 	}
@@ -166,6 +160,14 @@ func Await[T any](p *Promise[T]) T {
 		Throw(p.reason)
 	}
 	return p.val
+}
+
+func (p *Promise[T]) settledAny() (Value, bool) {
+	p.handled = true
+	if p.state == promiseRejected {
+		return p.reason, true
+	}
+	return p.val, false
 }
 
 func (p *Promise[T]) awaitAny() Value {
@@ -533,4 +535,23 @@ func PromiseRaceDyn(items Value) *Promise[Value] {
 		}
 	}
 	return out
+}
+
+// promiseTarget is implemented by every *Promise[T]; a nil receiver builds a
+// new *Promise[T] that settles with src, converting its value with As[T].
+type promiseTarget interface {
+	adopt(src promiseAny) Value
+}
+
+func (*Promise[T]) adopt(src promiseAny) Value {
+	p := NewPromise[T]()
+	src.onSettledAny(func() {
+		res, rejected := src.settledAny()
+		if rejected {
+			p.Reject(res)
+			return
+		}
+		p.Resolve(As[T](res))
+	})
+	return p
 }

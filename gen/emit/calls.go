@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/checker"
 	"github.com/microsoft/typescript-go/internal/jsnum"
+	"github.com/microsoft/typescript-go/internal/scanner"
 )
 
 func (e *Emitter) libIdentifier(n *ast.Node) (string, bool) {
@@ -82,12 +83,12 @@ func (e *Emitter) dynamicImport(args []*ast.Node, n *ast.Node) expr {
 		}
 		if spec := e.plan.lookupBinding(specStr); spec != nil {
 			e.useAlias(spec.Alias, spec.Package)
-			return expr{c: "rt.PromiseResolve[rt.Value](rt.NewObject())", t: "*rt.Promise[rt.Value]"}
+			return expr{c: "rt.ImportModule(" + strconv.Quote(specStr) + ")", t: "*rt.Promise[rt.Value]"}
 		}
-		return expr{c: "rt.PromiseReject[rt.Value](rt.NewError(" + strconv.Quote("dynamic import not available: "+specStr) + "))", t: "*rt.Promise[rt.Value]"}
+		return expr{c: "rt.ImportModule(" + strconv.Quote(specStr) + ")", t: "*rt.Promise[rt.Value]"}
 	}
 	pathExpr := e.coerce(e.expr(args[0]), "string", args[0])
-	return expr{c: "rt.PromiseReject[rt.Value](rt.NewError(\"dynamic import not available: \" + " + pathExpr + "))", t: "*rt.Promise[rt.Value]"}
+	return expr{c: "rt.ImportModule(" + pathExpr + ")", t: "*rt.Promise[rt.Value]"}
 }
 
 func splitTopLevelComma(s string) (string, string) {
@@ -675,6 +676,11 @@ func (e *Emitter) boundArguments(args []*ast.Node, sig *checker.Signature, n *as
 		}
 		pd := decl.AsParameterDeclaration()
 		t := e.paramType(decl)
+		if e.mentionsTypeParam(decl) {
+			// A generic adapter parameter (TypeBox's `types: [...T]`): its
+			// mapped Go type is a guess; the adapter takes the value as is.
+			t = Dyn
+		}
 		if pd.QuestionToken != nil {
 			if inner, ok := isOptType(t); ok {
 				t = inner
@@ -2399,7 +2405,7 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 				return expr{c: "rt.NewSet[" + el + "](" + src.c + ".Values()...)", t: t}
 			}
 			if hasPrefix(src.t, "*rt.Array[") {
-				return expr{c: "rt.NewSet[" + el + "](" + src.c + ".Items...)", t: t}
+				return expr{c: "rt.NewSet[" + el + "](" + src.c + ".ItemsOrNil()...)", t: t}
 			}
 			return expr{c: "rt.NewSet[" + el + "](rt.IterToSlice[" + el + "](" + src.c + ", func(_v rt.Value) " + el + " { return " + e.coerce(expr{c: "_v", t: Dyn}, el, args[0]) + " })...)", t: t}
 		case "Map":
@@ -2436,7 +2442,7 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 			if hasPrefix(src.t, "*rt.Array[*rt.Array[") {
 				el := src.t[len("*rt.Array[*rt.Array[") : len(src.t)-2]
 				mVar, it := e.fresh("m"), e.fresh("e")
-				return expr{c: "func() " + t + " { " + mVar + " := rt.NewMap[" + typeArgs + "](); for _, " + it + " := range " + src.c + ".Items { " + mVar + ".Set(" + e.coerce(expr{c: it + ".At(0)", t: el}, kType, args[0]) + ", " + e.coerce(expr{c: it + ".At(1)", t: el}, vType, args[0]) + ") }; return " + mVar + " }()", t: t}
+				return expr{c: "func() " + t + " { " + mVar + " := rt.NewMap[" + typeArgs + "](); for _, " + it + " := range " + src.c + ".ItemsOrNil() { " + mVar + ".Set(" + e.coerce(expr{c: it + ".At(0)", t: el}, kType, args[0]) + ", " + e.coerce(expr{c: it + ".At(1)", t: el}, vType, args[0]) + ") }; return " + mVar + " }()", t: t}
 			}
 			mVar, it := e.fresh("m"), e.fresh("e")
 			return expr{c: "func() " + t + " { " + mVar + " := rt.NewMap[" + typeArgs + "](); for _, " + it + " := range rt.IterValues(" + src.c + ") { _p := rt.IterValues(" + it + "); if len(_p) >= 2 { " + mVar + ".Set(" + e.coerce(expr{c: "_p[0]", t: Dyn}, kType, args[0]) + ", " + e.coerce(expr{c: "_p[1]", t: Dyn}, vType, args[0]) + ") } }; return " + mVar + " }()", t: t}
@@ -2535,6 +2541,17 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	}
 	if x, ok := e.namespaceMember(n); ok {
 		return x
+	}
+	// globalThis.crypto / globalThis.performance are the Node globals.
+	if ast.IsIdentifier(pa.Expression) && pa.Expression.Text() == "globalThis" {
+		switch pa.Name().Text() {
+		case "crypto":
+			e.useAlias("node_crypto", "scriptgo/rt/node/crypto")
+			return expr{c: "node_crypto.WebCrypto()", t: Dyn}
+		case "performance":
+			e.useAlias("node_perf_hooks", "scriptgo/rt/node/perfhooks")
+			return expr{c: "node_perf_hooks.Performance", t: Dyn}
+		}
 	}
 	// A member of an enum declared by a package's .d.ts is its constant
 	// value, known at compile time.
@@ -2947,4 +2964,32 @@ func (e *Emitter) implOrDecl(decl *ast.Node) *ast.Node {
 		return impl
 	}
 	return decl
+}
+
+// mentionsTypeParam reports whether a parameter's declared type names a type
+// parameter of its function or of the enclosing class/interface.
+func (e *Emitter) mentionsTypeParam(param *ast.Node) bool {
+	tn := param.Type()
+	if tn == nil {
+		return false
+	}
+	text := scanner.GetSourceTextOfNodeFromSourceFile(ast.GetSourceFileOfNode(tn), tn, false)
+	text = strings.ReplaceAll(text, "...", "   ") // [...T] names T
+	for p := param.Parent; p != nil; p = p.Parent {
+		if !ast.IsFunctionLike(p) && !ast.IsClassLike(p) && !ast.IsInterfaceDeclaration(p) && !ast.IsTypeAliasDeclaration(p) {
+			if ast.IsSourceFile(p) {
+				break
+			}
+			continue
+		}
+		for _, tp := range p.TypeParameters() {
+			if containsGoIdent(text, tp.Name().Text()) {
+				return true
+			}
+		}
+		if ast.IsSourceFile(p) {
+			break
+		}
+	}
+	return false
 }

@@ -73,6 +73,9 @@ type Inspectable interface {
 type arrayLike interface{ inspectValues() []Value }
 
 func (a *Array[T]) inspectValues() []Value {
+	if a == nil {
+		return nil
+	}
 	out := make([]Value, len(a.Items))
 	for i, v := range a.Items {
 		out[i] = v

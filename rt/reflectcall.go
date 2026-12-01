@@ -14,7 +14,6 @@ import (
 
 var valueType = reflect.TypeOf((*Value)(nil)).Elem()
 
-
 // fromReflect converts a Go result back to a dynamic value.
 func fromReflect(r reflect.Value) Value {
 	if !r.IsValid() {
@@ -56,6 +55,15 @@ func toReflect(v Value, t reflect.Type) reflect.Value {
 	case reflect.Func:
 		if rv.Kind() == reflect.Func {
 			return adaptFunc(v, t)
+		}
+	case reflect.Pointer:
+		if src, ok := v.(promiseAny); ok {
+			if pt, ok := reflect.Zero(t).Interface().(promiseTarget); ok {
+				return reflect.ValueOf(pt.adopt(src))
+			}
+		}
+		if r, ok := reshape(v, t); ok {
+			return r
 		}
 	case reflect.Struct:
 		// rt.Opt[T]: { V T; Ok bool }
@@ -158,4 +166,36 @@ func asFunc[T any](v Value) (T, bool) {
 		return zero, false
 	}
 	return adaptFunc(v, t).Interface().(T), true
+}
+
+type fieldInspector interface {
+	InspectFields() (string, []string, []Value)
+}
+
+// reshape copies an object of one shape into a new struct of pointer type t
+// field by field: erased generics and anonymous object literals give one
+// TypeScript type several Go structs.
+func reshape(v Value, t reflect.Type) (reflect.Value, bool) {
+	if t.Kind() != reflect.Pointer || t.Elem().Kind() != reflect.Struct {
+		return reflect.Value{}, false
+	}
+	out := reflect.New(t.Elem())
+	dst, ok := out.Interface().(Fields)
+	if !ok {
+		return reflect.Value{}, false
+	}
+	switch x := v.(type) {
+	case *Object:
+		for _, k := range x.keys {
+			dst.SetField(k, x.props[k])
+		}
+	case fieldInspector:
+		_, names, vals := x.InspectFields()
+		for i, k := range names {
+			dst.SetField(k, vals[i])
+		}
+	default:
+		return reflect.Value{}, false
+	}
+	return out, true
 }

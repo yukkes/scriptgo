@@ -24,6 +24,9 @@ func (r *RequireFunc) Call(args ...rt.Value) rt.Value {
 	if len(args) > 0 {
 		id = rt.ToString(args[0])
 	}
+	if m, ok := rt.BuiltinModule(id); ok {
+		return m
+	}
 	e := rt.NewError("Cannot find module '" + id + "'")
 	e.Code = "MODULE_NOT_FOUND"
 	rt.Throw(e)

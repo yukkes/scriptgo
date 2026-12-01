@@ -26,12 +26,12 @@ type Config struct {
 
 // WorkspacePkg describes one npm workspace package to emit as its own Go package.
 type WorkspacePkg struct {
-	Name      string   `json:"name"`              // npm package name, e.g. "@pi/tui"
-	Dir       string   `json:"dir"`               // TS source root relative to scriptgo.json
-	GoPackage string   `json:"goPackage"`         // Go import path, e.g. "pi-scriptgo/gen/tui"
-	OutDir    string   `json:"outDir"`            // Output directory relative to -o
-	Entry     string   `json:"entry"`             // Optional entry TS file (marks package main)
-	Exclude   []string `json:"exclude,omitempty"` // Relative paths/prefixes under Dir to skip
+	Name      string   `json:"name"`               // npm package name, e.g. "@pi/tui"
+	Dir       string   `json:"dir"`                // TS source root relative to scriptgo.json
+	GoPackage string   `json:"goPackage"`          // Go import path, e.g. "pi-scriptgo/gen/tui"
+	OutDir    string   `json:"outDir"`             // Output directory relative to -o
+	Entry     string   `json:"entry"`              // Optional entry TS file (marks package main)
+	Exclude   []string `json:"exclude,omitempty"`  // Relative paths/prefixes under Dir to skip
 	Subpaths  []string `json:"subpaths,omitempty"` // Extra subdir patterns for wildcard imports (e.g. "providers", "components")
 }
 
@@ -216,9 +216,9 @@ func defaultNodeBindings() map[string]*BindingSpec {
 			Types:   map[string]string{"Hash": "*Hash"},
 			Dynamic: []string{"digest"},
 		},
-		"zlib":   {Package: "scriptgo/rt/node/zlib"},
-		"http":   {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
-		"https":  {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
+		"zlib":              {Package: "scriptgo/rt/node/zlib"},
+		"http":              {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
+		"https":             {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
 		"buffer":            {Package: "scriptgo/rt/node/buffer", Types: map[string]string{"Buffer": "*rt.Bytes"}},
 		"module":            {Package: "scriptgo/rt/node/module", Types: map[string]string{"RequireFunc": "*RequireFunc"}},
 		"perf_hooks":        {Package: "scriptgo/rt/node/perfhooks"},

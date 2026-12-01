@@ -33,8 +33,8 @@ type eventLoop struct {
 	unref map[float64]bool
 	// handles counts other live handles that keep the loop alive (a stdin
 	// reader, a server), like libuv's referenced handles.
-	handles int
-	unhandled  []*unhandledEntry
+	handles   int
+	unhandled []*unhandledEntry
 }
 
 type unhandledEntry struct {

@@ -145,7 +145,6 @@ func (r *Record[V]) setIndexDyn(k Value, val Value) {
 	}
 }
 
-
 // ConvertRecord copies a Record converting its values.
 func ConvertRecord[V1, V2 any](r *Record[V1], vc func(V1) V2) *Record[V2] {
 	if r == nil {
