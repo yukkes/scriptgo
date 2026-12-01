@@ -1,8 +1,12 @@
 package vitest
 
 import (
+	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 
 	"scriptgo/rt"
@@ -235,7 +239,18 @@ func equals(a, b rt.Value, strict bool) bool {
 }
 
 // AssertionError is what a failed expectation throws.
+var where = os.Getenv("VITEST_WHERE") != ""
+
 func fail(msg string) {
+	if where {
+		// VITEST_WHERE=1: the generated test line of the failed assertion.
+		for i := 2; i < 20; i++ {
+			if _, file, line, ok := runtime.Caller(i); ok && strings.HasSuffix(file, "_test.go") {
+				msg += fmt.Sprintf(" (at %s:%d)", filepath.Base(file), line)
+				break
+			}
+		}
+	}
 	e := rt.NewError(msg)
 	e.Name = "AssertionError"
 	rt.Throw(e)

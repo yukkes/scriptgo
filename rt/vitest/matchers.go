@@ -129,7 +129,12 @@ func (a *Assertion) matches(name string, args []rt.Value, arg func(int) rt.Value
 		if rt.IsNullish(v) {
 			return false, "to have length " + show(exp)
 		}
-		return rt.StrictEquals(rt.GetProp(v, "length"), rt.ToNumber(exp)), "to have length " + show(exp) + " but got " + show(rt.GetProp(v, "length"))
+		n := rt.GetProp(v, "length")
+		if rt.IsUndefined(n) {
+			// chai's lengthOf: a Set or Map by its size.
+			n = rt.GetProp(v, "size")
+		}
+		return rt.StrictEquals(n, rt.ToNumber(exp)), "to have length " + show(exp) + " but got " + show(n)
 	case "toHaveProperty":
 		got, ok := propPath(v, exp)
 		if !ok {

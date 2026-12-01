@@ -613,6 +613,10 @@ func (e *Emitter) emitReturn(n *ast.Node) {
 			e.line("%s", v.c)
 			val = zeroOf(ret)
 		} else {
+			if v.t == Dyn && inAsyncFunction(n) && e.mayBePromise(x) {
+				// An async function's return adopts a promise it is given.
+				v = expr{c: "rt.AdoptValue(" + v.c + ")", t: Dyn}
+			}
 			val = e.coerce(adoptPromise(v, ret), ret, x)
 		}
 	}
@@ -1390,4 +1394,39 @@ func skipAssertions(x *ast.Node) *ast.Node {
 		x = x.Expression()
 	}
 	return x
+}
+
+// inAsyncFunction reports whether n is directly inside an async function.
+func inAsyncFunction(n *ast.Node) bool {
+	for p := n.Parent; p != nil; p = p.Parent {
+		if ast.IsFunctionLike(p) {
+			return ast.HasSyntacticModifier(p, ast.ModifierFlagsAsync)
+		}
+	}
+	return false
+}
+
+// mayBePromise reports whether TypeScript types x as possibly a promise
+// (Promise, PromiseLike or a union with one, or any/unknown).
+func (e *Emitter) mayBePromise(x *ast.Node) bool {
+	t := e.typeOf(x)
+	if t == nil {
+		return true
+	}
+	if t.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
+		return true
+	}
+	types := []*checker.Type{t}
+	if t.Flags()&checker.TypeFlagsUnion != 0 {
+		types = t.Types()
+	}
+	for _, m := range types {
+		if s := m.Symbol(); s != nil && (s.Name == "Promise" || s.Name == "PromiseLike") {
+			return true
+		}
+		if e.c.GetPropertyOfType(m, "then") != nil {
+			return true
+		}
+	}
+	return false
 }

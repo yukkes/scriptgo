@@ -360,12 +360,23 @@ func sliceBounds(n int, args []float64) (int, int) {
 
 type funcKey struct{ ptr uintptr }
 
+type nanKey struct{}
+
 func mapKey(k any) any {
 	if k == nil {
 		return nil
 	}
-	switch k.(type) {
-	case string, float64, bool, int:
+	switch x := k.(type) {
+	case float64:
+		// SameValueZero: NaN is one key, -0 is 0.
+		if x != x {
+			return nanKey{}
+		}
+		if x == 0 {
+			return 0.0
+		}
+		return k
+	case string, bool, int:
 		return k
 	}
 	rv := reflect.ValueOf(k)

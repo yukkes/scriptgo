@@ -139,7 +139,13 @@ var webCryptoObj = func() *rt.Object {
 }()
 
 // WebCrypto returns the global Web Crypto object (`globalThis.crypto`).
-func WebCrypto() *rt.Object { return webCryptoObj }
+func WebCrypto() *rt.Object {
+	// globalThis.crypto replaced (a test's vi.stubGlobal("crypto", ...)).
+	if o, ok := rt.GlobalThis.Get("crypto").(*rt.Object); ok {
+		return o
+	}
+	return webCryptoObj
+}
 
 func RandomUUID() string {
 	var u [16]byte

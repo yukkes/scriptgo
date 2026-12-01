@@ -573,3 +573,12 @@ func PromiseResolveVoidOf(v Value) *Promise[Void] {
 	}
 	return PromiseResolveVoid()
 }
+
+// AdoptValue is what an async function's `return v` resolves with for a
+// dynamic v: a promise is awaited, any other value is returned as it is.
+func AdoptValue(v Value) Value {
+	if _, ok := v.(promiseAny); ok {
+		return AwaitValue(v)
+	}
+	return v
+}

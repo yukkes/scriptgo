@@ -1733,6 +1733,20 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 	e.plainRoot[root] = true
 	e.inChain[n] = true
 	inner := e.expr(n)
+	if inner.t != "" && (ast.IsPropertyAccessExpression(n) || ast.IsElementAccessExpression(n)) {
+		// x?.rec.key on a Record: a missing key is undefined (the chain's
+		// ?? falls through), not the value type's zero value.
+		if ro := e.expr(n.Expression()); hasPrefix(ro.t, "*rt.Record[") {
+			var key string
+			if ast.IsPropertyAccessExpression(n) {
+				key = strconv.Quote(n.Name().Text())
+			} else {
+				arg := n.AsElementAccessExpression().ArgumentExpression
+				key = e.coerce(e.expr(arg), "string", arg)
+			}
+			inner = expr{c: ro.c + ".Elem(" + key + ")", t: Dyn}
+		}
+	}
 	delete(e.preset, object)
 	delete(e.plainRoot, root)
 	delete(e.inChain, n)
