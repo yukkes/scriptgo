@@ -8,6 +8,7 @@ import (
 	"golang.org/x/term"
 
 	"scriptgo/rt"
+	"scriptgo/rt/node/stream"
 	nodeevents "scriptgo/rt/node/events"
 )
 
@@ -246,6 +247,7 @@ type StreamReader struct {
 	paused   bool
 	queued   []rt.Value
 	rawState *term.State
+	view     *stream.PassThrough
 }
 
 func newStreamReader(f *os.File) *StreamReader {
@@ -414,4 +416,28 @@ func restoreOnExit(fn func()) {
 			}
 		})
 	})
+}
+
+// ViewAs lets process.stdin be passed where a stream.Readable is declared
+// (`process.stdin as Readable`): the view forwards each event of stdin a
+// listener is added for, and subscribing to "data" starts reading stdin as
+// it would on stdin itself.
+func (s *StreamReader) ViewAs(zero any) (rt.Value, bool) {
+	if _, ok := zero.(*stream.PassThrough); !ok {
+		return nil, false
+	}
+	if s.view == nil {
+		v := stream.NewPassThrough()
+		v.Writable = false
+		forwarded := map[string]bool{}
+		v.OnListen = func(event string) {
+			if forwarded[event] {
+				return
+			}
+			forwarded[event] = true
+			s.On(event, func(args ...rt.Value) { v.Emit(event, args...) })
+		}
+		s.view = v
+	}
+	return s.view, true
 }

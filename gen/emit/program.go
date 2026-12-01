@@ -60,6 +60,7 @@ type Plan struct {
 	convNames       map[string]string
 	convBodies      map[string]string
 	convOrder       []string
+	litKeys         []string // object-literal key orders (litKeysVar)
 	classFields     map[string][]structField
 	classMethods    map[string][]classMethodInfo
 	classGetters    map[string][]structField

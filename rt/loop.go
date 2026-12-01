@@ -1,6 +1,8 @@
 package rt
 
 import (
+	"fmt"
+	"runtime/debug"
 	"sort"
 	"time"
 )
@@ -13,6 +15,7 @@ type timerEntry struct {
 	due      time.Time
 	fn       func()
 	canceled bool
+	stack    string // creation stack, kept only with SCRIPTGO_TRACE
 }
 
 type immEntry struct {
@@ -86,11 +89,15 @@ func SetTimeout(fn func(), delayMs ...float64) float64 {
 	}
 	loop.nextID++
 	id := loop.nextID
-	loop.timers = append(loop.timers, &timerEntry{
+	t := &timerEntry{
 		id:  id,
 		due: time.Now().Add(time.Duration(ms * float64(time.Millisecond))),
 		fn:  fn,
-	})
+	}
+	if traceThrows {
+		t.stack = string(debug.Stack())
+	}
+	loop.timers = append(loop.timers, t)
 	return id
 }
 
@@ -226,6 +233,9 @@ func (l *eventLoop) drain() {
 			return
 		}
 
+		if traceThrows {
+			l.traceWait()
+		}
 		if len(l.timers) > 0 {
 			wait := time.Until(l.timers[0].due)
 			if wait < 0 {
@@ -242,6 +252,20 @@ func (l *eventLoop) drain() {
 			cb := <-l.ioDone
 			cb()
 		}
+	}
+}
+
+// traceWait reports what keeps the loop alive when it is about to block for
+// a while (SCRIPTGO_TRACE=1): referenced timers due in over a second, with
+// the stacks that created them, pending I/O and live handles.
+func (l *eventLoop) traceWait() {
+	for _, t := range l.timers {
+		if !t.canceled && !l.unref[t.id] && time.Until(t.due) > time.Second {
+			ErrorLog(fmt.Sprintf("scriptgo: loop waits on timer %v due in %v (pendingIO=%d handles=%d)\n%s", t.id, time.Until(t.due).Round(time.Millisecond), l.pendingIO, l.handles, t.stack))
+		}
+	}
+	if len(l.timers) == 0 {
+		ErrorLog(fmt.Sprintf("scriptgo: loop waits on I/O (pendingIO=%d handles=%d)", l.pendingIO, l.handles))
 	}
 }
 

@@ -83,8 +83,7 @@ func CreateReadStream(path rt.Value, opts ...rt.Value) *stream.Readable {
 			}
 			r.Write(chunk)
 		}
-		r.End()
-		r.Emit("close")
+		r.End() // emits "close" too
 	}, func(reason rt.Value) {
 		r.Emit("error", reason)
 		r.Emit("close")

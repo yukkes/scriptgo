@@ -164,6 +164,18 @@ func YieldAll[T any](yield func(T), src any) {
 		for _, v := range s.Items {
 			yield(v)
 		}
+	default:
+		// Any other async or sync iterable (a stream, a generator of another
+		// element type, an iterator object).
+		g := AsyncIterValues(src)
+		defer func() { Await(g.Close()) }()
+		for {
+			r := Await(g.Next())
+			if r.Done {
+				return
+			}
+			yield(As[T](r.Value))
+		}
 	}
 }
 
@@ -319,5 +331,143 @@ func AsyncYieldAll[T any](yield func(T), src any) {
 		for _, v := range s.Items {
 			yield(v)
 		}
+	default:
+		// Any other async or sync iterable (a stream, a generator of another
+		// element type, an iterator object).
+		g := AsyncIterValues(src)
+		defer func() { Await(g.Close()) }()
+		for {
+			r := Await(g.Next())
+			if r.Done {
+				return
+			}
+			yield(As[T](r.Value))
+		}
 	}
+}
+
+// DynIter is a generator of any element type seen through rt.Value: every
+// *Generator[T] and *AsyncGenerator[T] implements it, and classes with a
+// [Symbol.iterator] or [Symbol.asyncIterator] method expose theirs through
+// IteratorDyn/AsyncIteratorDyn (emitted next to the method).
+type DynIter interface {
+	nextDyn() (Value, bool)
+	closeDyn()
+}
+
+func (g *AsyncGenerator[T]) nextDyn() (Value, bool) {
+	r := Await(g.Next())
+	if r.Done {
+		return nil, false
+	}
+	return r.Value, true
+}
+
+func (g *AsyncGenerator[T]) closeDyn() { g.CloseIfOpen() }
+
+// CloseIfOpen ends a for await loop: an iterator left early (break) is
+// closed and awaited; a finished one is left alone, as in JS, where return()
+// is only called on early exit.
+func (g *AsyncGenerator[T]) CloseIfOpen() {
+	if !g.done {
+		Await(g.Close())
+	}
+}
+
+// AsyncIterOf returns the iterator for await (const x of v) uses.
+func AsyncIterOf(v Value) DynIter {
+	if it, ok := dynIterOf(v, true); ok {
+		return it
+	}
+	return AsyncIterValues(v)
+}
+
+// IterNext advances an iterator from AsyncIterOf.
+func IterNext(it DynIter) (Value, bool) { return it.nextDyn() }
+
+// IterClose ends a for await loop over it (see CloseIfOpen).
+func IterClose(it DynIter) { it.closeDyn() }
+
+func (g *Generator[T]) nextDyn() (Value, bool) {
+	r := g.Next()
+	if r.Done {
+		return nil, false
+	}
+	return r.Value, true
+}
+
+func (g *Generator[T]) closeDyn() {
+	if !g.done {
+		g.Close()
+	}
+}
+
+// dynIterOf returns the iterator of v when v is a generator or a class
+// instance with an iterator method; async tells whether async iterators
+// count (for await) or only sync ones (for..of).
+func dynIterOf(v Value, async bool) (DynIter, bool) {
+	if async {
+		if it, ok := v.(interface{ AsyncIteratorDyn() DynIter }); ok {
+			return it.AsyncIteratorDyn(), true
+		}
+	}
+	if it, ok := v.(interface{ IteratorDyn() DynIter }); ok {
+		return it.IteratorDyn(), true
+	}
+	switch v.(type) {
+	case interface{ asyncGen() }:
+		if async {
+			return v.(DynIter), true
+		}
+	case DynIter:
+		return v.(DynIter), true
+	}
+	return nil, false
+}
+
+func (g *AsyncGenerator[T]) asyncGen() {}
+
+// HasMethod and CallMethod let an async generator (or a web ReadableStream
+// it stands for) be used through rt.Value.
+func (g *AsyncGenerator[T]) HasMethod(name string) bool {
+	switch name {
+	case "next", "return", "getReader", "cancel":
+		return true
+	}
+	return false
+}
+
+func (g *AsyncGenerator[T]) CallMethod(name string, args ...Value) (Value, bool) {
+	switch name {
+	case "next":
+		return g.Next(), true
+	case "return":
+		return g.Close(), true
+	case "getReader":
+		return g.GetReader(), true
+	case "cancel":
+		return g.Cancel(args...), true
+	}
+	return nil, false
+}
+
+func (r *StreamReader[T]) HasMethod(name string) bool {
+	switch name {
+	case "read", "cancel", "releaseLock":
+		return true
+	}
+	return false
+}
+
+func (r *StreamReader[T]) CallMethod(name string, args ...Value) (Value, bool) {
+	switch name {
+	case "read":
+		return r.Read(), true
+	case "cancel":
+		return r.Cancel(args...), true
+	case "releaseLock":
+		r.ReleaseLock()
+		return Undefined, true
+	}
+	return nil, false
 }

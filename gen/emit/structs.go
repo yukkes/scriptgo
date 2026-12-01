@@ -22,6 +22,76 @@ type structInfo struct {
 	name     string
 	fields   []structField
 	fieldMap map[string]structField
+	// litOrder is the key order of the object literal that builds this
+	// type with the most of its fields: JS objects keep insertion order,
+	// so the fields are laid out (and serialized) in it.
+	litOrder []string
+	// lateOrder lists fields no literal sets in the order assignments to
+	// them are first emitted: properties added later go after the
+	// literal's, in the order the code adds them.
+	lateOrder []string
+}
+
+// noteAssign records an assignment to field name of an existing object.
+func (st *structInfo) noteAssign(name string) {
+	if _, ok := st.fieldMap[name]; !ok {
+		return
+	}
+	for _, k := range st.lateOrder {
+		if k == name {
+			return
+		}
+	}
+	st.lateOrder = append(st.lateOrder, name)
+}
+
+// litKeysVar returns the package variable holding an object literal's key
+// order (rt.LitKeys), emitted with the types file.
+func (p *Plan) litKeysVar(keys []string) string {
+	name := fmt.Sprintf("xlit_%d", len(p.litKeys))
+	p.litKeys = append(p.litKeys, fmt.Sprintf("var %s = rt.LitKeys{Names: %s}\n", name, strconv.Quote(strings.Join(keys, "\x00"))))
+	return "&" + name
+}
+
+// noteLiteralOrder records the key order of an object literal of st.
+func (st *structInfo) noteLiteralOrder(keys []string) {
+	n := 0
+	for _, k := range keys {
+		if _, ok := st.fieldMap[k]; ok {
+			n++
+		}
+	}
+	if n > len(st.litOrder) {
+		st.litOrder = st.litOrder[:0:0]
+		for _, k := range keys {
+			if _, ok := st.fieldMap[k]; ok {
+				st.litOrder = append(st.litOrder, k)
+			}
+		}
+	}
+}
+
+// orderedFields is st.fields in literal order, the fields no literal sets
+// after them in declaration order.
+func (st *structInfo) orderedFields() []structField {
+	if len(st.litOrder) == 0 && len(st.lateOrder) == 0 {
+		return st.fields
+	}
+	out := make([]structField, 0, len(st.fields))
+	seen := map[string]bool{}
+	for _, k := range append(append([]string(nil), st.litOrder...), st.lateOrder...) {
+		if seen[k] {
+			continue
+		}
+		out = append(out, st.fieldMap[k])
+		seen[k] = true
+	}
+	for _, f := range st.fields {
+		if !seen[f.tsName] {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // fieldGoName turns a JS property name into a valid Go struct field name.
@@ -309,7 +379,7 @@ func (p *Plan) structConv(from, to *structInfo) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("func %s(v *%s) *%s {\n", fn, from.name, to.name))
 	b.WriteString("\tif v == nil {\n\t\treturn nil\n\t}\n")
-	b.WriteString(fmt.Sprintf("\treturn &%s{\n", to.name))
+	b.WriteString(fmt.Sprintf("\tout := &%s{\n", to.name))
 	for _, tf := range to.fields {
 		ff, ok := from.fieldMap[tf.tsName]
 		if !ok {
@@ -318,7 +388,32 @@ func (p *Plan) structConv(from, to *structInfo) string {
 		val := p.convertFieldExpr("v."+ff.goName, ff.typ, tf.typ)
 		b.WriteString(fmt.Sprintf("\t\t%s: %s,\n", tf.goName, val))
 	}
-	b.WriteString("\t}\n}\n")
+	b.WriteString("\t}\n")
+	// The object keeps every property: fields only the source declares go
+	// to the target's X_rest, and the source's undeclared properties are
+	// given back to the target (to its fields where it declares them).
+	same := len(from.fields) == len(to.fields)
+	for _, tf := range to.fields {
+		if _, ok := from.fieldMap[tf.tsName]; !ok {
+			same = false
+		}
+	}
+	if same {
+		b.WriteString("\tout.X_rest = v.X_rest\n")
+	} else {
+		b.WriteString("\trt.CopyRest(v.X_rest, out)\n")
+		for _, ff := range from.fields {
+			if _, ok := to.fieldMap[ff.tsName]; ok {
+				continue
+			}
+			val := "v." + ff.goName
+			if _, ok := isOptType(ff.typ); ok {
+				val += ".OptValue()"
+			}
+			b.WriteString(fmt.Sprintf("\tout.X_rest = rt.RestPutDefined(out.X_rest, %q, %s)\n", ff.tsName, val))
+		}
+	}
+	b.WriteString("\treturn rt.KeysFrom(out, v)\n}\n")
 	p.convOrder = append(p.convOrder, key)
 	p.convBodies[key] = b.String()
 	return fn
@@ -336,13 +431,13 @@ func (p *Plan) structFromDyn(to *structInfo) string {
 	b.WriteString(fmt.Sprintf("func %s(v rt.Value) *%s {\n", fn, to.name))
 	b.WriteString("\tif rt.IsNullish(v) {\n\t\treturn nil\n\t}\n")
 	b.WriteString(fmt.Sprintf("\tif s, ok := v.(*%s); ok {\n\t\treturn s\n\t}\n", to.name))
-	b.WriteString(fmt.Sprintf("\treturn &%s{\n", to.name))
+	b.WriteString(fmt.Sprintf("\tout := &%s{\n", to.name))
 	for _, tf := range to.fields {
 		raw := "rt.GetProp(v, " + strconv.Quote(tf.tsName) + ")"
 		val := p.convertFieldExpr(raw, Dyn, tf.typ)
 		b.WriteString(fmt.Sprintf("\t\t%s: %s,\n", tf.goName, val))
 	}
-	b.WriteString("\t}\n}\n")
+	b.WriteString("\t}\n\tout.X_rest = rt.UndeclaredProps(v, out)\n\treturn rt.KeysFrom(out, v)\n}\n")
 	p.convOrder = append(p.convOrder, key)
 	p.convBodies[key] = b.String()
 	return fn
@@ -515,7 +610,7 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 // discriminated unions, structural conversion helpers, and (for library
 // workspace packages) the exported Init() function, or "" if none exist.
 func (p *Plan) EmitTypesFile() string {
-	if len(p.structOrder) == 0 && len(p.unionOrder) == 0 && len(p.convOrder) == 0 && len(p.dynClassOrder) == 0 && !p.Exported {
+	if len(p.structOrder) == 0 && len(p.unionOrder) == 0 && len(p.convOrder) == 0 && len(p.dynClassOrder) == 0 && len(p.litKeys) == 0 && !p.Exported {
 		return ""
 	}
 	var body strings.Builder
@@ -535,11 +630,22 @@ func (p *Plan) EmitTypesFile() string {
 
 	for _, name := range p.structOrder {
 		st := p.structs[name]
+		st.fields = st.orderedFields()
 		b.WriteString(fmt.Sprintf("type %s struct {\n", st.name))
 		for _, f := range st.fields {
 			b.WriteString(fmt.Sprintf("\t%s %s\n", f.goName, f.typ))
 		}
+		b.WriteString("\tX_rest *rt.Object // properties the type does not declare (rt/rest.go)\n")
+		b.WriteString("\tX_keys *rt.Keys   // property order when not the field order (rt/keys.go)\n")
 		b.WriteString("}\n\n")
+		var names []string
+		for _, f := range st.fields {
+			names = append(names, f.tsName)
+		}
+		// Static data: no init code.
+		orderVar := "xorder_" + localIdent(st.name)
+		b.WriteString(fmt.Sprintf("var %s = rt.FieldOrder{Names: %s}\n\n", orderVar, strconv.Quote(strings.Join(names, "\x00"))))
+		b.WriteString(fmt.Sprintf("func (s *%s) XKeys() (**rt.Keys, *rt.FieldOrder) { return &s.X_keys, &%s }\n\n", st.name, orderVar))
 
 		// Union interface markers if this struct is a variant of any union.
 		emittedTags := map[string]bool{}
@@ -579,25 +685,32 @@ func (p *Plan) EmitTypesFile() string {
 			}
 			b.WriteString(fmt.Sprintf("\tks = append(ks, %q)\n\tvs = append(vs, %s)\n", f.tsName, val))
 		}
-		b.WriteString("\treturn \"\", ks, vs\n}\n\n")
+		b.WriteString("\treturn rt.FinishFields(s.X_rest, s.X_keys, ks, vs)\n}\n\n")
 
 		// GetField and SetField for dynamic interoperability.
 		b.WriteString(fmt.Sprintf("func (s *%s) GetField(name string) (rt.Value, bool) {\n\tswitch name {\n", st.name))
 		for _, f := range st.fields {
+			// GetField boxes a class-typed field into rt.Value, where its
+			// methods are called dynamically.
+			p.markDynClass(f.typ)
 			val := "s." + f.goName
 			if _, ok := isOptType(f.typ); ok {
 				val += ".OptValue()"
 			}
 			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\treturn %s, true\n", f.tsName, val))
 		}
-		b.WriteString("\t}\n\treturn nil, false\n}\n\n")
+		b.WriteString("\t}\n\treturn rt.RestGet(s.X_rest, name)\n}\n\n")
 
 		b.WriteString(fmt.Sprintf("func (s *%s) SetField(name string, v rt.Value) bool {\n\tswitch name {\n", st.name))
 		for _, f := range st.fields {
 			conv := p.convertFieldExpr("v", Dyn, f.typ)
-			b.WriteString(fmt.Sprintf("\tcase %s:\n\t\ts.%s = %s\n\t\treturn true\n", fieldCaseKey(f), f.goName, conv))
+			touch := ""
+			if f.optional {
+				touch = "\t\trt.KeyTouch(s, name)\n"
+			}
+			b.WriteString(fmt.Sprintf("\tcase %s:\n%s\t\ts.%s = %s\n\t\treturn true\n", fieldCaseKey(f), touch, f.goName, conv))
 		}
-		b.WriteString("\t}\n\treturn false\n}\n\n")
+		b.WriteString("\t}\n\trt.KeyTouch(s, name)\n\ts.X_rest = rt.RestPut(s.X_rest, name, v)\n\treturn true\n}\n\n")
 	}
 
 	// Emit GetField/SetField/HasMethod/CallMethod ONLY for program classes that can enter rt.Value.
@@ -729,6 +842,20 @@ func (p *Plan) EmitTypesFile() string {
 		key := p.convOrder[i]
 		b.WriteString(p.convBodies[key])
 		b.WriteString("\n")
+	}
+	// Typed Go callbacks called with JS values (through reflection) convert
+	// them with the same converters.
+	var regs []string
+	for _, key := range p.convOrder {
+		if strings.HasPrefix(key, "dyn->") {
+			regs = append(regs, "\trt.RegisterAs("+p.convNames[key]+")\n")
+		}
+	}
+	if len(regs) > 0 {
+		b.WriteString("func init() {\n" + strings.Join(regs, "") + "}\n\n")
+	}
+	for _, l := range p.litKeys {
+		b.WriteString(l)
 	}
 	content := body.String()
 	imports := []string{"\t\"scriptgo/rt\""}

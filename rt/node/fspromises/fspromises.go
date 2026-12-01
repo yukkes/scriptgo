@@ -404,7 +404,7 @@ func (h *FileHandle) GetField(name string) (rt.Value, bool) {
 func (h *FileHandle) SetField(string, rt.Value) bool { return false }
 func (h *FileHandle) HasMethod(name string) bool {
 	switch name {
-	case "read", "readFile", "write", "writeFile", "stat", "truncate", "sync", "close":
+	case "read", "readFile", "write", "writeFile", "stat", "truncate", "sync", "close", "createReadStream":
 		return true
 	}
 	return false
@@ -437,6 +437,49 @@ func (h *FileHandle) CallMethod(name string, args ...rt.Value) (rt.Value, bool) 
 		return h.Sync(), true
 	case "close":
 		return h.Close(), true
+	case "createReadStream":
+		return h.CreateReadStream(args...), true
 	}
 	return nil, false
+}
+
+// CreateReadStream is filehandle.createReadStream({ start?, end?, highWaterMark? }):
+// an async iterable of Buffer chunks from start to end (inclusive), read
+// off the JS thread. The handle stays open (autoClose is not applied).
+func (h *FileHandle) CreateReadStream(opts ...rt.Value) *rt.AsyncGenerator[rt.Value] {
+	start, end, hwm := int64(0), int64(-1), 64*1024
+	if len(opts) > 0 && !rt.IsNullish(opts[0]) {
+		if v := rt.GetProp(opts[0], "start"); !rt.IsNullish(v) {
+			start = int64(rt.ToNumber(v))
+		}
+		if v := rt.GetProp(opts[0], "end"); !rt.IsNullish(v) {
+			end = int64(rt.ToNumber(v))
+		}
+		if v := rt.GetProp(opts[0], "highWaterMark"); !rt.IsNullish(v) {
+			hwm = int(rt.ToNumber(v))
+		}
+	}
+	return rt.NewAsyncGenerator(func(yield func(rt.Value)) {
+		pos := start
+		for end < 0 || pos <= end {
+			n := hwm
+			if end >= 0 && int64(n) > end-pos+1 {
+				n = int(end - pos + 1)
+			}
+			at := pos
+			chunk := rt.Await(rt.Async(func() ([]byte, error) {
+				b := make([]byte, n)
+				k, err := h.f.ReadAt(b, at)
+				if k > 0 || err == io.EOF {
+					return b[:k], nil
+				}
+				return nil, err
+			}))
+			if len(chunk) == 0 {
+				return
+			}
+			pos += int64(len(chunk))
+			yield(rt.BytesFromSlice(chunk, true))
+		}
+	})
 }

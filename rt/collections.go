@@ -218,7 +218,7 @@ func FlatMap[T, U any](a *Array[T], f func(T, float64) *Array[U]) *Array[U] {
 // IsArray is Array.isArray.
 func IsArray(v Value) bool {
 	_, ok := v.(arrayLike)
-	return ok
+	return ok && !isNilPointer(v) // a nil *Array[T] is undefined
 }
 
 // ArrayFromString splits a string into its Unicode code points (Array.from(s)).

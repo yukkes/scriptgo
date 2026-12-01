@@ -649,7 +649,13 @@ func (e *Emitter) functionBody(body *ast.Node, sig signature) {
 	}
 	for _, d := range sig.defaults {
 		e.line("var %s %s", d.name, d.typ)
-		e.line("if %s_opt.Ok {", d.name)
+		if hasPrefix(d.typ, "*rt.Array[") || hasPrefix(d.typ, "*rt.Record[") {
+			// A nil array or record is undefined (`split?.content`), which
+			// takes the default as an omitted argument does.
+			e.line("if %s_opt.Ok && %s_opt.V != nil {", d.name, d.name)
+		} else {
+			e.line("if %s_opt.Ok {", d.name)
+		}
 		e.indent++
 		e.line("%s = %s_opt.V", d.name, d.name)
 		e.indent--

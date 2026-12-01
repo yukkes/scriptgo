@@ -342,7 +342,7 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 			e.body(fo.Statement)
 			e.leaveLoop(true)
 			e.line("}")
-			e.line("rt.Await(%s.Close())", g)
+			e.line("%s.CloseIfOpen()", g)
 			return
 		}
 		if hasPrefix(src.t, "*rt.Array[") {
@@ -393,14 +393,17 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 			e.body(fo.Statement)
 			e.leaveLoop(true)
 			e.line("}")
-			e.line("rt.Await(%s.Close())", g)
+			e.line("%s.CloseIfOpen()", g)
 			return
 		}
-		g, r := e.fresh("g"), e.fresh("r")
-		e.line("%s := rt.AsyncIterValues(%s)", g, src.c)
+		// Any other async iterable: a class with [Symbol.asyncIterator] or a
+		// generator is iterated directly (as many microtask turns per item
+		// as in JS); other values through rt.AsyncIterValues.
+		g, r, ok := e.fresh("g"), e.fresh("r"), e.fresh("ok")
+		e.line("%s := rt.AsyncIterOf(%s)", g, src.c)
 		e.line("for {")
-		e.line("\t%s := rt.Await(%s.Next())", r, g)
-		e.line("\tif %s.Done {", r)
+		e.line("\t%s, %s := rt.IterNext(%s)", r, ok, g)
+		e.line("\tif !%s {", ok)
 		e.line("\t\tbreak")
 		e.line("\t}")
 		if ast.IsIdentifier(target) {
@@ -408,20 +411,20 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 			if t == "" {
 				t = Dyn
 			}
-			e.line("\tvar %s %s = %s", GoName(target.Text()), t, e.coerce(expr{c: r + ".Value", t: Dyn}, t, target))
+			e.line("\tvar %s %s = %s", GoName(target.Text()), t, e.coerce(expr{c: r, t: Dyn}, t, target))
 			if e.unused(target) {
 				e.line("\t_ = %s", GoName(target.Text()))
 			}
 		} else {
 			e.indent++
-			e.destructure(target, expr{c: r + ".Value", t: Dyn}, true)
+			e.destructure(target, expr{c: r, t: Dyn}, true)
 			e.indent--
 		}
 		e.enterLoop(true)
 		e.body(fo.Statement)
 		e.leaveLoop(true)
 		e.line("}")
-		e.line("rt.Await(%s.Close())", g)
+		e.line("rt.IterClose(%s)", g)
 		return
 	}
 	if hasPrefix(src.t, "*rt.Generator[") {
@@ -895,6 +898,45 @@ func (e *Emitter) simpleStatement(x *ast.Node) string {
 func (e *Emitter) assignment(x *ast.Node) string {
 	be := x.AsBinaryExpression()
 	kind := be.OperatorToken.Kind
+	touch := ""
+	if ast.IsPropertyAccessExpression(be.Left) {
+		obj := be.Left.Expression()
+		if st := e.plan.structOf(e.goTypeOf(obj)); st != nil {
+			name := be.Left.Name().Text()
+			st.noteAssign(name)
+			// Adding an optional property puts it after those the object
+			// has (rt/keys.go). The object is read twice, so only a plain
+			// reference.
+			if f, ok := st.fieldMap[name]; ok && f.optional && isPlainRef(obj) {
+				if ox := e.expr(obj); ox.t == "*"+st.name {
+					touch = "rt.KeyTouch(" + ox.c + ", " + strconv.Quote(name) + "); "
+				}
+			}
+		}
+	}
+	if touch != "" {
+		return touch + e.assignmentStore(x, be, kind)
+	}
+	return e.assignmentStore(x, be, kind)
+}
+
+// isPlainRef reports whether n is a name, this, or a property chain on one.
+func isPlainRef(n *ast.Node) bool {
+	for {
+		switch {
+		case ast.IsIdentifier(n), n.Kind == ast.KindThisKeyword:
+			return true
+		case ast.IsPropertyAccessExpression(n) && n.AsPropertyAccessExpression().QuestionDotToken == nil:
+			n = n.Expression()
+		case ast.IsParenthesizedExpression(n):
+			n = n.Expression()
+		default:
+			return false
+		}
+	}
+}
+
+func (e *Emitter) assignmentStore(x *ast.Node, be *ast.BinaryExpression, kind ast.Kind) string {
 	if kind == ast.KindEqualsToken {
 		if ast.IsArrayLiteralExpression(be.Left) {
 			return e.arrayDestructAssign(be.Left, be.Right)

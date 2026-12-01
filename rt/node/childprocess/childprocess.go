@@ -349,29 +349,49 @@ func (c *ChildProcess) GetField(name string) (rt.Value, bool) {
 func (c *ChildProcess) SetField(string, rt.Value) bool { return false }
 
 // pump streams r into s as "data" events on the JS thread.
-func pump(r io.Reader, s *nodestream.Readable, wg *sync.WaitGroup) {
+func pump(r io.ReadCloser, s *nodestream.Readable, wg *sync.WaitGroup) {
 	defer wg.Done()
+	defer r.Close()
 	buf := make([]byte, 64*1024)
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
-			chunk := append([]byte(nil), buf[:n]...)
-			rt.Post(func() {
-				if s.Encoding != "" {
-					s.Emit("data", rt.BytesFromSlice(chunk, true).ToString(s.Encoding))
-				} else {
-					s.Emit("data", rt.BytesFromSlice(chunk, true))
-				}
-			})
+			postData(s, buf[:n])
 		}
 		if err != nil {
-			rt.Post(func() {
-				s.Readable = false
-				s.Emit("end")
-				s.Emit("close")
-			})
+			postEnd(s)
 			return
 		}
+	}
+}
+
+// postData delivers a chunk read from a child's output as a "data" event.
+func postData(s *nodestream.Readable, b []byte) {
+	chunk := append([]byte(nil), b...)
+	rt.Post(func() {
+		if s.Encoding != "" {
+			s.Emit("data", rt.BytesFromSlice(chunk, true).ToString(s.Encoding))
+		} else {
+			s.Emit("data", rt.BytesFromSlice(chunk, true))
+		}
+	})
+}
+
+// postEnd ends a child's output stream ("end" then "close").
+func postEnd(s *nodestream.Readable) {
+	rt.Post(func() {
+		s.Readable = false
+		s.Emit("end")
+		s.Emit("close")
+	})
+}
+
+// pumpEach reads every pipe on its own goroutine: chunks from different
+// pipes may be delivered in either order.
+func pumpEach(files []*os.File, streams []*nodestream.Readable, wg *sync.WaitGroup) {
+	for i, f := range files {
+		wg.Add(1)
+		go pump(f, streams[i], wg)
 	}
 }
 
@@ -387,7 +407,10 @@ func Spawn(file string, rest ...rt.Value) *ChildProcess {
 		cmd:          cmd,
 		detached:     o.detached,
 	}
-	var stdoutR, stderrR io.ReadCloser
+	// Output pipes are created here rather than with cmd.StdoutPipe, so Wait
+	// does not close them before everything the child wrote has been read.
+	var stdoutR, stderrR *os.File
+	var childEnds []*os.File
 	var stdinW io.WriteCloser
 	var err error
 	setup := func(i int, inherit *os.File) {
@@ -406,10 +429,18 @@ func Spawn(file string, rest ...rt.Value) *ChildProcess {
 			switch i {
 			case 0:
 				stdinW, err = cmd.StdinPipe()
-			case 1:
-				stdoutR, err = cmd.StdoutPipe()
-			case 2:
-				stderrR, err = cmd.StderrPipe()
+			case 1, 2:
+				r, w, perr := os.Pipe()
+				if perr != nil {
+					err = perr
+					break
+				}
+				childEnds = append(childEnds, w)
+				if i == 1 {
+					stdoutR, cmd.Stdout = r, w
+				} else {
+					stderrR, cmd.Stderr = r, w
+				}
 			}
 		}
 	}
@@ -428,7 +459,15 @@ func Spawn(file string, rest ...rt.Value) *ChildProcess {
 	if err == nil {
 		err = cmd.Start()
 	}
+	for _, w := range childEnds {
+		_ = w.Close()
+	}
 	if err != nil {
+		for _, r := range []*os.File{stdoutR, stderrR} {
+			if r != nil {
+				_ = r.Close()
+			}
+		}
 		jsErr := rt.ErrorFromGo(err)
 		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
 			jsErr = rt.ErrorFromGo(&exec.Error{Name: file, Err: exec.ErrNotFound})
@@ -444,14 +483,15 @@ func Spawn(file string, rest ...rt.Value) *ChildProcess {
 	cp.referenced = true
 	rt.RefHandle()
 	var wg sync.WaitGroup
+	var files []*os.File
+	var streams []*nodestream.Readable
 	if stdoutR != nil {
-		wg.Add(1)
-		go pump(stdoutR, cp.Stdout, &wg)
+		files, streams = append(files, stdoutR), append(streams, cp.Stdout)
 	}
 	if stderrR != nil {
-		wg.Add(1)
-		go pump(stderrR, cp.Stderr, &wg)
+		files, streams = append(files, stderrR), append(streams, cp.Stderr)
 	}
+	pumpAll(files, streams, &wg)
 	// Abort signal and timeout kill the child like Node does.
 	done := make(chan struct{})
 	go func() {

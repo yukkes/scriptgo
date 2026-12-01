@@ -54,6 +54,9 @@ func readerOf(v rt.Value) io.Reader {
 	case io.Reader:
 		return x
 	}
+	if rt.HasMethod(v, "on") {
+		return newStreamReader(v)
+	}
 	return os.Stdin
 }
 

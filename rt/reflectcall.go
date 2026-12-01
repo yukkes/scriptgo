@@ -49,6 +49,12 @@ func toReflect(v Value, t reflect.Type) reflect.Value {
 	if rv.Type().AssignableTo(t) {
 		return rv.Convert(t)
 	}
+	if f := fromDyn[t]; f != nil {
+		if r := f(v); r.IsValid() {
+			return r
+		}
+		return reflect.Zero(t)
+	}
 	switch t.Kind() {
 	case reflect.Float64:
 		return reflect.ValueOf(ToNumber(v))
@@ -214,4 +220,15 @@ func reshape(v Value, t reflect.Type) (reflect.Value, bool) {
 		return reflect.Value{}, false
 	}
 	return out, true
+}
+
+// fromDyn holds the generated dynamic-to-typed converters (as_X), so a
+// typed Go callback called with JS values gets the struct or union it
+// declares, as the generated code would convert it.
+var fromDyn = map[reflect.Type]func(Value) reflect.Value{}
+
+// RegisterAs registers the converter from a dynamic value to T.
+func RegisterAs[T any](f func(Value) T) {
+	t := reflect.TypeOf((*T)(nil)).Elem()
+	fromDyn[t] = func(v Value) reflect.Value { return reflect.ValueOf(f(v)) }
 }

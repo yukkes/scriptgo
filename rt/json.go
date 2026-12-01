@@ -192,6 +192,9 @@ func writeJSONObject(buf *bytes.Buffer, keys []string, at func(int) Value, inden
 		case nil, UndefinedType, Func, *Symbol:
 			continue
 		}
+		if isNilPointer(val) || isFuncValue(val) {
+			continue
+		}
 		validKeys = append(validKeys, k)
 		validVals = append(validVals, val)
 	}

@@ -274,6 +274,7 @@ type Response struct {
 	Url        string
 	Headers    *Headers
 	rawBody    io.ReadCloser
+	body       *rt.AsyncGenerator[*rt.Bytes]
 }
 
 // ArrayBuffer reads the entire body as *rt.Bytes asynchronously.
@@ -332,6 +333,14 @@ func (r *Response) Bytes() *rt.Promise[*rt.Bytes] {
 // BodyStream yields response body chunks as an AsyncGenerator[*rt.Bytes],
 // suitable for SSE streaming and `for await (const chunk of res.body)`.
 func (r *Response) BodyStream() *rt.AsyncGenerator[*rt.Bytes] {
+	// response.body is one stream however often it is read.
+	if r.body == nil {
+		r.body = r.newBodyStream()
+	}
+	return r.body
+}
+
+func (r *Response) newBodyStream() *rt.AsyncGenerator[*rt.Bytes] {
 	return rt.NewAsyncGenerator(func(yield func(*rt.Bytes)) {
 		if r.rawBody == nil {
 			return

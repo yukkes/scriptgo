@@ -812,6 +812,18 @@ func AsyncIterValues(v Value) *AsyncGenerator[Value] {
 			}
 		}
 		if g, ok := v.(interface {
+			AsyncIterator() *AsyncGenerator[Value]
+		}); ok {
+			ag := g.AsyncIterator()
+			for {
+				r := Await(ag.Next())
+				if r.Done {
+					return
+				}
+				yield(r.Value)
+			}
+		}
+		if g, ok := v.(interface {
 			AsyncIterator() *AsyncGenerator[string]
 		}); ok {
 			ag := g.AsyncIterator()
@@ -821,6 +833,16 @@ func AsyncIterValues(v Value) *AsyncGenerator[Value] {
 					return
 				}
 				yield(r.Value)
+			}
+		}
+		if it, ok := dynIterOf(v, true); ok {
+			defer it.closeDyn()
+			for {
+				x, ok := it.nextDyn()
+				if !ok {
+					return
+				}
+				yield(x)
 			}
 		}
 		if HasMethod(v, "next") {

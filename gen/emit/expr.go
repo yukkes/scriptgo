@@ -757,6 +757,13 @@ func (e *Emitter) objectLiteral(n *ast.Node) expr {
 	t := e.goTypeOf(n)
 	ctx := e.contextualGoType(n)
 	if ctx == Dyn && ctxType != nil {
+		// A literal for a union of object types the plan has no union for
+		// (`let b: TextContent | ThinkingContent | null`) is built as the
+		// variant its tag names, so later conversions to a wider union
+		// keep this same object rather than copy it.
+		if st := e.taggedVariantLiteral(n, ctxType); st != nil {
+			return e.structLiteral(n, st)
+		}
 		// A literal stored in a dynamic slot (an npm-declared or erased
 		// type) stays a dynamic object: code may add properties to it later.
 		return e.dynamicObjectLiteral(n)
@@ -778,6 +785,31 @@ func (e *Emitter) objectLiteral(n *ast.Node) expr {
 		return e.structLiteral(n, st)
 	}
 	return e.dynamicObjectLiteral(n)
+}
+
+func (e *Emitter) taggedVariantLiteral(n *ast.Node, ctxType *checker.Type) *structInfo {
+	if ctxType.Flags()&checker.TypeFlagsUnion == 0 {
+		return nil
+	}
+	var found *structInfo
+	for _, m := range ctxType.Types() {
+		if m.Flags()&(checker.TypeFlagsNull|checker.TypeFlagsUndefined) != 0 {
+			continue
+		}
+		st := e.plan.structOf(e.m.goType(m))
+		if st == nil {
+			return nil
+		}
+		for _, u := range e.plan.structUnions[st.name] {
+			if v := e.matchUnionVariant(n, u); v == st {
+				if found != nil && found != st {
+					return nil
+				}
+				found = st
+			}
+		}
+	}
+	return found
 }
 
 func (e *Emitter) matchUnionVariant(n *ast.Node, u *unionInfo) *structInfo {
@@ -888,6 +920,13 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 		}
 	}
 	if !hasSpread {
+		var keys []string
+		for _, p := range props {
+			if nm := p.Name(); nm != nil && (ast.IsIdentifier(nm) || ast.IsStringLiteral(nm)) {
+				keys = append(keys, nm.Text())
+			}
+		}
+		st.noteLiteralOrder(keys)
 		var inits []string
 		for _, p := range props {
 			var name string
@@ -921,7 +960,18 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 			}
 			inits = append(inits, f.goName+": "+e.coerce(val, f.typ, p))
 		}
-		return expr{c: "&" + st.name + "{" + strings.Join(inits, ", ") + "}", t: "*" + st.name}
+		lit := "&" + st.name + "{" + strings.Join(inits, ", ") + "}"
+		var fieldKeys []string
+		for _, k := range keys {
+			if _, ok := st.fieldMap[k]; ok {
+				fieldKeys = append(fieldKeys, k)
+			}
+		}
+		if len(fieldKeys) > 1 {
+			// The object's keys are in the literal's order (rt/keys.go).
+			lit = "rt.WithLit(" + lit + ", " + e.plan.litKeysVar(fieldKeys) + ")"
+		}
+		return expr{c: lit, t: "*" + st.name}
 	}
 	o := e.fresh("o")
 	var stmts []string
@@ -932,17 +982,29 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 			src := e.expr(p.Expression())
 			sv := e.fresh("s")
 			stmts = append(stmts, sv+" := "+src.c)
+			// The spread's new properties go after those the object has
+			// (rt/keys.go); those its type does not declare go to X_rest.
+			bv := e.fresh("b")
+			start := bv + " := rt.KeysSpreadStart(" + o + "); "
+			end := "; rt.KeysSpread(" + o + ", " + bv + ", " + sv + ")"
 			if srcSt := e.plan.structOf(src.t); srcSt != nil {
-				if srcSt == st {
-					stmts = append(stmts, "if "+sv+" != nil { *"+o+" = *"+sv+" }")
+				if srcSt == st && len(stmts) == 2 {
+					// The first spread of an object of the same type: a copy.
+					stmts = append(stmts, "if "+sv+" != nil { x := *"+sv+"; x.X_rest = rt.MergeRest(nil, x.X_rest); *"+o+" = x }")
 				} else {
 					var copies []string
 					for _, tf := range st.fields {
 						if sf, ok := srcSt.fieldMap[tf.tsName]; ok {
-							copies = append(copies, o+"."+tf.goName+" = "+e.plan.convertFieldExpr(sv+"."+sf.goName, sf.typ, tf.typ))
+							set := o + "." + tf.goName + " = " + e.plan.convertFieldExpr(sv+"."+sf.goName, sf.typ, tf.typ)
+							// An absent optional property is not copied.
+							if cond := presentCond(sv+"."+sf.goName, sf); cond != "" {
+								set = "if " + cond + " { " + set + " }"
+							}
+							copies = append(copies, set)
 						}
 					}
-					stmts = append(stmts, "if "+sv+" != nil { "+strings.Join(copies, "; ")+" }")
+					copies = append(copies, o+".X_rest = rt.MergeRest("+o+".X_rest, rt.UndeclaredProps("+sv+", "+o+"))")
+					stmts = append(stmts, "if "+sv+" != nil { "+start+strings.Join(copies, "; ")+end+" }")
 				}
 			} else {
 				var copies []string
@@ -950,15 +1012,16 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 					raw := "rt.GetProp(" + sv + ", " + strconv.Quote(tf.tsName) + ")"
 					copies = append(copies, "if rt.HasProp("+sv+", "+strconv.Quote(tf.tsName)+") { "+o+"."+tf.goName+" = "+e.plan.convertFieldExpr(raw, Dyn, tf.typ)+" }")
 				}
-				stmts = append(stmts, "if !rt.IsNullish("+sv+") { "+strings.Join(copies, "; ")+" }")
+				copies = append(copies, o+".X_rest = rt.MergeRest("+o+".X_rest, rt.UndeclaredProps("+sv+", "+o+"))")
+				stmts = append(stmts, "if !rt.IsNullish("+sv+") { "+start+strings.Join(copies, "; ")+end+" }")
 			}
 		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
 			if f, ok := st.fieldMap[p.Name().Text()]; ok {
-				stmts = append(stmts, o+"."+f.goName+" = "+e.coerce(e.expr(p.Initializer()), f.typ, p.Initializer()))
+				stmts = append(stmts, "rt.KeyTouch("+o+", "+strconv.Quote(f.tsName)+")", o+"."+f.goName+" = "+e.coerce(e.expr(p.Initializer()), f.typ, p.Initializer()))
 			}
 		case ast.IsShorthandPropertyAssignment(p):
 			if f, ok := st.fieldMap[p.Name().Text()]; ok {
-				stmts = append(stmts, o+"."+f.goName+" = "+e.coerce(e.identifier(p.Name()), f.typ, p))
+				stmts = append(stmts, "rt.KeyTouch("+o+", "+strconv.Quote(f.tsName)+")", o+"."+f.goName+" = "+e.coerce(e.identifier(p.Name()), f.typ, p))
 			}
 		case ast.IsMethodDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
 			if f, ok := st.fieldMap[p.Name().Text()]; ok {
@@ -1075,7 +1138,7 @@ func (e *Emitter) binary(n *ast.Node) expr {
 		if s == nil {
 			if ast.IsPropertyAccessExpression(be.Right) {
 				cname := be.Right.Name().Text()
-				return expr{c: "func() bool { _e, ok := any(" + v.c + ").(*rt.Error); return ok && _e != nil && _e.Name == " + strconv.Quote(cname) + " }()", t: "bool"}
+				return expr{c: "rt.IsErrorNamed(" + v.c + ", " + strconv.Quote(cname) + ")", t: "bool"}
 			}
 			e.fail(be.Right, "instanceof target")
 		}
@@ -1119,12 +1182,12 @@ func (e *Emitter) binary(n *ast.Node) expr {
 		case e.isLib(s):
 			switch s.Name {
 			case "Error", "AggregateError":
-				target = "*rt.Error"
+				return expr{c: "rt.IsError(" + v.c + ")", t: "bool"}
 			case "Headers":
 				e.useAlias("node_fetch", "scriptgo/rt/node/fetch")
 				target = "*node_fetch.Headers"
 			case "TypeError", "RangeError", "SyntaxError":
-				return expr{c: "func() bool { _e, ok := any(" + v.c + ").(*rt.Error); return ok && _e != nil && _e.Name == " + strconv.Quote(s.Name) + " }()", t: "bool"}
+				return expr{c: "rt.IsErrorNamed(" + v.c + ", " + strconv.Quote(s.Name) + ")", t: "bool"}
 			case "Date":
 				target = "*rt.Date"
 			case "RegExp":
@@ -1158,11 +1221,11 @@ func (e *Emitter) binary(n *ast.Node) expr {
 			// Dynamic / externally re-exported constructor target (e.g. from dynamic import or workspace subpath).
 			if ast.IsPropertyAccessExpression(be.Right) {
 				cname := be.Right.Name().Text()
-				return expr{c: "func() bool { _e, ok := any(" + v.c + ").(*rt.Error); return ok && _e != nil && _e.Name == " + strconv.Quote(cname) + " }()", t: "bool"}
+				return expr{c: "rt.IsErrorNamed(" + v.c + ", " + strconv.Quote(cname) + ")", t: "bool"}
 			}
 			if ast.IsIdentifier(be.Right) {
 				cname := be.Right.Text()
-				return expr{c: "func() bool { _e, ok := any(" + v.c + ").(*rt.Error); return ok && _e != nil && _e.Name == " + strconv.Quote(cname) + " }()", t: "bool"}
+				return expr{c: "rt.IsErrorNamed(" + v.c + ", " + strconv.Quote(cname) + ")", t: "bool"}
 			}
 			e.fail(be.Right, "instanceof target")
 		}
@@ -1790,7 +1853,7 @@ func (e *Emitter) deleteExpr(n *ast.Node) expr {
 		}
 		if st := e.plan.structOf(obj.t); st != nil {
 			if f, ok := st.fieldMap[target.Name().Text()]; ok {
-				return expr{c: "func() bool { " + obj.c + "." + f.goName + " = " + zeroOf(f.typ) + "; return true }()", t: "bool"}
+				return expr{c: "func() bool { o := " + obj.c + "; o." + f.goName + " = " + zeroOf(f.typ) + "; rt.KeyDelete(o, " + key + "); return true }()", t: "bool"}
 			}
 		}
 		return expr{c: "rt.DeleteProp(" + obj.c + ", " + key + ")", t: "bool"}
@@ -2061,4 +2124,22 @@ func (e *Emitter) accessorDef(p *ast.Node) string {
 	}
 	set := "func(_v rt.Value) { (" + fn.c + ")(" + arg + ") }"
 	return ".DefineAccessor(" + name + ", nil, " + set + ")"
+}
+
+// presentCond is the Go condition that optional field f, read as x, holds
+// a value, or "" when the field is always present.
+func presentCond(x string, f structField) string {
+	if !f.optional {
+		return ""
+	}
+	if _, ok := isOptType(f.typ); ok {
+		return x + ".Ok"
+	}
+	if nilable(f.typ) {
+		return x + " != nil"
+	}
+	if f.typ == Dyn {
+		return "!rt.IsUndefined(" + x + ")"
+	}
+	return ""
 }

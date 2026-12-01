@@ -1368,7 +1368,11 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 					inner = res[len("*rt.Promise[") : len(res)-1]
 				}
 				if inner == "rt.Void" {
-					return expr{c: "rt.PromiseResolveVoid()", t: "*rt.Promise[rt.Void]"}, true
+					// The argument is still evaluated, and a promise is followed.
+					if v.t == "" {
+						return expr{c: "func() *rt.Promise[rt.Void] { " + v.c + "; return rt.PromiseResolveVoid() }()", t: "*rt.Promise[rt.Void]"}, true
+					}
+					return expr{c: "rt.PromiseResolveVoidOf(" + v.c + ")", t: "*rt.Promise[rt.Void]"}, true
 				}
 				return expr{c: "rt.PromiseResolve[" + inner + "](" + e.coerce(v, inner, args[0]) + ")", t: "*rt.Promise[" + inner + "]"}, true
 			case "reject":

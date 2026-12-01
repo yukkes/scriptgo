@@ -380,7 +380,13 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	}
 	for _, d := range sig.defaults {
 		e.line("var %s %s", d.name, d.typ)
-		e.line("if %s_opt.Ok {", d.name)
+		if hasPrefix(d.typ, "*rt.Array[") || hasPrefix(d.typ, "*rt.Record[") {
+			// A nil array or record is undefined (`split?.content`), which
+			// takes the default as an omitted argument does.
+			e.line("if %s_opt.Ok && %s_opt.V != nil {", d.name, d.name)
+		} else {
+			e.line("if %s_opt.Ok {", d.name)
+		}
 		e.indent++
 		e.line("%s = %s_opt.V", d.name, d.name)
 		e.indent--
@@ -478,6 +484,14 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		e.emitFuncBody(member, member.Body(), msig)
 		e.line("}")
 		e.line("")
+		// [Symbol.iterator]/[Symbol.asyncIterator] return a generator of the
+		// class's element type; IterDyn lets dynamic code (for..of over an
+		// rt.Value, yield*, spreading) iterate it without knowing that type.
+		if (method == "AsyncIterator" || method == "Iterator") && !ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) &&
+			msig.params == "" && (strings.HasPrefix(msig.ret, "*rt.AsyncGenerator[") || strings.HasPrefix(msig.ret, "*rt.Generator[")) {
+			e.line("func (this *%s%s) %sDyn() rt.DynIter { return this.%s() }", name, tpUse, method, method)
+			e.line("")
+		}
 	}
 
 	// console.log prints an instance as `Name { field: value }`, base fields

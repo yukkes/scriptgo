@@ -66,6 +66,35 @@ func NewSyntaxError(message string, opts ...Value) *Error {
 	return e
 }
 
+// errorBase is promoted to every type that embeds *Error (Error subclasses
+// in generated code and runtime/SDK error types), so they count as Errors.
+func (e *Error) errorBase() *Error { return e }
+
+type errorSub interface{ errorBase() *Error }
+
+// ErrorOf returns the Error part of v: v itself or the *Error it embeds.
+func ErrorOf(v Value) (*Error, bool) {
+	if s, ok := v.(errorSub); ok {
+		if e := s.errorBase(); e != nil {
+			return e, true
+		}
+	}
+	return nil, false
+}
+
+// IsError is v instanceof Error.
+func IsError(v Value) bool {
+	_, ok := ErrorOf(v)
+	return ok
+}
+
+// IsErrorNamed is v instanceof TypeError (or another built-in error class,
+// or a class known only by name): an Error whose name matches.
+func IsErrorNamed(v Value, name string) bool {
+	e, ok := ErrorOf(v)
+	return ok && e.Name == name
+}
+
 func (e *Error) GetField(name string) (Value, bool) {
 	switch name {
 	case "name":

@@ -560,3 +560,16 @@ func convertTo[T any](v Value) T {
 	}
 	return toReflect(v, reflect.TypeFor[T]()).Interface().(T)
 }
+
+// PromiseResolveVoidOf is Promise.resolve(v) for a Promise<void>: a promise
+// argument is followed (it settles when v settles); any other value only
+// had to be evaluated.
+func PromiseResolveVoidOf(v Value) *Promise[Void] {
+	if p, ok := v.(*Promise[Void]); ok {
+		return p
+	}
+	if src, ok := v.(promiseAny); ok {
+		return (*Promise[Void])(nil).adopt(src).(*Promise[Void])
+	}
+	return PromiseResolveVoid()
+}

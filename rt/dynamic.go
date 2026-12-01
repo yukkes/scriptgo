@@ -22,6 +22,13 @@ var SymbolIterator = SymbolFor("Symbol.iterator")
 
 // As unboxes a dynamic Value to a nilable Go type T, returning the zero value
 // (nil) when v is nil, Undefined, or Null.
+// ViewAs is implemented by a runtime object that can stand in as another
+// Go type the code casts it to (process.stdin as a stream.Readable): given
+// that type's zero value it returns the view.
+type ViewAs interface {
+	ViewAs(zero any) (Value, bool)
+}
+
 func As[T any](v Value) T {
 	if v == nil || v == Undefined || v == Null {
 		var zero T
@@ -30,8 +37,21 @@ func As[T any](v Value) T {
 	if t, ok := v.(T); ok {
 		return t
 	}
+	if e, ok := ErrorOf(v); ok {
+		if t, ok := any(e).(T); ok {
+			return t
+		}
+	}
 	if f, ok := asFunc[T](v); ok {
 		return f
+	}
+	if c, ok := v.(ViewAs); ok {
+		var zero T
+		if r, ok := c.ViewAs(zero); ok {
+			if t, ok := r.(T); ok {
+				return t
+			}
+		}
 	}
 	if src, ok := v.(promiseAny); ok {
 		var zero T
@@ -370,6 +390,17 @@ func IterValues(v Value) []Value {
 	}
 	if it, ok := v.(iterLike); ok {
 		return it.iterValuesDyn()
+	}
+	if it, ok := dynIterOf(v, false); ok {
+		defer it.closeDyn()
+		var out []Value
+		for {
+			x, ok := it.nextDyn()
+			if !ok {
+				return out
+			}
+			out = append(out, x)
+		}
 	}
 	switch x := v.(type) {
 	case string:

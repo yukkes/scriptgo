@@ -83,6 +83,21 @@ func (o *Object) Has(k string) bool {
 	return ok
 }
 
+// DefineHidden sets a non-enumerable data property: readable by name and
+// `in`, but left out of keys, spread, JSON and inspection (a property in
+// props that is not in keys).
+func (o *Object) DefineHidden(k string, v Value) {
+	if _, ok := o.props[k]; ok {
+		for i, key := range o.keys {
+			if key == k {
+				o.keys = append(o.keys[:i], o.keys[i+1:]...)
+				break
+			}
+		}
+	}
+	o.props[k] = v
+}
+
 // Delete removes a property.
 func (o *Object) Delete(k string) bool {
 	if _, ok := o.props[k]; !ok {

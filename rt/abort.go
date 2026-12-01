@@ -101,12 +101,14 @@ func AbortSignalAbort(reason ...Value) *AbortSignal {
 	return c.Signal
 }
 
-// AbortSignalTimeout is AbortSignal.timeout(ms).
+// AbortSignalTimeout is AbortSignal.timeout(ms). As in Node, its timer does
+// not keep the process alive.
 func AbortSignalTimeout(ms float64) *AbortSignal {
 	c := NewAbortController()
-	SetTimeout(func() {
+	id := SetTimeout(func() {
 		c.Abort(&Error{Name: "TimeoutError", Message: "The operation was aborted due to timeout"})
 	}, ms)
+	UnrefTimer(id)
 	return c.Signal
 }
 

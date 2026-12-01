@@ -131,21 +131,28 @@ func Kill(pid float64, sig ...rt.Value) bool {
 }
 
 // Self returns a dynamic object view of the Node process object for code that
-// references bare `process` as a value (e.g. `typeof process !== "undefined"`).
+// references bare `process` as a value (e.g. `typeof process !== "undefined"`,
+// `process.exitCode = 1`). It is one object, so properties set on it stay;
+// exitCode reads and writes ExitCode.
 func Self() rt.Value {
-	return rt.NewObject(
-		"env", Env,
-		"argv", Argv,
-		"pid", Pid,
-		"platform", Platform,
-		"arch", Arch,
-		"version", Version,
-		"execPath", ExecPath,
-		"stdin", Stdin,
-		"stdout", Stdout,
-		"stderr", Stderr,
-		"cwd", Cwd,
-		"exit", Exit,
-		"nextTick", NextTick,
-	)
+	if self == nil {
+		self = rt.NewObject(
+			"env", Env,
+			"argv", Argv,
+			"pid", Pid,
+			"platform", Platform,
+			"arch", Arch,
+			"version", Version,
+			"execPath", ExecPath,
+			"stdin", Stdin,
+			"stdout", Stdout,
+			"stderr", Stderr,
+			"cwd", Cwd,
+			"exit", Exit,
+			"nextTick", NextTick,
+		).DefineAccessor("exitCode", func() rt.Value { return ExitCode }, func(v rt.Value) { ExitCode = v })
+	}
+	return self
 }
+
+var self *rt.Object
