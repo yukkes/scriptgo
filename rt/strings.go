@@ -2,9 +2,11 @@ package rt
 
 import (
 	"strings"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // Strings are Go strings holding UTF-8. JavaScript measures and indexes them
@@ -12,12 +14,49 @@ import (
 // take the fast path.
 
 func isASCII(s string) bool {
+	if len(s) >= strCacheMin {
+		return strInfoOf(s).ascii
+	}
+	return scanASCII(s)
+}
+
+func scanASCII(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] >= utf8.RuneSelf {
 			return false
 		}
 	}
 	return true
+}
+
+// Loops like `for (i < s.length) s.charCodeAt(i)` would rescan a string on
+// every call; a long string's ASCII-ness and UTF-16 units are cached, keyed
+// by its data pointer and length (Go strings are immutable).
+const strCacheMin = 64
+
+type strInfo struct {
+	p     *byte
+	n     int
+	ascii bool
+	u     []uint16 // UTF-16 units of a non-ASCII string, built on demand
+}
+
+var strCache [4]atomic.Pointer[strInfo]
+var strCacheNext atomic.Uint32
+
+func strInfoOf(s string) *strInfo {
+	p := unsafe.StringData(s)
+	for i := range strCache {
+		if c := strCache[i].Load(); c != nil && c.p == p && c.n == len(s) {
+			return c
+		}
+	}
+	c := &strInfo{p: p, n: len(s), ascii: scanASCII(s)}
+	if !c.ascii {
+		c.u = utf16.Encode([]rune(s))
+	}
+	strCache[strCacheNext.Add(1)%uint32(len(strCache))].Store(c)
+	return c
 }
 
 // StrLen is the length property of a string.
@@ -32,7 +71,14 @@ func StrLen(s string) float64 {
 	return float64(n)
 }
 
-func units(s string) []uint16 { return utf16.Encode([]rune(s)) }
+func units(s string) []uint16 {
+	if len(s) >= strCacheMin {
+		if c := strInfoOf(s); c.u != nil {
+			return c.u
+		}
+	}
+	return utf16.Encode([]rune(s))
+}
 
 func fromUnits(u []uint16) string { return string(utf16.Decode(u)) }
 
@@ -147,6 +193,16 @@ func StrLastIndexOf(s, sub string, from ...float64) float64 {
 
 // StrCharCodeAt is String.prototype.charCodeAt.
 func StrCharCodeAt(s string, i float64) float64 {
+	if isASCII(s) {
+		n := 0
+		if i == i { // NaN reads index 0
+			n = int(i)
+		}
+		if i < 0 || n >= len(s) {
+			return nan()
+		}
+		return float64(s[n])
+	}
 	u := units(s)
 	n := int(i)
 	if n < 0 || n >= len(u) {
