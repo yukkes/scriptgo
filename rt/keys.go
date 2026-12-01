@@ -244,3 +244,53 @@ func FinishFields(rest *Object, keys *Keys, ks []string, vs []Value) (string, []
 	ks, vs = OrderKeys(keys, ks, vs)
 	return "", ks, vs
 }
+
+// KeyList collects the key order of an object literal with spreads while
+// it is built: its fields are set one by one, so the order cannot be read
+// back from them (a required field reads as present before it is set).
+type KeyList struct {
+	names []string
+	seen  map[string]bool
+}
+
+// Add records a property the literal sets.
+func (l *KeyList) Add(name string) {
+	if l.seen == nil {
+		l.seen = map[string]bool{}
+	}
+	if !l.seen[name] {
+		l.seen[name] = true
+		l.names = append(l.names, name)
+	}
+}
+
+// AddFrom records the properties a spread of src sets.
+//
+//go:noinline
+func (l *KeyList) AddFrom(src Value) {
+	for _, n := range keysOf(src) {
+		l.Add(n)
+	}
+}
+
+// Apply gives s the collected order.
+//
+//go:noinline
+func (l *KeyList) Apply(s Ordered) {
+	keys, decl := s.XKeys()
+	*keys = normalKeys(l.names, decl)
+}
+
+// InspectOf lists the own properties of any object value (InspectFields of
+// a wrapper around one).
+func InspectOf(v Value) (string, []string, []Value) {
+	if x, ok := v.(Inspectable); ok {
+		return x.InspectFields()
+	}
+	ks := ObjectKeysAny(v)
+	vs := make([]Value, len(ks))
+	for i, k := range ks {
+		vs[i] = GetProp(v, k)
+	}
+	return "", ks, vs
+}

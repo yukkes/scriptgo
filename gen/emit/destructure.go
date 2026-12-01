@@ -79,7 +79,8 @@ func (e *Emitter) objectRest(value expr, omit []string, el *ast.Node) expr {
 				inits = append(inits, f.goName+": "+e.plan.convertFieldExpr(value.c+"."+sf.goName, sf.typ, f.typ))
 			}
 		}
-		return expr{c: "&" + dstSt.name + "{" + strings.Join(inits, ", ") + "}", t: want}
+		// The rest object keeps the source's property order (rt/keys.go).
+		return expr{c: "rt.KeysFrom(&" + dstSt.name + "{" + strings.Join(inits, ", ") + "}, " + value.c + ")", t: want}
 	}
 	var quoted []string
 	for _, k := range omit {

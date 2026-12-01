@@ -974,6 +974,7 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 		return expr{c: lit, t: "*" + st.name}
 	}
 	o := e.fresh("o")
+	kl := e.fresh("k") // the literal's key order (rt.KeyList)
 	var stmts []string
 	stmts = append(stmts, o+" := &"+st.name+"{}")
 	for _, p := range props {
@@ -984,13 +985,12 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 			stmts = append(stmts, sv+" := "+src.c)
 			// The spread's new properties go after those the object has
 			// (rt/keys.go); those its type does not declare go to X_rest.
-			bv := e.fresh("b")
-			start := bv + " := rt.KeysSpreadStart(" + o + "); "
-			end := "; rt.KeysSpread(" + o + ", " + bv + ", " + sv + ")"
+			start := ""
+			end := "; " + kl + ".AddFrom(" + sv + ")"
 			if srcSt := e.plan.structOf(src.t); srcSt != nil {
-				if srcSt == st && len(stmts) == 2 {
+				if srcSt == st && len(stmts) == 2 { // stmts: o := ..., s := ...
 					// The first spread of an object of the same type: a copy.
-					stmts = append(stmts, "if "+sv+" != nil { x := *"+sv+"; x.X_rest = rt.MergeRest(nil, x.X_rest); *"+o+" = x }")
+					stmts = append(stmts, "if "+sv+" != nil { x := *"+sv+"; x.X_rest = rt.MergeRest(nil, x.X_rest); *"+o+" = x; "+kl+".AddFrom("+sv+") }")
 				} else {
 					var copies []string
 					for _, tf := range st.fields {
@@ -1017,11 +1017,11 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 			}
 		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
 			if f, ok := st.fieldMap[p.Name().Text()]; ok {
-				stmts = append(stmts, "rt.KeyTouch("+o+", "+strconv.Quote(f.tsName)+")", o+"."+f.goName+" = "+e.coerce(e.expr(p.Initializer()), f.typ, p.Initializer()))
+				stmts = append(stmts, kl+".Add("+strconv.Quote(f.tsName)+")", o+"."+f.goName+" = "+e.coerce(e.expr(p.Initializer()), f.typ, p.Initializer()))
 			}
 		case ast.IsShorthandPropertyAssignment(p):
 			if f, ok := st.fieldMap[p.Name().Text()]; ok {
-				stmts = append(stmts, "rt.KeyTouch("+o+", "+strconv.Quote(f.tsName)+")", o+"."+f.goName+" = "+e.coerce(e.identifier(p.Name()), f.typ, p))
+				stmts = append(stmts, kl+".Add("+strconv.Quote(f.tsName)+")", o+"."+f.goName+" = "+e.coerce(e.identifier(p.Name()), f.typ, p))
 			}
 		case ast.IsMethodDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
 			if f, ok := st.fieldMap[p.Name().Text()]; ok {
@@ -1042,7 +1042,8 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 			e.fail(p, "object literal member")
 		}
 	}
-	stmts = append(stmts, "return "+o)
+	stmts = append(stmts, kl+".Apply("+o+")", "return "+o)
+	stmts = append([]string{"var " + kl + " rt.KeyList"}, stmts...)
 	return expr{c: "func() *" + st.name + " { " + strings.Join(stmts, "; ") + " }()", t: "*" + st.name}
 }
 

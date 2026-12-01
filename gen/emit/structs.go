@@ -1076,7 +1076,22 @@ func (p *Plan) unionFromDyn(u *unionInfo) string {
 		st := u.variants[tag]
 		b.WriteString(fmt.Sprintf("\tcase %q:\n\t\treturn %s(v)\n", tag, p.structFromDyn(st)))
 	}
-	b.WriteString("\t}\n\treturn nil\n}\n")
+	// Another tag (a message type this code does not know) keeps the object
+	// as the union's catch-all variant, as JavaScript keeps any object.
+	if strings.Contains(u.name, ".") {
+		// A union of another package: its own converter has the catch-all.
+		b.WriteString("\t}\n\treturn nil\n}\n")
+		p.convOrder = append(p.convOrder, key)
+		p.convBodies[key] = b.String()
+		return fn
+	}
+	b.WriteString(fmt.Sprintf("\t}\n\treturn &%s_other{v}\n}\n\n", u.name))
+	b.WriteString(fmt.Sprintf("// %s_other is a %s value with a tag no variant has.\ntype %s_other struct{ v rt.Value }\n\n", u.name, u.name, u.name))
+	b.WriteString(fmt.Sprintf("func (s *%s_other) is%s() {}\n", u.name, u.name))
+	b.WriteString(fmt.Sprintf("func (s *%s_other) %s() string { return rt.ToString(rt.GetProp(s.v, %q)) }\n", u.name, u.tagMethod, u.tagProp))
+	b.WriteString(fmt.Sprintf("func (s *%s_other) GetField(name string) (rt.Value, bool) { return rt.GetProp(s.v, name), rt.HasProp(s.v, name) }\n", u.name))
+	b.WriteString(fmt.Sprintf("func (s *%s_other) SetField(name string, v rt.Value) bool { rt.SetProp(s.v, name, v); return true }\n", u.name))
+	b.WriteString(fmt.Sprintf("func (s *%s_other) InspectFields() (string, []string, []rt.Value) { return rt.InspectOf(s.v) }\n", u.name))
 	p.convOrder = append(p.convOrder, key)
 	p.convBodies[key] = b.String()
 	return fn
