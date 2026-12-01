@@ -15,7 +15,12 @@ type Record[V any] struct {
 	// object used as Record<string, unknown> stays one object, so writes
 	// through either are seen by both (JavaScript has only the one).
 	obj *Object
+	// fromArray marks a record converted from an array (a value typed
+	// Record | null that is an array at run time): Array.isArray holds.
+	fromArray bool
 }
+
+func (r *Record[V]) arrayOrigin() bool { return r != nil && r.fromArray }
 
 // viewObject is a Record[Value] over o (nil for other element types).
 func (*Record[V]) viewObject(o *Object) Value {

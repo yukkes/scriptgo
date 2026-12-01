@@ -585,6 +585,7 @@ func RecordFromDyn[V any](v Value, conv func(Value) V) *Record[V] {
 	for _, k := range ObjectKeysAny(v) {
 		out.Set(k, conv(GetProp(v, k)))
 	}
+	out.fromArray = IsArray(v)
 	return out
 }
 

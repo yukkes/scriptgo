@@ -198,6 +198,10 @@ type fieldInspector interface {
 // field by field: erased generics and anonymous object literals give one
 // TypeScript type several Go structs.
 func reshape(v Value, t reflect.Type) (reflect.Value, bool) {
+	if o, ok := v.(optValuer); ok {
+		// An optional value (rt.Opt) passed where any value goes: its value.
+		return toReflect(o.OptValue(), t), true
+	}
 	if o, ok := v.(*Object); ok && t.Kind() == reflect.Pointer {
 		// A plain object as Record<string, unknown>: a view of it.
 		if rv, ok := reflect.Zero(t).Interface().(recordView); ok {

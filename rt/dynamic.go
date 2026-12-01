@@ -531,7 +531,19 @@ func HasProp(v Value, name string) bool {
 	case interface{ Has(string) bool }:
 		return x.Has(name)
 	case Fields:
-		_, ok := x.GetField(name)
+		val, ok := x.GetField(name)
+		if ok && IsUndefined(val) {
+			// An optional field reads as undefined whether it is absent or
+			// set to undefined: the object's own keys tell.
+			if ins, isIns := v.(Inspectable); isIns {
+				for _, k := range presentKeys(ins) {
+					if k == name {
+						return true
+					}
+				}
+				return false
+			}
+		}
 		return ok
 	}
 	if IsNullish(v) {

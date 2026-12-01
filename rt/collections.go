@@ -217,6 +217,9 @@ func FlatMap[T, U any](a *Array[T], f func(T, float64) *Array[U]) *Array[U] {
 
 // IsArray is Array.isArray.
 func IsArray(v Value) bool {
+	if r, ok := v.(interface{ arrayOrigin() bool }); ok {
+		return r.arrayOrigin()
+	}
 	_, ok := v.(arrayLike)
 	return ok && !isNilPointer(v) // a nil *Array[T] is undefined
 }
