@@ -1109,6 +1109,10 @@ func (e *Emitter) assignmentStore(x *ast.Node, be *ast.BinaryExpression, kind as
 	}
 	return e.store(be.Left, func(cur string) string {
 		right := e.expr(be.Right)
+		if r := ast.SkipParentheses(be.Right); ast.IsBinaryExpression(r) || ast.IsConditionalExpression(r) {
+			// x *= a - b is x = x * (a - b).
+			right.c = "(" + right.c + ")"
+		}
 		lvT := e.lvalueType(be.Left)
 		if e.storeT != "" {
 			lvT = e.storeT

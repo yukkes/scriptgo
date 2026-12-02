@@ -80,3 +80,18 @@ console.log((7 & 3) | (1 << 4), -7 >> 1, -7 >>> 28, ~5);
 	const at = (i: number) => (calls.push(i), i);
 	console.log([at(1), at(2) > 1 ? at(3) : at(4), at(5)].join(","), calls.join(","));
 }
+
+// A compound assignment applies its operator to the whole right side.
+{
+	let w = 3;
+	w *= 10 - 4;
+	let d = 100;
+	d /= 2 + 3;
+	let m = 17;
+	m %= 4 + 1;
+	let s = "a";
+	s += "b" + "c";
+	let b = 1;
+	b <<= 1 + 2;
+	console.log(w, d, m, s, b);
+}
