@@ -15,13 +15,18 @@ type fakeClock struct {
 	// date, when set without fake timers (vi.setSystemTime), is what Date
 	// reads.
 	date *time.Time
+	// apis are the faked APIs (node:test mock.timers.enable({apis})); nil
+	// is all of them.
+	apis map[string]bool
 }
+
+func (f *fakeClock) fakes(api string) bool { return f.active && (f.apis == nil || f.apis[api]) }
 
 var fake fakeClock
 
 // nowTime is the current time as Date sees it.
 func nowTime() time.Time {
-	if fake.active {
+	if fake.fakes("Date") {
 		return fake.now
 	}
 	if fake.date != nil {
@@ -31,8 +36,8 @@ func nowTime() time.Time {
 }
 
 // addTimer schedules t, on the fake clock when fake timers are installed.
-func addTimer(t *timerEntry, d time.Duration) {
-	if fake.active {
+func addTimer(t *timerEntry, d time.Duration, api string) {
+	if fake.fakes(api) {
 		t.due = fake.now.Add(d)
 		t.fake = true
 		fake.timers = append(fake.timers, t)
@@ -51,6 +56,21 @@ func FakeTimersInstall() {
 	fake.active = true
 	fake.now = now
 	fake.timers = nil
+}
+
+// FakeTimersInstallAPIs is node:test's mock.timers.enable({apis, now}):
+// only the listed APIs (setTimeout, setInterval, Date) are faked, and the
+// clock starts at now (default 0).
+func FakeTimersInstallAPIs(apis []string, now float64) {
+	FakeTimersUninstall()
+	fake.active = true
+	fake.now = time.UnixMilli(int64(now))
+	if len(apis) > 0 {
+		fake.apis = map[string]bool{}
+		for _, a := range apis {
+			fake.apis[a] = true
+		}
+	}
 }
 
 // FakeTimersUninstall is vi.useRealTimers(): pending fake timers are

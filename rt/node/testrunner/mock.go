@@ -5,9 +5,89 @@ import "scriptgo/rt"
 // MockTracker is node:test's mock (and a test context's t.mock).
 type MockTracker struct {
 	restores []func()
+	// Timers is mock.timers.
+	Timers *MockTimers
 }
 
-func newMockTracker() *MockTracker { return &MockTracker{} }
+func newMockTracker() *MockTracker { return &MockTracker{Timers: &MockTimers{}} }
+
+// MockTimers is mock.timers: setTimeout, setInterval and Date on a clock
+// the test advances (rt/faketimers.go).
+type MockTimers struct{ enabled bool }
+
+// Enable is mock.timers.enable({apis?, now?}).
+func (m *MockTimers) Enable(options ...rt.Value) {
+	var apis []string
+	now := 0.0
+	if len(options) > 0 && !rt.IsNullish(options[0]) {
+		if a := rt.GetProp(options[0], "apis"); !rt.IsNullish(a) {
+			for _, v := range rt.IterValues(a) {
+				apis = append(apis, rt.ToString(v))
+			}
+		}
+		if n := rt.GetProp(options[0], "now"); !rt.IsNullish(n) {
+			now = rt.ToNumber(n)
+		}
+	}
+	rt.FakeTimersInstallAPIs(apis, now)
+	m.enabled = true
+}
+
+// Tick is mock.timers.tick(ms = 1).
+func (m *MockTimers) Tick(ms ...float64) {
+	d := 1.0
+	if len(ms) > 0 {
+		d = ms[0]
+	}
+	rt.FakeAdvance(d, false)
+}
+
+// RunAll is mock.timers.runAll().
+func (m *MockTimers) RunAll() { rt.FakeRunAll(false) }
+
+// SetTime is mock.timers.setTime(ms).
+func (m *MockTimers) SetTime(ms float64) { rt.FakeSetSystemTime(ms) }
+
+// Reset is mock.timers.reset(): the real timers again.
+func (m *MockTimers) Reset() {
+	if m.enabled {
+		rt.FakeTimersUninstall()
+		m.enabled = false
+	}
+}
+
+func (m *MockTimers) GetField(string) (rt.Value, bool) { return nil, false }
+func (m *MockTimers) SetField(string, rt.Value) bool   { return false }
+func (m *MockTimers) HasMethod(name string) bool {
+	switch name {
+	case "enable", "tick", "runAll", "setTime", "reset":
+		return true
+	}
+	return false
+}
+func (m *MockTimers) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
+	switch name {
+	case "enable":
+		m.Enable(args...)
+	case "tick":
+		if len(args) > 0 {
+			m.Tick(rt.ToNumber(args[0]))
+		} else {
+			m.Tick()
+		}
+	case "runAll":
+		m.RunAll()
+	case "setTime":
+		if len(args) > 0 {
+			m.SetTime(rt.ToNumber(args[0]))
+		}
+	case "reset":
+		m.Reset()
+	default:
+		return nil, false
+	}
+	return rt.Undefined, true
+}
 
 // Mock is the module's mock export.
 var Mock = newMockTracker()
@@ -136,8 +216,10 @@ func (m *MockTracker) Method(obj rt.Value, name string, args ...rt.Value) *MockF
 	return f
 }
 
-// RestoreAll restores every method mock.method replaced.
+// RestoreAll restores every method mock.method replaced (and the real
+// timers: the test's mock is reset when it ends).
 func (m *MockTracker) RestoreAll() {
+	m.Timers.Reset()
 	for i := len(m.restores) - 1; i >= 0; i-- {
 		m.restores[i]()
 	}
@@ -167,5 +249,10 @@ func (m *MockTracker) CallMethod(name string, args ...rt.Value) (rt.Value, bool)
 	}
 	return nil, false
 }
-func (m *MockTracker) GetField(string) (rt.Value, bool) { return nil, false }
+func (m *MockTracker) GetField(name string) (rt.Value, bool) {
+	if name == "timers" {
+		return m.Timers, true
+	}
+	return nil, false
+}
 func (m *MockTracker) SetField(string, rt.Value) bool   { return false }

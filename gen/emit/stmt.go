@@ -627,6 +627,8 @@ func (e *Emitter) emitReturn(n *ast.Node) {
 		if ret != "" {
 			val = zeroOf(ret)
 		}
+	case ret == "" && inAsyncFunction(n):
+		e.line("%s", e.asyncVoidResult(x))
 	case ret == "":
 		e.line("%s", e.simpleStatement(x))
 	default:
@@ -1485,4 +1487,22 @@ func bindingElements(pattern *ast.Node) []*ast.Node {
 		out = append(out, el)
 	}
 	return out
+}
+
+// asyncVoidResult is the statement for the value x an async function
+// without a result returns: a promise is adopted (awaited) before the
+// function's own promise settles, as `return promise` does in JavaScript.
+func (e *Emitter) asyncVoidResult(x *ast.Node) string {
+	t := e.goTypeOf(x)
+	if !hasPrefix(t, "*rt.Promise[") && !(t == Dyn && e.mayBePromise(x)) {
+		return e.simpleStatement(x)
+	}
+	v := e.expr(x)
+	switch {
+	case hasPrefix(v.t, "*rt.Promise["):
+		return "rt.Await(" + v.c + ")"
+	case v.t == Dyn:
+		return "rt.AwaitValue(" + v.c + ")"
+	}
+	return e.simpleStatement(x)
 }

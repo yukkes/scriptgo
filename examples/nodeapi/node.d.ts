@@ -48,6 +48,7 @@ declare module "node:url" {
 
 declare module "node:events" {
 	export class EventEmitter {
+		constructor(options?: { captureRejections?: boolean });
 		on(event: string, listener: (...args: any[]) => void): this;
 		once(event: string, listener: (...args: any[]) => void): this;
 		off(event: string, listener: (...args: any[]) => void): this;
@@ -83,6 +84,7 @@ declare module "node:fs" {
 	export function renameSync(oldPath: string, newPath: string): void;
 	export function copyFileSync(src: string, dst: string): void;
 	export function realpathSync(path: string): string;
+	export const promises: typeof import("node:fs/promises");
 }
 
 declare module "node:fs/promises" {
@@ -95,13 +97,14 @@ declare module "node:fs/promises" {
 	export function stat(path: string): Promise<Stats>;
 	export function unlink(path: string): Promise<void>;
 	export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>;
+	export function mkdtemp(prefix: string): Promise<string>;
 }
 
 declare module "node:crypto" {
 	export interface Hash {
 		update(data: string | Uint8Array): Hash;
 		digest(encoding: string): string;
-		digest(): Uint8Array;
+		digest(): import("node:buffer").Buffer;
 	}
 	export function createHash(algorithm: string): Hash;
 	export function createHmac(algorithm: string, key: string | Uint8Array): Hash;
@@ -118,7 +121,19 @@ declare module "node:zlib" {
 }
 
 declare module "node:buffer" {
+	export interface Buffer extends Uint8Array {
+		toString(encoding?: string): string;
+		subarray(start?: number, end?: number): Buffer;
+		equals(other: Uint8Array): boolean;
+		readBigUInt64LE(offset?: number): bigint;
+		readBigUInt64BE(offset?: number): bigint;
+		readBigInt64LE(offset?: number): bigint;
+		readBigInt64BE(offset?: number): bigint;
+		writeBigUInt64LE(value: bigint, offset?: number): number;
+		writeBigInt64BE(value: bigint, offset?: number): number;
+	}
 	export const Buffer: {
+		allocUnsafe(size: number): Buffer;
 		from(data: string, encoding?: string): Uint8Array;
 		from(data: number[]): Uint8Array;
 		alloc(size: number): Uint8Array;

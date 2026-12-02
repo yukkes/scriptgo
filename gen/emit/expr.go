@@ -584,6 +584,10 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	t := e.goTypeOf(n)
 	name := GoName(n.Text())
 	s := e.c.GetSymbolAtLocation(n)
+	if (n.Text() == "Math" || n.Text() == "JSON" || n.Text() == "Date") && e.isLib(s) && e.plan.spiedGlobalObject(n.Text()) {
+		// A built-in global some member of which is spied on (hooks.go).
+		return expr{c: "rt.Value(rt.GlobalObject(" + strconv.Quote(n.Text()) + "))", t: Dyn}
+	}
 	if n.Parent != nil && ast.IsShorthandPropertyAssignment(n.Parent) {
 		if vs := e.c.GetShorthandAssignmentValueSymbol(n.Parent); vs != nil {
 			s = vs
@@ -928,7 +932,7 @@ func (e *Emitter) dynamicObjectLiteral(n *ast.Node) expr {
 				parts = append(parts, strconv.Quote(p.Name().Text()), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
 			case ast.IsPropertyAssignment(p) && ast.IsComputedPropertyName(p.Name()):
 				keyExpr := p.Name().AsComputedPropertyName().Expression
-				parts = append(parts, e.coerce(e.expr(keyExpr), "string", keyExpr), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
+				parts = append(parts, e.propertyKey(keyExpr), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
 			case ast.IsShorthandPropertyAssignment(p):
 				parts = append(parts, strconv.Quote(p.Name().Text()), e.coerce(e.identifier(p.Name()), Dyn, p))
 			case ast.IsMethodDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
@@ -937,7 +941,7 @@ func (e *Emitter) dynamicObjectLiteral(n *ast.Node) expr {
 			case ast.IsMethodDeclaration(p) && ast.IsComputedPropertyName(p.Name()):
 				keyExpr := p.Name().AsComputedPropertyName().Expression
 				fn := e.functionLiteral(p, nil)
-				parts = append(parts, e.coerce(e.expr(keyExpr), "string", keyExpr), fn.c)
+				parts = append(parts, e.propertyKey(keyExpr), fn.c)
 			case (ast.IsGetAccessorDeclaration(p) || ast.IsSetAccessorDeclaration(p)) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
 				accessors = append(accessors, e.accessorDef(p))
 			default:
@@ -966,7 +970,7 @@ func (e *Emitter) dynamicObjectLiteral(n *ast.Node) expr {
 			curKV = append(curKV, strconv.Quote(p.Name().Text()), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
 		case ast.IsPropertyAssignment(p) && ast.IsComputedPropertyName(p.Name()):
 			keyExpr := p.Name().AsComputedPropertyName().Expression
-			curKV = append(curKV, e.coerce(e.expr(keyExpr), "string", keyExpr), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
+			curKV = append(curKV, e.propertyKey(keyExpr), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
 		case ast.IsShorthandPropertyAssignment(p):
 			curKV = append(curKV, strconv.Quote(p.Name().Text()), e.coerce(e.identifier(p.Name()), Dyn, p))
 		case ast.IsMethodDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
@@ -1183,6 +1187,9 @@ func (e *Emitter) binary(n *ast.Node) expr {
 		return e.logical(n)
 	case ast.KindInKeyword:
 		obj := e.expr(be.Right)
+		if e.maybeSymbol(be.Left) {
+			return expr{c: "rt.HasIndex(" + e.coerce(obj, Dyn, be.Right) + ", " + e.coerce(e.expr(be.Left), Dyn, be.Left) + ")", t: "bool"}
+		}
 		key := e.coerce(e.expr(be.Left), "string", be.Left)
 		switch {
 		case hasPrefix(obj.t, "*rt.Record["):
@@ -1704,12 +1711,7 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 				inner = sig.ret[len("*rt.Promise[") : len(sig.ret)-1]
 			}
 			e.indent++
-			for _, l := range sig.prologue {
-				e.line("%s", l)
-			}
-			for _, p := range sig.patterns {
-				e.destructure(p.pattern, p.arg, true)
-			}
+			e.paramPrologue(sig)
 			ret := "return "
 			if sig.ret == "" {
 				ret = "_ = "
@@ -1718,7 +1720,7 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 				e.returnType = append(e.returnType, "")
 				e.line("%srt.RunAsyncVoid(func() {", ret)
 				e.indent++
-				e.line("%s", e.simpleStatement(body))
+				e.line("%s", e.asyncVoidResult(body))
 				e.indent--
 				e.line("})")
 			} else {
@@ -1734,12 +1736,7 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 		} else {
 			e.returnType = append(e.returnType, sig.ret)
 			e.indent++
-			for _, l := range sig.prologue {
-				e.line("%s", l)
-			}
-			for _, p := range sig.patterns {
-				e.destructure(p.pattern, p.arg, true)
-			}
+			e.paramPrologue(sig)
 			if sig.ret == "bool" {
 				e.line("return %s", e.condition(body))
 			} else if sig.ret != "" {
@@ -2344,4 +2341,33 @@ func (e *Emitter) rawDynRead(n *ast.Node) string {
 		read = "rt.GetProp(" + o + ", " + strconv.Quote(n.Name().Text()) + ")"
 	}
 	return "func() rt.Value { " + o + " := " + obj + "; if rt.IsNullish(" + o + ") { return rt.Undefined }; return " + read + " }()"
+}
+
+// maybeSymbol reports a property key expression whose value may be a
+// symbol.
+func (e *Emitter) maybeSymbol(n *ast.Node) bool {
+	t := e.c.GetTypeAtLocation(n)
+	if t == nil {
+		return false
+	}
+	if t.Flags()&(checker.TypeFlagsESSymbolLike|checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
+		return true
+	}
+	if t.Flags()&checker.TypeFlagsUnion != 0 {
+		for _, u := range t.Types() {
+			if u.Flags()&checker.TypeFlagsESSymbolLike != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// propertyKey is a computed key of an object literal for rt.NewObject: a
+// string, or the value itself when it may be a symbol.
+func (e *Emitter) propertyKey(n *ast.Node) string {
+	if e.maybeSymbol(n) {
+		return e.coerce(e.expr(n), Dyn, n)
+	}
+	return e.coerce(e.expr(n), "string", n)
 }

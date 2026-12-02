@@ -29,3 +29,14 @@ console.log(pad("ab"), pad("ab", 4), pad("ab", undefined, "-"), pad("ab", 5, "*"
 console.log(greet("Ada"), greet("Ada", "Dr."));
 console.log(sum("none"), sum("three", 1, 2, 3));
 console.log(new Box(3), new Box(3).scale(), new Box(2, 5).scale(10));
+
+// A default parameter of an expression-bodied arrow that names a local, and
+// an omitted argument passed through a narrower function type.
+interface Prompter { show: (s: string) => void }
+function makeSignIn(tag: string): (n: number, prompt?: Prompter) => void {
+	const fallback: Prompter = { show: (s) => console.log(tag, s) };
+	const signIn = (n: number, prompt = fallback) => prompt.show(String(n));
+	return signIn;
+}
+makeSignIn("default")(1);
+makeSignIn("unused")(2, { show: (s) => console.log("custom", s) });

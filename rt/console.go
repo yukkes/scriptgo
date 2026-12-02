@@ -12,13 +12,54 @@ import (
 type Object struct {
 	keys  []string
 	props map[string]Value
+	// syms are the symbol-keyed properties, in order (not in keys: they
+	// are not in Object.keys, for...in or JSON).
+	syms []symProp
+}
+
+type symProp struct {
+	sym *Symbol
+	v   Value
+}
+
+func (o *Object) symIndex(s *Symbol) int {
+	for i, p := range o.syms {
+		if p.sym == s {
+			return i
+		}
+	}
+	return -1
+}
+
+// SymGet reads the property keyed by the symbol s.
+func (o *Object) SymGet(s *Symbol) (Value, bool) {
+	if i := o.symIndex(s); i >= 0 {
+		return o.syms[i].v, true
+	}
+	return Undefined, false
+}
+
+// SymSet writes the property keyed by the symbol s.
+func (o *Object) SymSet(s *Symbol, v Value) {
+	if i := o.symIndex(s); i >= 0 {
+		o.syms[i].v = v
+		return
+	}
+	o.syms = append(o.syms, symProp{s, v})
 }
 
 // NewObject builds an object from alternating keys and values.
 func NewObject(kv ...Value) *Object {
 	o := &Object{props: map[string]Value{}}
 	for i := 0; i+1 < len(kv); i += 2 {
-		o.Put(kv[i].(string), kv[i+1])
+		if k, ok := kv[i].(string); ok {
+			o.Put(k, kv[i+1])
+		} else if sym, ok := kv[i].(*Symbol); ok {
+			// (a computed key that is a symbol: {[tag]: v})
+			o.SymSet(sym, kv[i+1])
+		} else {
+			o.Put(ToString(kv[i]), kv[i+1])
+		}
 	}
 	return o
 }
@@ -219,7 +260,7 @@ func inspect(v Value, depth int) string {
 		if depth == 0 {
 			return x
 		}
-		return "'" + strings.ReplaceAll(x, "'", "\\'") + "'"
+		return quoteInspect(x)
 	case nil, UndefinedType, NullType, bool, float64:
 		return ToString(v)
 	case Func:
@@ -228,6 +269,11 @@ func inspect(v Value, depth int) string {
 		return x.JSString()
 	case *Symbol:
 		return x.JSString()
+	case *BigInt:
+		return x.V.String() + "n"
+	case *Wrapper:
+		kind := map[string]string{"string": "String", "number": "Number", "boolean": "Boolean", "bigint": "BigInt", "symbol": "Symbol"}[TypeOf(x.V)]
+		return "[" + kind + ": " + inspect(x.V, 1) + "]"
 	case *Bytes:
 		return x.InspectBytes()
 	case arrayLike:
@@ -264,6 +310,19 @@ func inspect(v Value, depth int) string {
 		}
 		return fmt.Sprintf("Map(%d) { %s }", len(ks), strings.Join(parts, ", "))
 	case *Object:
+		if len(x.syms) > 0 {
+			keys := append([]string(nil), x.keys...)
+			for _, p := range x.syms {
+				keys = append(keys, "\x00"+p.sym.JSString())
+			}
+			n := len(x.keys)
+			return inspectFields("", keys, func(i int) Value {
+				if i >= n {
+					return x.syms[i-n].v
+				}
+				return x.Get(x.keys[i])
+			}, depth)
+		}
 		return inspectFields("", x.keys, func(i int) Value { return x.Get(x.keys[i]) }, depth)
 	case interface{ inspectRecord() ([]string, []Value) }:
 		keys, values := x.inspectRecord()
@@ -292,7 +351,10 @@ func inspectFields(name string, keys []string, at func(int) Value, depth int) st
 	parts := make([]string, len(keys))
 	for i, k := range keys {
 		key := k
-		if !identifier.MatchString(k) {
+		if strings.HasPrefix(k, "\x00") {
+			// (a symbol key, shown as Symbol(desc))
+			key = k[1:]
+		} else if !identifier.MatchString(k) {
 			key = "'" + k + "'"
 		}
 		parts[i] = key + ": " + inspect(at(i), depth+1)
@@ -349,4 +411,44 @@ func CloneSlot(slot Value) Value {
 		return &c
 	}
 	return slot
+}
+
+// quoteInspect quotes a string as util.inspect does: single quotes, or
+// double quotes or backticks to avoid escaping a quote, with control
+// characters escaped.
+func quoteInspect(x string) string {
+	quote := byte('\'')
+	if strings.IndexByte(x, '\'') >= 0 {
+		if strings.IndexByte(x, '"') < 0 {
+			quote = '"'
+		} else if strings.IndexByte(x, '`') < 0 && !strings.Contains(x, "${") {
+			quote = '`'
+		}
+	}
+	var b strings.Builder
+	b.WriteByte(quote)
+	for i := 0; i < len(x); i++ {
+		c := x[i]
+		switch {
+		case c == quote || c == '\\':
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		case c == '\n':
+			b.WriteString(`\n`)
+		case c == '\t':
+			b.WriteString(`\t`)
+		case c == '\r':
+			b.WriteString(`\r`)
+		case c == '\b':
+			b.WriteString(`\b`)
+		case c == '\f':
+			b.WriteString(`\f`)
+		case c < 0x20 || c == 0x7f:
+			fmt.Fprintf(&b, `\x%02X`, c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	b.WriteByte(quote)
+	return b.String()
 }

@@ -773,6 +773,22 @@ func (e *Emitter) boundCall(callee *ast.Node, args []*ast.Node, n *ast.Node, ret
 		}
 	}
 	if ast.IsPropertyAccessExpression(object) && ast.IsIdentifier(object.Expression()) {
+		// ns.promises.f(...): a member that is another module.
+		if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(object.Expression())]; ok && (ref.isDefault || ref.isNamespace) {
+			if sub, ok := ref.spec.Submodules[object.Name().Text()]; ok {
+				if spec := e.plan.lookupBinding(sub); spec != nil {
+					e.useAlias(spec.Alias, spec.Package)
+					sig := e.c.GetResolvedSignature(n)
+					rtT := retType(sig, "")
+					if rtOverride, ok := spec.RetTypes[method]; ok {
+						rtT = rtOverride
+					} else if spec.dynSet[method] {
+						rtT = Dyn
+					}
+					return expr{c: spec.Alias + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}, true
+				}
+			}
+		}
 		// Default.Class.method(...): a static method of a class the bound
 		// package's default export carries (Anthropic.APIError.generate) is
 		// the package function <Class><Method>.
@@ -1385,6 +1401,11 @@ func (e *Emitter) globalFunction(name string, args []*ast.Node, n *ast.Node) exp
 	case "require":
 		e.useAlias("node_module", "scriptgo/rt/node/module")
 		return expr{c: "node_module.CreateRequire(\"\").Call(" + e.coerce(a(0), "string", args[0]) + ")", t: Dyn}
+	case "Object":
+		if len(args) == 0 {
+			return expr{c: "rt.Value(rt.NewObject())", t: Dyn}
+		}
+		return expr{c: "rt.ToObject(" + e.coerce(a(0), Dyn, args[0]) + ")", t: Dyn}
 	}
 	e.fail(n, "global function "+name)
 	return expr{}
@@ -1403,6 +1424,25 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		return out
 	}
 	if name, lib := e.libIdentifier(object); lib {
+		if e.plan.spiedGlobal(name, method) && !e.inGlobalSpy {
+			// A spied built-in (hooks.go): the replacement when there is
+			// one, else the built-in.
+			e.inGlobalSpy = true
+			impl, ok := e.builtinCall(callee, args, n)
+			e.inGlobalSpy = false
+			if ok {
+				t := impl.t
+				if t == "" {
+					t = Dyn
+				}
+				call := "rt.CallDynamic(_f"
+				for _, a := range args {
+					call += ", " + e.coerce(e.expr(a), Dyn, a)
+				}
+				return expr{c: "func() " + t + " { if _f := rt.GlobalOverride(" + strconv.Quote(name+"."+method) + "); _f != nil { return " +
+					e.coerce(expr{c: call + ")", t: Dyn}, t, n) + " }; return " + impl.c + " }()", t: t}, true
+			}
+		}
 		switch name {
 		case "console":
 			f := map[string]string{"log": "rt.Log", "info": "rt.Log", "error": "rt.ErrorLog", "warn": "rt.ErrorLog"}[method]
@@ -1686,6 +1726,10 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return e.bufferStaticCall(method, args, n)
 		case "Object":
 			switch method {
+			case "getOwnPropertySymbols":
+				if len(args) == 1 {
+					return expr{c: "rt.ObjectGetOwnPropertySymbols(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "*rt.Array[rt.Value]"}, true
+				}
 			case "keys":
 				if len(args) == 1 {
 					r := e.expr(args[0])
@@ -1968,6 +2012,13 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: b + ".ReadUInt32BE(" + strings.Join(numArgs(0), ", ") + ")", t: "float64"}, true
 		case "readUInt32LE", "readUint32LE":
 			return expr{c: b + ".ReadUInt32LE(" + strings.Join(numArgs(0), ", ") + ")", t: "float64"}, true
+		case "readBigUInt64LE", "readBigUint64LE", "readBigUInt64BE", "readBigUint64BE", "readBigInt64LE", "readBigInt64BE":
+			goM := "Read" + strings.ReplaceAll(strings.TrimPrefix(method, "read"), "Uint", "UInt")
+			return expr{c: b + "." + goM + "(" + strings.Join(numArgs(0), ", ") + ")", t: "*rt.BigInt"}, true
+		case "writeBigUInt64LE", "writeBigUint64LE", "writeBigUInt64BE", "writeBigUint64BE", "writeBigInt64LE", "writeBigInt64BE":
+			goM := "Write" + strings.ReplaceAll(strings.TrimPrefix(method, "write"), "Uint", "UInt")
+			rest := numArgs(1)
+			return expr{c: b + "." + goM + "(" + strings.Join(append([]string{e.coerce(e.expr(args[0]), "*rt.BigInt", args[0])}, rest...), ", ") + ")", t: "float64"}, true
 		case "writeUInt8", "writeUint8":
 			return expr{c: b + ".WriteUInt8(" + strings.Join(numArgs(0), ", ") + ")", t: "float64"}, true
 		case "writeUInt16LE", "writeUint16LE":
@@ -2689,13 +2740,20 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 				return expr{c: "rt.NewMap[" + typeArgs + "]()", t: t}
 			}
 			kType, vType, _ := strings.Cut(typeArgs, ", ")
-			if ast.IsArrayLiteralExpression(args[0]) {
+			literalPairs := ast.IsArrayLiteralExpression(args[0])
+			if literalPairs {
+				for _, entry := range args[0].AsArrayLiteralExpression().Elements.Nodes {
+					if !ast.IsArrayLiteralExpression(entry) || len(entry.AsArrayLiteralExpression().Elements.Nodes) != 2 {
+						// (a spread of entries, an entry from a variable: the
+						// general path below)
+						literalPairs = false
+					}
+				}
+			}
+			if literalPairs {
 				var b strings.Builder
 				b.WriteString("rt.NewMap[" + typeArgs + "]()")
 				for _, entry := range args[0].AsArrayLiteralExpression().Elements.Nodes {
-					if !ast.IsArrayLiteralExpression(entry) || len(entry.AsArrayLiteralExpression().Elements.Nodes) != 2 {
-						e.fail(entry, "new Map entry")
-					}
 					pair := entry.AsArrayLiteralExpression().Elements.Nodes
 					b.WriteString(".Set(" + e.coerce(e.expr(pair[0]), kType, pair[0]) + ", " + e.coerce(e.expr(pair[1]), vType, pair[1]) + ")")
 				}

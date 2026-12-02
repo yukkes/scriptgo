@@ -17,7 +17,9 @@ type EventEmitter struct {
 	events map[string][]*listener
 }
 
-func NewEventEmitter() *EventEmitter {
+// NewEventEmitter is new EventEmitter(options?) (captureRejections is not
+// supported: the options are accepted and ignored).
+func NewEventEmitter(options ...rt.Value) *EventEmitter {
 	return &EventEmitter{events: map[string][]*listener{}}
 }
 

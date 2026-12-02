@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math"
+	"math/big"
 	"strings"
 	"unicode/utf8"
 )
@@ -655,4 +657,57 @@ func (b *Bytes) ReadInt32LE(offset ...float64) float64 {
 }
 func (b *Bytes) ReadInt32BE(offset ...float64) float64 {
 	return float64(int32(uint32(b.ReadUInt32BE(offset...))))
+}
+
+func (b *Bytes) bytes8(offset []float64) []byte {
+	i := 0
+	if len(offset) > 0 {
+		i = int(offset[0])
+	}
+	if i < 0 || i+8 > len(b.Data) {
+		Throw(NewError("Index out of range"))
+	}
+	return b.Data[i : i+8]
+}
+
+// ReadBigUInt64LE and the others read and write 64-bit integers as bigints.
+func (b *Bytes) ReadBigUInt64LE(offset ...float64) *BigInt {
+	return &BigInt{V: new(big.Int).SetUint64(binary.LittleEndian.Uint64(b.bytes8(offset)))}
+}
+func (b *Bytes) ReadBigUInt64BE(offset ...float64) *BigInt {
+	return &BigInt{V: new(big.Int).SetUint64(binary.BigEndian.Uint64(b.bytes8(offset)))}
+}
+func (b *Bytes) ReadBigInt64LE(offset ...float64) *BigInt {
+	return &BigInt{V: big.NewInt(int64(binary.LittleEndian.Uint64(b.bytes8(offset))))}
+}
+func (b *Bytes) ReadBigInt64BE(offset ...float64) *BigInt {
+	return &BigInt{V: big.NewInt(int64(binary.BigEndian.Uint64(b.bytes8(offset))))}
+}
+
+func bigToUint64(v *BigInt) uint64 {
+	// (two's complement modulo 2^64, as Node takes a value in range)
+	m := new(big.Int).And(v.V, new(big.Int).SetUint64(math.MaxUint64))
+	return m.Uint64()
+}
+
+func (b *Bytes) WriteBigUInt64LE(v *BigInt, offset ...float64) float64 {
+	binary.LittleEndian.PutUint64(b.bytes8(offset), bigToUint64(v))
+	return b.offsetAfter(offset, 8)
+}
+func (b *Bytes) WriteBigUInt64BE(v *BigInt, offset ...float64) float64 {
+	binary.BigEndian.PutUint64(b.bytes8(offset), bigToUint64(v))
+	return b.offsetAfter(offset, 8)
+}
+func (b *Bytes) WriteBigInt64LE(v *BigInt, offset ...float64) float64 {
+	return b.WriteBigUInt64LE(v, offset...)
+}
+func (b *Bytes) WriteBigInt64BE(v *BigInt, offset ...float64) float64 {
+	return b.WriteBigUInt64BE(v, offset...)
+}
+
+func (b *Bytes) offsetAfter(offset []float64, n int) float64 {
+	if len(offset) > 0 {
+		return offset[0] + float64(n)
+	}
+	return float64(n)
 }

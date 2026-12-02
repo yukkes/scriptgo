@@ -1,0 +1,36 @@
+/// <reference path="./node.d.ts" />
+// Members of built-in globals replaced at run time (as test code does with
+// vi.spyOn(Math, "random") or mock.method).
+import { mock } from "node:test";
+
+function roll(): number {
+	return Math.floor(Math.random() * 6) + 1;
+}
+
+mock.method(Math, "random", () => 0.999);
+console.log(roll());
+mock.restoreAll();
+const r = roll();
+console.log(r >= 1 && r <= 6);
+
+mock.method(JSON, "parse", (text: string) => ({ replaced: text }));
+console.log(JSON.stringify(JSON.parse("{}")));
+mock.restoreAll();
+console.log(JSON.stringify(JSON.parse('{"a":1}')));
+
+mock.method(Date, "now", () => 42);
+console.log(Date.now(), new Date(0).getTime(), new Date(0) instanceof Date);
+mock.restoreAll();
+console.log(Date.now() > 42);
+
+// mock.timers: only setTimeout faked, on a clock the code advances.
+const fired: string[] = [];
+mock.timers.enable({ apis: ["setTimeout"] });
+setTimeout(() => fired.push("a"), 50);
+setTimeout(() => fired.push("b"), 100);
+mock.timers.tick(60);
+console.log(fired.join(","), Date.now() > 1_000_000);
+mock.timers.tick(40);
+console.log(fired.join(","));
+mock.timers.reset();
+setTimeout(() => console.log("real timer"), 1);

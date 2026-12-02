@@ -66,3 +66,16 @@ console.log(listOf(undefined) === undefined, listOf({ list: ["a"] })?.length);
 const holders: Record<string, Holder> = {};
 const found = holders["x"] && holders["x"].list;
 console.log(found !== undefined && !found.some((s) => s === "a"));
+
+// An assertion against an empty array narrows the list to never[]; its
+// elements are still the declared ones.
+function assertSameJSON<T>(actual: unknown, expected: T): asserts actual is T {
+	if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error("not equal");
+}
+const seenEvents: string[] = [];
+const recordEvent = (s: string) => seenEvents.push(s);
+assertSameJSON(seenEvents, []);
+recordEvent("a");
+recordEvent("b");
+recordEvent("c");
+console.log(seenEvents.slice(-2).join(","), seenEvents.length, seenEvents[0]);

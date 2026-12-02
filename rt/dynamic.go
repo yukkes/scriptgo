@@ -152,6 +152,12 @@ func GetIndex(v Value, k Value) Value {
 			return Undefined
 		}
 	}
+	if sym, ok := k.(*Symbol); ok {
+		if o, ok := v.(*Object); ok {
+			r, _ := o.SymGet(sym)
+			return r
+		}
+	}
 	if x, ok := v.(indexedValue); ok {
 		return x.getIndexDyn(k)
 	}
@@ -182,6 +188,12 @@ func GetIndex(v Value, k Value) Value {
 func SetIndex(v Value, k Value, val Value) {
 	if IsNullish(v) {
 		Throw(NewTypeError("Cannot set properties of " + ToString(v)))
+	}
+	if sym, ok := k.(*Symbol); ok {
+		if o, ok := v.(*Object); ok {
+			o.SymSet(sym, val)
+			return
+		}
 	}
 	if x, ok := v.(indexedValue); ok {
 		x.setIndexDyn(k, val)
@@ -289,12 +301,40 @@ func CallMethod(v Value, name string, args ...Value) Value {
 			return x
 		}
 	case *Bytes:
+		nums := func() []float64 {
+			out := make([]float64, 0, len(args))
+			for _, a := range args {
+				if IsUndefined(a) {
+					break
+				}
+				out = append(out, ToNumber(a))
+			}
+			return out
+		}
 		switch name {
 		case "toString":
-			if len(args) > 0 {
+			if len(args) > 0 && !IsUndefined(args[0]) {
 				return x.ToString(ToString(args[0]))
 			}
 			return x.ToString()
+		case "subarray":
+			return x.Subarray(nums()...)
+		case "slice":
+			return x.Slice(nums()...)
+		case "equals":
+			if len(args) > 0 {
+				if o, ok := args[0].(*Bytes); ok {
+					return x.Equals(o)
+				}
+			}
+		case "indexOf":
+			if len(args) > 0 {
+				return x.IndexOf(args[0], nums()[min(1, len(nums())):]...)
+			}
+		case "includes":
+			if len(args) > 0 {
+				return x.IndexOf(args[0], nums()[min(1, len(nums())):]...) >= 0
+			}
 		}
 	case interface{ Has(string) bool }:
 		if name == "has" && len(args) > 0 {
@@ -798,4 +838,29 @@ func SetPropOK(v Value, name string, value Value) bool {
 		return x.SetField(name, value)
 	}
 	return false
+}
+
+// HasIndex is `k in v` for a key that may be a symbol.
+func HasIndex(v Value, k Value) bool {
+	if sym, ok := k.(*Symbol); ok {
+		if o, ok := v.(*Object); ok {
+			_, has := o.SymGet(sym)
+			return has
+		}
+	}
+	return HasProp(v, ToString(k))
+}
+
+// ObjectGetOwnPropertySymbols is Object.getOwnPropertySymbols.
+func ObjectGetOwnPropertySymbols(v Value) *Array[Value] {
+	out := NewArray[Value]()
+	if IsNullish(v) {
+		Throw(NewTypeError("Cannot convert undefined or null to object"))
+	}
+	if o, ok := v.(*Object); ok {
+		for _, p := range o.syms {
+			out.Push(p.sym)
+		}
+	}
+	return out
 }

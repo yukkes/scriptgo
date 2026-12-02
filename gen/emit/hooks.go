@@ -2,6 +2,7 @@ package emit
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/checker"
@@ -28,6 +29,33 @@ type hookSet struct {
 	// package variable, which the namespace object's member reads and
 	// writes.
 	funcs map[*ast.Node]bool
+	// globals are members of built-in globals spied on ("Math.random",
+	// from vi.spyOn(Math, "random")): their calls check rt.GlobalOverride.
+	globals map[string]bool
+}
+
+// spyableGlobals are the built-in members rt.GlobalObject gives (keep in
+// step with rt/globalspy.go).
+var spyableGlobals = map[string]bool{
+	"Math.random": true, "Math.floor": true, "Math.ceil": true, "Math.abs": true, "Math.sqrt": true,
+	"Math.trunc": true, "Math.round": true, "Math.sign": true, "Math.max": true, "Math.min": true, "Math.pow": true,
+	"JSON.parse": true, "JSON.stringify": true, "Date.now": true,
+}
+
+// spiedGlobal reports whether the built-in member global.member is spied on.
+func (p *Plan) spiedGlobal(global, member string) bool {
+	return p.hooks().globals[global+"."+member]
+}
+
+// spiedGlobalObject reports whether some member of the built-in global is
+// spied on: the global as a value is then rt.GlobalObject.
+func (p *Plan) spiedGlobalObject(global string) bool {
+	for k := range p.hooks().globals {
+		if strings.HasPrefix(k, global+".") {
+			return true
+		}
+	}
+	return false
 }
 
 // hooks computes the hook set once for the whole program (every workspace
@@ -40,7 +68,7 @@ func (p *Plan) hooks() *hookSet {
 	if p.ws == nil && p.hookCache != nil {
 		return p.hookCache
 	}
-	h := &hookSet{methodNames: map[string]bool{}, classes: map[*ast.Node]bool{}, funcs: map[*ast.Node]bool{}}
+	h := &hookSet{methodNames: map[string]bool{}, classes: map[*ast.Node]bool{}, funcs: map[*ast.Node]bool{}, globals: map[string]bool{}}
 	plans := []*Plan{p}
 	if p.ws != nil {
 		plans = p.ws.plans
@@ -139,6 +167,14 @@ func (p *Plan) scanHooks(root *ast.Node, h *hookSet) {
 		case ast.IsCallExpression(n):
 			callee := n.Expression()
 			args := n.Arguments()
+			// vi.spyOn(Math, "random"), (t.)mock.method(Math, "random", fn):
+			// a member of a built-in global.
+			if ast.IsPropertyAccessExpression(callee) && len(args) >= 2 && ast.IsStringLiteral(args[1]) && ast.IsIdentifier(args[0]) &&
+				(callee.Name().Text() == "spyOn" || callee.Name().Text() == "method") {
+				if key := args[0].Text() + "." + args[1].Text(); spyableGlobals[key] && p.isLibSymbol(p.c.GetSymbolAtLocation(args[0])) {
+					h.globals[key] = true
+				}
+			}
 			if ast.IsPropertyAccessExpression(callee) && callee.Name().Text() == "spyOn" &&
 				ast.IsIdentifier(callee.Expression()) && callee.Expression().Text() == "vi" &&
 				len(args) >= 2 && ast.IsStringLiteral(args[1]) {

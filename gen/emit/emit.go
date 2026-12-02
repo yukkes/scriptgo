@@ -50,6 +50,8 @@ type tryCtx struct {
 
 // Emitter translates one source file.
 type Emitter struct {
+	// inGlobalSpy: emitting the built-in body of a spied global member.
+	inGlobalSpy bool
 	// castLocals caches castWriteLocal per declaration.
 	castLocals map[*ast.Node]bool
 	// missingLocals caches missingElementLocal per declaration.
@@ -159,6 +161,16 @@ func (e *Emitter) fail(n *ast.Node, kind string) {
 
 func (e *Emitter) typeOf(n *ast.Node) *checker.Type {
 	t := e.c.GetTypeAtLocation(n)
+	if t != nil && (ast.IsPropertyAccessExpression(n) || ast.IsIdentifier(n)) && t.Flags()&checker.TypeFlagsNever == 0 && e.m.goType(t) == "*rt.Array[rt.Void]" {
+		// Narrowed to never[] by an assertion against an empty array
+		// (assert.deepStrictEqual(list, [])): the array still holds its
+		// declared elements.
+		if sym := e.c.GetSymbolAtLocation(n); sym != nil && sym.Flags&(ast.SymbolFlagsProperty|ast.SymbolFlagsVariable|ast.SymbolFlagsAccessor) != 0 {
+			if dt := e.c.GetTypeOfSymbol(sym); dt != nil && e.m.goType(dt) != "*rt.Array[rt.Void]" {
+				return dt
+			}
+		}
+	}
 	if t != nil && t.Flags()&checker.TypeFlagsNever != 0 && (ast.IsPropertyAccessExpression(n) || ast.IsIdentifier(n)) {
 		// Narrowed to never by contradicting assertions (assert.strictEqual
 		// narrows `x.p` to each expected value in turn, and a method call
@@ -823,12 +835,9 @@ func (e *Emitter) emitFuncBody(n, body *ast.Node, sig signature) {
 	e.indent--
 }
 
-func (e *Emitter) functionBody(body *ast.Node, sig signature) {
-	ret := sig.ret
-	e.returnType = append(e.returnType, ret)
-	savedTry := e.tryStack
-	e.tryStack = nil
-	e.indent++
+// paramPrologue emits what a function does with its parameters before its
+// body: conversions, destructuring patterns and callee-scoped defaults.
+func (e *Emitter) paramPrologue(sig signature) {
 	for _, l := range sig.prologue {
 		e.line("%s", l)
 	}
@@ -837,9 +846,10 @@ func (e *Emitter) functionBody(body *ast.Node, sig signature) {
 	}
 	for _, d := range sig.defaults {
 		e.line("var %s %s", d.name, d.typ)
-		if hasPrefix(d.typ, "*rt.Array[") || hasPrefix(d.typ, "*rt.Record[") {
-			// A nil array or record is undefined (`split?.content`), which
-			// takes the default as an omitted argument does.
+		if nilable(d.typ) || e.plan.unionOf(d.typ) != nil {
+			// A nil object (array, record, function) is undefined
+			// (`split?.content`, an omitted argument passed on), which takes
+			// the default as an omitted argument does.
 			e.line("if %s_opt.Ok && %s_opt.V != nil {", d.name, d.name)
 		} else {
 			e.line("if %s_opt.Ok {", d.name)
@@ -853,6 +863,15 @@ func (e *Emitter) functionBody(body *ast.Node, sig signature) {
 		e.indent--
 		e.line("}")
 	}
+}
+
+func (e *Emitter) functionBody(body *ast.Node, sig signature) {
+	ret := sig.ret
+	e.returnType = append(e.returnType, ret)
+	savedTry := e.tryStack
+	e.tryStack = nil
+	e.indent++
+	e.paramPrologue(sig)
 	e.predeclareClosures(body.Statements())
 	for _, s := range body.Statements() {
 		e.statement(s)

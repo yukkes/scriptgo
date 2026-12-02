@@ -1232,3 +1232,25 @@ func ImportModuleAmong(specifier string, cands ...any) *Promise[Value] {
 	}
 	return ImportModule(specifier)
 }
+
+// Wrapper is a primitive boxed as an object (Object("x"), new String("x")):
+// typeof "object", converting back to its primitive.
+type Wrapper struct{ V Value }
+
+func (w *Wrapper) JSString() string { return ToString(w.V) }
+
+// ToObject is the global Object(v): a new empty object for null and
+// undefined, a wrapper for a primitive, v itself for an object.
+func ToObject(v Value) Value {
+	v = unwrapOpt(v)
+	switch v.(type) {
+	case nil, UndefinedType, NullType:
+		return NewObject()
+	case string, float64, bool, *BigInt, *Symbol:
+		return &Wrapper{V: v}
+	}
+	if isNilPointer(v) {
+		return NewObject()
+	}
+	return v
+}

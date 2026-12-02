@@ -79,3 +79,15 @@ function find(name: string): Found | null {
 }
 const asAny: unknown = find("y");
 console.log(JSON.stringify({ hit: find("x"), miss: find("y") }), asAny === null, String(asAny));
+
+// Object(value) and typeof of boxed primitives and bigints.
+for (const value of [undefined, null, 123, "x", true, 10n, {}]) {
+	const boxed = Object(value);
+	console.log(typeof value, typeof boxed, String(boxed), boxed === value);
+}
+console.log(Object("x"), Object(5));
+
+// Strings inside logged values: quotes chosen and control characters
+// escaped as util.inspect does.
+console.log(["y", "\r", "\x03"], ["a\nb", "it's", 'say "hi"'], ["both ' \" `x`", "tab\t", "\x7f"], ["back\\slash", "\x1b[0m"]);
+console.log({ k: "\r" }, new Map([["\n", "\x00"]]), ["both ' \""]);

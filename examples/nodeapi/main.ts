@@ -136,3 +136,32 @@ async function testReadline() {
 
 await testReadline();
 
+
+// 64-bit integers as bigints.
+const wide64 = Buffer.allocUnsafe(16);
+console.log(wide64.writeBigUInt64LE(0xfedcba9876543210n, 0), wide64.writeBigInt64BE(-2n, 8));
+console.log(wide64.toString("hex"), wide64.readBigUInt64LE(0), wide64.readBigInt64BE(8), wide64.readBigUInt64BE(8), wide64.readBigInt64LE(0));
+
+// A subclass of EventEmitter without a constructor of its own.
+class FakeProcess extends EventEmitter {
+	code = 0;
+	kill(): boolean {
+		this.emit("close", null, "SIGTERM");
+		return true;
+	}
+}
+const fake = new FakeProcess();
+fake.on("close", (code: unknown, signal: unknown) => console.log("close", code, signal));
+console.log(fake.kill(), fake.code);
+
+// fs.promises is node:fs/promises.
+{
+	const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "nodeapi-"));
+	await fs.promises.writeFile(path.join(dir, "a.txt"), "via fs.promises");
+	console.log(await fs.promises.readFile(path.join(dir, "a.txt"), "utf8"), path.basename(dir).startsWith("nodeapi-"));
+	await fs.promises.rm(dir, { recursive: true, force: true });
+}
+
+// A digest as a Buffer, sliced and encoded.
+const digestId = crypto.createHash("sha256").update("scriptgo").digest().subarray(0, 9).toString("base64url");
+console.log(digestId, crypto.createHash("sha256").update("a").digest().equals(crypto.createHash("sha256").update("a").digest()));

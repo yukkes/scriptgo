@@ -425,3 +425,15 @@ func awaitWithTimeout(v rt.Value) rt.Value {
 func isPromise(v rt.Value) bool {
 	return strings.HasPrefix(fmt.Sprintf("%T", v), "*rt.Promise[")
 }
+
+// After is t.after(fn): fn runs once the test is done.
+func (c *Context) After(fn rt.Value, _ ...rt.Value) { c.after = append(c.after, fn) }
+
+// Skip is t.skip(message?).
+func (c *Context) Skip(_ ...rt.Value) { c.skipped = true }
+
+// Todo is t.todo(message?).
+func (c *Context) Todo(_ ...rt.Value) { c.skipped = true }
+
+// Diagnostic is t.diagnostic(message): not reported.
+func (c *Context) Diagnostic(_ ...rt.Value) {}

@@ -96,7 +96,7 @@ func SetTimeout(fn func(), delayMs ...float64) float64 {
 	if traceThrows {
 		t.stack = string(debug.Stack())
 	}
-	addTimer(t, d)
+	addTimer(t, d, "setTimeout")
 	return id
 }
 
@@ -134,7 +134,7 @@ func SetInterval(fn func(), delayMs ...float64) float64 {
 				}
 			},
 		}
-		addTimer(entry, time.Duration(ms*float64(time.Millisecond)))
+		addTimer(entry, time.Duration(ms*float64(time.Millisecond)), "setInterval")
 	}
 	schedule()
 	return id

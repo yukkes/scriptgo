@@ -38,3 +38,15 @@ try {
 } catch (err) {
 	console.log((err as Error).message);
 }
+
+// A map from spreads of entries and an entry held in a variable.
+interface Space { name: string; description?: string }
+const toolsA = [{ name: "a" }, { name: "b" }];
+const toolsB = [{ name: "c" }];
+const extraEntry: [string, Space] = ["d", { name: "space-d" }];
+const spaces = new Map<string, Space>([
+	...toolsA.map((t) => [t.name, { name: "space-a", description: "first" }] as const),
+	...toolsB.map((t) => [t.name, { name: "space-b" }] as const),
+	extraEntry,
+]);
+console.log([...spaces.keys()].join(","), spaces.get("b")?.description, spaces.get("c")?.name, spaces.get("d")?.name);

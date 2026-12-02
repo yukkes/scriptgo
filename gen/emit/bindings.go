@@ -48,8 +48,12 @@ type BindingSpec struct {
 	// accessed dynamically (rt.GetProp/SetProp/CallMethod) because programs
 	// replace them at runtime, like process.stdout.write.
 	DynamicMembers []string `json:"dynamicMembers,omitempty"`
-	dynSet         map[string]bool
-	dynMember      map[string]bool
+	// Submodules are members of the module that are another module
+	// (node:fs's promises is node:fs/promises): ns.promises.f(...) calls
+	// that module's binding.
+	Submodules map[string]string `json:"submodules,omitempty"`
+	dynSet     map[string]bool
+	dynMember  map[string]bool
 }
 
 // UnmarshalJSON accepts either a Go package path string or a full object.
@@ -194,9 +198,10 @@ func defaultNodeBindings() map[string]*BindingSpec {
 		"events": {Package: "scriptgo/rt/node/events", Types: map[string]string{"EventEmitter": "*EventEmitter"}},
 		"util":   {Package: "scriptgo/rt/node/util"},
 		"fs": {
-			Package: "scriptgo/rt/node/fs",
-			Types:   map[string]string{"Stats": "*Stats"},
-			Dynamic: []string{"readFileSync", "readdirSync", "mkdirSync"},
+			Package:    "scriptgo/rt/node/fs",
+			Types:      map[string]string{"Stats": "*Stats"},
+			Dynamic:    []string{"readFileSync", "readdirSync", "mkdirSync"},
+			Submodules: map[string]string{"promises": "fs/promises"},
 		},
 		"fs/promises": {
 			Package:  "scriptgo/rt/node/fspromises",
@@ -227,7 +232,7 @@ func defaultNodeBindings() map[string]*BindingSpec {
 		"assert":        {Package: "scriptgo/rt/node/assert", Dynamic: []string{"strict"}},
 		"test": {
 			Package: "scriptgo/rt/node/testrunner",
-			Types:   map[string]string{"TestContext": "*Context", "SuiteContext": "*Context", "MockTracker": "*MockTracker", "Mock": "*MockFunction"},
+			Types:   map[string]string{"TestContext": "*Context", "SuiteContext": "*Context", "MockTracker": "*MockTracker", "Mock": "*MockFunction", "MockTimers": "*MockTimers"},
 		},
 		"string_decoder":    {Package: "scriptgo/rt/node/stringdecoder", Types: map[string]string{"StringDecoder": "*StringDecoder"}},
 		"timers/promises":   {Package: "scriptgo/rt/node/timerspromises"},

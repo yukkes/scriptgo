@@ -77,3 +77,26 @@ async function main(): Promise<void> {
 }
 
 main();
+
+// An async function without a result that returns a promise waits for it.
+async function waitMs(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+const laterMs = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+async function chained(): Promise<void> {
+	return laterMs(5);
+}
+const arrowChained = async (): Promise<void> => laterMs(5);
+(async () => {
+	const order: string[] = [];
+	setTimeout(() => order.push("t10"), 10);
+	await waitMs(20);
+	order.push("after wait");
+	setTimeout(() => order.push("t2"), 2);
+	await chained();
+	order.push("after chain");
+	setTimeout(() => order.push("t1"), 1);
+	await arrowChained();
+	order.push("after arrow");
+	console.log(order.join(","));
+})();

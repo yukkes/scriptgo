@@ -1,0 +1,104 @@
+package rt
+
+import (
+	"math"
+	"sort"
+)
+
+// Members of built-in globals (Math.random, JSON.parse) a program replaces
+// at run time: vi.spyOn(Math, "random"), mock.method(JSON, "parse", fn).
+// The converter routes the calls of a spied member through GlobalOverride
+// and gives the global, where it is used as a value, as GlobalObject. A
+// program without such code uses neither.
+
+var globalOverrides = map[string]Value{}
+
+// GlobalOverride is what the program put in place of the member key
+// ("Math.random"), or nil.
+func GlobalOverride(key string) Value { return globalOverrides[key] }
+
+func num(args []Value, i int) float64 {
+	if i < len(args) {
+		return ToNumber(args[i])
+	}
+	return math.NaN()
+}
+
+func nums(args []Value) []float64 {
+	out := make([]float64, len(args))
+	for i, a := range args {
+		out[i] = ToNumber(a)
+	}
+	return out
+}
+
+func unaryMath(f func(float64) float64) func(args ...Value) Value {
+	return func(args ...Value) Value { return f(num(args, 0)) }
+}
+
+// globalMembers are the built-in implementations, as function values (built
+// on first use: a program that never spies does not link them).
+func globalMembers() map[string]map[string]func(args ...Value) Value {
+	return map[string]map[string]func(args ...Value) Value{
+		"Math": {
+			"random": func(args ...Value) Value { return MathRandom() },
+			"floor":  unaryMath(math.Floor),
+			"ceil":   unaryMath(math.Ceil),
+			"abs":    unaryMath(math.Abs),
+			"sqrt":   unaryMath(math.Sqrt),
+			"trunc":  unaryMath(math.Trunc),
+			"round":  unaryMath(MathRound),
+			"sign":   unaryMath(MathSign),
+			"max":    func(args ...Value) Value { return MathMax(nums(args)...) },
+			"min":    func(args ...Value) Value { return MathMin(nums(args)...) },
+			"pow":    func(args ...Value) Value { return math.Pow(num(args, 0), num(args, 1)) },
+		},
+		"JSON": {
+			"parse": func(args ...Value) Value {
+				var s Value = Undefined
+				if len(args) > 0 {
+					s = args[0]
+				}
+				return JSONParse(ToString(s))
+			},
+			"stringify": func(args ...Value) Value {
+				if len(args) == 0 {
+					return Undefined
+				}
+				return JSONStringify(args[0], args[1:]...)
+			},
+		},
+		"Date": {
+			"now": func(args ...Value) Value { return DateNow() },
+		},
+	}
+}
+
+var globalObjects = map[string]*Object{}
+
+// GlobalObject is the global name (Math, JSON) as an object: each member
+// reads the replacement the program put in its place, else the built-in,
+// and assigning it replaces the member for every call.
+func GlobalObject(name string) *Object {
+	if o := globalObjects[name]; o != nil {
+		return o
+	}
+	o := NewObject()
+	all := globalMembers()[name]
+	var members []string
+	for m := range all {
+		members = append(members, m)
+	}
+	sort.Strings(members)
+	for _, member := range members {
+		key, impl := name+"."+member, all[member]
+		o.DefineAccessor(member, func() Value {
+			if v := globalOverrides[key]; v != nil {
+				return v
+			}
+			return impl
+		}, func(v Value) { globalOverrides[key] = v })
+	}
+	globalObjects[name] = o
+	return o
+}
