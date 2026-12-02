@@ -949,13 +949,20 @@ func (p *Plan) markDynClass(goType string) {
 	}
 	add(cls)
 	// Also mark subclasses if cls is a base class.
+	// Subclasses in name order (p.classes is a map), so the output is the
+	// same on every run and Go's build cache stays valid.
+	var subs []string
 	for decl, name := range p.classes {
 		for b := p.base[decl]; b != nil; b = p.base[b] {
 			if p.classes[b] == cls {
-				add(name)
+				subs = append(subs, name)
 				break
 			}
 		}
+	}
+	sort.Strings(subs)
+	for _, name := range subs {
+		add(name)
 	}
 }
 
@@ -1185,12 +1192,26 @@ func (p *Plan) markShape(t *checker.Type) {
 	}
 	if s := t.Symbol(); s != nil && s.Flags&ast.SymbolFlagsTypeLiteral != 0 {
 		p.predShapes[p.shapeSig(t)] = true
+		p.predShapeNames[p.shapeNames(t)] = true
 	}
+}
+
+// shapeNames is the property names of an object type, in order.
+func (p *Plan) shapeNames(t *checker.Type) string {
+	var names []string
+	for _, prop := range p.c.GetPropertiesOfType(t) {
+		names = append(names, prop.Name)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ";")
 }
 
 // shapeSig is a structural signature of an anonymous object type: its
 // property names and declared types.
 func (p *Plan) shapeSig(t *checker.Type) string {
+	if sig, ok := p.shapeSigs[t]; ok {
+		return sig
+	}
 	var parts []string
 	for _, prop := range p.c.GetPropertiesOfType(t) {
 		opt := ""
@@ -1200,7 +1221,9 @@ func (p *Plan) shapeSig(t *checker.Type) string {
 		parts = append(parts, prop.Name+opt+":"+p.c.TypeToString(p.c.GetTypeOfSymbol(prop)))
 	}
 	sort.Strings(parts)
-	return strings.Join(parts, ";")
+	sig := strings.Join(parts, ";")
+	p.shapeSigs[t] = sig
+	return sig
 }
 
 // isPredShape reports whether t is an anonymous object type that a type
@@ -1214,9 +1237,15 @@ func (p *Plan) isPredShape(t *checker.Type) bool {
 	if p.ws != nil {
 		plans = p.ws.plans
 	}
-	var sig string
+	var sig, names string
 	for _, q := range plans {
 		if len(q.predShapes) == 0 {
+			continue
+		}
+		if names == "" {
+			names = p.shapeNames(t)
+		}
+		if !q.predShapeNames[names] {
 			continue
 		}
 		if sig == "" {

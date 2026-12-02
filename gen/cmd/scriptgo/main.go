@@ -15,8 +15,13 @@ import (
 	"go/format"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/pprof"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/bundled"
@@ -268,10 +273,13 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 		fmt.Fprintln(os.Stderr, "scriptgo: no TypeScript files found in workspace")
 		return 1
 	}
+	phase("load and parse")
 	program := newProgramWithConfig(allFiles, cfg)
+	phase("program")
 	ctx := context.Background()
 	c, release := program.GetTypeChecker(ctx)
 	defer release()
+	phase("checker")
 
 	// Every package's plan exists before any is emitted: a package takes the
 	// Go type of each type another package declares from that package's plan,
@@ -280,7 +288,23 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 	for i := range cfg.Workspace {
 		plans[i] = emit.NewPackagePlan(program, c, cfg, i)
 	}
+	phase("plans")
 	emit.LinkWorkspace(plans, cfg)
+	phase("link")
+
+	// Every module's type errors at once, on all of the program's checkers
+	// in parallel (the same diagnostics GetSemanticDiagnostics gives).
+	var files []*ast.SourceFile
+	for _, plan := range plans {
+		for _, m := range plan.Modules {
+			files = append(files, m.File)
+		}
+	}
+	semantic := program.GetSemanticDiagnosticsWithoutNoEmitFiltering(ctx, files)
+	for _, f := range files {
+		semantic[f] = append(compiler.FilterNoEmitSemanticDiagnostics(semantic[f], program.Options()), program.GetIncludeProcessorDiagnostics(f)...)
+	}
+	phase("diagnostics")
 
 	failed := 0
 	for i, w := range cfg.Workspace {
@@ -288,8 +312,17 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 		var diags []*ast.Diagnostic
 		for _, m := range plan.Modules {
 			diags = append(diags, program.GetSyntacticDiagnostics(ctx, m.File)...)
-			diags = append(diags, program.GetSemanticDiagnostics(ctx, m.File)...)
+			for _, d := range semantic[m.File] {
+				// vitest does not type-check tests: a test package keeps
+				// assignability errors (a model id the catalog no longer
+				// lists), and the Go compiler rejects what cannot work.
+				if w.Tests && (d.Code() == 2345 || d.Code() == 2322) {
+					continue
+				}
+				diags = append(diags, d)
+			}
 		}
+		phase("diagnostics " + w.OutDir)
 		if len(diags) > 0 {
 			cwd, _ := os.Getwd()
 			diagnosticwriter.FormatDiagnosticsWithColorAndContext(os.Stderr, diagnosticwriter.FromASTDiagnostics(diags),
@@ -325,21 +358,13 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 		for _, m := range plan.Modules {
 			e := emit.New(plan, m)
 			isEntry := entryAbs != "" && filepath.Clean(m.File.FileName()) == entryAbs
-			src := []byte(e.EmitFile(isEntry))
-			if formatted, err := format.Source(src); err == nil {
-				src = formatted
-			} else {
-				fmt.Fprintln(os.Stderr, "scriptgo: generated code does not parse:", m.Stem, err)
-			}
-			if err := os.WriteFile(filepath.Join(pkgOut, m.Stem+".go"), src, 0o644); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				return 1
-			}
+			writeGo(filepath.Join(pkgOut, m.Stem+".go"), []byte(e.EmitFile(isEntry)), m.Stem)
 			for _, u := range e.Unsupported {
 				fmt.Fprintf(os.Stderr, "%s:%d: unsupported %s: %s\n", u.File, u.Line, u.Kind, u.Text)
 			}
 			failed += len(e.Unsupported)
 		}
+		phase("emit " + w.OutDir)
 	}
 	for i := len(cfg.Workspace) - 1; i >= 0; i-- {
 		w, plan := cfg.Workspace[i], plans[i]
@@ -357,6 +382,10 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 			}
 		}
 	}
+	if writeWait() {
+		return 1
+	}
+	phase("types files")
 	if failed > 0 {
 		return 3
 	}
@@ -549,8 +578,32 @@ func bindgen(args []string) int {
 	return 0
 }
 
+// phase prints how long the step since the previous call took, when
+// SCRIPTGO_TIMING is set.
+var phaseStart = time.Now()
+
+func phase(name string) {
+	if os.Getenv("SCRIPTGO_TIMING") == "" {
+		return
+	}
+	now := time.Now()
+	fmt.Fprintf(os.Stderr, "scriptgo: %-28s %6.2fs\n", name, now.Sub(phaseStart).Seconds())
+	phaseStart = now
+}
+
 func main() {
 	args := os.Args[1:]
+	// SCRIPTGO_CPUPROFILE=file writes a CPU profile of the run.
+	if f := os.Getenv("SCRIPTGO_CPUPROFILE"); f != "" {
+		out, err := os.Create(f)
+		if err == nil {
+			pprof.StartCPUProfile(out)
+			exit := func(code int) { pprof.StopCPUProfile(); out.Close(); os.Exit(code) }
+			if len(args) >= 1 && args[0] == "build" {
+				exit(build(args[1:]))
+			}
+		}
+	}
 	if len(args) >= 1 {
 		switch args[0] {
 		case "build":
@@ -563,4 +616,35 @@ func main() {
 	}
 	fmt.Fprintln(os.Stderr, "usage: scriptgo build [-c scriptgo.json] <entry.ts> -o <dir> | scriptgo scan [-v] <file.ts>... | scriptgo bindgen [-c scriptgo.json] [--check] [-o dir] <file.ts>...")
 	os.Exit(1)
+}
+
+// writeGo formats and writes a generated file in the background (gofmt is
+// independent of the emitter, which is not safe for concurrent use);
+// writeWait waits for every write and reports whether one failed.
+var (
+	writeSem    = make(chan struct{}, runtime.GOMAXPROCS(0))
+	writeWG     sync.WaitGroup
+	writeFailed atomic.Bool
+)
+
+func writeGo(path string, src []byte, what string) {
+	writeWG.Add(1)
+	writeSem <- struct{}{}
+	go func() {
+		defer func() { <-writeSem; writeWG.Done() }()
+		if formatted, err := format.Source(src); err == nil {
+			src = formatted
+		} else {
+			fmt.Fprintln(os.Stderr, "scriptgo: generated code does not parse:", what, err)
+		}
+		if err := os.WriteFile(path, src, 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			writeFailed.Store(true)
+		}
+	}()
+}
+
+func writeWait() bool {
+	writeWG.Wait()
+	return writeFailed.Load()
 }

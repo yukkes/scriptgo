@@ -44,6 +44,10 @@ type Plan struct {
 	// predShapes holds the signatures of anonymous object types narrowed by
 	// a type predicate: these stay dynamic (see collectPredicateShapes).
 	predShapes map[string]bool
+	// predShapeNames holds their property names alone (shapeNames): a cheap
+	// test that rules most types out before shapeSig formats any type.
+	predShapeNames map[string]bool
+	shapeSigs      map[*checker.Type]string
 	// accessorTargets holds the declarations (file:pos) of named types that
 	// an object literal with accessors is assignable to: they stay dynamic.
 	accessorTargets map[string]bool
@@ -109,6 +113,8 @@ func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		usedNames:       map[string]bool{},
 		implemented:     map[*ast.Symbol]bool{},
 		predShapes:      map[string]bool{},
+		predShapeNames:  map[string]bool{},
+		shapeSigs:       map[*checker.Type]string{},
 		accessorTargets: map[string]bool{},
 		structs:         map[string]*structInfo{},
 		structBySym:     map[*ast.Symbol]string{},

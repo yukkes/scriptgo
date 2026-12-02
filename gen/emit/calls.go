@@ -3,6 +3,7 @@ package emit
 import (
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -60,7 +61,7 @@ func (e *Emitter) foreignDynamicImport(sym *ast.Symbol, sf *ast.SourceFile) (exp
 	}
 	e.useAlias(owner.wsAlias, owner.goPackage)
 	var kv []string
-	for _, exp := range e.c.GetExportsOfModule(sym) {
+	for _, exp := range sortedExports(e.c.GetExportsOfModule(sym)) {
 		ed := owner.declarationOf(exp)
 		if ed == nil {
 			continue
@@ -133,7 +134,7 @@ func (e *Emitter) moduleNamespace(sym *ast.Symbol, sf *ast.SourceFile) (expr, bo
 		return expr{}, false
 	}
 	var kv []string
-	for _, exp := range e.c.GetExportsOfModule(sym) {
+	for _, exp := range sortedExports(e.c.GetExportsOfModule(sym)) {
 		ed := e.plan.declarationOf(exp)
 		if ed == nil {
 			continue
@@ -3257,4 +3258,12 @@ func (e *Emitter) hasAsyncIterMethod(x *ast.Node) bool {
 		}
 	}
 	return false
+}
+
+// sortedExports orders a module's exports by name, as a module namespace
+// object lists its keys (and so the output does not vary between runs).
+func sortedExports(exps []*ast.Symbol) []*ast.Symbol {
+	out := append([]*ast.Symbol(nil), exps...)
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
 }
