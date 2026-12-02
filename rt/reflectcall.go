@@ -204,6 +204,13 @@ type fieldInspector interface {
 // field by field: erased generics and anonymous object literals give one
 // TypeScript type several Go structs.
 func reshape(v Value, t reflect.Type) (reflect.Value, bool) {
+	if t.Kind() == reflect.Struct && t.PkgPath() == "scriptgo/rt" && strings.HasPrefix(t.Name(), "Opt[") {
+		// An optional value (rt.Opt[T]) of a present value: the value as T.
+		out := reflect.New(t).Elem()
+		out.FieldByName("V").Set(toReflect(v, out.FieldByName("V").Type()))
+		out.FieldByName("Ok").SetBool(true)
+		return out, true
+	}
 	if b, ok := embeddedBase(v, t); ok {
 		return b, true
 	}

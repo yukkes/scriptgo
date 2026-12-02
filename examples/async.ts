@@ -116,3 +116,35 @@ const arrowChained = async (): Promise<void> => laterMs(5);
 	const s = await Promise.reject<number>(new Error("x")).catch(() => "fallback");
 	console.log(s);
 })();
+
+// An async function's string result through an optional-string promise type.
+{
+	interface PastePrompt {
+		showAuthorizationUrl(url: URL): void;
+		promptForRedirectUrl?: (signal: AbortSignal) => Promise<string | undefined>;
+	}
+	async function runPrompt(p: PastePrompt): Promise<string> {
+		p.showAuthorizationUrl(new URL("http://x/a?redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fcb&state=s1"));
+		const c = new AbortController();
+		const fromUser = p.promptForRedirectUrl
+			? p.promptForRedirectUrl(c.signal).then((input) => {
+					if (!input?.trim()) throw new Error("cancelled");
+					return "got " + input;
+				})
+			: Promise.reject(new Error("none"));
+		return await Promise.race([fromUser, new Promise<string>(() => {})]);
+	}
+	let shownUrl: URL | undefined;
+	const paste: PastePrompt = {
+		showAuthorizationUrl: (url) => {
+			shownUrl = url;
+		},
+		promptForRedirectUrl: async () => {
+			const redirect = new URL(shownUrl?.searchParams.get("redirect_uri") ?? "");
+			redirect.pathname = "/callback";
+			redirect.search = `?code=code-1&state=${shownUrl?.searchParams.get("state")}`;
+			return redirect.href;
+		},
+	};
+	setTimeout(() => runPrompt(paste).then(console.log, (e) => console.log("err", e.message)), 20);
+}

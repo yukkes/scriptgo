@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 
 	"scriptgo/rt"
 	node_events "scriptgo/rt/node/events"
@@ -55,6 +56,10 @@ type Server struct {
 	listener net.Listener
 	Addr     string
 	Port     float64
+	// writing counts the responses ended on the JS thread and not yet
+	// written by their request goroutine: closing connections waits for
+	// them, as Node's end() has written the response already.
+	writing sync.WaitGroup
 }
 
 func CreateServer(args ...rt.Value) *Server {
@@ -72,7 +77,7 @@ func CreateServer(args ...rt.Value) *Server {
 		// the response once the handler ends it (res.end()).
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
-			resObj := &ServerResponse{w: w, header: http.Header{}, done: make(chan struct{})}
+			resObj := &ServerResponse{w: w, header: http.Header{}, done: make(chan struct{}), server: s}
 			rt.Post(func() {
 				hdrs := rt.NewObject()
 				for k, vs := range r.Header {
@@ -124,6 +129,10 @@ func CreateServer(args ...rt.Value) *Server {
 			}
 			w.WriteHeader(resObj.statusCode)
 			_, _ = w.Write(resObj.body)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			s.writing.Done()
 		}),
 	}
 	return s
@@ -139,6 +148,7 @@ type ServerResponse struct {
 	done       chan struct{}
 	ended      bool
 	failed     bool
+	server     *Server
 }
 
 func (r *ServerResponse) WriteHead(code float64, headers ...rt.Value) *ServerResponse {
@@ -174,6 +184,9 @@ func (r *ServerResponse) End(body ...rt.Value) *ServerResponse {
 		}
 	}
 	r.ended = true
+	if r.server != nil {
+		r.server.writing.Add(1)
+	}
 	close(r.done)
 	return r
 }
@@ -276,6 +289,7 @@ func (s *Server) Close(cb ...rt.Value) *Server {
 
 func (s *Server) CloseAllConnections() {
 	if s.srv != nil {
+		s.writing.Wait()
 		_ = s.srv.Close()
 	}
 }

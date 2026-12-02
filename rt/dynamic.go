@@ -30,12 +30,12 @@ type ViewAs interface {
 }
 
 func As[T any](v Value) T {
+	if t, ok := v.(T); ok {
+		return t
+	}
 	if v == nil || v == Undefined || v == Null {
 		var zero T
 		return zero
-	}
-	if t, ok := v.(T); ok {
-		return t
 	}
 	if e, ok := ErrorOf(v); ok {
 		if t, ok := any(e).(T); ok {
