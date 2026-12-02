@@ -1828,6 +1828,12 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 		obj = e.maybeMissing(object)
 	}
 	v := e.fresh("v")
+	// A plain variable is tested and read as itself; anything else is
+	// evaluated once into v.
+	bind := v + " := " + obj.c + "; "
+	if o := ast.SkipParentheses(object); (ast.IsIdentifier(o) || o.Kind == ast.KindThisKeyword) && isGoIdent(obj.c) && innerParts == nil {
+		v, bind = obj.c, ""
+	}
 	var test, present string
 	presetVal := expr{c: v, t: obj.t}
 	switch {
@@ -1864,9 +1870,9 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 	if test == "" {
 		// The object cannot be undefined: the chain reads as a plain access.
 		if inner.t == "" {
-			return expr{c: "func() { " + v + " := " + obj.c + "; " + inner.c + " }()", t: ""}
+			return expr{c: "func() { " + bind + inner.c + " }()", t: ""}
 		}
-		return expr{c: "func() " + orDyn(inner.t) + " { " + v + " := " + obj.c + "; return " + inner.c + " }()", t: orDyn(inner.t)}
+		return expr{c: "func() " + orDyn(inner.t) + " { " + bind + "return " + inner.c + " }()", t: orDyn(inner.t)}
 	}
 	var t, body string
 	if inner.t == "" {
@@ -1895,13 +1901,13 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 	}
 	// A statement using the chain writes it as if v := obj; present { ... }.
 	keep := strings.TrimPrefix(body, "return ")
-	heads := []string{v + " := " + obj.c + "; " + present}
+	heads := []string{bind + present}
 	if innerParts != nil {
 		// a?.b?.c: the inner chain's conditions, then this one on its value.
 		heads = append(append([]string(nil), innerParts.heads...), v+" := "+innerParts.keep+"; "+present)
 	}
 	e.lastLogical = &logicalParts{node: n, heads: heads, keep: keep, right: strings.TrimSpace(zero), t: t, zeroRight: true}
-	return expr{c: "func()" + ret + " { " + v + " := " + obj.c + "; if " + test + " { return" + zero + " }; " + body + " }()", t: t}
+	return expr{c: "func()" + ret + " { " + bind + "if " + test + " { return" + zero + " }; " + body + " }()", t: t}
 }
 
 func orDyn(t string) string {
