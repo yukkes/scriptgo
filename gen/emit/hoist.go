@@ -33,10 +33,22 @@ type hoistState struct {
 // withHoisting emits a statement through emit, first hoisting what roots
 // (the statement's expressions, in evaluation order) allow.
 func (e *Emitter) withHoisting(roots []*ast.Node, emit func()) {
-	if e.hoist != nil {
-		emit()
-		return
-	}
+	e.hoistIn(roots, true, emit)
+}
+
+// withHoistingCond is withHoisting for an if statement's condition, which
+// itself may be computed first (it is the first thing the statement runs).
+func (e *Emitter) withHoistingCond(cond *ast.Node, emit func()) {
+	// a && b as a condition is Go's && on each side's truthiness already:
+	// only its left side may move, like a statement's.
+	c := ast.SkipParentheses(cond)
+	e.hoistIn([]*ast.Node{cond}, isLogicalExpr(c) && !ast.IsOptionalChain(c), emit)
+}
+
+func (e *Emitter) hoistIn(roots []*ast.Node, rootsAreStatement bool, emit func()) {
+	outer := e.hoist
+	defer func() { e.hoist = outer }()
+	e.hoist = nil
 	type cand struct {
 		node *ast.Node
 		hint string
@@ -143,9 +155,10 @@ func (e *Emitter) withHoisting(roots []*ast.Node, emit func()) {
 		}
 	}
 	for _, r := range roots {
-		visit(r, "", true)
+		visit(r, "", rootsAreStatement)
 	}
 	if len(cands) == 0 {
+		e.hoist = outer
 		emit()
 		return
 	}
@@ -153,6 +166,9 @@ func (e *Emitter) withHoisting(roots []*ast.Node, emit func()) {
 	imports, aliases := e.snapshotImports()
 	st := &hoistState{nodes: map[*ast.Node]bool{}, used: map[*ast.Node]bool{}}
 	for _, c := range cands {
+		if c.hint == "" {
+			c.hint = valueHint(c.node)
+		}
 		before := len(e.lines)
 		im, al := e.snapshotImports()
 		probe := e.expr(c.node) // its Go type
@@ -170,7 +186,7 @@ func (e *Emitter) withHoisting(roots []*ast.Node, emit func()) {
 	stmtStart := len(e.lines)
 	e.hoist = st
 	emit()
-	e.hoist = nil
+	e.hoist = outer
 	for n := range st.nodes {
 		delete(e.preset, n)
 	}
@@ -184,8 +200,12 @@ func (e *Emitter) withHoisting(roots []*ast.Node, emit func()) {
 		for _, c := range st.comments {
 			delete(e.commented, c)
 		}
+		e.hoist = outer
 		emit()
 		return
+	}
+	if outer != nil {
+		outer.comments = append(outer.comments, st.comments...)
 	}
 	_ = stmtStart
 }
@@ -247,4 +267,26 @@ func (e *Emitter) snapshotImports() (map[string]bool, map[string]string) {
 		al[k] = v
 	}
 	return im, al
+}
+
+// valueHint names the value of x from its last property or call
+// (signal?.aborted is aborted, getModel()?.id is id).
+func valueHint(x *ast.Node) string {
+	for x != nil {
+		switch {
+		case ast.IsPropertyAccessExpression(x):
+			return x.Name().Text()
+		case ast.IsCallExpression(x):
+			x = x.Expression()
+		case ast.IsBinaryExpression(x):
+			x = x.AsBinaryExpression().Left
+		case ast.IsParenthesizedExpression(x) || ast.IsNonNullExpression(x):
+			x = x.Expression()
+		case ast.IsIdentifier(x):
+			return x.Text()
+		default:
+			return ""
+		}
+	}
+	return ""
 }

@@ -34,7 +34,9 @@ func (e *Emitter) statement(n *ast.Node) {
 	case ast.IsReturnStatement(n):
 		e.withHoisting([]*ast.Node{n.Expression()}, func() { e.emitReturn(n) })
 	case ast.IsIfStatement(n):
-		e.ifStatement(n, "")
+		var cond string
+		e.withHoistingCond(n.AsIfStatement().Expression, func() { cond = e.condition(n.AsIfStatement().Expression) })
+		e.ifStatementCond(n, "", cond)
 	case ast.IsBlock(n):
 		e.line("{")
 		e.block(n)
@@ -304,8 +306,14 @@ func (e *Emitter) localFunction(n *ast.Node) {
 }
 
 func (e *Emitter) ifStatement(n *ast.Node, prefix string) {
+	e.ifStatementCond(n, prefix, e.condition(n.AsIfStatement().Expression))
+}
+
+// ifStatementCond writes an if statement whose condition is already
+// translated to cond.
+func (e *Emitter) ifStatementCond(n *ast.Node, prefix, cond string) {
 	is := n.AsIfStatement()
-	e.line("%sif %s {", prefix, e.condition(is.Expression))
+	e.line("%sif %s {", prefix, cond)
 	e.body(is.ThenStatement)
 	switch other := is.ElseStatement; {
 	case other == nil:
