@@ -171,7 +171,9 @@ func formatTitle(title string, row rt.Value, args []rt.Value, index int) string 
 			return show(v)
 		}
 		if next >= len(args) {
-			return p
+			// A row with fewer values ([] spreads to none): vitest shows
+			// undefined.
+			return "undefined"
 		}
 		v := args[next]
 		next++

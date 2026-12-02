@@ -890,6 +890,20 @@ func (p *Proxy) GetField(name string) (Value, bool) {
 	return GetProp(p.Target, name), true
 }
 
+// selfKey is a property name no program uses: reading it gives the value
+// itself, so a Proxy whose get trap forwards to an object (Pi's theme
+// proxy) yields that object.
+const selfKey = "\x00scriptgo:self"
+
+// ViewAs is the object behind the proxy, for a typed view (rt.As).
+func (p *Proxy) ViewAs(zero any) (Value, bool) {
+	v, _ := p.GetField(selfKey)
+	if IsNullish(v) || v == Value(p) {
+		return nil, false
+	}
+	return v, true
+}
+
 func (p *Proxy) SetField(name string, v Value) bool {
 	if !IsNullish(p.Handler) && HasProp(p.Handler, "set") {
 		trap := GetProp(p.Handler, "set")

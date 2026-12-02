@@ -452,6 +452,9 @@ func IterValues(v Value) []Value {
 
 // GetProp reads v[name] on a dynamic value.
 func GetProp(v Value, name string) Value {
+	if name == selfKey {
+		return v
+	}
 	switch x := v.(type) {
 	case *Object:
 		return x.Get(name)
