@@ -192,7 +192,7 @@ func Add(a, b Value) Value {
 	_, sa := a.(string)
 	_, sb := b.(string)
 	if sa || sb {
-		return ToString(a) + ToString(b)
+		return StrCat(ToString(a), ToString(b))
 	}
 	return ToNumber(a) + ToNumber(b)
 }

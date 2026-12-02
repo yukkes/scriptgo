@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"strconv"
+	"unicode/utf8"
 	"strings"
 )
 
@@ -16,7 +17,8 @@ func JSONParse(text string) Value {
 	// Duplicate names keep the last value and invalid UTF-8 passes through,
 	// as in JS (Go strings may hold any bytes).
 	dec := jsontext.NewDecoder(strings.NewReader(text), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
-	v, err := decodeJSONValue(dec)
+	d := jsonDecoder{dec: dec, surrogates: hasSurrogateEscape(text)}
+	v, err := d.value()
 	if err == nil {
 		// One value only: anything after it but whitespace is an error.
 		if _, err = dec.ReadToken(); err == io.EOF {
@@ -29,7 +31,95 @@ func JSONParse(text string) Value {
 	return nil
 }
 
-func decodeJSONValue(dec *jsontext.Decoder) (Value, error) {
+// jsonDecoder builds JS values from JSON. When the text has \uD800-\uDFFF
+// escapes, strings are unquoted here so a lone surrogate stays one (jsontext
+// would make it U+FFFD).
+type jsonDecoder struct {
+	dec        *jsontext.Decoder
+	surrogates bool
+}
+
+func hasSurrogateEscape(text string) bool {
+	for i := 0; ; i++ {
+		j := strings.Index(text[i:], `\u`)
+		if j < 0 {
+			return false
+		}
+		i += j
+		if i+3 < len(text) && (text[i+2] == 'd' || text[i+2] == 'D') && strings.IndexByte("89abcdefABCDEF", text[i+3]) >= 0 {
+			return true
+		}
+	}
+}
+
+// str reads a string token.
+func (d *jsonDecoder) str() (string, error) {
+	if !d.surrogates {
+		tok, err := d.dec.ReadToken()
+		if err != nil {
+			return "", err
+		}
+		return tok.String(), nil
+	}
+	raw, err := d.dec.ReadValue()
+	if err != nil {
+		return "", err
+	}
+	return unquoteJSON(string(raw)), nil
+}
+
+// unquoteJSON unquotes a valid JSON string literal, keeping lone surrogates.
+func unquoteJSON(raw string) string {
+	raw = raw[1 : len(raw)-1]
+	var u []uint16
+	b := make([]byte, 0, len(raw))
+	flush := func() {
+		if len(u) > 0 {
+			b = append(b, fromUnits(u)...)
+			u = u[:0]
+		}
+	}
+	for i := 0; i < len(raw); {
+		c := raw[i]
+		if c != '\\' {
+			flush()
+			b = append(b, c)
+			i++
+			continue
+		}
+		e := raw[i+1]
+		i += 2
+		if e == 'u' {
+			n, _ := strconv.ParseUint(raw[i:i+4], 16, 16)
+			u = append(u, uint16(n))
+			i += 4
+			continue
+		}
+		flush()
+		switch e {
+		case 'b':
+			b = append(b, '\b')
+		case 'f':
+			b = append(b, '\f')
+		case 'n':
+			b = append(b, '\n')
+		case 'r':
+			b = append(b, '\r')
+		case 't':
+			b = append(b, '\t')
+		default: // " \\ /
+			b = append(b, e)
+		}
+	}
+	flush()
+	return string(b)
+}
+
+func (d *jsonDecoder) value() (Value, error) {
+	dec := d.dec
+	if dec.PeekKind() == '"' {
+		return d.str()
+	}
 	tok, err := dec.ReadToken()
 	if err != nil {
 		return nil, err
@@ -53,7 +143,7 @@ func decodeJSONValue(dec *jsontext.Decoder) (Value, error) {
 	case '[':
 		items := []Value{}
 		for dec.PeekKind() != ']' {
-			v, err := decodeJSONValue(dec)
+			v, err := d.value()
 			if err != nil {
 				return nil, err
 			}
@@ -66,13 +156,11 @@ func decodeJSONValue(dec *jsontext.Decoder) (Value, error) {
 	case '{':
 		obj := NewObject()
 		for dec.PeekKind() != '}' {
-			ktok, err := dec.ReadToken()
+			key, err := d.str()
 			if err != nil {
 				return nil, err
 			}
-			// A token is only valid until the next read.
-			key := ktok.String()
-			v, err := decodeJSONValue(dec)
+			v, err := d.value()
 			if err != nil {
 				return nil, err
 			}
@@ -251,7 +339,21 @@ func writeJSONObject(buf *bytes.Buffer, keys []string, at func(int) Value, inden
 
 func writeJSONString(buf *bytes.Buffer, s string) {
 	buf.WriteByte('"')
-	for _, r := range s {
+	for i := 0; i < len(s); {
+		r, n := decodeWTF8(s[i:])
+		if r >= 0xD800 && r <= 0xDFFF {
+			// A lone surrogate is escaped (well-formed JSON.stringify).
+			buf.WriteString(`\u`)
+			buf.WriteString(strconv.FormatInt(int64(r), 16))
+			i += n
+			continue
+		}
+		if r == utf8.RuneError && n == 1 {
+			buf.WriteByte(s[i])
+			i++
+			continue
+		}
+		i += n
 		switch r {
 		case '"':
 			buf.WriteString(`\"`)

@@ -3,7 +3,6 @@ package rt
 import (
 	"reflect"
 	"sort"
-	"strings"
 )
 
 // Array is a JavaScript array of T. Arrays are reference values, so generated
@@ -312,7 +311,7 @@ func (a *Array[T]) Join(sep ...string) string {
 			parts[i] = ToString(any(v))
 		}
 	}
-	return strings.Join(parts, s)
+	return strJoin(parts, s)
 }
 
 // JSString makes String(array) and template literals print like JavaScript.

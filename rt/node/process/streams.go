@@ -50,7 +50,7 @@ func newStreamWriter(f *os.File) *StreamWriter {
 func (s *StreamWriter) rawWrite(chunk rt.Value, rest ...rt.Value) bool {
 	switch x := chunk.(type) {
 	case string:
-		_, _ = io.WriteString(s.f, x)
+		_, _ = io.WriteString(s.f, rt.UTF8(x))
 	case *rt.Bytes:
 		_, _ = s.f.Write(x.Data)
 	default:

@@ -164,7 +164,7 @@ func logTo(w *os.File, args []Value) {
 			parts[i] = Inspect(a)
 		}
 	}
-	fmt.Fprintln(w, strings.Join(parts, " "))
+	fmt.Fprintln(w, UTF8(strings.Join(parts, " ")))
 }
 
 // ErrorLog is console.error.

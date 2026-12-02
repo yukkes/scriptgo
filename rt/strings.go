@@ -53,7 +53,7 @@ func strInfoOf(s string) *strInfo {
 	}
 	c := &strInfo{p: p, n: len(s), ascii: scanASCII(s)}
 	if !c.ascii {
-		c.u = utf16.Encode([]rune(s))
+		c.u = unitsOf(s)
 	}
 	strCache[strCacheNext.Add(1)%uint32(len(strCache))].Store(c)
 	return c
@@ -65,8 +65,10 @@ func StrLen(s string) float64 {
 		return float64(len(s))
 	}
 	n := 0
-	for _, r := range s {
-		n += utf16.RuneLen(r)
+	for i := 0; i < len(s); {
+		u, size := unitLen(s[i:])
+		n += u
+		i += size
 	}
 	return float64(n)
 }
@@ -77,10 +79,8 @@ func units(s string) []uint16 {
 			return c.u
 		}
 	}
-	return utf16.Encode([]rune(s))
+	return unitsOf(s)
 }
-
-func fromUnits(u []uint16) string { return string(utf16.Decode(u)) }
 
 // StrSlice is String.prototype.slice.
 func StrSlice(s string, args ...float64) string {
@@ -136,12 +136,14 @@ func StrIndexOf(s, sub string, from ...float64) float64 {
 				start = u
 			} else {
 				pos := 0
-				for idx, r := range s {
+				for idx := 0; idx < len(s); {
 					if pos >= u {
 						start = idx
 						break
 					}
-					pos += utf16.RuneLen(r)
+					n, size := unitLen(s[idx:])
+					pos += n
+					idx += size
 					start = len(s)
 				}
 				if pos < u {
@@ -172,12 +174,14 @@ func StrLastIndexOf(s, sub string, from ...float64) float64 {
 		} else {
 			pos := 0
 			bytePos := len(s)
-			for idx, r := range s {
+			for idx := 0; idx < len(s); {
 				if pos >= u {
 					bytePos = idx
 					break
 				}
-				pos += utf16.RuneLen(r)
+				n, size := unitLen(s[idx:])
+				pos += n
+				idx += size
 			}
 			if bytePos+len(sub) < limit {
 				limit = bytePos + len(sub)
@@ -228,8 +232,6 @@ func StrCodePointAt(s string, i float64) Value {
 	return float64(first)
 }
 
-// StrIsWellFormed is String.prototype.isWellFormed.
-func StrIsWellFormed(s string) bool { return utf8.ValidString(s) }
 
 // StrFromCharCode is String.fromCharCode.
 func StrFromCharCode(codes ...float64) string {
@@ -276,9 +278,9 @@ func pad2(s string, n float64, pad []string, start bool) string {
 	}
 	fill := StrSlice(strings.Repeat(p, missing/int(StrLen(p))+1), 0, float64(missing))
 	if start {
-		return fill + s
+		return StrCat(fill, s)
 	}
-	return s + fill
+	return StrCat(s, fill)
 }
 
 // StrSplit is String.prototype.split with a string separator.
@@ -330,8 +332,10 @@ func StrLocaleCompare(a, b string) float64 {
 // StrChars splits a string into Unicode code point strings (for [...str] / for-of).
 func StrChars(s string) []string {
 	var out []string
-	for _, r := range s {
-		out = append(out, string(r))
+	for i := 0; i < len(s); {
+		_, n := decodeWTF8(s[i:])
+		out = append(out, s[i:i+n])
+		i += n
 	}
 	return out
 }

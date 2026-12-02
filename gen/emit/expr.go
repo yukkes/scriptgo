@@ -450,7 +450,7 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 		if len(parts) == 0 {
 			return expr{c: `""`, t: "string"}
 		}
-		return expr{c: strings.Join(parts, " + "), t: "string"}
+		return expr{c: concatCode(parts...), t: "string"}
 	case ast.IsArrayLiteralExpression(n):
 		return e.arrayLiteral(n)
 	case ast.IsObjectLiteralExpression(n):
@@ -1357,6 +1357,33 @@ func (e *Emitter) binary(n *ast.Node) expr {
 	return expr{c: e.binaryCode(op, left, right, be.Left, be.Right, n), t: binaryResultType(op, left, right)}
 }
 
+// concatCode is the Go for concatenating string code parts. Where two parts
+// meet that may hold lone UTF-16 surrogates (a high one ending the first, a
+// low one starting the second), it calls rt.StrCat, which joins such a pair;
+// a string literal on either side needs no check.
+func concatCode(parts ...string) string {
+	out := parts[0]
+	for _, p := range parts[1:] {
+		if endsWithPlainLiteral(out) || startsWithPlainLiteral(p) {
+			out += " + " + p
+		} else {
+			out = "rt.StrCat(" + out + ", " + p + ")"
+		}
+	}
+	return out
+}
+
+// startsWithPlainLiteral reports whether Go string code c starts with a
+// quoted literal that holds no surrogate bytes (strconv.Quote shows those
+// as \xed).
+func startsWithPlainLiteral(c string) bool {
+	return strings.HasPrefix(c, `"`) && !strings.Contains(c, `\xed`)
+}
+
+func endsWithPlainLiteral(c string) bool {
+	return strings.HasSuffix(c, `"`) && !strings.Contains(c, `\xed`)
+}
+
 func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) string {
 	numc := func(v expr, x *ast.Node) string { return e.coerce(v, "float64", x) }
 	switch op {
@@ -1379,7 +1406,7 @@ func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) s
 			return numc(left, ln) + " + " + numc(right, rn)
 		}
 		if left.t == "string" || right.t == "string" || e.m.isString(e.typeOf(ln)) || e.m.isString(e.typeOf(rn)) {
-			return e.toStringCode(left) + " + " + e.toStringCode(right)
+			return concatCode(e.toStringCode(left), e.toStringCode(right))
 		}
 		return "rt.Add(" + e.coerce(left, Dyn, ln) + ", " + e.coerce(right, Dyn, rn) + ")"
 	case "-", "*", "/":

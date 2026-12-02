@@ -105,7 +105,7 @@ func BufferFrom(src Value, encoding ...string) *Bytes {
 func decodeStringBytes(s, enc string) []byte {
 	switch enc {
 	case "utf8", "utf-8":
-		return []byte(s)
+		return []byte(UTF8(s))
 	case "hex":
 		// Node parses valid hex pairs up to first invalid pair.
 		n := len(s) &^ 1
@@ -137,7 +137,7 @@ func decodeStringBytes(s, enc string) []byte {
 		}
 		return out
 	default:
-		return []byte(s)
+		return []byte(UTF8(s))
 	}
 }
 
@@ -503,7 +503,7 @@ type TextEncoder struct{}
 func NewTextEncoder() *TextEncoder { return &TextEncoder{} }
 
 func (e *TextEncoder) Encode(s string) *Bytes {
-	return &Bytes{Data: []byte(s), IsBuffer: false}
+	return &Bytes{Data: []byte(UTF8(s)), IsBuffer: false}
 }
 
 // TextDecoder is the Web/Node TextDecoder.

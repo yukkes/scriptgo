@@ -219,7 +219,7 @@ func BytesOf(data rt.Value, encoding string) []byte {
 		if encoding != "" && encoding != "utf8" && encoding != "utf-8" {
 			return rt.BufferFrom(x, encoding).Data
 		}
-		return []byte(x)
+		return []byte(rt.UTF8(x))
 	case *rt.Bytes:
 		return x.Data
 	default:
