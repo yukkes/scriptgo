@@ -4,6 +4,7 @@
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 export GOTOOLCHAIN=local
+python3 "$root/scripts/trim-go-cache.py"
 (cd "$root" && go build -o .work/bin/scriptgo ./gen/cmd/scriptgo) || exit 1
 node=${NODE:-node}
 work=$root/.work/examples
