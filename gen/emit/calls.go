@@ -345,7 +345,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 		method := callee.Name().Text()
 		object := callee.Expression()
 		if ast.IsIdentifier(object) {
-			if cls := e.plan.className(e.c.GetSymbolAtLocation(object)); cls != "" {
+			if cls := e.classRef(e.c.GetSymbolAtLocation(object)); cls != "" {
 				sig := e.c.GetResolvedSignature(n)
 				return expr{c: cls + "_" + e.memberPropGoName(callee.Name()) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
 			}
@@ -2918,9 +2918,13 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	}
 	if ast.IsIdentifier(object) {
 		if s := e.c.GetSymbolAtLocation(object); s != nil && !e.isLib(s) {
-			if cls := e.plan.className(s); cls != "" {
+			if cls := e.classRef(s); cls != "" {
 				if name == "prototype" {
-					return expr{c: "rt.SymbolFor(" + strconv.Quote("prototype:"+cls) + ")", t: Dyn}
+					_, local, _ := strings.Cut(cls, ".")
+					if local == "" {
+						local = cls
+					}
+					return expr{c: "rt.SymbolFor(" + strconv.Quote("prototype:"+local) + ")", t: Dyn}
 				}
 				t := e.goTypeOf(n)
 				if t == "" {
@@ -3266,4 +3270,30 @@ func sortedExports(exps []*ast.Symbol) []*ast.Symbol {
 	out := append([]*ast.Symbol(nil), exps...)
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// classRef is the Go name of the class s names, qualified by its package
+// when another workspace package declares it (static members are its
+// functions there: pkg.Class_method), or "".
+func (e *Emitter) classRef(s *ast.Symbol) string {
+	if cls := e.plan.className(s); cls != "" {
+		return cls
+	}
+	if e.plan.ws == nil {
+		return ""
+	}
+	d := e.plan.declarationOf(s)
+	if d == nil {
+		return ""
+	}
+	owner := e.plan.ws.byFile[ast.GetSourceFileOfNode(d)]
+	if owner == nil || owner == e.plan {
+		return ""
+	}
+	cls := owner.classes[d]
+	if cls == "" || strings.ContainsRune(cls, '[') {
+		return ""
+	}
+	e.useAlias(owner.wsAlias, owner.goPackage)
+	return owner.wsAlias + "." + cls
 }

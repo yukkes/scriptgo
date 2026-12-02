@@ -178,7 +178,7 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		return "rt.RunAsync[" + toEl + "](func() " + toEl + " { return " + e.coerce(expr{c: "rt.Await(" + x.c + ")", t: fromEl}, toEl, n) + " })"
 	}
 	if strings.HasPrefix(x.t, "*") {
-		if bb, ok := e.plan.boundBases[x.t[1:]]; ok && bb.goType == want {
+		if bb, ok := e.boundBase(x.t[1:]); ok && bb.goType == want {
 			return x.c + "." + bb.field
 		}
 	}
@@ -507,7 +507,7 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 		if c, ok := e.typeofCastProp(n.Expression()); ok {
 			return expr{c: "rt.TypeOf(" + c + ")", t: "string"}
 		}
-		return expr{c: "rt.TypeOf(" + e.expr(n.Expression()).c + ")", t: "string"}
+		return expr{c: "rt.TypeOf(" + e.maybeMissing(n.Expression()).c + ")", t: "string"}
 	case n.Kind == ast.KindMetaProperty:
 		return expr{c: "rt.NewObject(\"url\", " + strconv.Quote("file://"+e.sf.FileName()) + ", \"filename\", " + strconv.Quote(e.sf.FileName()) + ", \"dirname\", " + strconv.Quote(filepath.Dir(e.sf.FileName())) + ")", t: Dyn}
 	case n.Kind == ast.KindVoidExpression:
@@ -680,7 +680,7 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			if isProxyVariable(d) || e.castWriteLocal(d) {
 				declT = Dyn
 			}
-			if e.missingElementLocal(d) {
+			if e.missingElementLocal(d) || e.typeofTestedDynRead(d) {
 				// Undefined while it is tested for undefined; elsewhere the
 				// element type TypeScript gives it.
 				if e.rawMissing || declT == "" || declT == Dyn {
@@ -2230,4 +2230,49 @@ func (e *Emitter) typeofCastProp(n *ast.Node) (string, bool) {
 		return "", false
 	}
 	return "rt.GetProp(" + src.c + ", " + strconv.Quote(pa.Name().Text()) + ")", true
+}
+
+// boundBase is the embedded base class of class cls (a Go type name,
+// qualified when another workspace package declares it), with the base's
+// type as seen from this package.
+func (e *Emitter) boundBase(cls string) (boundBaseRef, bool) {
+	alias, local, foreign := strings.Cut(cls, ".")
+	if !foreign {
+		bb, ok := e.plan.boundBases[cls]
+		return bb, ok
+	}
+	if e.plan.ws == nil {
+		return boundBaseRef{}, false
+	}
+	for _, o := range e.plan.ws.plans {
+		if o.wsAlias != alias {
+			continue
+		}
+		bb, ok := o.boundBases[local]
+		if !ok {
+			return boundBaseRef{}, false
+		}
+		if t := strings.TrimPrefix(bb.goType, "*"); !strings.Contains(t, ".") {
+			// A base in the owner's own package.
+			bb.goType = "*" + alias + "." + t
+		}
+		return bb, true
+	}
+	return boundBaseRef{}, false
+}
+
+// rawDynRead reads `obj[key]`, `obj.name` or their optional forms from a
+// dynamic object as the value itself (rt.Value), not converted to the type
+// TypeScript gives it.
+func (e *Emitter) rawDynRead(n *ast.Node) string {
+	obj := e.coerce(e.expr(n.Expression()), Dyn, n.Expression())
+	o := e.fresh("o")
+	var read string
+	if ast.IsElementAccessExpression(n) {
+		arg := n.AsElementAccessExpression().ArgumentExpression
+		read = "rt.GetIndex(" + o + ", " + e.coerce(e.expr(arg), Dyn, arg) + ")"
+	} else {
+		read = "rt.GetProp(" + o + ", " + strconv.Quote(n.Name().Text()) + ")"
+	}
+	return "func() rt.Value { " + o + " := " + obj + "; if rt.IsNullish(" + o + ") { return rt.Undefined }; return " + read + " }()"
 }

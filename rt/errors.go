@@ -298,6 +298,9 @@ func AsThrown(r any) (*Thrown, bool) {
 	case runtime.Error:
 		e := NewTypeError(x.Error())
 		e.Stack = "TypeError: " + x.Error() + "\n" + string(debug.Stack())
+		if traceThrows {
+			ErrorLog("scriptgo: Go runtime error " + e.Stack)
+		}
 		return &Thrown{Value: e}, true
 	}
 	return nil, false

@@ -54,6 +54,7 @@ type Emitter struct {
 	castLocals map[*ast.Node]bool
 	// missingLocals caches missingElementLocal per declaration.
 	missingLocals map[*ast.Node]bool
+	typeofLocals  map[*ast.Node]bool
 	// rawMissing: an identifier is read as the raw value (undefined test).
 	rawMissing  bool
 	Unsupported []Unsupported
@@ -395,7 +396,7 @@ func (e *Emitter) declaredType(d *ast.Node) string {
 	if isProxyVariable(d) || e.castWriteLocal(d) {
 		return Dyn
 	}
-	if e.missingElementLocal(d) {
+	if e.missingElementLocal(d) || e.typeofTestedDynRead(d) {
 		return Dyn
 	}
 	if t := e.m.goType(e.c.GetTypeAtLocation(d.Name())); t != "" {
@@ -491,6 +492,68 @@ func (e *Emitter) missingElementLocal(d *ast.Node) bool {
 		e.missingLocals = map[*ast.Node]bool{}
 	}
 	e.missingLocals[d] = found
+	return found
+}
+
+// typeofTestedDynRead reports an unannotated const read from a dynamic
+// value (`const v = settings?.[field]`, settings parsed JSON) that the code
+// then checks with typeof: TypeScript types it as declared, but it holds
+// whatever the data has, and the check must see that, so it stays dynamic.
+func (e *Emitter) typeofTestedDynRead(d *ast.Node) bool {
+	if !ast.IsVariableDeclaration(d) || d.Type() != nil || !ast.IsIdentifier(d.Name()) ||
+		d.Parent == nil || d.Parent.Flags&ast.NodeFlagsConst == 0 {
+		return false
+	}
+	init := d.Initializer()
+	for init != nil && ast.IsParenthesizedExpression(init) {
+		init = init.Expression()
+	}
+	if init == nil || !ast.IsElementAccessExpression(init) && !ast.IsPropertyAccessExpression(init) {
+		return false
+	}
+	if e.m.goType(e.typeOf(init.Expression())) != Dyn {
+		return false
+	}
+	switch t := e.m.goType(e.c.GetTypeAtLocation(d.Name())); {
+	case t == Dyn || t == "":
+		return false
+	case t == "float64" || t == "string" || t == "bool" || strings.HasPrefix(t, "rt.Opt["):
+	default:
+		return false
+	}
+	if v, ok := e.typeofLocals[d]; ok {
+		return v
+	}
+	sym := e.c.GetSymbolAtLocation(d.Name())
+	scope := d.Parent
+	for scope != nil && !ast.IsBlock(scope) && !ast.IsSourceFile(scope) {
+		scope = scope.Parent
+	}
+	found := false
+	if sym != nil && scope != nil {
+		var visit func(x *ast.Node) bool
+		visit = func(x *ast.Node) bool {
+			if found {
+				return true
+			}
+			if ast.IsTypeOfExpression(x) {
+				ex := x.Expression()
+				for ast.IsParenthesizedExpression(ex) {
+					ex = ex.Expression()
+				}
+				if ast.IsIdentifier(ex) && e.c.GetSymbolAtLocation(ex) == sym {
+					found = true
+				}
+			}
+			x.ForEachChild(visit)
+			return found
+		}
+		visit(scope)
+	}
+	if e.typeofLocals == nil {
+		e.typeofLocals = map[*ast.Node]bool{}
+	}
+	e.typeofLocals[d] = found
 	return found
 }
 

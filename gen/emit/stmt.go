@@ -208,6 +208,12 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 			var v string
 			if t == Dyn && e.missingElementLocal(d) {
 				v = e.maybeMissing(init).c
+			} else if t == Dyn && e.typeofTestedDynRead(d) {
+				x := init
+				for ast.IsParenthesizedExpression(x) {
+					x = x.Expression()
+				}
+				v = e.rawDynRead(x)
 			} else if e.castWriteLocal(d) {
 				// The asserted object itself, not a converted copy.
 				x := init

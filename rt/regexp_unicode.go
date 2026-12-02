@@ -266,7 +266,8 @@ func translateJSRegExp(pattern, flags string) string {
 	isU := isV || strings.ContainsRune(flags, 'u')
 	if !strings.Contains(pattern, `\p{`) && !strings.Contains(pattern, `\P{`) &&
 		(!isU || !strings.Contains(pattern, `\u{`)) &&
-		(!isV || !strings.Contains(pattern, "--[")) {
+		(!isV || !strings.Contains(pattern, "--[")) &&
+		(isU || !hasClassEscapeRange(pattern)) {
 		return pattern
 	}
 	var b strings.Builder
@@ -339,6 +340,12 @@ func translateJSRegExp(pattern, flags string) string {
 			b.WriteByte(c)
 			continue
 		}
+		// Annex B: without u or v, a '-' in a class next to a class escape
+		// ([+-\s], [\w-x]) is a literal hyphen, not a range.
+		if !isU && classDepth > 0 && c == '-' && classEscapeRangeAt(pattern, i) {
+			b.WriteString(`\-`)
+			continue
+		}
 		// ES2024 v-flag character class subtraction: [A--[B]] -> .NET [A-[B]]
 		if isV && classDepth > 0 && c == '-' && i+2 < len(pattern) && pattern[i+1] == '-' && pattern[i+2] == '[' {
 			b.WriteString("-[")
@@ -349,4 +356,48 @@ func translateJSRegExp(pattern, flags string) string {
 		b.WriteByte(c)
 	}
 	return b.String()
+}
+
+func isClassEscape(c byte) bool {
+	switch c {
+	case 'd', 'D', 's', 'S', 'w', 'W':
+		return true
+	}
+	return false
+}
+
+// classEscapeRangeAt reports whether the '-' at i in a character class has
+// a class escape (\d, \s, \w and their negations) on either side.
+func classEscapeRangeAt(p string, i int) bool {
+	if i+2 < len(p) && p[i+1] == '\\' && isClassEscape(p[i+2]) {
+		return true
+	}
+	if i >= 2 && p[i-2] == '\\' && isClassEscape(p[i-1]) {
+		// The backslash must itself be unescaped.
+		n := 0
+		for j := i - 2; j >= 0 && p[j] == '\\'; j-- {
+			n++
+		}
+		return n%2 == 1
+	}
+	return false
+}
+
+// hasClassEscapeRange reports whether a character class in p has a '-' next
+// to a class escape.
+func hasClassEscapeRange(p string) bool {
+	depth := 0
+	for i := 0; i < len(p); i++ {
+		switch c := p[i]; {
+		case c == '\\':
+			i++
+		case c == '[':
+			depth++
+		case c == ']' && depth > 0:
+			depth--
+		case c == '-' && depth > 0 && classEscapeRangeAt(p, i):
+			return true
+		}
+	}
+	return false
 }
