@@ -589,7 +589,15 @@ func Spawn(file string, rest ...rt.Value) *ChildProcess {
 			code = float64(-1)
 		}
 		// "exit" when the process ends; "close" once its output pipes have
-		// ended too (a background process may hold them longer).
+		// ended too (a background process may hold them longer). What the
+		// child wrote before ending is read first, as Node's event loop
+		// usually delivers it: the pipes get a moment to drain.
+		drained := make(chan struct{})
+		go func() { wg.Wait(); close(drained) }()
+		select {
+		case <-drained:
+		case <-time.After(50 * time.Millisecond):
+		}
 		rt.Post(func() {
 			cp.exited = true
 			cp.ExitCode, cp.SignalCode = code, sig
@@ -599,7 +607,7 @@ func Spawn(file string, rest ...rt.Value) *ChildProcess {
 				closeOnce()
 			}
 		})
-		wg.Wait()
+		<-drained
 		rt.Post(closeOnce)
 	}()
 	return cp

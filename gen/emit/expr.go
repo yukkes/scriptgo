@@ -1645,7 +1645,18 @@ func (e *Emitter) logical(n *ast.Node) expr {
 		}
 	}
 	right := e.coerce(rightExpr, t, be.Right)
+	// A statement writing this to a variable or returning it uses the parts
+	// as an if statement (assignLowered, emitReturn).
+	e.lastLogical = &logicalParts{node: n, head: v + " := " + left.c + "; " + test, keep: keep, right: right, t: t}
 	return expr{c: "func() " + t + " { if " + v + " := " + left.c + "; " + test + " { return " + keep + " }; return " + right + " }()", t: t}
+}
+
+// logicalParts are the pieces of a &&, || or ?? expression written as
+// if head { keep } else { right }, all values of type t.
+type logicalParts struct {
+	node              *ast.Node
+	head, keep, right string
+	t                 string
 }
 
 func (e *Emitter) canCoerce(from, want string) bool {

@@ -52,6 +52,8 @@ type tryCtx struct {
 type Emitter struct {
 	// commented are the source comments already written (comments.go).
 	commented map[int]bool
+	// lastLogical are the parts of the last &&, || or ?? translated (expr.go).
+	lastLogical *logicalParts
 	// inGlobalSpy: emitting the built-in body of a spied global member.
 	inGlobalSpy bool
 	// castLocals caches castWriteLocal per declaration.

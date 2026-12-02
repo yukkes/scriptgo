@@ -211,7 +211,13 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 		if top {
 			name = e.plan.nameOf(d)
 		}
-		if init := d.Initializer(); init != nil {
+		if init := d.Initializer(); init != nil && e.lowersToIf(init) && !(t == Dyn && (e.missingElementLocal(d) || e.typeofTestedDynRead(d))) && !e.castWriteLocal(d) && !e.refersTo(init, sym) {
+			// cond ? a : b as statements: if cond { x = a } else { x = b }.
+			if !top && !e.predeclared[d] {
+				e.line("var %s %s", name, t)
+			}
+			e.assignLowered(name, t, init)
+		} else if init != nil {
 			var v string
 			if t == Dyn && e.missingElementLocal(d) {
 				v = e.maybeMissing(init).c
@@ -638,21 +644,61 @@ func (e *Emitter) emitReturn(n *ast.Node) {
 		e.line("%s", e.asyncVoidResult(x))
 	case ret == "":
 		e.line("%s", e.simpleStatement(x))
-	default:
-		v := e.expr(x)
-		if v.t == "" {
-			// A void call returned as a value (e.g. `return process.exit()`).
-			e.line("%s", v.c)
-			val = zeroOf(ret)
-		} else {
-			if v.t == Dyn && inAsyncFunction(n) && e.mayBePromise(x) {
-				// An async function's return adopts a promise it is given.
-				v = expr{c: "rt.AdoptValue(" + v.c + ")", t: Dyn}
-			}
-			val = e.coerce(adoptPromise(v, ret), ret, x)
+	case ast.IsConditionalExpression(ast.SkipParentheses(x)):
+		// return cond ? a : b as if cond { return a } else { return b }.
+		kw := "if"
+		x = ast.SkipParentheses(x)
+		for ast.IsConditionalExpression(x) {
+			ce := x.AsConditionalExpression()
+			e.line("%s %s {", kw, e.condition(ce.Condition))
+			e.indent++
+			e.emitReturnValue(e.returnValue(ce.WhenTrue, n, ret))
+			e.indent--
+			kw = "} else if"
+			x = ast.SkipParentheses(ce.WhenFalse)
 		}
+		e.line("} else {")
+		e.indent++
+		e.emitReturnValue(e.returnValue(x, n, ret))
+		e.indent--
+		e.line("}")
+		return
+	case isLogicalExpr(ast.SkipParentheses(x)):
+		v, lp := e.lowered(ast.SkipParentheses(x))
+		if lp == nil {
+			val = e.returnExpr(v, x, n, ret)
+			break
+		}
+		e.line("if %s {", lp.head)
+		e.indent++
+		e.emitReturnValue(e.returnExpr(expr{c: lp.keep, t: lp.t}, x, n, ret))
+		e.indent--
+		e.line("}")
+		val = e.returnExpr(expr{c: lp.right, t: lp.t}, x, n, ret)
+	default:
+		val = e.returnValue(x, n, ret)
 	}
 	e.emitReturnValue(val)
+}
+
+// returnValue is the Go value return x gives in a function whose result is
+// ret (writing a void call it returns as a statement first).
+func (e *Emitter) returnValue(x, n *ast.Node, ret string) string {
+	return e.returnExpr(e.expr(x), x, n, ret)
+}
+
+// returnExpr is returnValue for x already translated to v.
+func (e *Emitter) returnExpr(v expr, x, n *ast.Node, ret string) string {
+	if v.t == "" {
+		// A void call returned as a value (e.g. `return process.exit()`).
+		e.line("%s", v.c)
+		return zeroOf(ret)
+	}
+	if v.t == Dyn && inAsyncFunction(n) && e.mayBePromise(x) {
+		// An async function's return adopts a promise it is given.
+		v = expr{c: "rt.AdoptValue(" + v.c + ")", t: Dyn}
+	}
+	return e.coerce(adoptPromise(v, ret), ret, x)
 }
 
 func (e *Emitter) emitReturnValue(val string) {
@@ -1512,4 +1558,67 @@ func (e *Emitter) asyncVoidResult(x *ast.Node) string {
 		return "rt.AwaitValue(" + v.c + ")"
 	}
 	return e.simpleStatement(x)
+}
+
+// lowersToIf reports an initializer that is a conditional expression, which
+// a declaration writes as an if statement rather than a function literal.
+func (e *Emitter) lowersToIf(init *ast.Node) bool {
+	x := ast.SkipParentheses(init)
+	return ast.IsConditionalExpression(x) || isLogicalExpr(x)
+}
+
+func isLogicalExpr(x *ast.Node) bool {
+	if !ast.IsBinaryExpression(x) {
+		return false
+	}
+	switch x.AsBinaryExpression().OperatorToken.Kind {
+	case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+		return true
+	}
+	return false
+}
+
+// lowered translates x (a &&, || or ?? expression) and returns its parts
+// when it became an if-shaped function literal, or the plain value.
+func (e *Emitter) lowered(x *ast.Node) (expr, *logicalParts) {
+	e.lastLogical = nil
+	v := e.expr(x)
+	if lp := e.lastLogical; lp != nil && lp.node == x && strings.HasPrefix(v.c, "func() ") {
+		return v, lp
+	}
+	return v, nil
+}
+
+// assignLowered writes target = x as statements, a conditional expression
+// (nested ones too) as if/else.
+func (e *Emitter) assignLowered(target, t string, x *ast.Node) {
+	x = ast.SkipParentheses(x)
+	if !ast.IsConditionalExpression(x) {
+		v, lp := e.lowered(x)
+		if lp == nil {
+			e.line("%s = %s", target, e.coerce(v, t, x))
+			return
+		}
+		e.line("if %s {", lp.head)
+		e.line("\t%s = %s", target, e.coerce(expr{c: lp.keep, t: lp.t}, t, x))
+		e.line("} else {")
+		e.line("\t%s = %s", target, e.coerce(expr{c: lp.right, t: lp.t}, t, x))
+		e.line("}")
+		return
+	}
+	kw := "if"
+	for ast.IsConditionalExpression(x) {
+		ce := x.AsConditionalExpression()
+		e.line("%s %s {", kw, e.condition(ce.Condition))
+		e.indent++
+		e.assignLowered(target, t, ce.WhenTrue)
+		e.indent--
+		kw = "} else if"
+		x = ast.SkipParentheses(ce.WhenFalse)
+	}
+	e.line("} else {")
+	e.indent++
+	e.assignLowered(target, t, x)
+	e.indent--
+	e.line("}")
 }
