@@ -40,3 +40,14 @@ function makeSignIn(tag: string): (n: number, prompt?: Prompter) => void {
 }
 makeSignIn("default")(1);
 makeSignIn("unused")(2, { show: (s) => console.log("custom", s) });
+
+// The same with a parameter of unknown type: undefined takes the default.
+function makeAnySignIn(tag: string): (n: number, prompt?: unknown) => void {
+	const fallback: unknown = tag;
+	const signIn = (n: number, prompt: unknown = fallback) => console.log(n, prompt);
+	return signIn;
+}
+makeAnySignIn("default-any")(3);
+makeAnySignIn("unused")(4, undefined);
+makeAnySignIn("unused")(5, null);
+makeAnySignIn("unused")(6, "given");

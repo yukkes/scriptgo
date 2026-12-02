@@ -20,6 +20,18 @@ type IncomingMessage struct {
 	Method  rt.Opt[string]
 	Url     rt.Opt[string]
 	Headers *rt.Object
+	body    []byte
+}
+
+// AsyncIteratorDyn makes the request a readable stream for for await: its
+// body, in one chunk.
+func (m *IncomingMessage) AsyncIteratorDyn() rt.DynIter {
+	body := m.body
+	return rt.NewAsyncGenerator[rt.Value](func(yield func(rt.Value)) {
+		if len(body) > 0 {
+			yield(rt.BytesFromSlice(body, false))
+		}
+	})
 }
 
 func (m *IncomingMessage) GetField(name string) (rt.Value, bool) {
@@ -73,6 +85,7 @@ func CreateServer(args ...rt.Value) *Server {
 					Method:       rt.Some(r.Method),
 					Url:          rt.Some(r.URL.RequestURI()),
 					Headers:      hdrs,
+					body:         body,
 				}
 				if handler != nil {
 					rt.Try(func() {

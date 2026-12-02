@@ -156,7 +156,18 @@ func StrictEquals(a, b Value) bool {
 	if isFuncValue(a) {
 		return isFuncValue(b) && funcIdentity(a) == funcIdentity(b)
 	}
-	return a == b
+	if a == b {
+		return true
+	}
+	// A record viewing or copied from an object is that object.
+	ia, ib := ObjectIdentity(a), ObjectIdentity(b)
+	if ia == nil {
+		ia = a
+	}
+	if ib == nil {
+		ib = b
+	}
+	return ia == ib
 }
 
 // LooseEquals is == for the values this runtime holds.

@@ -387,6 +387,9 @@ func mapKey(k any) any {
 	case string, bool, int:
 		return k
 	}
+	if id := ObjectIdentity(k); id != nil {
+		return id
+	}
 	rv := reflect.ValueOf(k)
 	switch rv.Kind() {
 	case reflect.Func:

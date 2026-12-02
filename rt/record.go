@@ -18,6 +18,26 @@ type Record[V any] struct {
 	// fromArray marks a record converted from an array (a value typed
 	// Record | null that is an array at run time): Array.isArray holds.
 	fromArray bool
+	// src is the object (a struct) this record was copied from: the same
+	// object in JavaScript, so === and Set/Map keys compare it.
+	src Value
+}
+
+func (r *Record[V]) identity() Value {
+	if r.obj != nil {
+		return r.obj
+	}
+	return r.src
+}
+
+// ObjectIdentity is the object a converted value stands for (a record
+// viewing or copied from an object), for === and Set/Map keys; nil when v
+// is itself the object.
+func ObjectIdentity(v Value) Value {
+	if x, ok := v.(interface{ identity() Value }); ok {
+		return x.identity()
+	}
+	return nil
 }
 
 func (r *Record[V]) arrayOrigin() bool { return r != nil && r.fromArray }

@@ -851,6 +851,8 @@ func (e *Emitter) paramPrologue(sig signature) {
 			// (`split?.content`, an omitted argument passed on), which takes
 			// the default as an omitted argument does.
 			e.line("if %s_opt.Ok && %s_opt.V != nil {", d.name, d.name)
+		} else if d.typ == Dyn {
+			e.line("if %s_opt.Ok && !rt.IsUndefined(%s_opt.V) {", d.name, d.name)
 		} else {
 			e.line("if %s_opt.Ok {", d.name)
 		}

@@ -588,6 +588,11 @@ func RecordFromDyn[V any](v Value, conv func(Value) V) *Record[V] {
 		out.Set(k, conv(GetProp(v, k)))
 	}
 	out.fromArray = IsArray(v)
+	if id := ObjectIdentity(v); id != nil {
+		out.src = id
+	} else if !out.fromArray {
+		out.src = v
+	}
 	return out
 }
 

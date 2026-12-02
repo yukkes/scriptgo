@@ -1510,7 +1510,9 @@ func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) s
 		if other != nil && loose {
 			return bang + "rt.IsNullish(" + other.c + ")"
 		}
-		if left.t == right.t && left.t != Dyn && left.t != "" && !hasPrefix(left.t, "func(") {
+		if left.t == right.t && left.t != Dyn && left.t != "" && !hasPrefix(left.t, "func(") && !hasPrefix(left.t, "*rt.Record[") {
+			// (records compare through rt.StrictEquals: two records made
+			// from one object are that object)
 			if _, ok := isOptType(left.t); !ok {
 				return left.c + " " + eq + " " + right.c
 			}
