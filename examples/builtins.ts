@@ -99,3 +99,17 @@ console.log({ k: "\r" }, new Map([["\n", "\x00"]]), ["both ' \""]);
 		console.log(JSON.stringify(Array.from(seg.segment(t.normalize("NFD")), (s) => [s.segment, s.isWordLike])));
 	}
 }
+
+// Number.isFinite/isInteger/isNaN/isSafeInteger do not convert their argument.
+{
+	const vals: unknown[] = [1, 1.5, "1", true, null, NaN, "NaN", Infinity, 2 ** 60];
+	for (const v of vals) console.log(JSON.stringify(v), Number.isFinite(v), Number.isInteger(v), Number.isNaN(v), Number.isSafeInteger(v));
+}
+
+// Bigints compare by value: ===, Set/Map keys, includes.
+{
+	const a = 100n, b = BigInt("100");
+	const s = new Set([a, b, 5n]);
+	const m = new Map<bigint, string>([[a, "x"]]);
+	console.log(a === b, s.size, m.get(b), [1n, 100n].includes(b), [100n].indexOf(b));
+}

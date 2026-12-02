@@ -370,6 +370,9 @@ type funcKey struct{ ptr uintptr }
 
 type nanKey struct{}
 
+// bigKey is a bigint's Map/Set key: its value.
+type bigKey string
+
 func mapKey(k any) any {
 	if k == nil {
 		return nil
@@ -386,6 +389,10 @@ func mapKey(k any) any {
 		return k
 	case string, bool, int:
 		return k
+	case *BigInt:
+		if x != nil {
+			return bigKey(x.V.String())
+		}
 	}
 	if id := ObjectIdentity(k); id != nil {
 		return id

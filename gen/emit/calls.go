@@ -1517,6 +1517,14 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				return expr{c: "rt.IsArrayBufferView(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "bool"}, true
 			}
 		case "Number":
+			if len(args) == 1 && (method == "isInteger" || method == "isFinite" || method == "isNaN" || method == "isSafeInteger") {
+				// Number.isX does not convert: a value that is not a number
+				// gives false.
+				if a := e.expr(args[0]); a.t != "float64" {
+					inner := map[string]string{"isInteger": "rt.IsInteger(_n)", "isFinite": "rt.IsFinite(_n)", "isNaN": "_n != _n", "isSafeInteger": "rt.IsSafeInteger(_n)"}[method]
+					return expr{c: "func() bool { _n, _ok := " + e.coerce(a, Dyn, args[0]) + ".(float64); return _ok && " + inner + " }()", t: "bool"}, true
+				}
+			}
 			switch method {
 			case "isInteger":
 				return expr{c: "rt.IsInteger(" + numArg(0) + ")", t: "bool"}, true

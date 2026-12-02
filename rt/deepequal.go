@@ -47,6 +47,10 @@ func deepEq(a, b Value, o *DeepOpts, seen map[[2]any]bool) bool {
 	if b == nil {
 		b = Undefined
 	}
+	if x, ok := a.(*BigInt); ok {
+		y, ok := b.(*BigInt)
+		return ok && x != nil && y != nil && x.V.Cmp(y.V) == 0
+	}
 	if x, ok := a.(float64); ok {
 		if y, ok := b.(float64); ok {
 			if math.IsNaN(x) && math.IsNaN(y) {

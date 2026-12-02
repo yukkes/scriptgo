@@ -149,6 +149,10 @@ func StrictEquals(a, b Value) bool {
 		return ok && x == y
 	case nil, UndefinedType:
 		return isUndefined(b)
+	case *BigInt:
+		// A bigint is a primitive: equal values are ===.
+		y, ok := b.(*BigInt)
+		return ok && x != nil && y != nil && x.V.Cmp(y.V) == 0
 	}
 	if isUndefined(a) {
 		return isUndefined(b)
