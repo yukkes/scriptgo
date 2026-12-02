@@ -251,6 +251,9 @@ func (v *ViObject) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
 		return newMock(arg(0)), true
 	case "spyOn":
 		obj, key := arg(0), rt.ToString(arg(1))
+		if access := arg(2); access == "get" || access == "set" {
+			return spyOnAccessor(obj, key, access.(string)), true
+		}
 		orig := rt.GetProp(obj, key)
 		if m, ok := orig.(*Mock); ok {
 			return m, true
@@ -420,4 +423,33 @@ func (v *ViObject) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
 	}
 	fail("vi." + name + " is not supported")
 	return nil, false
+}
+
+// spyOnAccessor is vi.spyOn(obj, key, "get" | "set"): the getter or setter
+// becomes a mock that runs the original until given another implementation.
+func spyOnAccessor(obj rt.Value, key, access string) *Mock {
+	o, ok := obj.(*rt.Object)
+	if !ok {
+		fail("vi.spyOn: cannot spy on the " + access + "ter of " + key + " on " + show(obj))
+	}
+	slot, had := o.Slot(key)
+	if had {
+		// The spy changes a copy; the original stays intact to restore.
+		o.SetSlot(key, rt.CloneSlot(slot), true)
+	}
+	var m *Mock
+	if access == "get" {
+		m = newMock(func(...rt.Value) rt.Value { return rt.SlotValue(slot) })
+		o.DefineAccessor(key, func() rt.Value { return m.Call() }, nil)
+	} else {
+		m = newMock(func(...rt.Value) rt.Value { return rt.Undefined })
+		if !rt.IsAccessorSlot(slot) {
+			// A data property keeps reading as its value.
+			cur := rt.SlotValue(slot)
+			o.DefineAccessor(key, func() rt.Value { return cur }, nil)
+		}
+		o.DefineAccessor(key, nil, func(v rt.Value) { m.Call(v) })
+	}
+	m.restore = func() { o.SetSlot(key, slot, had) }
+	return m
 }

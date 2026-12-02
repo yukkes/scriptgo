@@ -51,6 +51,10 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		return x.c
 	case x.c == "nil" && (nilable(want) || e.plan.unionOf(want) != nil):
 		return "nil"
+	case want == Dyn && (x.c == "node_process.Stdin" || x.c == "node_process.Stdout" || x.c == "node_process.Stderr"):
+		// process.stdin held as a value goes through the process object, so a
+		// replacement (vi.spyOn(process, "stdin", "get")) is what code gets.
+		return "node_process.Stream(" + strconv.Quote(strings.ToLower(strings.TrimPrefix(x.c, "node_process."))) + ")"
 	case want == "rt.Void" && x.t == "":
 		return "func() rt.Void { " + x.c + "; return rt.Void{} }()"
 	case want == "rt.Void":

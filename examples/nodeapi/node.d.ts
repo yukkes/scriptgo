@@ -137,3 +137,20 @@ declare module "node:child_process" {
 	export function execFileSync(file: string, args: string[], options?: { encoding?: string }): string;
 	export function spawnSync(file: string, args: string[], options?: { encoding?: string }): SpawnSyncReturns;
 }
+
+declare module "node:stream" {
+	export class PassThrough {
+		write(chunk: string): boolean;
+		end(chunk?: string): this;
+		destroy(): this;
+	}
+}
+
+declare module "node:readline/promises" {
+	export interface Interface {
+		question(query: string, options?: { signal?: AbortSignal }): Promise<string>;
+		on(event: string, listener: () => void): this;
+		close(): void;
+	}
+	export function createInterface(options: { input: unknown; output?: unknown }): Interface;
+}

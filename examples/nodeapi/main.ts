@@ -1,4 +1,6 @@
 /// <reference path="./node.d.ts" />
+import { PassThrough } from "node:stream";
+import { createInterface } from "node:readline/promises";
 import * as path from "node:path";
 import * as os from "node:os";
 import * as url from "node:url";
@@ -101,3 +103,36 @@ async function testFS(): Promise<void> {
 }
 
 await testFS();
+
+// readline/promises over a stream: an answer, an answer just before EOF,
+// and a question cancelled through its signal.
+async function testReadline() {
+	const input = new PassThrough();
+	const rl = createInterface({ input });
+	rl.on("close", () => console.log("rl: close"));
+	const answer = rl.question("", { signal: new AbortController().signal });
+	input.write("example.com\n");
+	console.log("rl: answer", await answer);
+	rl.close();
+
+	const input2 = new PassThrough();
+	const rl2 = createInterface({ input: input2 });
+	rl2.on("close", () => console.log("rl2: close"));
+	const last = rl2.question("");
+	input2.end("last\n");
+	console.log("rl2: answer", await last);
+
+	const rl3 = createInterface({ input: new PassThrough() });
+	const ctl = new AbortController();
+	const cancelled = rl3.question("", { signal: ctl.signal });
+	ctl.abort();
+	try {
+		await cancelled;
+	} catch (error) {
+		console.log("rl3:", (error as Error).name, (error as Error).message);
+	}
+	rl3.close();
+}
+
+await testReadline();
+

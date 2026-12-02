@@ -299,3 +299,54 @@ func inspectFields(name string, keys []string, at func(int) Value, depth int) st
 	}
 	return prefix + "{ " + strings.Join(parts, ", ") + " }"
 }
+
+// Slot is k's own property as stored, a value or an accessor, so that code
+// replacing it for a while (vi.spyOn) can put it back with SetSlot.
+func (o *Object) Slot(k string) (slot Value, had bool) {
+	slot, had = o.props[k]
+	return slot, had
+}
+
+// SetSlot puts back what Slot returned; a property that was not there is
+// deleted.
+func (o *Object) SetSlot(k string, slot Value, had bool) {
+	if !had {
+		o.Delete(k)
+		return
+	}
+	if _, ok := o.props[k]; !ok {
+		o.keys = append(o.keys, k)
+	}
+	o.props[k] = slot
+}
+
+// SlotValue reads a property slot from Slot: an accessor's getter result,
+// or the value.
+func SlotValue(slot Value) Value {
+	if a, ok := slot.(*accessorProp); ok {
+		if a.get == nil {
+			return Undefined
+		}
+		return a.get()
+	}
+	if slot == nil {
+		return Undefined
+	}
+	return slot
+}
+
+// IsAccessorSlot reports whether a slot from Slot is an accessor property.
+func IsAccessorSlot(slot Value) bool {
+	_, ok := slot.(*accessorProp)
+	return ok
+}
+
+// CloneSlot copies a slot from Slot, so changing the copy's accessor leaves
+// the original as it was.
+func CloneSlot(slot Value) Value {
+	if a, ok := slot.(*accessorProp); ok {
+		c := *a
+		return &c
+	}
+	return slot
+}

@@ -21,7 +21,7 @@ type Interface struct {
 	prompt   string
 	closed   bool
 	reading  bool
-	pending  []func(string)
+	pending  []*pendingQuestion
 	Terminal bool
 	Line     string
 	once     sync.Once
@@ -96,16 +96,25 @@ func (rl *Interface) start() {
 	})
 }
 
+// pendingQuestion is a question() waiting for its line; an aborted one is
+// skipped.
+type pendingQuestion struct {
+	answer  func(string)
+	aborted bool
+}
+
 func (rl *Interface) deliver(line string) {
 	if rl.closed {
 		return
 	}
 	rl.Line = ""
-	if len(rl.pending) > 0 {
-		cb := rl.pending[0]
+	for len(rl.pending) > 0 {
+		q := rl.pending[0]
 		rl.pending = rl.pending[1:]
-		cb(line)
-		return
+		if !q.aborted {
+			q.answer(line)
+			return
+		}
 	}
 	rl.Emit("line", line)
 }
@@ -152,15 +161,46 @@ func (rl *Interface) Question(query string, args ...rt.Value) *rt.Promise[string
 		p.Reject(e)
 		return p
 	}
+	// readline/promises: { signal } rejects the question with an AbortError.
+	var signal *rt.AbortSignal
+	for _, a := range args {
+		if rt.TypeOf(a) == "object" {
+			signal, _ = rt.GetProp(a, "signal").(*rt.AbortSignal)
+		}
+	}
+	abortError := func() rt.Value {
+		e := rt.NewError("The operation was aborted")
+		e.Name = "AbortError"
+		e.Code = "ABORT_ERR"
+		rt.SetProp(e, "cause", signal.Reason)
+		return e
+	}
+	if signal != nil && signal.Aborted {
+		p.Reject(abortError())
+		return p
+	}
 	if rl.out != nil {
 		_, _ = io.WriteString(rl.out, query)
 	}
-	rl.pending = append(rl.pending, func(line string) {
+	q := &pendingQuestion{}
+	var onAbort func()
+	q.answer = func(line string) {
+		if signal != nil {
+			signal.RemoveEventListener("abort", onAbort)
+		}
 		if callback != nil {
 			rt.CallDynamic(callback, line)
 		}
 		p.Resolve(line)
-	})
+	}
+	if signal != nil {
+		onAbort = func() {
+			q.aborted = true
+			p.Reject(abortError())
+		}
+		signal.AddEventListener("abort", onAbort)
+	}
+	rl.pending = append(rl.pending, q)
 	rl.start()
 	return p
 }

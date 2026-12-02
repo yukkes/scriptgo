@@ -194,3 +194,20 @@ func Environ() []string {
 	}
 	return out
 }
+
+// Stream is process.stdin, stdout or stderr read through the process object,
+// so a getter a test put there (vi.spyOn(process, "stdin", "get")) answers.
+func Stream(name string) rt.Value {
+	if self != nil {
+		if v := rt.GetProp(self, name); !rt.IsNullish(v) {
+			return v
+		}
+	}
+	switch name {
+	case "stdin":
+		return Stdin
+	case "stdout":
+		return Stdout
+	}
+	return Stderr
+}
