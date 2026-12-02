@@ -89,7 +89,9 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 		sig := e.signature(s)
 		e.m.eraseTypeParams = savedErase
 		e.line("var %s func(%s)%s", GoName(s.Name().Text()), strings.Join(sig.types, ", "), retSuffix(sig.ret))
-		e.line("_ = %s", GoName(s.Name().Text()))
+		if e.unused(s.Name()) {
+			e.line("_ = %s", GoName(s.Name().Text()))
+		}
 		e.predeclared[s] = true
 	}
 	// Index all block-local variable declarations by symbol and statement position.
@@ -146,7 +148,9 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 					}
 					name := GoName(el.Name().Text())
 					e.line("var %s %s", name, e.paramType(el))
-					e.line("_ = %s", name)
+					if e.unused(el.Name()) {
+						e.line("_ = %s", name)
+					}
 					e.predeclared[el] = true
 				}
 				continue
@@ -163,7 +167,9 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 			name := GoName(d.Name().Text())
 			t := e.declaredType(d)
 			e.line("var %s %s", name, t)
-			e.line("_ = %s", name)
+			if e.unused(d.Name()) {
+				e.line("_ = %s", name)
+			}
 			e.predeclared[d] = true
 		}
 	}

@@ -217,7 +217,14 @@ func (e *Emitter) countReferences(root *ast.Node) {
 			p := n.Parent
 			isDeclName := p != nil && (ast.IsVariableDeclaration(p) || ast.IsParameterDeclaration(p) || ast.IsBindingElement(p)) && p.Name() == n
 			if !isDeclName {
-				if s := e.c.GetSymbolAtLocation(n); s != nil {
+				if p != nil && ast.IsShorthandPropertyAssignment(p) && p.Name() == n {
+					// { name }: a read of the variable name, not the property.
+					if s := e.c.GetShorthandAssignmentValueSymbol(p); s != nil {
+						e.refs[s]++
+					}
+				} else if p != nil && ast.IsPropertyAccessExpression(p) && p.Expression() == n && e.isEnumObject(n) {
+					// Enum.Member is emitted as the member's constant.
+				} else if s := e.c.GetSymbolAtLocation(n); s != nil {
 					e.refs[s]++
 				}
 			}
@@ -1099,6 +1106,15 @@ func (e *Emitter) optionalSlot(x *ast.Node) bool {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+// isEnumObject reports an expression whose value is an enum object (an
+// enum, or a variable holding one): its members are constants.
+func (e *Emitter) isEnumObject(n *ast.Node) bool {
+	if t := e.c.GetTypeAtLocation(n); t != nil && t.Symbol() != nil {
+		return t.Symbol().Flags&ast.SymbolFlagsEnum != 0
 	}
 	return false
 }

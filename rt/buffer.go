@@ -435,37 +435,32 @@ func (b *Bytes) WriteUInt32LE(val float64, offset ...float64) float64 {
 }
 
 func (b *Bytes) Fill(val float64, bounds ...float64) *Bytes {
-	n := len(b.Data)
-	start, end := 0, n
-	if len(bounds) > 0 {
-		start = int(bounds[0])
-		if start < 0 {
-			start += n
-		}
-		if start < 0 {
-			start = 0
-		}
-		if start > n {
-			start = n
-		}
-	}
-	if len(bounds) > 1 {
-		end = int(bounds[1])
-		if end < 0 {
-			end += n
-		}
-		if end < 0 {
-			end = 0
-		}
-		if end > n {
-			end = n
-		}
-	}
+	start, end := fillRange(len(b.Data), bounds)
 	v := byte(ToInt32(val))
 	for i := start; i < end; i++ {
 		b.Data[i] = v
 	}
 	return b
+}
+
+// fillRange is the [start, end) of fill(value, start?, end?) on n elements:
+// negative bounds count from the end, both are clamped to 0..n.
+func fillRange(n int, bounds []float64) (int, int) {
+	at := func(x float64) int {
+		i := int(x)
+		if i < 0 {
+			i += n
+		}
+		return min(max(i, 0), n)
+	}
+	start, end := 0, n
+	if len(bounds) > 0 {
+		start = at(bounds[0])
+	}
+	if len(bounds) > 1 {
+		end = at(bounds[1])
+	}
+	return start, end
 }
 
 func (b *Bytes) IndexOf(val Value, byteOffset ...float64) float64 {

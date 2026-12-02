@@ -13,7 +13,14 @@ import (
 func (e *Emitter) destructure(pattern *ast.Node, src expr, declare bool) {
 	tmp := e.fresh("d")
 	e.line("%s := %s", tmp, src.c)
-	e.line("_ = %s", tmp)
+	bound := false
+	for _, el := range pattern.AsBindingPattern().Elements.Nodes {
+		bound = bound || !ast.IsOmittedExpression(el) && el.Name() != nil
+	}
+	if !bound {
+		// ({} = x): the value is evaluated for its effects only.
+		e.line("_ = %s", tmp)
+	}
 	value := expr{c: tmp, t: src.t}
 	var seenKeys []string
 	for i, el := range pattern.AsBindingPattern().Elements.Nodes {
@@ -63,7 +70,9 @@ func (e *Emitter) destructure(pattern *ast.Node, src expr, declare bool) {
 			e.line("_ = %s", v)
 		} else if declare && !e.predeclared[el] {
 			e.line("var %s %s = %s", goName, t, v)
-			e.line("_ = %s", goName)
+			if e.unused(name) {
+				e.line("_ = %s", goName)
+			}
 		} else {
 			e.line("%s = %s", goName, v)
 		}

@@ -602,7 +602,11 @@ func (e *Emitter) call(n *ast.Node) expr {
 			}
 		}
 		if obj.t == "*rt.Float32Array" && method == "fill" {
-			return expr{c: obj.c + ".Fill(" + e.coerce(e.expr(args[0]), "float64", args[0]) + ")", t: "*rt.Float32Array"}
+			fillArgs := e.coerce(e.expr(args[0]), "float64", args[0])
+			for _, a := range args[1:] {
+				fillArgs += ", " + e.coerce(e.expr(a), "float64", a)
+			}
+			return expr{c: obj.c + ".Fill(" + fillArgs + ")", t: "*rt.Float32Array"}
 		}
 		if obj.t == "*rt.Error" && method == "toString" {
 			return expr{c: obj.c + ".JSString()", t: "string"}
@@ -3086,7 +3090,7 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		return expr{c: "0.0", t: "float64"}
 	case obj.t == "*rt.SharedArrayBuffer" && name == "byteLength":
 		return expr{c: obj.c + ".ByteLength()", t: "float64"}
-	case obj.t == "*rt.Int32Array" && name == "length":
+	case (obj.t == "*rt.Int32Array" || obj.t == "*rt.Float32Array") && name == "length":
 		return expr{c: obj.c + ".Length()", t: "float64"}
 	case obj.t == "*rt.DataView" && name == "byteLength":
 		return expr{c: "float64(" + obj.c + ".ByteLength)", t: "float64"}

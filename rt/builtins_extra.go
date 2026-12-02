@@ -928,9 +928,11 @@ func (f *Float32Array) Set(i float64, v float64) {
 		f.Data[idx] = float32(v)
 	}
 }
-func (f *Float32Array) Fill(v float64) *Float32Array {
+// Fill is fill(value, start?, end?).
+func (f *Float32Array) Fill(v float64, bounds ...float64) *Float32Array {
+	start, end := fillRange(len(f.Data), bounds)
 	fv := float32(v)
-	for i := range f.Data {
+	for i := start; i < end; i++ {
 		f.Data[i] = fv
 	}
 	return f

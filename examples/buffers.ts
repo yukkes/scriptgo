@@ -42,3 +42,22 @@ console.log("parsed", parsed.name, parsed.nums[1], parsed.ok);
 	const streaming = new TextDecoder();
 	console.log(JSON.stringify(streaming.decode(new Uint8Array([0xe6, 0x97]), { stream: true }) + streaming.decode(new Uint8Array([0xa5]))));
 }
+
+// Typed array fill with start and end (negative counts from the end).
+{
+	const f = new Float32Array(6);
+	const showF = () => {
+		const out: number[] = [];
+		for (let i = 0; i < f.length; i++) out.push(f[i]);
+		return out.join(",");
+	};
+	f.fill(1.5, 1, 3);
+	console.log(showF());
+	f.fill(2, -2);
+	console.log(showF());
+	const u = new Uint8Array(5);
+	u.fill(7, 2, -1);
+	const out: number[] = [];
+	for (let i = 0; i < u.length; i++) out.push(u[i]);
+	console.log(out.join(","));
+}
