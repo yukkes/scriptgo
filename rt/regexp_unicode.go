@@ -21,7 +21,7 @@ var generalCategoryAliases = map[string]string{
 	"Spacing_Mark": "Mc", "Mc": "Mc",
 	"Enclosing_Mark": "Me", "Me": "Me",
 	"Number": "N", "N": "N",
-	"Decimal_Number": "Nd", "Nd": "Nd",
+	"Decimal_Number": "Nd", "Nd": "Nd", "digit": "Nd",
 	"Letter_Number": "Nl", "Nl": "Nl",
 	"Other_Number": "No", "No": "No",
 	"Punctuation": "P", "P": "P",
@@ -267,7 +267,9 @@ func translateJSRegExp(pattern, flags string) string {
 	if !strings.Contains(pattern, `\p{`) && !strings.Contains(pattern, `\P{`) &&
 		(!isU || !strings.Contains(pattern, `\u{`)) &&
 		(!isV || !strings.Contains(pattern, "--[")) &&
-		(isU || !hasClassEscapeRange(pattern)) {
+		(isU || !hasClassEscapeRange(pattern)) &&
+		!strings.Contains(pattern, `\s`) && !strings.Contains(pattern, `\S`) &&
+		(!isU || !strings.ContainsAny(pattern, "dDwWbB")) {
 		return pattern
 	}
 	var b strings.Builder
@@ -324,6 +326,36 @@ func translateJSRegExp(pattern, flags string) string {
 						continue
 					}
 				}
+			}
+			// \s is JavaScript's whitespace (Unicode spaces and the BOM
+			// included); with u or v, \d \w \b are ASCII as in JavaScript
+			// (regexp2's Unicode mode reads them as Unicode classes).
+			if cls, ok := jsClassEscape(next, isU); ok {
+				switch {
+				case classDepth > 0 && next >= 'a':
+					b.WriteString(cls)
+				case classDepth > 0:
+					// A negated escape inside a class: as a nested class
+					// union regexp2 does not have, so keep the escape.
+					b.WriteByte(c)
+					b.WriteByte(next)
+				case next >= 'a':
+					b.WriteString("[" + cls + "]")
+				default:
+					b.WriteString("[^" + cls + "]")
+				}
+				i++
+				continue
+			}
+			if isU && classDepth == 0 && (next == 'b' || next == 'B') {
+				const w = `[A-Za-z0-9_]`
+				if next == 'b' {
+					b.WriteString(`(?:(?<=` + w + `)(?!` + w + `)|(?<!` + w + `)(?=` + w + `))`)
+				} else {
+					b.WriteString(`(?:(?<=` + w + `)(?=` + w + `)|(?<!` + w + `)(?!` + w + `))`)
+				}
+				i++
+				continue
 			}
 			b.WriteByte(c)
 			b.WriteByte(next)
@@ -400,4 +432,21 @@ func hasClassEscapeRange(p string) bool {
 		}
 	}
 	return false
+}
+
+// jsWhitespace is JavaScript's \s: WhiteSpace and LineTerminator.
+const jsWhitespace = `\t\n\v\f\r \u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF`
+
+// jsClassEscape is the class contents of \s \S (always) and \d \D \w \W
+// (with u or v, where regexp2 would read them as Unicode classes).
+func jsClassEscape(c byte, isU bool) (string, bool) {
+	switch c {
+	case 's', 'S':
+		return jsWhitespace, true
+	case 'd', 'D':
+		return "0-9", isU
+	case 'w', 'W':
+		return "A-Za-z0-9_", isU
+	}
+	return "", false
 }

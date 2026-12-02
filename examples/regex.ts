@@ -46,3 +46,14 @@ console.log(new RegExp("^b", "i").test("Banana"), /x/i.source);
 	const label = parts[1];
 	console.log(tag("x", label), String(label));
 }
+
+// \\s is JavaScript's whitespace; with u, \\d \\w \\b are ASCII.
+{
+	const reCases: [string, string, string][] = [
+		["\\d", "u", "߀"], ["\\d", "", "߀"], ["\\D", "u", "߀"], ["\\w", "u", "é"], ["\\W", "u", "é"], ["\\w", "", "é"],
+		["\\s", "u", "﻿"], ["\\s", "", " "], ["\\S", "", " "], ["^[\\s]+$", "u", "　 "], ["[\\d.]", "u", "٤"],
+		["\\bé", "u", "aé"], ["\\bfoo\\b", "u", "a foo b"], ["\\Bo", "u", "foo"], ["^\\p{digit}+$", "u", "42"], ["^\\p{digit}+$", "u", "৪"],
+	];
+	for (const [p, f, s] of reCases) console.log(JSON.stringify(p), f, new RegExp(p, f).test(s));
+	console.log("a b c".split(/\s/).length, "x﻿y".replace(/\s/g, "_"));
+}

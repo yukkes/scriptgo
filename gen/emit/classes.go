@@ -582,7 +582,88 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		e.line("\treturn false")
 		e.line("}")
 		e.line("")
+		e.genericDynamicMethods(n, name, tpUse)
 	}
+}
+
+// genericDynamicMethods writes HasMethod and CallMethod for a generic class
+// (not in the plan's dynamic-class tables): a value of it held as rt.Value
+// has its methods called dynamically.
+func (e *Emitter) genericDynamicMethods(n *ast.Node, name, tpUse string) {
+	type method struct {
+		ts, goName string
+		sig        signature
+	}
+	var methods []method
+	seen := map[string]bool{}
+	for c := n; c != nil; c = e.plan.base[c] {
+		for _, m := range c.Members() {
+			if !ast.IsMethodDeclaration(m) || m.Body() == nil || ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) ||
+				!ast.IsIdentifier(m.Name()) || seen[m.Name().Text()] {
+				continue
+			}
+			if c != n && len(c.TypeParameters()) > 0 {
+				continue // a generic base's type parameters are not ours
+			}
+			seen[m.Name().Text()] = true
+			methods = append(methods, method{m.Name().Text(), e.methodName(m), e.methodSignature(c, m)})
+		}
+	}
+	if len(methods) == 0 {
+		return
+	}
+	var names []string
+	for _, m := range methods {
+		names = append(names, strconv.Quote(m.ts))
+	}
+	e.line("func (this *%s%s) HasMethod(name string) bool {", name, tpUse)
+	e.line("\tswitch name {")
+	e.line("\tcase %s:", strings.Join(names, ", "))
+	e.line("\t\treturn true")
+	e.line("\t}")
+	e.line("\treturn false")
+	e.line("}")
+	e.line("")
+	e.line("func (this *%s%s) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {", name, tpUse)
+	e.line("\targ := func(i int) rt.Value {")
+	e.line("\t\tif i < len(args) {")
+	e.line("\t\t\treturn args[i]")
+	e.line("\t\t}")
+	e.line("\t\treturn rt.Undefined")
+	e.line("\t}")
+	e.line("\t_ = arg")
+	e.line("\tswitch name {")
+	for _, m := range methods {
+		var callArgs []string
+		ok := true
+		for i, t := range m.sig.types {
+			if strings.HasPrefix(t, "...") {
+				el := t[3:]
+				rest := fmt.Sprintf("args[min(%d, len(args)):]", i)
+				if el != Dyn {
+					conv := e.coerce(expr{c: "_v", t: Dyn}, el, n)
+					rest = fmt.Sprintf("func() []%s { var _r []%s; for _, _v := range %s { _r = append(_r, %s) }; return _r }()", el, el, rest, conv)
+				}
+				callArgs = append(callArgs, rest+"...")
+				continue
+			}
+			callArgs = append(callArgs, e.coerce(expr{c: fmt.Sprintf("arg(%d)", i), t: Dyn}, t, n))
+		}
+		_ = ok
+		call := "this." + m.goName + "(" + strings.Join(callArgs, ", ") + ")"
+		e.line("\tcase %q:", m.ts)
+		switch {
+		case m.sig.ret == "":
+			e.line("\t\t%s", call)
+			e.line("\t\treturn rt.Undefined, true")
+		default:
+			e.line("\t\treturn %s, true", e.coerce(expr{c: call, t: m.sig.ret}, Dyn, n))
+		}
+	}
+	e.line("\t}")
+	e.line("\treturn nil, false")
+	e.line("}")
+	e.line("")
 }
 
 func (e *Emitter) recordClassMethods(n *ast.Node, clsName string) {

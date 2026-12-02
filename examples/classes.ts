@@ -49,3 +49,23 @@ inv.addItem("apple", 2);
 inv.addItem("pear", 1);
 inv.addItem("apple", 5);
 console.log(inv.summary(), inv.items, inv.lookup("apple"));
+
+// Methods of a generic class called on a value of unknown type.
+class GBox<T> {
+	items: T[];
+	constructor(items: T[]) {
+		this.items = items;
+	}
+	first(): T | undefined { return this.items[0]; }
+	count(extra?: number): number { return this.items.length + (extra ?? 0); }
+	add(...more: T[]): void { this.items.push(...more); }
+}
+class GPlain { hello(): string { return "hi"; } }
+function makeG(kind: string): GBox<string> | GPlain {
+	return kind === "box" ? new GBox(["a", "b"]) : new GPlain();
+}
+const b = makeG("box") as GBox<string>;
+const anyB: any = makeG("box");
+console.log(anyB.first(), anyB.count(), anyB.count(3), b.count());
+anyB.add("c", "d");
+console.log(anyB.count(), (makeG("plain") as any).hello());
