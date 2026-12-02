@@ -46,3 +46,19 @@ mock.method(fs, "existsSync", (p: string) => p.endsWith("here"));
 console.log(hasConfig("/definitely/not/here"), hasConfig("/x"));
 mock.restoreAll();
 console.log(hasConfig("/definitely/not/here"));
+
+// A static method of a built-in class (AbortSignal.timeout), replaced.
+{
+	const made: AbortController[] = [];
+	mock.method(AbortSignal, "timeout", () => {
+		const c = new AbortController();
+		made.push(c);
+		return c.signal;
+	});
+	const s = AbortSignal.timeout(1000);
+	made[0].abort();
+	console.log(made.length, s.aborted);
+	mock.restoreAll();
+	console.log(AbortSignal.timeout(1000).aborted, made.length);
+}
+console.log(AbortSignal.name, new AbortController().signal instanceof AbortSignal);

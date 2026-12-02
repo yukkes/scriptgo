@@ -50,6 +50,7 @@ var spyableGlobals = map[string]bool{
 	"Math.random": true, "Math.floor": true, "Math.ceil": true, "Math.abs": true, "Math.sqrt": true,
 	"Math.trunc": true, "Math.round": true, "Math.sign": true, "Math.max": true, "Math.min": true, "Math.pow": true,
 	"JSON.parse": true, "JSON.stringify": true, "Date.now": true,
+	"AbortSignal.timeout": true, "AbortSignal.any": true, "AbortSignal.abort": true,
 }
 
 // spiedGlobal reports whether the built-in member global.member is spied on.

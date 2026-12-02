@@ -71,6 +71,16 @@ func globalMembers() map[string]map[string]func(args ...Value) Value {
 		"Date": {
 			"now": func(args ...Value) Value { return DateNow() },
 		},
+		"AbortSignal": {
+			"timeout": func(args ...Value) Value { return AbortSignalTimeout(num(args, 0)) },
+			"any": func(args ...Value) Value {
+				if len(args) == 0 {
+					return AbortSignalAny(Undefined)
+				}
+				return AbortSignalAny(args[0])
+			},
+			"abort": func(args ...Value) Value { return AbortSignalAbort(args...) },
+		},
 	}
 }
 
@@ -84,6 +94,10 @@ func GlobalObject(name string) *Object {
 		return o
 	}
 	o := NewObject()
+	if name == "Date" || name == "AbortSignal" {
+		// A constructor: its name, as instanceof checks read it.
+		o.Put("name", name)
+	}
 	all := globalMembers()[name]
 	var members []string
 	for m := range all {

@@ -589,7 +589,7 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	t := e.goTypeOf(n)
 	name := GoName(n.Text())
 	s := e.c.GetSymbolAtLocation(n)
-	if (n.Text() == "Math" || n.Text() == "JSON" || n.Text() == "Date") && e.isLib(s) && e.plan.spiedGlobalObject(n.Text()) {
+	if (n.Text() == "Math" || n.Text() == "JSON" || n.Text() == "Date" || n.Text() == "AbortSignal") && e.isLib(s) && e.plan.spiedGlobalObject(n.Text()) {
 		// A built-in global some member of which is spied on (hooks.go).
 		return expr{c: "rt.Value(rt.GlobalObject(" + strconv.Quote(n.Text()) + "))", t: Dyn}
 	}

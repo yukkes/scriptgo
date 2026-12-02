@@ -113,3 +113,20 @@ console.log({ k: "\r" }, new Map([["\n", "\x00"]]), ["both ' \""]);
 	const m = new Map<bigint, string>([[a, "x"]]);
 	console.log(a === b, s.size, m.get(b), [1n, 100n].includes(b), [100n].indexOf(b));
 }
+
+// An AbortSignal read as a dynamic value.
+{
+	const c = new AbortController();
+	const anyS: any = c.signal;
+	const heard: string[] = [];
+	const onAbort = () => heard.push("abort");
+	anyS.addEventListener("abort", onAbort);
+	console.log(anyS.aborted, anyS.reason);
+	c.abort("stop");
+	console.log(anyS.aborted, anyS.reason, heard.join(","));
+	try {
+		anyS.throwIfAborted();
+	} catch (e) {
+		console.log("threw", e);
+	}
+}

@@ -3,6 +3,7 @@ package rt
 import (
 	"context"
 	"reflect"
+	"sync"
 )
 
 // AbortSignal is a JavaScript AbortSignal bridged to a Go context.Context.
@@ -140,3 +141,74 @@ func (s *AbortSignal) Listeners() []Value {
 	}
 	return out
 }
+
+// GetField, SetField, HasMethod and CallMethod read a signal held as a
+// dynamic value (signal.aborted, signal.throwIfAborted()).
+func (s *AbortSignal) GetField(name string) (Value, bool) {
+	switch name {
+	case "aborted":
+		return s.Aborted, true
+	case "reason":
+		if s.Reason == nil {
+			return Undefined, true
+		}
+		return s.Reason, true
+	}
+	return nil, false
+}
+
+func (s *AbortSignal) SetField(string, Value) bool { return false }
+
+func (s *AbortSignal) HasMethod(name string) bool {
+	switch name {
+	case "throwIfAborted", "addEventListener", "removeEventListener":
+		return true
+	}
+	return false
+}
+
+func (s *AbortSignal) CallMethod(name string, args ...Value) (Value, bool) {
+	listener := func() (string, func()) {
+		if len(args) < 2 {
+			return "", nil
+		}
+		fn := args[1]
+		return ToString(args[0]), abortListener(fn)
+	}
+	switch name {
+	case "throwIfAborted":
+		s.ThrowIfAborted()
+		return Undefined, true
+	case "addEventListener":
+		ev, fn := listener()
+		s.AddEventListener(ev, fn)
+		return Undefined, true
+	case "removeEventListener":
+		ev, fn := listener()
+		s.RemoveEventListener(ev, fn)
+		return Undefined, true
+	}
+	return nil, false
+}
+
+// abortListener is a dynamic listener as the func() AddEventListener keeps;
+// the same function value gives the same func, so removing it works.
+func abortListener(fn Value) func() {
+	if f, ok := fn.(func()); ok {
+		return f
+	}
+	abortListenersMu.Lock()
+	defer abortListenersMu.Unlock()
+	key := funcIdentity(fn)
+	if f, ok := abortListeners[key]; ok {
+		return f
+	}
+	f := func() { CallDynamic(fn) }
+	abortListeners[key] = f
+	return f
+}
+
+var (
+	abortListenersMu sync.Mutex
+	abortListeners   = map[any]func(){}
+)
