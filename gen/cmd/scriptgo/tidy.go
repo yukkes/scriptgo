@@ -17,7 +17,7 @@ func formatGo(src []byte) ([]byte, error) {
 	if err != nil {
 		return format.Source(src)
 	}
-	unparen(f)
+	unparen(f, true)
 	var b bytes.Buffer
 	if err := format.Node(&b, fset, f); err != nil {
 		return format.Source(src)
@@ -26,7 +26,11 @@ func formatGo(src []byte) ([]byte, error) {
 }
 
 // unparen removes redundant parentheses throughout f.
-func unparen(f *ast.File) {
+func unparen(f *ast.File, flip bool) {
+	negated := map[*ast.UnaryExpr]*ast.BinaryExpr{}
+	if flip {
+		defer replaceNegated(f, negated)
+	}
 	// inHeader counts the if/for/switch headers being walked: there a
 	// composite literal must stay parenthesized.
 	var walk func(n ast.Node, inHeader bool)
@@ -48,6 +52,17 @@ func unparen(f *ast.File) {
 		switch x := n.(type) {
 		case *ast.UnaryExpr:
 			x.X = strip(x.X, operand, inHeader)
+			if p, ok := x.X.(*ast.ParenExpr); ok && x.Op == token.NOT && flip {
+				// !(a != b) is a == b, !(a == b) is a != b (NaN included).
+				if b, ok := p.X.(*ast.BinaryExpr); ok && (b.Op == token.EQL || b.Op == token.NEQ) {
+					if b.Op == token.EQL {
+						b.Op = token.NEQ
+					} else {
+						b.Op = token.EQL
+					}
+					negated[x] = b
+				}
+			}
 		case *ast.BinaryExpr:
 			prec := x.Op.Precedence()
 			x.X = strip(x.X, func(e ast.Expr) bool {
@@ -63,6 +78,16 @@ func unparen(f *ast.File) {
 				}
 				return isOperand(e) || isUnary(e)
 			}, inHeader)
+			// a && (b && c) as (a && b) && c: the same evaluation, printed
+			// without parentheses.
+			for x.Op == token.LAND || x.Op == token.LOR {
+				y, ok := x.Y.(*ast.BinaryExpr)
+				if !ok || y.Op != x.Op {
+					break
+				}
+				x.X = &ast.BinaryExpr{X: x.X, Op: x.Op, OpPos: x.OpPos, Y: y.X}
+				x.Y = y.Y
+			}
 		case *ast.ReturnStmt:
 			for i := range x.Results {
 				x.Results[i] = strip(x.Results[i], notFuncType, inHeader)
@@ -161,4 +186,84 @@ func hasCompositeLit(x ast.Expr) bool {
 		return !found
 	})
 	return found
+}
+
+// replaceNegated puts each flipped comparison, parenthesized, in place of
+// the ! around it; unparen then drops the parentheses where precedence
+// allows (not under another comparison: c == !(a == b) is c == (a != b)).
+func replaceNegated(f *ast.File, negated map[*ast.UnaryExpr]*ast.BinaryExpr) {
+	if len(negated) == 0 {
+		return
+	}
+	replaced := map[*ast.UnaryExpr]bool{}
+	sub := func(e ast.Expr) ast.Expr {
+		if u, ok := e.(*ast.UnaryExpr); ok {
+			if b, ok := negated[u]; ok {
+				replaced[u] = true
+				return &ast.ParenExpr{X: b}
+			}
+		}
+		return e
+	}
+	revert := func() {
+		// A ! in a place not listed below keeps its comparison as it was.
+		for u, b := range negated {
+			if !replaced[u] {
+				if b.Op == token.EQL {
+					b.Op = token.NEQ
+				} else {
+					b.Op = token.EQL
+				}
+			}
+		}
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.BinaryExpr:
+			x.X, x.Y = sub(x.X), sub(x.Y)
+		case *ast.UnaryExpr:
+			x.X = sub(x.X)
+		case *ast.ParenExpr:
+			x.X = sub(x.X)
+		case *ast.IfStmt:
+			x.Cond = sub(x.Cond)
+		case *ast.ForStmt:
+			if x.Cond != nil {
+				x.Cond = sub(x.Cond)
+			}
+		case *ast.ReturnStmt:
+			for i := range x.Results {
+				x.Results[i] = sub(x.Results[i])
+			}
+		case *ast.AssignStmt:
+			for i := range x.Rhs {
+				x.Rhs[i] = sub(x.Rhs[i])
+			}
+		case *ast.ValueSpec:
+			for i := range x.Values {
+				x.Values[i] = sub(x.Values[i])
+			}
+		case *ast.CallExpr:
+			for i := range x.Args {
+				x.Args[i] = sub(x.Args[i])
+			}
+		case *ast.KeyValueExpr:
+			x.Value = sub(x.Value)
+		case *ast.CompositeLit:
+			for i := range x.Elts {
+				x.Elts[i] = sub(x.Elts[i])
+			}
+		case *ast.ExprStmt:
+			x.X = sub(x.X)
+		case *ast.SendStmt:
+			x.Value = sub(x.Value)
+		case *ast.CaseClause:
+			for i := range x.List {
+				x.List[i] = sub(x.List[i])
+			}
+		}
+		return true
+	})
+	revert()
+	unparen(f, false)
 }
