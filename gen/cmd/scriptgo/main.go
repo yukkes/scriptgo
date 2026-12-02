@@ -12,7 +12,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"go/format"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -202,7 +201,7 @@ func build(args []string) int {
 	for _, m := range plan.Modules {
 		e := emit.New(plan, m)
 		src := []byte(e.EmitFile(m.File.FileName() == files[0]))
-		if formatted, err := format.Source(src); err == nil {
+		if formatted, err := formatGo(src); err == nil {
 			src = formatted
 		} else {
 			fmt.Fprintln(os.Stderr, "scriptgo: generated code does not parse:", m.Stem, err)
@@ -218,7 +217,7 @@ func build(args []string) int {
 	}
 	if typesSrc := plan.EmitTypesFile(); typesSrc != "" {
 		src := []byte(typesSrc)
-		if formatted, err := format.Source(src); err == nil {
+		if formatted, err := formatGo(src); err == nil {
 			src = formatted
 		} else {
 			fmt.Fprintln(os.Stderr, "scriptgo: generated types file does not parse:", err)
@@ -371,7 +370,7 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 		pkgOut := filepath.Join(outRoot, w.OutDir)
 		if typesSrc := plan.EmitTypesFile(); typesSrc != "" {
 			src := []byte(typesSrc)
-			if formatted, err := format.Source(src); err == nil {
+			if formatted, err := formatGo(src); err == nil {
 				src = formatted
 			} else {
 				fmt.Fprintln(os.Stderr, "scriptgo: generated types file does not parse:", w.OutDir, err)
@@ -531,7 +530,7 @@ func bindgen(args []string) int {
 				return 1
 			}
 			stub := []byte(emit.EmitBindingStub(surf, pkgName))
-			if formatted, err := format.Source(stub); err == nil {
+			if formatted, err := formatGo(stub); err == nil {
 				stub = formatted
 			}
 			if err := os.WriteFile(filepath.Join(dir, "binding.go"), stub, 0o644); err != nil {
@@ -632,7 +631,7 @@ func writeGo(path string, src []byte, what string) {
 	writeSem <- struct{}{}
 	go func() {
 		defer func() { <-writeSem; writeWG.Done() }()
-		if formatted, err := format.Source(src); err == nil {
+		if formatted, err := formatGo(src); err == nil {
 			src = formatted
 		} else {
 			fmt.Fprintln(os.Stderr, "scriptgo: generated code does not parse:", what, err)
