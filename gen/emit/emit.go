@@ -937,7 +937,8 @@ func (e *Emitter) erasedSignature(n *ast.Node) signature {
 // new Proxy(...): whatever type it is annotated with, every access goes
 // through the proxy's traps, so it is held dynamically.
 // castWriteLocal reports a const that asserts a dynamic value to an object
-// type (`const m = args as { value: number }`) and then writes its
+// type (`const m = args as { value: number }`), or reads one from a
+// dynamic object (`const state = context.state`), and then writes its
 // properties: the writes must reach the original object, so the local stays
 // dynamic instead of becoming a struct copy.
 func (e *Emitter) castWriteLocal(d *ast.Node) bool {
@@ -949,10 +950,21 @@ func (e *Emitter) castWriteLocal(d *ast.Node) bool {
 	for init != nil && ast.IsParenthesizedExpression(init) {
 		init = init.Expression()
 	}
-	if init == nil || !ast.IsAsExpression(init) && init.Kind != ast.KindTypeAssertionExpression {
+	if init == nil {
 		return false
 	}
-	if e.m.goType(e.typeOf(init.Expression())) != Dyn {
+	switch {
+	case ast.IsAsExpression(init) || init.Kind == ast.KindTypeAssertionExpression:
+		if e.m.goType(e.typeOf(init.Expression())) != Dyn {
+			return false
+		}
+	case ast.IsPropertyAccessExpression(init) || ast.IsElementAccessExpression(init):
+		// A property of a dynamic object (context.state): the local is the
+		// object itself, not a typed copy, so writes through it reach it.
+		if e.m.goType(e.typeOf(init.Expression())) != Dyn {
+			return false
+		}
+	default:
 		return false
 	}
 	if t := e.m.goType(e.c.GetTypeAtLocation(d.Name())); !strings.HasPrefix(t, "*") || strings.HasPrefix(t, "*rt.") {

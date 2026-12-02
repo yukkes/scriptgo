@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"math"
 	"math/big"
+	"strconv"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -707,7 +708,67 @@ func NumberToPrecision(n float64, digits ...float64) string {
 	if len(digits) == 0 {
 		return NumberToString(n)
 	}
-	return NumberToFixed(n, digits[0])
+	if n != n || math.IsInf(n, 0) {
+		return NumberToString(n)
+	}
+	p := int(digits[0])
+	if p < 1 || p > 100 {
+		Throw(&Error{Name: "RangeError", Message: "toPrecision() argument must be between 1 and 100"})
+	}
+	sign := ""
+	if n < 0 {
+		sign, n = "-", -n
+	}
+	var d string
+	var e int
+	if n == 0 {
+		d, e = strings.Repeat("0", p), 0
+	} else {
+		d, e = roundDigits(n, p)
+	}
+	switch {
+	case e < -6 || e >= p:
+		m := d[:1]
+		if p > 1 {
+			m += "." + d[1:]
+		}
+		exp := "+"
+		if e < 0 {
+			exp, e = "-", -e
+		}
+		return sign + m + "e" + exp + strconv.Itoa(e)
+	case e == p-1:
+		return sign + d
+	case e >= 0:
+		return sign + d[:e+1] + "." + d[e+1:]
+	default:
+		return sign + "0." + strings.Repeat("0", -(e+1)) + d
+	}
+}
+
+// roundDigits is x > 0 to p significant digits as JS rounds them (the
+// exact value, a tie rounding up): the digits and the decimal exponent of
+// the first.
+func roundDigits(x float64, p int) (string, int) {
+	// A float64 has at most 767 significant decimal digits: this is exact.
+	t := new(big.Float).SetFloat64(x).Text('e', 800)
+	i := strings.IndexByte(t, 'e')
+	mant, exp := strings.Replace(t[:i], ".", "", 1), t[i+1:]
+	e, _ := strconv.Atoi(exp)
+	d := []byte(mant[:p])
+	if mant[p] >= '5' {
+		j := p - 1
+		for ; j >= 0 && d[j] == '9'; j-- {
+			d[j] = '0'
+		}
+		if j < 0 {
+			d = append([]byte{'1'}, d[:p-1]...)
+			e++
+		} else {
+			d[j]++
+		}
+	}
+	return string(d), e
 }
 
 // NumberToLocaleString implements Number.prototype.toLocaleString().

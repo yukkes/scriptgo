@@ -49,6 +49,12 @@ func toReflect(v Value, t reflect.Type) reflect.Value {
 	if rv.Type().AssignableTo(t) {
 		return rv.Convert(t)
 	}
+	if c, ok := v.(ViewAs); ok {
+		// A value standing in for another (a Proxy forwarding to an object).
+		if r, ok := c.ViewAs(reflect.Zero(t).Interface()); ok && r != nil && reflect.TypeOf(r).AssignableTo(t) {
+			return reflect.ValueOf(r).Convert(t)
+		}
+	}
 	if f := fromDyn[t]; f != nil {
 		if r := f(v); r.IsValid() {
 			return r

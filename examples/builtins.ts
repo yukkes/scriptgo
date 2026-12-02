@@ -61,3 +61,8 @@ const wordSeg = new Intl.Segmenter("en", { granularity: "word" });
 const words = [...wordSeg.segment("hello, world! don't stop")].filter((s) => s.isWordLike).map((s) => s.segment);
 console.log(words.join("|"));
 console.log(graphemeSeg.segment("a😀b").containing(2)?.segment);
+
+// Number.prototype.toPrecision: significant digits, ties round up.
+for (const x of [0.000012936, 0.02, 2.5, 1.25, 123.456, 0, -0.000001234, 1e21, 99.99, 9.995, 123456789, 5e-7]) {
+	console.log([1, 2, 3, 5, 8].map((p) => x.toPrecision(p)).join(" "));
+}
