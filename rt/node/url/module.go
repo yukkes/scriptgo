@@ -7,3 +7,7 @@ func init() {
 		return rt.NewObject("fileURLToPath", FileURLToPath, "pathToFileURL", PathToFileURL)
 	})
 }
+
+// Module is the module object (import * as m / a default import used as a
+// value).
+func Module() rt.Value { m, _ := rt.BuiltinModule("url"); return m }

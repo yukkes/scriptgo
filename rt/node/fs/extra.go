@@ -315,7 +315,10 @@ func globRegexp(pattern string) *regexp.Regexp {
 	return regexp.MustCompile(b.String())
 }
 
-// GlobSync is fs.globSync(pattern | patterns, { cwd?, exclude? }).
+// GlobSync is fs.globSync(pattern, {cwd}): matches segment by segment, as
+// Node does: a leading ./ is dropped, a trailing / matches directories
+// only, * and ** do not match names starting with a dot unless the
+// pattern's segment does, and ** matches zero or more directories.
 func GlobSync(pattern rt.Value, opts ...rt.Value) *rt.Array[string] {
 	var patterns []string
 	if s, ok := pattern.(string); ok {
@@ -332,35 +335,124 @@ func GlobSync(pattern rt.Value, opts ...rt.Value) *rt.Array[string] {
 	seen := map[string]bool{}
 	var out []string
 	for _, pat := range patterns {
-		abs := filepath.IsAbs(pat)
-		root := cwd
-		rel := filepath.ToSlash(pat)
-		if abs {
-			// Walk from the longest literal prefix of an absolute pattern.
-			root = "/"
-			rel = strings.TrimPrefix(rel, "/")
+		pat = filepath.ToSlash(pat)
+		root, prefix := cwd, ""
+		if strings.HasPrefix(pat, "/") {
+			root, prefix = "/", "/"
+			pat = strings.TrimLeft(pat, "/")
 		}
-		re := globRegexp(rel)
-		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-			if err != nil || p == root {
-				return nil
+		for strings.HasPrefix(pat, "./") {
+			pat = strings.TrimLeft(pat[2:], "/")
+		}
+		dirOnly := strings.HasSuffix(pat, "/")
+		pat = strings.TrimRight(pat, "/")
+		var segs []string
+		for _, sg := range strings.Split(pat, "/") {
+			if sg != "" && sg != "." {
+				segs = append(segs, sg)
 			}
-			r, _ := filepath.Rel(root, p)
-			r = filepath.ToSlash(r)
-			if re.MatchString(r) {
-				res := r
-				if abs {
-					res = p
-				}
-				if !seen[res] {
-					seen[res] = true
-					out = append(out, res)
-				}
+		}
+		g := globWalker{dirOnly: dirOnly, emit: func(rel string) {
+			res := prefix + rel
+			if !seen[res] {
+				seen[res] = true
+				out = append(out, res)
 			}
-			return nil
-		})
+		}}
+		g.walk(root, "", segs)
 	}
 	return rt.FromSlice(out)
+}
+
+type globWalker struct {
+	dirOnly bool
+	emit    func(rel string)
+	cache   map[string]*regexp.Regexp
+}
+
+func (g *globWalker) segRegexp(seg string) *regexp.Regexp {
+	if g.cache == nil {
+		g.cache = map[string]*regexp.Regexp{}
+	}
+	if re, ok := g.cache[seg]; ok {
+		return re
+	}
+	re := globRegexp(seg)
+	g.cache[seg] = re
+	return re
+}
+
+func isGlobMagic(seg string) bool { return strings.ContainsAny(seg, "*?[{") }
+
+func joinRel(rel, name string) string {
+	if rel == "" {
+		return name
+	}
+	return rel + "/" + name
+}
+
+// walk matches segs against the directory dir (rel from the root).
+func (g *globWalker) walk(dir, rel string, segs []string) {
+	if len(segs) == 0 {
+		if rel == "" {
+			return
+		}
+		if g.dirOnly {
+			if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+				return
+			}
+		}
+		g.emit(rel)
+		return
+	}
+	seg := segs[0]
+	if seg == "**" {
+		// Zero directories, then each visible subdirectory (not through
+		// symbolic links) with ** still to match.
+		g.walk(dir, rel, segs[1:])
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			child, childRel := filepath.Join(dir, e.Name()), joinRel(rel, e.Name())
+			if e.IsDir() {
+				g.walk(child, childRel, segs)
+			} else if len(segs) == 1 {
+				// A trailing ** matches the entries themselves too.
+				g.walk(child, childRel, nil)
+			}
+		}
+		return
+	}
+	if seg == ".." {
+		g.walk(filepath.Dir(dir), joinRel(rel, ".."), segs[1:])
+		return
+	}
+	if !isGlobMagic(seg) {
+		p := filepath.Join(dir, seg)
+		if _, err := os.Lstat(p); err == nil {
+			g.walk(p, joinRel(rel, seg), segs[1:])
+		}
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	re := g.segRegexp(seg)
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") && !strings.HasPrefix(seg, ".") {
+			continue
+		}
+		if re.MatchString(name) {
+			g.walk(filepath.Join(dir, name), joinRel(rel, name), segs[1:])
+		}
+	}
 }
 
 var fsModule rt.Value
@@ -380,3 +472,7 @@ func init() {
 		return fsModule
 	})
 }
+
+// Module is the module object (import * as m / a default import used as a
+// value).
+func Module() rt.Value { m, _ := rt.BuiltinModule("fs"); return m }

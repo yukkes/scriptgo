@@ -174,7 +174,26 @@ func segmentGraphemes(s string) []*SegmentData {
 }
 
 func isWordRune(r rune) bool {
-	return unicode.IsLetter(r) || unicode.IsNumber(r) || r == '_'
+	return unicode.IsLetter(r) || unicode.IsNumber(r) || r == '_' || isWordExtend(r)
+}
+
+// isWordExtend is UAX #29's Extend and Format (combining marks, joiners):
+// they belong to the character before them (WB4).
+func isWordExtend(r rune) bool {
+	return unicode.In(r, unicode.Mn, unicode.Mc, unicode.Me) || r == 0x200C || r == 0x200D
+}
+
+// skipExtend moves past the Extend and Format characters at s[i:].
+func skipExtend(s string, i, u16 int) (int, int) {
+	for i < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if !isWordExtend(r) {
+			break
+		}
+		i += sz
+		u16 += utf16.RuneLen(r)
+	}
+	return i, u16
 }
 
 func isCJK(r rune) bool {
@@ -196,10 +215,11 @@ func segmentWords(s string) []*SegmentData {
 		u16Pos += utf16.RuneLen(r)
 
 		if isCJK(r) {
+			i, u16Pos = skipExtend(s, i, u16Pos)
 			out = append(out, &SegmentData{Segment: s[startByte:i], Index: float64(startU16), Input: s, IsWordLike: true})
 			continue
 		}
-		if isWordRune(r) {
+		if isWordRune(r) && !isWordExtend(r) {
 			for i < len(s) {
 				next, nsz := utf8.DecodeRuneInString(s[i:])
 				if isWordRune(next) && !isCJK(next) {
@@ -234,10 +254,12 @@ func segmentWords(s string) []*SegmentData {
 					}
 					break
 				}
+				i, u16Pos = skipExtend(s, i, u16Pos)
 			}
 			out = append(out, &SegmentData{Segment: s[startByte:i], Index: float64(startU16), Input: s, IsWordLike: false})
 			continue
 		}
+		i, u16Pos = skipExtend(s, i, u16Pos)
 		out = append(out, &SegmentData{Segment: s[startByte:i], Index: float64(startU16), Input: s, IsWordLike: false})
 	}
 	return out

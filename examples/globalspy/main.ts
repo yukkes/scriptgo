@@ -34,3 +34,15 @@ mock.timers.tick(40);
 console.log(fired.join(","));
 mock.timers.reset();
 setTimeout(() => console.log("real timer"), 1);
+
+// A member of an imported module object, replaced: calls through the
+// module see the replacement.
+import fs from "node:fs";
+function hasConfig(path: string): boolean {
+	return fs.existsSync(path);
+}
+console.log(hasConfig("/definitely/not/here"));
+mock.method(fs, "existsSync", (p: string) => p.endsWith("here"));
+console.log(hasConfig("/definitely/not/here"), hasConfig("/x"));
+mock.restoreAll();
+console.log(hasConfig("/definitely/not/here"));

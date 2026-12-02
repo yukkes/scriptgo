@@ -43,6 +43,12 @@ func init() {
 		}
 	}
 	Env = env
+	rt.LookupEnv = func(k string) (string, bool) {
+		if v := Env.Get(k); v.Ok {
+			return v.V, true
+		}
+		return "", false
+	}
 }
 
 func On(event string, fn rt.Value) rt.Value   { emitter.On(event, fn); return rt.Undefined }

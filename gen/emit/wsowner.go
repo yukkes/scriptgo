@@ -127,7 +127,7 @@ func (p *Plan) isLibSymbol(s *ast.Symbol) bool {
 	lib := false
 	for _, d := range s.Declarations {
 		f := ast.GetSourceFileOfNode(d)
-		if p.program.IsSourceFileDefaultLibrary(f.Path()) || isRuntimeTypes(f.FileName()) {
+		if p.program.IsSourceFileDefaultLibrary(f.Path()) || isRuntimeTypes(f.FileName()) || isAmbientGlobalValue(d) {
 			lib = true
 			continue
 		}
@@ -408,4 +408,21 @@ func isRuntimeTypes(name string) bool {
 	// TypeScript's own lib.*.d.ts, when resolved from an installed compiler.
 	base := name[strings.LastIndex(name, "/")+1:]
 	return strings.Contains(name, "/node_modules/@typescript/") && strings.HasPrefix(base, "lib.") && strings.HasSuffix(base, ".d.ts")
+}
+
+// isAmbientGlobalValue reports a global variable or function a script
+// declaration file declares (declare var process: ...): nothing in the
+// program implements it, so it is the host's, as the default library's are.
+func isAmbientGlobalValue(d *ast.Node) bool {
+	f := ast.GetSourceFileOfNode(d)
+	if f == nil || !f.IsDeclarationFile || ast.IsExternalModule(f) {
+		return false
+	}
+	switch {
+	case ast.IsVariableDeclaration(d):
+		return d.Parent != nil && d.Parent.Parent != nil && d.Parent.Parent.Parent == f.AsNode()
+	case ast.IsFunctionDeclaration(d):
+		return d.Parent == f.AsNode()
+	}
+	return false
 }

@@ -26,3 +26,23 @@ console.log(seen.join(" "));
 
 console.log("héllo wörld".search(/w/), "日本語テキスト".replace(/テ/, "[te]"));
 console.log(new RegExp("^b", "i").test("Banana"), /x/i.source);
+
+// An unmatched optional group is undefined, and stays absent when passed
+// on to an optional property or parameter.
+{
+	function parseSpec(spec: string): { name: string; version?: string } {
+		const match = spec.match(/^(@?[^@]+(?:\/[^@]+)?)(?:@(.+))?$/);
+		if (!match) return { name: spec };
+		const name = match[1] ?? spec;
+		const version = match[2];
+		return { name, version };
+	}
+	for (const s of ["example", "example@1.2.3", "@scope/pkg", "@scope/pkg@latest"]) {
+		const p = parseSpec(s);
+		console.log(JSON.stringify(p), p.version ? "versioned" : "latest");
+	}
+	function tag(name: string, label?: string) { return label === undefined ? name : `${name}:${label}`; }
+	const parts = "a".split(":");
+	const label = parts[1];
+	console.log(tag("x", label), String(label));
+}

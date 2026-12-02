@@ -5,8 +5,8 @@ import (
 	"encoding/binary"
 	"math"
 	"math/big"
-	"strconv"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -1193,11 +1193,20 @@ func RegisterBuiltinModule(name string, load func() Value) { builtinModules[name
 // BuiltinModule returns the module object of a linked Node built-in.
 func BuiltinModule(name string) (Value, bool) {
 	name = strings.TrimPrefix(name, "node:")
+	if m, ok := loadedModules[name]; ok {
+		return m, true
+	}
 	if load, ok := builtinModules[name]; ok {
-		return load(), true
+		m := load()
+		loadedModules[name] = m
+		return m, true
 	}
 	return nil, false
 }
+
+// loadedModules are the built-in module objects made so far: one each, as
+// require and import give the same object every time.
+var loadedModules = map[string]Value{}
 
 // ImportModule is import(specifier) of a module the program does not
 // contain: a linked Node built-in resolves to its module object.

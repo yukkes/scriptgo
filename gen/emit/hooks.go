@@ -32,6 +32,16 @@ type hookSet struct {
 	// globals are members of built-in globals spied on ("Math.random",
 	// from vi.spyOn(Math, "random")): their calls check rt.GlobalOverride.
 	globals map[string]bool
+	// bound are members of a bound package's module object spied on
+	// (vi.spyOn(lockfile, "lock") with lockfile its default or namespace
+	// import), keyed "<Go package>.<member>": their calls read the member
+	// from the module object, which the spy replaces.
+	bound map[string]bool
+}
+
+// spiedBound reports whether member of the bound package pkg is spied on.
+func (p *Plan) spiedBound(pkg, member string) bool {
+	return p.hooks().bound[pkg+"."+member]
 }
 
 // spyableGlobals are the built-in members rt.GlobalObject gives (keep in
@@ -68,7 +78,7 @@ func (p *Plan) hooks() *hookSet {
 	if p.ws == nil && p.hookCache != nil {
 		return p.hookCache
 	}
-	h := &hookSet{methodNames: map[string]bool{}, classes: map[*ast.Node]bool{}, funcs: map[*ast.Node]bool{}, globals: map[string]bool{}}
+	h := &hookSet{methodNames: map[string]bool{}, classes: map[*ast.Node]bool{}, funcs: map[*ast.Node]bool{}, globals: map[string]bool{}, bound: map[string]bool{}}
 	plans := []*Plan{p}
 	if p.ws != nil {
 		plans = p.ws.plans
@@ -173,6 +183,9 @@ func (p *Plan) scanHooks(root *ast.Node, h *hookSet) {
 				(callee.Name().Text() == "spyOn" || callee.Name().Text() == "method") {
 				if key := args[0].Text() + "." + args[1].Text(); spyableGlobals[key] && p.isLibSymbol(p.c.GetSymbolAtLocation(args[0])) {
 					h.globals[key] = true
+				}
+				if ref, ok := p.boundSyms[p.c.GetSymbolAtLocation(args[0])]; ok && (ref.isDefault || ref.isNamespace) {
+					h.bound[ref.spec.Package+"."+args[1].Text()] = true
 				}
 			}
 			if ast.IsPropertyAccessExpression(callee) && callee.Name().Text() == "spyOn" &&

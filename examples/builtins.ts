@@ -91,3 +91,11 @@ console.log(Object("x"), Object(5));
 // escaped as util.inspect does.
 console.log(["y", "\r", "\x03"], ["a\nb", "it's", 'say "hi"'], ["both ' \" `x`", "tab\t", "\x7f"], ["back\\slash", "\x1b[0m"]);
 console.log({ k: "\r" }, new Map([["\n", "\x00"]]), ["both ' \""]);
+
+// Word segmentation keeps combining marks with their base (UAX #29 WB4).
+{
+	const seg = new Intl.Segmenter(undefined, { granularity: "word" });
+	for (const t of ["फ़ाइल खोजें", "résumé cafés", "été x", "a ́b"]) {
+		console.log(JSON.stringify(Array.from(seg.segment(t.normalize("NFD")), (s) => [s.segment, s.isWordLike])));
+	}
+}

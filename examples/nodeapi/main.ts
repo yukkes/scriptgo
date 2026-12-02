@@ -165,3 +165,30 @@ console.log(fake.kill(), fake.code);
 // A digest as a Buffer, sliced and encoded.
 const digestId = crypto.createHash("sha256").update("scriptgo").digest().subarray(0, 9).toString("base64url");
 console.log(digestId, crypto.createHash("sha256").update("a").digest().equals(crypto.createHash("sha256").update("a").digest()));
+
+// fs.globSync: ./ dropped, trailing / for directories, no dot entries
+// for * and **, ** through directories but not symbolic links.
+{
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "glob-"));
+	for (const d of ["ef/nested", "eg/group", "pl/local/skills", "src/deep"]) fs.mkdirSync(path.join(root, d), { recursive: true });
+	for (const f of ["ef/z.ts", "ef/a.ts", "ef/.ignored.ts", "ef/nested/.hidden.ts", "ef/nested/b.ts", "eg/group/index.ts", "src/deep/x.ts"]) fs.writeFileSync(path.join(root, f), "");
+	fs.symlinkSync("../src", path.join(root, "pl/linked"));
+	const patterns = ["./ef/*.ts", "ef/*.ts", "./ef/**/.ignored.ts", "./eg/*/", "./pl/*/skills", "ef/**", "./ef/nested/.hidden.ts", "pl/*", "pl/**/*.ts", "ef/{a,z}.ts", "ef/?.ts", "nothing/*", "ef/**/*.ts"];
+	for (const p of patterns) console.log(p, JSON.stringify(fs.globSync(p, { cwd: root }).sort()));
+	console.log(JSON.stringify(fs.globSync(path.join(root, "ef/*.ts")).map((p) => path.relative(root, p)).sort()));
+	fs.rmSync(root, { recursive: true, force: true });
+}
+
+// os.homedir() and os.tmpdir() follow process.env as it is now.
+{
+	const savedHome = process.env.HOME;
+	const savedTmp = process.env.TMPDIR;
+	process.env.HOME = "/tmp/fake-home";
+	process.env.TMPDIR = "/tmp/fake-tmp/";
+	console.log(os.homedir(), os.tmpdir());
+	if (savedHome === undefined) delete process.env.HOME;
+	else process.env.HOME = savedHome;
+	if (savedTmp === undefined) delete process.env.TMPDIR;
+	else process.env.TMPDIR = savedTmp;
+	console.log(os.homedir() === savedHome || savedHome === undefined, os.tmpdir() === (savedTmp ?? "/tmp").replace(/\/$/, ""));
+}

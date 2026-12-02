@@ -85,6 +85,9 @@ declare module "node:fs" {
 	export function copyFileSync(src: string, dst: string): void;
 	export function realpathSync(path: string): string;
 	export const promises: typeof import("node:fs/promises");
+	export function globSync(pattern: string | string[], options?: { cwd?: string }): string[];
+	export function symlinkSync(target: string, path: string): void;
+	export function mkdtempSync(prefix: string): string;
 }
 
 declare module "node:fs/promises" {
@@ -169,3 +172,10 @@ declare module "node:readline/promises" {
 	}
 	export function createInterface(options: { input: unknown; output?: unknown }): Interface;
 }
+
+declare var process: {
+	env: Record<string, string | undefined>;
+	platform: string;
+	cwd(): string;
+	exit(code?: number): never;
+};

@@ -595,6 +595,12 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	}
 	if ref, ok := e.plan.boundSyms[s]; ok {
 		e.useAlias(ref.spec.Alias, ref.spec.Package)
+		if ref.spec.ModuleObject && (ref.isNamespace ||
+			ref.isDefault && len(e.c.GetSignaturesOfType(e.c.GetTypeAtLocation(n), checker.SignatureKindCall)) == 0) {
+			// The module object, one per module (so a member replaced on it
+			// is seen by calls through it).
+			return expr{c: ref.spec.Alias + ".Module()", t: Dyn}
+		}
 		if ref.isNamespace {
 			if obj, ok := e.spiedNamespace(n); ok {
 				return expr{c: obj, t: Dyn}
@@ -720,7 +726,7 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			if e.missingElementLocal(d) {
 				// Undefined while it is tested for undefined; elsewhere the
 				// element type TypeScript gives it.
-				if e.rawMissing || declT == "" || declT == Dyn {
+				if e.rawMissing || declT == "" || declT == Dyn || e.optionalSlot(n) {
 					return expr{c: name, t: Dyn}
 				}
 				return expr{c: e.coerce(expr{c: name, t: Dyn}, declT, n), t: declT}

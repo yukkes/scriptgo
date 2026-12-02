@@ -757,6 +757,12 @@ func (e *Emitter) boundCall(callee *ast.Node, args []*ast.Node, n *ast.Node, ret
 				rtT = Dyn
 			}
 			if ref.isNamespace || ref.isDefault {
+				if e.plan.spiedBound(ref.spec.Package, method) {
+					// Spied on: the member as the module object has it now.
+					mod := e.expr(object)
+					call := expr{c: "rt.CallDynamic(rt.GetProp(" + e.coerce(mod, Dyn, object) + ", " + strconv.Quote(method) + ")" + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+					return expr{c: e.coerce(call, rtT, n), t: rtT}, true
+				}
 				return expr{c: ref.spec.Alias + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}, true
 			}
 			if strings.HasPrefix(ref.spec.Alias, "ws_") {

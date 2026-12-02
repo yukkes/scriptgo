@@ -10,7 +10,16 @@ import (
 
 const EOL = "\n"
 
+// Homedir is os.homedir(): $HOME (%USERPROFILE% on Windows) as
+// process.env has it now, else the account's home directory.
 func Homedir() string {
+	key := "HOME"
+	if runtime.GOOS == "windows" {
+		key = "USERPROFILE"
+	}
+	if h, ok := rt.LookupEnv(key); ok && h != "" {
+		return h
+	}
 	h, err := os.UserHomeDir()
 	if err != nil {
 		return ""
@@ -18,8 +27,21 @@ func Homedir() string {
 	return h
 }
 
+// Tmpdir is os.tmpdir(): $TMPDIR (TMP, TEMP) as process.env has it now,
+// without a trailing slash, else /tmp.
 func Tmpdir() string {
-	return os.TempDir()
+	for _, k := range []string{"TMPDIR", "TMP", "TEMP"} {
+		if d, ok := rt.LookupEnv(k); ok && d != "" {
+			if len(d) > 1 && (d[len(d)-1] == '/' || d[len(d)-1] == '\\') {
+				d = d[:len(d)-1]
+			}
+			return d
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return os.TempDir()
+	}
+	return "/tmp"
 }
 
 func Platform() string {

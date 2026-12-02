@@ -12,3 +12,9 @@ declare module "node:test" {
 	}
 	export const mock: MockTracker;
 }
+
+declare module "node:fs" {
+	export function existsSync(path: string): boolean;
+	const fs: { existsSync(path: string): boolean };
+	export default fs;
+}

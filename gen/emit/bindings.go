@@ -52,8 +52,11 @@ type BindingSpec struct {
 	// (node:fs's promises is node:fs/promises): ns.promises.f(...) calls
 	// that module's binding.
 	Submodules map[string]string `json:"submodules,omitempty"`
-	dynSet     map[string]bool
-	dynMember  map[string]bool
+	// ModuleObject marks a package with a Module() function giving the
+	// module object (Node built-ins that register one).
+	ModuleObject bool `json:"moduleObject,omitempty"`
+	dynSet       map[string]bool
+	dynMember    map[string]bool
 }
 
 // UnmarshalJSON accepts either a Go package path string or a full object.
@@ -189,21 +192,21 @@ type boundClassInfo struct {
 // unused modules (like net/http) are never linked.
 func defaultNodeBindings() map[string]*BindingSpec {
 	specs := map[string]*BindingSpec{
-		"path": {
+		"path": {ModuleObject: true,
 			Package: "scriptgo/rt/node/path",
 			Types:   map[string]string{"ParsedPath": "*ParsedPath"},
 		},
-		"os":     {Package: "scriptgo/rt/node/os"},
-		"url":    {Package: "scriptgo/rt/node/url", Types: map[string]string{"URL": "*URL", "URLSearchParams": "*URLSearchParams"}},
+		"os":     {Package: "scriptgo/rt/node/os", ModuleObject: true},
+		"url":    {Package: "scriptgo/rt/node/url", ModuleObject: true, Types: map[string]string{"URL": "*URL", "URLSearchParams": "*URLSearchParams"}},
 		"events": {Package: "scriptgo/rt/node/events", Types: map[string]string{"EventEmitter": "*EventEmitter"}},
 		"util":   {Package: "scriptgo/rt/node/util"},
-		"fs": {
+		"fs": {ModuleObject: true,
 			Package:    "scriptgo/rt/node/fs",
 			Types:      map[string]string{"Stats": "*Stats"},
 			Dynamic:    []string{"readFileSync", "readdirSync", "mkdirSync"},
 			Submodules: map[string]string{"promises": "fs/promises"},
 		},
-		"fs/promises": {
+		"fs/promises": {ModuleObject: true,
 			Package:  "scriptgo/rt/node/fspromises",
 			Types:    map[string]string{"Stats": "*Stats"},
 			RetTypes: map[string]string{"readFile": "*rt.Promise[rt.Value]", "readdir": "*rt.Promise[rt.Value]", "open": "*rt.Promise[rt.Value]", "mkdir": "*rt.Promise[rt.Value]"},
@@ -217,7 +220,7 @@ func defaultNodeBindings() map[string]*BindingSpec {
 		"stream":   {Package: "scriptgo/rt/node/stream", Types: map[string]string{"Readable": "*Readable", "Writable": "*Writable", "PassThrough": "*PassThrough"}},
 		"readline": {Package: "scriptgo/rt/node/readline", Types: map[string]string{"Interface": "*Interface"}},
 		"tty":      {Package: "scriptgo/rt/node/tty", Types: map[string]string{"ReadStream": "*ReadStream", "WriteStream": "*WriteStream"}},
-		"crypto": {
+		"crypto": {ModuleObject: true,
 			Package: "scriptgo/rt/node/crypto",
 			Types:   map[string]string{"Hash": "*Hash"},
 			Dynamic: []string{"digest"},

@@ -255,4 +255,4 @@ func (m *MockTracker) GetField(name string) (rt.Value, bool) {
 	}
 	return nil, false
 }
-func (m *MockTracker) SetField(string, rt.Value) bool   { return false }
+func (m *MockTracker) SetField(string, rt.Value) bool { return false }

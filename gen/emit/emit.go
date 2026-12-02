@@ -438,7 +438,9 @@ func (e *Emitter) missingElementLocal(d *ast.Node) bool {
 	switch {
 	case ast.IsElementAccessExpression(init):
 		obj = init.Expression()
-		if t := e.m.goType(e.typeOf(obj)); !hasPrefix(t, "*rt.Record[") && !hasPrefix(t, "*rt.Array[") {
+		if t := e.m.goType(e.typeOf(obj)); !hasPrefix(t, "*rt.Record[") && !hasPrefix(t, "*rt.Array[") && t != Dyn {
+			// (a dynamic object too: a regular expression's match, whose
+			// groups TypeScript types as string, may hold undefined)
 			return false
 		}
 	case ast.IsPropertyAccessExpression(init):
@@ -468,7 +470,13 @@ func (e *Emitter) missingElementLocal(d *ast.Node) bool {
 		for x != nil && ast.IsParenthesizedExpression(x) {
 			x = x.Expression()
 		}
-		return x != nil && ast.IsIdentifier(x) && e.c.GetSymbolAtLocation(x) == sym
+		if x == nil || !ast.IsIdentifier(x) {
+			return false
+		}
+		if x.Parent != nil && ast.IsShorthandPropertyAssignment(x.Parent) && x.Parent.Name() == x {
+			return e.c.GetShorthandAssignmentValueSymbol(x.Parent) == sym
+		}
+		return e.c.GetSymbolAtLocation(x) == sym
 	}
 	isNullish := func(x *ast.Node) bool {
 		return x.Kind == ast.KindNullKeyword || ast.IsIdentifier(x) && x.Text() == "undefined" ||
@@ -494,6 +502,11 @@ func (e *Emitter) missingElementLocal(d *ast.Node) bool {
 			}
 		}
 		if ast.IsTypeOfExpression(x) && isSym(x.Expression()) {
+			found = true
+		}
+		if isSym(x) && x != d.Name() && e.optionalSlot(x) {
+			// Passed on where undefined is a value of its own (an optional
+			// property): an absent element stays absent.
 			found = true
 		}
 		x.ForEachChild(visit)
@@ -1043,4 +1056,46 @@ func isProxyVariable(d *ast.Node) bool {
 		x = x.Expression()
 	}
 	return ast.IsNewExpression(x) && ast.IsIdentifier(x.Expression()) && x.Expression().Text() == "Proxy"
+}
+
+// optionalSlot reports an expression used as a value whose contextual type
+// takes undefined (an optional property of an object literal, an optional
+// parameter's argument).
+func (e *Emitter) optionalSlot(x *ast.Node) bool {
+	p := x.Parent
+	switch {
+	case p == nil:
+		return false
+	case ast.IsShorthandPropertyAssignment(p):
+	case ast.IsPropertyAssignment(p) && p.Initializer() == x:
+	case ast.IsCallExpression(p) && p.Expression() != x:
+	default:
+		return false
+	}
+	var ctx *checker.Type
+	if ast.IsShorthandPropertyAssignment(p) {
+		if obj := p.Parent; obj != nil && ast.IsObjectLiteralExpression(obj) {
+			if ot := e.c.GetContextualType(obj, checker.ContextFlagsNone); ot != nil {
+				if prop := e.c.GetPropertyOfType(ot, p.Name().Text()); prop != nil {
+					return prop.Flags&ast.SymbolFlagsOptional != 0
+				}
+			}
+		}
+		return false
+	}
+	ctx = e.c.GetContextualType(x, checker.ContextFlagsNone)
+	if ctx == nil {
+		return false
+	}
+	if ctx.Flags()&checker.TypeFlagsUndefined != 0 {
+		return true
+	}
+	if ctx.Flags()&checker.TypeFlagsUnion != 0 {
+		for _, u := range ctx.Types() {
+			if u.Flags()&checker.TypeFlagsUndefined != 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
