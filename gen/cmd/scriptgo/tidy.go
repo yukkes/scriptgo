@@ -6,6 +6,7 @@ import (
 	"go/format"
 	"go/parser"
 	"go/token"
+	"sort"
 )
 
 // formatGo formats generated Go source after dropping the parentheses the
@@ -22,7 +23,136 @@ func formatGo(src []byte) ([]byte, error) {
 	if err := format.Node(&b, fset, f); err != nil {
 		return format.Source(src)
 	}
-	return b.Bytes(), nil
+	out := b.Bytes()
+	// Long lines: one argument per line, a few rounds for nested calls.
+	for range 5 {
+		wrapped, changed := wrapLongLines(out)
+		if !changed {
+			break
+		}
+		formatted, err := format.Source(wrapped)
+		if err != nil {
+			break
+		}
+		out = formatted
+	}
+	return out, nil
+}
+
+// maxLine is the width (tabs as 4) past which a call's arguments go one
+// per line.
+const maxLine = 150
+
+// wrapLongLines puts, on lines wider than maxLine, the elements of the
+// outermost call or composite literal written on the line (two or more of
+// them) one per line, with the trailing comma Go then needs. Positions come
+// from the syntax tree, so strings and blocks are never split.
+func wrapLongLines(src []byte) ([]byte, bool) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "", src, parser.ParseComments)
+	if err != nil {
+		return src, false
+	}
+	file := fset.File(f.Pos())
+	lines := bytes.Split(src, []byte("\n"))
+	long := map[int]bool{} // 1-based line numbers
+	for i, l := range lines {
+		if width(l) > maxLine {
+			long[i+1] = true
+		}
+	}
+	if len(long) == 0 {
+		return src, false
+	}
+	type list struct {
+		open, close int   // offsets of ( or { and ) or }
+		ends        []int // offsets just past each element
+	}
+	best := map[int]list{} // per line, the widest list on it
+	ast.Inspect(f, func(n ast.Node) bool {
+		var l list
+		var elems []ast.Expr
+		switch x := n.(type) {
+		case *ast.CallExpr:
+			if !x.Lparen.IsValid() || !x.Rparen.IsValid() {
+				return true
+			}
+			l.open, l.close, elems = file.Offset(x.Lparen), file.Offset(x.Rparen), x.Args
+		case *ast.CompositeLit:
+			if !x.Lbrace.IsValid() || !x.Rbrace.IsValid() {
+				return true
+			}
+			l.open, l.close, elems = file.Offset(x.Lbrace), file.Offset(x.Rbrace), x.Elts
+		case *ast.FieldList:
+			// A parameter list (not a struct's or interface's braces).
+			if !x.Opening.IsValid() || !x.Closing.IsValid() || src[file.Offset(x.Opening)] != '(' {
+				return true
+			}
+			l.open, l.close = file.Offset(x.Opening), file.Offset(x.Closing)
+			for _, fld := range x.List {
+				elems = append(elems, fld.Type) // End of the field is its type's
+			}
+		default:
+			return true
+		}
+		line := file.Line(file.Pos(l.open))
+		if !long[line] || file.Line(file.Pos(l.close)) != line || len(elems) < 2 || l.close-l.open < 40 {
+			return true
+		}
+		if b, ok := best[line]; ok && b.close-b.open >= l.close-l.open {
+			return true
+		}
+		for _, e := range elems {
+			l.ends = append(l.ends, file.Offset(e.End()))
+		}
+		if c, ok := n.(*ast.CallExpr); ok && c.Ellipsis.IsValid() {
+			l.ends[len(l.ends)-1] = file.Offset(c.Ellipsis) + len("...")
+		}
+		best[line] = l
+		return true
+	})
+	if len(best) == 0 {
+		return src, false
+	}
+	// Insertions, applied from the end so offsets stay valid.
+	type ins struct {
+		at   int
+		text string
+	}
+	var all []ins
+	for _, l := range best {
+		all = append(all, ins{l.open + 1, "\n"})
+		for k, end := range l.ends {
+			// Past the comma that follows the element (the last may have none).
+			c := end
+			for c < l.close && src[c] != ',' {
+				c++
+			}
+			if k < len(l.ends)-1 || c < l.close {
+				all = append(all, ins{c + 1, "\n"})
+			} else {
+				all = append(all, ins{end, ",\n"})
+			}
+		}
+	}
+	sort.Slice(all, func(a, b int) bool { return all[a].at > all[b].at })
+	out := append([]byte(nil), src...)
+	for _, in := range all {
+		out = append(out[:in.at], append([]byte(in.text), out[in.at:]...)...)
+	}
+	return out, true
+}
+
+func width(l []byte) int {
+	n := 0
+	for _, r := range string(l) {
+		if r == '\t' {
+			n += 4
+		} else {
+			n++
+		}
+	}
+	return n
 }
 
 // unparen removes redundant parentheses throughout f.

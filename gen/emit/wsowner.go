@@ -33,7 +33,7 @@ func LinkWorkspace(plans []*Plan, cfg *Config) {
 	for i, p := range plans {
 		p.ws = ws
 		p.wsIndex = i
-		p.wsAlias = "ws_" + sanitizeIdent(cfg.Workspace[i].Name)
+		p.wsAlias = workspaceAlias(cfg, i)
 		p.goPackage = cfg.Workspace[i].GoPackage
 		ws.plans = append(ws.plans, p)
 		for sf := range p.byFile {

@@ -121,6 +121,28 @@ func (c *Config) normalize() {
 	}
 }
 
+// workspaceAlias is the Go import alias of workspace package i: ws_ and
+// its npm name without the scope (@acme/pi-ai is ws_pi_ai), or with it when
+// another package has the same unscoped name.
+func workspaceAlias(cfg *Config, i int) string {
+	unscoped := func(name string) string {
+		if strings.HasPrefix(name, "@") {
+			if _, rest, ok := strings.Cut(name, "/"); ok {
+				return rest
+			}
+		}
+		return name
+	}
+	name := cfg.Workspace[i].Name
+	short := unscoped(name)
+	for j, other := range cfg.Workspace {
+		if j != i && unscoped(other.Name) == short {
+			return "ws_" + sanitizeIdent(name)
+		}
+	}
+	return "ws_" + sanitizeIdent(short)
+}
+
 func sanitizeIdent(s string) string {
 	var b strings.Builder
 	for _, r := range s {

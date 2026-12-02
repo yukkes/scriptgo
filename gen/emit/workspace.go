@@ -143,7 +143,7 @@ func NewPackagePlan(program *compiler.Program, c *checker.Checker, cfg *Config, 
 		otherDir = filepath.Clean(otherDir) + string(filepath.Separator)
 		spec := &BindingSpec{
 			Package: other.GoPackage,
-			Alias:   "ws_" + sanitizeIdent(other.Name),
+			Alias:   workspaceAlias(cfg, j),
 			dynSet:  map[string]bool{},
 		}
 		if other.Name != "" {
