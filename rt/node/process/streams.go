@@ -92,11 +92,20 @@ func (s *StreamWriter) GetField(name string) (rt.Value, bool) {
 }
 
 func (s *StreamWriter) SetField(name string, v rt.Value) bool {
-	if name == "write" {
+	switch name {
+	case "write":
 		s.write = v
-		return true
+	case "isTTY":
+		// Tests set it (Object.defineProperty(process.stdout, "isTTY", ...)).
+		s.IsTTY = rt.Truthy(v)
+	case "columns":
+		s.Columns = rt.ToNumber(v)
+	case "rows":
+		s.Rows = rt.ToNumber(v)
+	default:
+		return false
 	}
-	return false
+	return true
 }
 
 func (s *StreamWriter) HasMethod(name string) bool {

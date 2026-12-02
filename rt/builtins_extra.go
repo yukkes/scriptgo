@@ -614,6 +614,17 @@ func ObjectDefineProperties(target Value, props Value) Value {
 func ObjectIsFrozen(v Value) bool { return false }
 
 // ObjectGetOwnPropertyDescriptors implements Object.getOwnPropertyDescriptors(obj).
+// ObjectGetOwnPropertyDescriptor is Object.getOwnPropertyDescriptor(v, key):
+// a data descriptor of the property's current value, undefined when v has
+// no such property.
+func ObjectGetOwnPropertyDescriptor(v Value, key Value) Value {
+	k := ToString(key)
+	if IsNullish(v) || !HasProp(v, k) {
+		return Undefined
+	}
+	return NewObject("value", GetProp(v, k), "writable", true, "enumerable", true, "configurable", true)
+}
+
 func ObjectGetOwnPropertyDescriptors(v Value) *Object {
 	out := NewObject()
 	for _, k := range ObjectKeysAny(v) {

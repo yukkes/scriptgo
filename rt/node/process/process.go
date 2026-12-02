@@ -162,19 +162,34 @@ func Self() rt.Value {
 			"env", Env,
 			"argv", Argv,
 			"pid", Pid,
-			"platform", Platform,
-			"arch", Arch,
 			"version", Version,
-			"execPath", ExecPath,
 			"stdin", Stdin,
 			"stdout", Stdout,
 			"stderr", Stderr,
 			"cwd", Cwd,
 			"exit", Exit,
 			"nextTick", NextTick,
-		).DefineAccessor("exitCode", func() rt.Value { return ExitCode }, func(v rt.Value) { ExitCode = v })
+		).DefineAccessor("exitCode", func() rt.Value { return ExitCode }, func(v rt.Value) { ExitCode = v }).
+			// Code reads these variables directly; tests redefine them
+			// (Object.defineProperty(process, "platform", ...)).
+			DefineAccessor("platform", func() rt.Value { return Platform }, func(v rt.Value) { Platform = rt.ToString(v) }).
+			DefineAccessor("arch", func() rt.Value { return Arch }, func(v rt.Value) { Arch = rt.ToString(v) }).
+			DefineAccessor("execPath", func() rt.Value { return ExecPath }, func(v rt.Value) { ExecPath = rt.ToString(v) })
 	}
 	return self
 }
 
 var self *rt.Object
+
+// Environ is process.env as "KEY=value" strings: the environment a child
+// process inherits (writes to process.env do not reach the Go process's).
+func Environ() []string {
+	keys := Env.Keys()
+	out := make([]string, 0, len(keys.Items))
+	for _, k := range keys.Items {
+		if v := Env.Get(k); v.Ok {
+			out = append(out, k+"="+v.V)
+		}
+	}
+	return out
+}

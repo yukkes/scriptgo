@@ -1747,6 +1747,10 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				if len(args) == 1 {
 					return expr{c: "rt.ObjectIsFrozen(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "bool"}, true
 				}
+			case "getOwnPropertyDescriptor":
+				if len(args) == 2 {
+					return expr{c: "rt.ObjectGetOwnPropertyDescriptor(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ", " + e.coerce(e.expr(args[1]), Dyn, args[1]) + ")", t: Dyn}, true
+				}
 			case "getOwnPropertyDescriptors":
 				if len(args) == 1 {
 					return expr{c: "rt.ObjectGetOwnPropertyDescriptors(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: Dyn}, true

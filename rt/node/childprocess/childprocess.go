@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 
 	"scriptgo/rt"
 	nodeevents "scriptgo/rt/node/events"
+	nodeprocess "scriptgo/rt/node/process"
 	nodestream "scriptgo/rt/node/stream"
 )
 
@@ -204,8 +206,17 @@ func (o options) command(file string, args []string) *exec.Cmd {
 		cmd = exec.Command(file, args...)
 	}
 	cmd.Dir = o.cwd
-	if o.env != nil {
-		cmd.Env = o.env
+	// A child inherits process.env as it is now, and a bare command name is
+	// found on that PATH (exec.Command looked on the Go process's).
+	env := o.env
+	if env == nil {
+		env = nodeprocess.Environ()
+	}
+	cmd.Env = env
+	if o.shell == "" && !strings.ContainsAny(file, `/\`) {
+		if p, ok := lookPath(file, env); ok {
+			cmd.Path, cmd.Err = p, nil
+		}
 	}
 	setProcAttr(cmd, o.detached)
 	return cmd
@@ -784,4 +795,31 @@ func ExecFileAsync(file string, rest ...rt.Value) *rt.Promise[*SpawnSyncResult] 
 		}
 		return rt.PromiseResolve(res)
 	})
+}
+
+// lookPath finds file on the PATH of env.
+func lookPath(file string, env []string) (string, bool) {
+	path := ""
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && (k == "PATH" || runtime.GOOS == "windows" && strings.EqualFold(k, "PATH")) {
+			path = v
+		}
+	}
+	for _, dir := range filepath.SplitList(path) {
+		if dir == "" {
+			dir = "."
+		}
+		candidates := []string{filepath.Join(dir, file)}
+		if runtime.GOOS == "windows" {
+			for _, ext := range []string{".com", ".exe", ".bat", ".cmd"} {
+				candidates = append(candidates, filepath.Join(dir, file+ext))
+			}
+		}
+		for _, c := range candidates {
+			if st, err := os.Stat(c); err == nil && !st.IsDir() && (runtime.GOOS == "windows" || st.Mode()&0o111 != 0) {
+				return c, true
+			}
+		}
+	}
+	return "", false
 }
