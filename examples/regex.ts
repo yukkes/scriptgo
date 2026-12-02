@@ -75,3 +75,15 @@ console.log(new RegExp("^b", "i").test("Banana"), /x/i.source);
 	const marks = /^(?:[\p{Spacing_Mark}--[᜴〮〯]]|[ٟཿ])+$/v;
 	console.log(marks.test("ः"), marks.test("᜴"), /[a[]/u.test("["));
 }
+
+// Syntax errors read as V8's.
+{
+	for (const [p, f] of [["[", "u"], ["[", ""], ["(", "u"], ["a)", ""], ["*", "u"], ["a{2,1}", "u"], ["[z-a]", "u"], ["\\", "u"], ["\\p{Nope}", "u"]]) {
+		try {
+			new RegExp(p, f);
+			console.log("ok", p);
+		} catch (e) {
+			console.log((e as Error).name, (e as Error).message);
+		}
+	}
+}

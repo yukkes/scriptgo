@@ -116,7 +116,7 @@ func NewRegExp(pattern string, flags ...string) *RegExp {
 		translated := translateJSRegExp(pattern, f)
 		c, err := regexp2.Compile(translated, opts)
 		if err != nil {
-			Throw(&Error{Name: "SyntaxError", Message: "Invalid regular expression: /" + pattern + "/" + f + ": " + err.Error()})
+			Throw(&Error{Name: "SyntaxError", Message: "Invalid regular expression: /" + pattern + "/" + f + ": " + v8RegExpMessage(err)})
 		}
 		re, _ = compiled.LoadOrStore(key, &compiledRegExp{re: c, order: captureOrder(pattern)})
 	}
@@ -520,3 +520,37 @@ func jsRegExpSyntaxError(p string, isU, isV bool) string {
 }
 
 func isASCIILetter(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+// v8RegExpMessage is V8's wording of a regexp2 syntax error.
+func v8RegExpMessage(err error) string {
+	msg := err.Error()
+	if i := strings.Index(msg, "error parsing regexp: "); i >= 0 {
+		msg = msg[i+len("error parsing regexp: "):]
+	}
+	if i := strings.Index(msg, " in `"); i >= 0 {
+		msg = msg[:i]
+	}
+	for prefix, v8 := range map[string]string{
+		"unterminated [] set":                     "Unterminated character class",
+		"missing closing )":                       "Unterminated group",
+		"unexpected )":                            "Unmatched ')'",
+		"missing argument to repetition operator": "Nothing to repeat",
+		"invalid nested repetition operator":      "Nothing to repeat",
+		"illegal \\ at end of pattern":            "\\ at end of pattern",
+		"reference to undefined group name":       "Invalid named capture referenced",
+		"invalid group name":                      "Invalid capture group name",
+		"invalid repeat count":                    "numbers out of order in {} quantifier",
+		"unrecognized grouping construct":         "Invalid group",
+		"unknown unicode category":                "Invalid property name",
+		"malformed \\p{X}":                        "Invalid property name",
+		"incomplete \\p{X}":                       "Invalid property name",
+	} {
+		if strings.HasPrefix(msg, prefix) {
+			return v8
+		}
+	}
+	if strings.HasSuffix(msg, "range in reverse order") {
+		return "Range out of order in character class"
+	}
+	return msg
+}
