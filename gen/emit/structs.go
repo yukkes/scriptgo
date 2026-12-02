@@ -263,13 +263,7 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 	if name, ok := p.structByShape[key]; ok {
 		return name
 	}
-	p.anonSeq++
-	name := fmt.Sprintf("Obj%d", p.anonSeq)
-	for p.usedNames[name] {
-		p.anonSeq++
-		name = fmt.Sprintf("Obj%d", p.anonSeq)
-	}
-	p.usedNames[name] = true
+	name := p.anonTypeName(t, "Obj")
 	st := &structInfo{name: name, fields: fields, fieldMap: map[string]structField{}}
 	for _, f := range fields {
 		st.fieldMap[f.tsName] = f
