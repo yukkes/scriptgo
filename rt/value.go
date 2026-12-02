@@ -113,6 +113,8 @@ func ToNumber(v Value) float64 {
 		return x
 	case string:
 		return StringToNumber(x)
+	case *Date:
+		return x.GetTime()
 	}
 	return math.NaN()
 }

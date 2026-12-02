@@ -1694,6 +1694,9 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			case "parse":
 				return expr{c: "rt.DateParse(" + strArg(0) + ")", t: "float64"}, true
 			}
+			if method == "UTC" {
+				return expr{c: "rt.DateUTC(" + e.variadicArgs(args, Dyn, n) + ")", t: "float64"}, true
+			}
 			e.fail(n, "Date."+method)
 		case "AbortSignal":
 			switch method {
@@ -2184,33 +2187,21 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 	}
 	if e.m.goType(objType) == "*rt.Date" {
 		d := e.exprAs(object, e.m.goType(objType))
-		switch method {
-		case "getTime":
-			return expr{c: d + ".GetTime()", t: "float64"}, true
-		case "getFullYear":
-			return expr{c: d + ".GetFullYear()", t: "float64"}, true
-		case "getMonth":
-			return expr{c: d + ".GetMonth()", t: "float64"}, true
-		case "getDate":
-			return expr{c: d + ".GetDate()", t: "float64"}, true
-		case "getDay":
-			return expr{c: d + ".GetDay()", t: "float64"}, true
-		case "getHours":
-			return expr{c: d + ".GetHours()", t: "float64"}, true
-		case "getMinutes":
-			return expr{c: d + ".GetMinutes()", t: "float64"}, true
-		case "getSeconds":
-			return expr{c: d + ".GetSeconds()", t: "float64"}, true
-		case "getMilliseconds":
-			return expr{c: d + ".GetMilliseconds()", t: "float64"}, true
-		case "toISOString":
-			return expr{c: d + ".ToISOString()", t: "string"}, true
-		case "toUTCString":
-			return expr{c: d + ".ToUTCString()", t: "string"}, true
-		case "toString":
+		switch {
+		case method == "toString":
 			return expr{c: d + ".JSString()", t: "string"}, true
-		case "toLocaleString":
-			return expr{c: d + ".JSString()", t: "string"}, true
+		case method == "toJSON":
+			return expr{c: d + ".ToJSON()", t: Dyn}, true
+		case method == "setTime":
+			return expr{c: d + ".SetTime(" + numArg(0) + ")", t: "float64"}, true
+		case strings.HasPrefix(method, "set"):
+			return expr{c: d + "." + GoExportName(method) + "(" + e.variadicArgs(args, Dyn, n) + ")", t: "float64"}, true
+		case strings.HasPrefix(method, "get") || method == "valueOf":
+			return expr{c: d + "." + GoExportName(method) + "()", t: "float64"}, true
+		case strings.HasPrefix(method, "toLocale"):
+			return expr{c: d + "." + GoExportName(method) + "(" + e.variadicArgs(args, Dyn, n) + ")", t: "string"}, true
+		case strings.HasPrefix(method, "to"):
+			return expr{c: d + "." + GoExportName(method) + "()", t: "string"}, true
 		}
 		e.fail(n, "Date method "+method)
 	}

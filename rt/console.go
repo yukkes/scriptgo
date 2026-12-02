@@ -269,6 +269,12 @@ func inspect(v Value, depth int) string {
 		return x.JSString()
 	case *Symbol:
 		return x.JSString()
+	case *Date:
+		// util.inspect shows a date as its ISO string.
+		if x.bad {
+			return invalidDate
+		}
+		return x.ToISOString()
 	case *BigInt:
 		return x.V.String() + "n"
 	case *Wrapper:

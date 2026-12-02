@@ -221,6 +221,21 @@ func JSONStringify(v Value, args ...Value) Value {
 
 func writeJSON(buf *bytes.Buffer, v Value, indent string, depth int) bool {
 	v = unwrapOpt(v)
+	// An object with toJSON is serialized as what toJSON returns (a Date
+	// as its ISO string).
+	if m, ok := v.(Methods); ok && m.HasMethod("toJSON") {
+		v, _ = m.CallMethod("toJSON", "")
+		v = unwrapOpt(v)
+	} else if o, ok := v.(*Object); ok {
+		if f := o.Get("toJSON"); TypeOf(f) == "function" {
+			v = unwrapOpt(CallMethod(o, "toJSON", ""))
+		}
+	} else if f, ok := v.(Fields); ok {
+		// A struct with a toJSON function property.
+		if fn, ok := f.GetField("toJSON"); ok && TypeOf(fn) == "function" {
+			v = unwrapOpt(CallDynamic(fn, ""))
+		}
+	}
 	// A nil Go pointer is an absent (undefined) optional value; a Go function
 	// of any signature is a function. Both are skipped like undefined.
 	if isNilPointer(v) || isFuncValue(v) {
