@@ -9,6 +9,7 @@ import (
 )
 
 func (e *Emitter) statement(n *ast.Node) {
+	e.leadingComments(n)
 	switch {
 	case ast.IsVariableStatement(n):
 		e.variableStatement(n)

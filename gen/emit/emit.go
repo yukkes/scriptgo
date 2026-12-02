@@ -50,6 +50,8 @@ type tryCtx struct {
 
 // Emitter translates one source file.
 type Emitter struct {
+	// commented are the source comments already written (comments.go).
+	commented map[int]bool
 	// inGlobalSpy: emitting the built-in body of a spied global member.
 	inGlobalSpy bool
 	// castLocals caches castWriteLocal per declaration.
@@ -732,6 +734,7 @@ func (e *Emitter) functionDeclaration(n *ast.Node) {
 		// Overload signature or ambient declaration; skip.
 		return
 	}
+	e.leadingComments(n)
 	if e.plan.nameOf(n) == "" {
 		e.fail(n, "function without name")
 	}

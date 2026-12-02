@@ -242,6 +242,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	if e.plan.nameOf(n) == "" {
 		e.fail(n, "anonymous class")
 	}
+	e.leadingComments(n)
 	boundBase, boundBaseField := e.boundBaseClass(n)
 	if e.plan.extendsExpression(n) != nil && e.plan.base[n] == nil && boundBase == nil {
 		e.fail(n, "class extending a library class")
@@ -486,6 +487,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 			e.fail(member, "computed method name")
 		}
 		msig := e.methodSignature(n, member)
+		e.leadingComments(member)
 		if ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
 			e.line("func %s_%s%s(%s)%s {", name, method, tp, msig.params, retSuffix(msig.ret))
 		} else if hooked, fake := e.memberHook(n, member, tp); hooked {

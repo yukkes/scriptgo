@@ -19,7 +19,9 @@ type structField struct {
 }
 
 type structInfo struct {
-	name     string
+	name string
+	// doc is the source comment of the named type, as Go comment lines.
+	doc      []string
 	fields   []structField
 	fieldMap map[string]structField
 	// litOrder is the key order of the object literal that builds this
@@ -243,7 +245,7 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 			props = dp
 		}
 		name := p.allocStructName(namedSym)
-		st := &structInfo{name: name, fieldMap: map[string]structField{}}
+		st := &structInfo{name: name, fieldMap: map[string]structField{}, doc: sourceDoc(p.declarationOf(namedSym))}
 		p.structBySym[namedSym] = name
 		p.structs[name] = st
 		p.structOrder = append(p.structOrder, name)
@@ -641,6 +643,9 @@ func (p *Plan) EmitTypesFile() string {
 	for _, name := range p.structOrder {
 		st := p.structs[name]
 		st.fields = st.orderedFields()
+		for _, l := range st.doc {
+			b.WriteString(l + "\n")
+		}
 		b.WriteString(fmt.Sprintf("type %s struct {\n", st.name))
 		for _, f := range st.fields {
 			b.WriteString(fmt.Sprintf("\t%s %s\n", f.goName, f.typ))
