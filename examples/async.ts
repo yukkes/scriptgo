@@ -100,3 +100,19 @@ const arrowChained = async (): Promise<void> => laterMs(5);
 	order.push("after arrow");
 	console.log(order.join(","));
 })();
+
+// A catch handler whose result widens the promise's type.
+(async () => {
+	async function failing(): Promise<void> {
+		throw new Error("boom");
+	}
+	async function fine(): Promise<void> {}
+	const caught = await failing().catch((err: Error) => err);
+	console.log(caught instanceof Error, (caught as Error).message);
+	const none = await fine().catch((err: Error) => err);
+	console.log(none === undefined);
+	const n = await Promise.resolve(1).catch(() => "fallback");
+	console.log(n);
+	const s = await Promise.reject<number>(new Error("x")).catch(() => "fallback");
+	console.log(s);
+})();

@@ -154,6 +154,11 @@ declare module "node:child_process" {
 	}
 	export function execFileSync(file: string, args: string[], options?: { encoding?: string }): string;
 	export function spawnSync(file: string, args: string[], options?: { encoding?: string }): SpawnSyncReturns;
+	export interface ChildProcess {
+		stdout: { on(event: "data", fn: (chunk: { toString(): string }) => void): void; destroy(): void };
+		once(event: "exit" | "close", fn: (code: number | null) => void): void;
+	}
+	export function spawn(file: string, args: string[], options?: { stdio?: string[] }): ChildProcess;
 }
 
 declare module "node:stream" {

@@ -2126,6 +2126,16 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			}
 			return expr{c: "rt.Then[" + inT + ", " + outT + "](" + p + ", " + cb + ")", t: "*rt.Promise[" + outT + "]"}, true
 		case "catch":
+			if hasPrefix(res, "*rt.Promise[") && outT != inT {
+				// The handler's result widens the promise (Promise<void>
+				// .catch((e) => e) is Promise<void | Error>): the value
+				// passes through converted to the wider type.
+				pass := "func(v " + inT + ") " + outT + " { return " + e.coerce(expr{c: "v", t: inT}, outT, object) + " }"
+				if inT == "rt.Void" && outT == Dyn {
+					pass = "func(rt.Void) rt.Value { return rt.Undefined }"
+				}
+				return expr{c: "rt.Then[" + inT + ", " + outT + "](" + p + ", " + pass + ", " + e.callback(args[0], []string{Dyn}, outT) + ")", t: res}, true
+			}
 			return expr{c: "rt.Catch[" + inT + "](" + p + ", " + e.callback(args[0], []string{Dyn}, inT) + ")", t: "*rt.Promise[" + inT + "]"}, true
 		case "finally":
 			return expr{c: "rt.Finally[" + inT + "](" + p + ", " + e.callback(args[0], nil, "") + ")", t: "*rt.Promise[" + inT + "]"}, true

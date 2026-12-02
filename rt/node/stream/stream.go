@@ -30,6 +30,8 @@ type PassThrough struct {
 	// OnListen, when set, is told each event a listener is added for: a
 	// view of another stream subscribes to it on demand.
 	OnListen func(event string)
+	// OnDestroy, when set, is told the stream was destroyed.
+	OnDestroy func()
 }
 
 // The EventEmitter methods return the stream itself so calls chain.
@@ -89,6 +91,9 @@ func (p *PassThrough) Destroy(_ ...rt.Value) *PassThrough {
 	p.ended = true
 	p.Destroyed, p.Readable, p.Writable = true, false, false
 	p.Emit("close")
+	if p.OnDestroy != nil {
+		p.OnDestroy()
+	}
 	return p
 }
 

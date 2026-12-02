@@ -713,7 +713,7 @@ func NewBlob(parts ...Value) *Blob {
 	return &Blob{Data: data, Type: typ, Size: float64(len(data))}
 }
 
-func (b *Blob) Text() *Promise[string] { return PromiseResolve(string(b.Data)) }
+func (b *Blob) Text() *Promise[string] { return PromiseResolve(DecodeUTF8(b.Data)) }
 func (b *Blob) ArrayBuffer() *Promise[*Bytes] {
 	return PromiseResolve(BytesFromSlice(append([]byte(nil), b.Data...), false))
 }

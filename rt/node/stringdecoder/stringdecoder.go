@@ -57,7 +57,7 @@ func (d *StringDecoder) Write(buf rt.Value) string {
 			break
 		}
 	}
-	return string(data[:end])
+	return rt.DecodeUTF8(data[:end])
 }
 
 func (d *StringDecoder) End(buf ...rt.Value) string {
@@ -66,7 +66,8 @@ func (d *StringDecoder) End(buf ...rt.Value) string {
 		out = d.Write(buf[0])
 	}
 	if len(d.pending) > 0 {
-		out += string(d.pending)
+		// An incomplete character at the end is one U+FFFD.
+		out += "\uFFFD"
 		d.pending = nil
 	}
 	return out

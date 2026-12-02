@@ -130,7 +130,7 @@ func UTF8(s string) string {
 	b := make([]byte, 0, len(s))
 	for i := 0; i < len(s); {
 		if surrogateAt(s, i) {
-			b = append(b, "�"...)
+			b = append(b, "\uFFFD"...)
 			i += 3
 			continue
 		}
@@ -145,3 +145,82 @@ func StrIsWellFormed(s string) bool { return !hasSurrogate(s) }
 
 // StrToWellFormed is String.prototype.toWellFormed.
 func StrToWellFormed(s string) string { return UTF8(s) }
+
+// DecodeUTF8 decodes bytes as UTF-8 the way TextDecoder and Buffer do:
+// each maximal invalid subpart becomes U+FFFD (WHATWG "UTF-8 decode"), and
+// encoded surrogates (ED A0..BF ..) are invalid too.
+func DecodeUTF8(data []byte) string {
+	if isStrictUTF8(data) {
+		return string(data)
+	}
+	var b strings.Builder
+	b.Grow(len(data) + 8)
+	for i := 0; i < len(data); {
+		c := data[i]
+		if c < 0x80 {
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		need, lo, hi := 0, byte(0x80), byte(0xBF)
+		switch {
+		case c >= 0xC2 && c <= 0xDF:
+			need = 1
+		case c == 0xE0:
+			need, lo = 2, 0xA0
+		case c >= 0xE1 && c <= 0xEC, c == 0xEE, c == 0xEF:
+			need = 2
+		case c == 0xED:
+			need, hi = 2, 0x9F
+		case c == 0xF0:
+			need, lo = 3, 0x90
+		case c >= 0xF1 && c <= 0xF3:
+			need = 3
+		case c == 0xF4:
+			need, hi = 3, 0x8F
+		default:
+			b.WriteString("\uFFFD")
+			i++
+			continue
+		}
+		j := i + 1
+		ok := true
+		for k := 0; k < need; k++ {
+			if j >= len(data) || data[j] < lo || data[j] > hi {
+				ok = false
+				break
+			}
+			lo, hi = 0x80, 0xBF
+			j++
+		}
+		if !ok {
+			b.WriteString("\uFFFD")
+			i = j
+			continue
+		}
+		b.Write(data[i:j])
+		i = j
+	}
+	return b.String()
+}
+
+// isStrictUTF8 is utf8.Valid without encoded surrogates.
+func isStrictUTF8(data []byte) bool {
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		if c < 0x80 {
+			continue
+		}
+		if !utf8.Valid(data[i:]) {
+			return false
+		}
+		// Valid from here on; only surrogates (ED A0..BF) remain to check.
+		for ; i+1 < len(data); i++ {
+			if data[i] == 0xED && data[i+1] >= 0xA0 {
+				return false
+			}
+		}
+		return true
+	}
+	return true
+}

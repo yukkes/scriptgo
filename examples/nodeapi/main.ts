@@ -192,3 +192,17 @@ console.log(digestId, crypto.createHash("sha256").update("a").digest().equals(cr
 	else process.env.TMPDIR = savedTmp;
 	console.log(os.homedir() === savedHome || savedHome === undefined, os.tmpdir() === (savedTmp ?? "/tmp").replace(/\/$/, ""));
 }
+
+// "exit" comes when the child ends, "close" once its pipes end: a
+// background process holding stdout delays only "close".
+await new Promise<void>((resolve) => {
+	const started = Date.now();
+	const child = cp.spawn("sh", ["-c", "sleep 2 & echo started"], { stdio: ["ignore", "pipe", "ignore"] });
+	let out = "";
+	child.stdout.on("data", (chunk) => (out += chunk.toString()));
+	child.once("exit", (code) => {
+		console.log("exit", code, out.trim(), Date.now() - started < 1500);
+		child.stdout.destroy();
+		resolve();
+	});
+});

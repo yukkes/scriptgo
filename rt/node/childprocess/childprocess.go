@@ -532,6 +532,37 @@ func Spawn(file string, rest ...rt.Value) *ChildProcess {
 		files, streams = append(files, stderrR), append(streams, cp.Stderr)
 	}
 	pumpAll(files, streams, &wg)
+	// "close" once the child has exited and its output has ended, or its
+	// output streams were destroyed (what a background process still
+	// writes to them is then dropped, and does not keep the program alive).
+	closed := false
+	var exitCode, exitSig rt.Value
+	closeOnce := func() {
+		if closed {
+			return
+		}
+		closed = true
+		cp.Emit("close", exitCode, exitSig)
+		if cp.referenced {
+			cp.referenced = false
+			rt.UnrefHandle()
+		}
+	}
+	allDestroyed := func() bool {
+		for _, st := range streams {
+			if !st.Destroyed {
+				return false
+			}
+		}
+		return len(streams) > 0
+	}
+	for _, st := range streams {
+		st.OnDestroy = func() {
+			if cp.exited && allDestroyed() {
+				closeOnce()
+			}
+		}
+	}
 	// Abort signal and timeout kill the child like Node does.
 	done := make(chan struct{})
 	go func() {
@@ -553,21 +584,23 @@ func Spawn(file string, rest ...rt.Value) *ChildProcess {
 	go func() {
 		waitErr := cmd.Wait()
 		close(done)
-		wg.Wait()
 		code, sig := exitStatus(cmd.ProcessState)
 		if cmd.ProcessState == nil && waitErr != nil {
 			code = float64(-1)
 		}
+		// "exit" when the process ends; "close" once its output pipes have
+		// ended too (a background process may hold them longer).
 		rt.Post(func() {
 			cp.exited = true
 			cp.ExitCode, cp.SignalCode = code, sig
+			exitCode, exitSig = code, sig
 			cp.Emit("exit", code, sig)
-			cp.Emit("close", code, sig)
-			if cp.referenced {
-				cp.referenced = false
-				rt.UnrefHandle()
+			if allDestroyed() {
+				closeOnce()
 			}
 		})
+		wg.Wait()
+		rt.Post(closeOnce)
 	}()
 	return cp
 }

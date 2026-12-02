@@ -31,3 +31,14 @@ console.log("pretty", JSON.stringify({ a: 1, b: [2, 3] }, null, 2));
 
 const parsed = JSON.parse(jsonStr);
 console.log("parsed", parsed.name, parsed.nums[1], parsed.ok);
+
+// Invalid UTF-8 decodes to U+FFFD, one per maximal invalid subpart.
+{
+	const cases: number[][] = [[0xe2], [0xe2, 0x82], [0xe2, 0x82, 0x41], [0xf0, 0x9f, 0x98], [0xc0, 0x80], [0xed, 0xa0, 0x80], [0xff, 0x41], [0xf4, 0x90, 0x80, 0x80], [0xe6, 0x97, 0xa5]];
+	for (const c of cases) {
+		const s = new TextDecoder().decode(new Uint8Array(c));
+		console.log(JSON.stringify(s), s.length);
+	}
+	const streaming = new TextDecoder();
+	console.log(JSON.stringify(streaming.decode(new Uint8Array([0xe6, 0x97]), { stream: true }) + streaming.decode(new Uint8Array([0xa5]))));
+}

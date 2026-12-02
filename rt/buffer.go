@@ -318,7 +318,7 @@ func (b *Bytes) ToString(encoding ...string) string {
 	}
 	switch enc {
 	case "utf8", "utf-8":
-		return string(b.Data)
+		return DecodeUTF8(b.Data)
 	case "hex":
 		return hex.EncodeToString(b.Data)
 	case "base64":
@@ -338,7 +338,7 @@ func (b *Bytes) ToString(encoding ...string) string {
 		}
 		return string(out)
 	default:
-		return string(b.Data)
+		return DecodeUTF8(b.Data)
 	}
 }
 
@@ -348,7 +348,7 @@ func (b *Bytes) JSString() string {
 		return "undefined"
 	}
 	if b.IsBuffer {
-		return string(b.Data)
+		return DecodeUTF8(b.Data)
 	}
 	parts := make([]string, len(b.Data))
 	for i, c := range b.Data {
