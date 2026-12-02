@@ -58,3 +58,25 @@ console.log((7 & 3) | (1 << 4), -7 >> 1, -7 >>> 28, ~5);
 	console.log(pick(5), pick(1), pick(0), grade(95), grade(75), grade(10), firstName(undefined), firstName("Ada"));
 	console.log(a, JSON.stringify(b), c, d, seen.join(","));
 }
+
+// Arguments computed before the call keep their order and short-circuits:
+// a conditional on the right of && runs only when the left holds.
+{
+	const order: string[] = [];
+	const note = (s: string) => {
+		order.push(s);
+		return s;
+	};
+	const describe = (label: string, kind: string, extra?: string) => `${label}/${kind}/${extra ?? "-"}`;
+	const flag = order.length === 0;
+	console.log(describe(flag ? "first" : "later", note("k") === "k" ? note("yes") : note("no"), order.length > 1 ? note("x") : undefined));
+	console.log(order.join(","));
+	const values: (string | null | string[])[] = [null, "", "abc", [], ["a"]];
+	for (const content of values) {
+		const hasContent = content !== null && content !== undefined && (typeof content === "string" ? content.length > 0 : content.length > 0);
+		console.log(JSON.stringify(content), hasContent);
+	}
+	const calls: number[] = [];
+	const at = (i: number) => (calls.push(i), i);
+	console.log([at(1), at(2) > 1 ? at(3) : at(4), at(5)].join(","), calls.join(","));
+}

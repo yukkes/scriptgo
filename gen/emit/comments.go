@@ -24,6 +24,9 @@ func (e *Emitter) leadingComments(n *ast.Node) {
 			continue // already written (a node emitted twice)
 		}
 		e.commented[c.Pos()] = true
+		if e.hoist != nil {
+			e.hoist.comments = append(e.hoist.comments, c.Pos())
+		}
 		for _, l := range commentLines(text[c.Pos():c.End()], c.Kind == ast.KindMultiLineCommentTrivia) {
 			e.line("%s", l)
 		}

@@ -285,6 +285,10 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 }
 
 func (e *Emitter) condition(n *ast.Node) string {
+	e.noteExpr(n)
+	if x, ok := e.preset[n]; ok {
+		return e.truthy(x, n)
+	}
 	switch {
 	case ast.IsParenthesizedExpression(n):
 		return e.condition(n.Expression())
@@ -392,6 +396,7 @@ func (e *Emitter) expr(n *ast.Node) expr {
 }
 
 func (e *Emitter) exprInner(n *ast.Node) expr {
+	e.noteExpr(n)
 	if x, ok := e.preset[n]; ok {
 		return x
 	}
@@ -1615,6 +1620,11 @@ func (e *Emitter) logical(n *ast.Node) expr {
 		}
 	}
 	v := e.fresh("v")
+	bind := v + " := " + left.c + "; "
+	if l := ast.SkipParentheses(be.Left); ast.IsIdentifier(l) && isGoIdent(left.c) {
+		// A plain variable is tested and used as itself.
+		v, bind = left.c, ""
+	}
 	lv := expr{c: v, t: left.t}
 	var test string
 	switch kind {
@@ -1647,8 +1657,8 @@ func (e *Emitter) logical(n *ast.Node) expr {
 	right := e.coerce(rightExpr, t, be.Right)
 	// A statement writing this to a variable or returning it uses the parts
 	// as an if statement (assignLowered, emitReturn).
-	e.lastLogical = &logicalParts{node: n, heads: []string{v + " := " + left.c + "; " + test}, keep: keep, right: right, t: t}
-	return expr{c: "func() " + t + " { if " + v + " := " + left.c + "; " + test + " { return " + keep + " }; return " + right + " }()", t: t}
+	e.lastLogical = &logicalParts{node: n, heads: []string{bind + test}, keep: keep, right: right, t: t}
+	return expr{c: "func() " + t + " { if " + bind + test + " { return " + keep + " }; return " + right + " }()", t: t}
 }
 
 // logicalParts are the pieces of a &&, || or ?? expression written as

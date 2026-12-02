@@ -54,6 +54,8 @@ type Emitter struct {
 	commented map[int]bool
 	// lastLogical are the parts of the last &&, || or ?? translated (expr.go).
 	lastLogical *logicalParts
+	// hoist is set while a statement with hoisted arguments is emitted.
+	hoist *hoistState
 	// inGlobalSpy: emitting the built-in body of a spied global member.
 	inGlobalSpy bool
 	// castLocals caches castWriteLocal per declaration.

@@ -13,7 +13,11 @@ func (e *Emitter) statement(n *ast.Node) {
 	e.leadingComments(n)
 	switch {
 	case ast.IsVariableStatement(n):
-		e.variableStatement(n)
+		var roots []*ast.Node
+		if ds := n.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes; len(ds) == 1 && ast.IsIdentifier(ds[0].Name()) {
+			roots = append(roots, ds[0].Initializer())
+		}
+		e.withHoisting(roots, func() { e.variableStatement(n) })
 	case ast.IsExpressionStatement(n) && ast.IsOptionalChain(ast.SkipParentheses(n.Expression())):
 		// x?.f(): if v := x; v != nil { v.f() }.
 		x := ast.SkipParentheses(n.Expression())
@@ -26,9 +30,9 @@ func (e *Emitter) statement(n *ast.Node) {
 		e.ifHeads(lp.heads, func() { e.line("%s", lp.keep) })
 	case ast.IsExpressionStatement(n) && e.lowerAssignment(n.Expression()):
 	case ast.IsExpressionStatement(n):
-		e.line("%s", e.simpleStatement(n.Expression()))
+		e.withHoisting([]*ast.Node{n.Expression()}, func() { e.line("%s", e.simpleStatement(n.Expression())) })
 	case ast.IsReturnStatement(n):
-		e.emitReturn(n)
+		e.withHoisting([]*ast.Node{n.Expression()}, func() { e.emitReturn(n) })
 	case ast.IsIfStatement(n):
 		e.ifStatement(n, "")
 	case ast.IsBlock(n):
