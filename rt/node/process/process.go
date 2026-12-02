@@ -71,7 +71,25 @@ func archName() string {
 	}
 }
 
+// replaced is the value code put in place of the process object's method
+// name (vi.spyOn(process, "exit")), which calls through process.exit(...)
+// then reach: they are Go calls, not property reads.
+func replaced(name string) (rt.Value, bool) {
+	if self == nil {
+		return nil, false
+	}
+	v := rt.GetProp(self, name)
+	switch v.(type) {
+	case func(...rt.Value), func() string:
+		return nil, false
+	}
+	return v, !rt.IsNullish(v)
+}
+
 func Cwd() string {
+	if f, ok := replaced("cwd"); ok {
+		return rt.ToString(rt.CallDynamic(f))
+	}
 	d, err := os.Getwd()
 	if err != nil {
 		rt.Throw(rt.ErrorFromGo(err))
@@ -82,6 +100,10 @@ func Cwd() string {
 func Chdir(dir string) { rt.Must0(os.Chdir(dir)) }
 
 func Exit(code ...rt.Value) {
+	if f, ok := replaced("exit"); ok {
+		rt.CallDynamic(f, code...)
+		return
+	}
 	c := exitCodeInt()
 	if len(code) > 0 && !rt.IsNullish(code[0]) {
 		c = int(rt.ToNumber(code[0]))

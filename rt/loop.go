@@ -160,6 +160,29 @@ func ClearImmediate(id float64) {
 	}
 }
 
+// OnUncaughtException, when set, receives what a timer, immediate or I/O
+// callback throws instead of the process ending (a test runner fails the
+// running test and goes on, as vitest does).
+var OnUncaughtException func(err Value)
+
+// task runs one event loop callback.
+func (l *eventLoop) task(fn func()) {
+	if OnUncaughtException == nil {
+		fn()
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			th, ok := AsThrown(r)
+			if !ok {
+				panic(r)
+			}
+			OnUncaughtException(th.Value)
+		}
+	}()
+	fn()
+}
+
 // OnUnhandledRejection, when set, receives unhandled rejections instead of
 // the process exiting (a test runner reports them and goes on).
 var OnUnhandledRejection func(reason Value)
@@ -216,7 +239,7 @@ func (l *eventLoop) drain(done func() bool) {
 			im := l.immediates[0]
 			l.immediates = l.immediates[1:]
 			if !im.canceled {
-				im.fn()
+				l.task(im.fn)
 			}
 			continue
 		}
@@ -234,7 +257,7 @@ func (l *eventLoop) drain(done func() bool) {
 				t := l.timers[0]
 				l.timers = l.timers[1:]
 				if !t.canceled {
-					t.fn()
+					l.task(t.fn)
 				}
 				continue
 			}
@@ -243,7 +266,7 @@ func (l *eventLoop) drain(done func() bool) {
 		// Non-blocking check for any completed background I/O.
 		select {
 		case cb := <-l.ioDone:
-			cb()
+			l.task(cb)
 			continue
 		default:
 		}
@@ -264,12 +287,12 @@ func (l *eventLoop) drain(done func() bool) {
 			select {
 			case cb := <-l.ioDone:
 				timer.Stop()
-				cb()
+				l.task(cb)
 			case <-timer.C:
 			}
 		} else {
 			cb := <-l.ioDone
-			cb()
+			l.task(cb)
 		}
 	}
 }

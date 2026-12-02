@@ -6,10 +6,12 @@ package testrunner
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"runtime/debug"
 	"strings"
 
 	"scriptgo/rt"
+	nodeprocess "scriptgo/rt/node/process"
 )
 
 type suite struct {
@@ -47,7 +49,16 @@ var (
 var Exclude = map[string]string{}
 
 // Reset forgets all registered tests (between test files).
-func Reset() { root = &suite{}; current = root; anyOnly = false; rt.FakeTimersUninstall() }
+func Reset() {
+	root = &suite{}
+	current = root
+	anyOnly = false
+	rt.FakeTimersUninstall()
+	// As in vitest, process.exit in a test throws instead of ending the run.
+	rt.ExitHook = func(code int) {
+		rt.Throw(rt.NewError(fmt.Sprintf("process.exit unexpectedly called with \"%d\"", code)))
+	}
+}
 
 type flags struct{ skip, todo, only, fails bool }
 
@@ -275,6 +286,15 @@ var unhandled []rt.Value
 
 func init() {
 	rt.OnUnhandledRejection = func(reason rt.Value) { unhandled = append(unhandled, reason) }
+	rt.OnUncaughtException = func(err rt.Value) { unhandled = append(unhandled, err) }
+	// Tests run their JavaScript fixtures with spawn(process.execPath, ...):
+	// that is node, as under vitest. The test binary would run every test
+	// again in each child (and so on).
+	if node, err := exec.LookPath("node"); err == nil {
+		nodeprocess.ExecPath = node
+	} else {
+		nodeprocess.ExecPath = "node"
+	}
 }
 
 func runTest(s *suite, t *test, name string) Result {

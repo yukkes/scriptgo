@@ -269,8 +269,16 @@ var atExit []func()
 // AtExit registers fn to run before the process exits (terminal restore).
 func AtExit(fn func()) { atExit = append(atExit, fn) }
 
+// ExitHook, when set, replaces exiting: vitest makes an unmocked
+// process.exit throw instead of ending the test run.
+var ExitHook func(code int)
+
 // Exit runs the AtExit hooks and exits with code.
 func Exit(code int) {
+	if ExitHook != nil {
+		ExitHook(code)
+		return
+	}
 	hooks := atExit
 	atExit = nil
 	for i := len(hooks) - 1; i >= 0; i-- {

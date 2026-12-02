@@ -348,6 +348,35 @@ func (c *ChildProcess) GetField(name string) (rt.Value, bool) {
 }
 func (c *ChildProcess) SetField(string, rt.Value) bool { return false }
 
+// CallMethod is a call on the child as a dynamic value (proc.kill(...) when
+// proc is typed loosely); the listener methods return the child, not its
+// emitter.
+func (c *ChildProcess) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
+	switch name {
+	case "kill":
+		return c.Kill(args...), true
+	case "ref":
+		c.Ref()
+		return rt.Undefined, true
+	case "unref":
+		c.Unref()
+		return rt.Undefined, true
+	}
+	res, ok := c.EventEmitter.CallMethod(name, args...)
+	if ok && res == rt.Value(c.EventEmitter) {
+		res = c
+	}
+	return res, ok
+}
+
+func (c *ChildProcess) HasMethod(name string) bool {
+	switch name {
+	case "kill", "ref", "unref":
+		return true
+	}
+	return c.EventEmitter.HasMethod(name)
+}
+
 // pump streams r into s as "data" events on the JS thread.
 func pump(r io.ReadCloser, s *nodestream.Readable, wg *sync.WaitGroup) {
 	defer wg.Done()
