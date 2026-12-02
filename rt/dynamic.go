@@ -544,6 +544,9 @@ func GetProp(v Value, name string) Value {
 	if IsNullish(v) {
 		Throw(NewTypeError("Cannot read properties of " + ToString(v) + " (reading '" + name + "')"))
 	}
+	if x, ok := expandoGet(v, name); ok {
+		return x
+	}
 	return Undefined
 }
 
@@ -561,6 +564,8 @@ func SetProp(v Value, name string, value Value) {
 	if IsNullish(v) {
 		Throw(NewTypeError("Cannot set properties of " + ToString(v) + " (setting '" + name + "')"))
 	}
+	// A property the value's type does not declare.
+	expandoSet(v, name, value)
 }
 
 // HasProp is the in operator on a dynamic value.
@@ -587,10 +592,16 @@ func HasProp(v Value, name string) bool {
 				return false
 			}
 		}
+		if !ok {
+			_, ok = expandoGet(v, name)
+		}
 		return ok
 	}
 	if IsNullish(v) {
 		Throw(NewTypeError("Cannot use 'in' operator to search for '" + name + "' in " + ToString(v)))
+	}
+	if _, ok := expandoGet(v, name); ok {
+		return true
 	}
 	return false
 }

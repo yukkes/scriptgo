@@ -69,3 +69,19 @@ const anyB: any = makeG("box");
 console.log(anyB.first(), anyB.count(), anyB.count(3), b.count());
 anyB.add("c", "d");
 console.log(anyB.count(), (makeG("plain") as any).hello());
+
+// A property an object's class does not declare.
+class ExpandoBox {
+	items: string[] = [];
+	add(s: string) { this.items.push(s); }
+}
+interface ExpandoExtended extends ExpandoBox { pending?: boolean; key?: string }
+const eb = new ExpandoBox() as ExpandoExtended;
+console.log(eb.pending, "pending" in b);
+eb.pending = true;
+eb.key = "k1";
+const anyEB: any = eb;
+anyEB.extra = 5;
+console.log(eb.pending, eb.key, anyEB.extra, "pending" in eb, anyEB.missing);
+const otherBox = new ExpandoBox() as ExpandoExtended;
+console.log(otherBox.pending);

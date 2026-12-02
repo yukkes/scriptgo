@@ -259,6 +259,15 @@ func (l *eventLoop) drain(done func() bool) {
 				if !t.canceled {
 					l.task(t.fn)
 				}
+				// I/O completed meanwhile runs before the next timer, as
+				// Node polls between its timer phases: a chain of
+				// setTimeout(0) does not starve it.
+				l.drainMicrotasks()
+				select {
+				case cb := <-l.ioDone:
+					l.task(cb)
+				default:
+				}
 				continue
 			}
 		}

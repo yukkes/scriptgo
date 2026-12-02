@@ -206,3 +206,19 @@ await new Promise<void>((resolve) => {
 		resolve();
 	});
 });
+
+// I/O completes while a chain of setTimeout(0) keeps the timers busy.
+await (async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "io-"));
+	const file = path.join(dir, "f.txt");
+	fs.writeFileSync(file, "data");
+	let read = "";
+	fs.promises.readFile(file, "utf8").then((s) => (read = s));
+	let spins = 0;
+	while (read === "" && spins < 100000) {
+		await new Promise((r) => setTimeout(r, 0));
+		spins++;
+	}
+	console.log("read", read, spins < 100000);
+	fs.rmSync(dir, { recursive: true, force: true });
+})();
