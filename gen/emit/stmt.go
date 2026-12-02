@@ -983,6 +983,12 @@ func (e *Emitter) assignmentStore(x *ast.Node, be *ast.BinaryExpression, kind as
 		if ast.IsObjectLiteralExpression(be.Left) {
 			return e.objectDestructAssign(be.Left, be.Right)
 		}
+		if cls, _ := e.hookedMethodAt(be.Left); cls != nil {
+			// A class method replaced on an instance (hooks.go): the
+			// replacement is the instance's.
+			pa := be.Left.AsPropertyAccessExpression()
+			return "rt.SetProp(" + e.coerce(e.expr(pa.Expression), Dyn, pa.Expression) + ", " + strconv.Quote(pa.Name().Text()) + ", " + e.coerce(e.expr(be.Right), Dyn, be.Right) + ")"
+		}
 		target := e.lvalueType(be.Left)
 		return e.store(be.Left, func(string) string {
 			t := target

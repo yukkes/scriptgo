@@ -126,6 +126,9 @@ func keysOf(src Value) []string {
 	switch x := src.(type) {
 	case *Object:
 		return x.keys
+	case interface{ inspectRecord() ([]string, []Value) }:
+		ks, _ := x.inspectRecord()
+		return ks
 	case Inspectable:
 		return presentKeys(x)
 	}

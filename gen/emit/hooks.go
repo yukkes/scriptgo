@@ -150,7 +150,7 @@ func (p *Plan) scanHooks(root *ast.Node, h *hookSet) {
 			}
 		case ast.IsBinaryExpression(n) && n.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken:
 			left := n.AsBinaryExpression().Left
-			if ast.IsPropertyAccessExpression(left) && p.isLooseCastValue(left.Expression()) {
+			if ast.IsPropertyAccessExpression(left) && (p.isLooseCastValue(left.Expression()) || p.classMethodDecl(left) != nil) {
 				h.methodNames[left.Name().Text()] = true
 			}
 		case ast.IsAsExpression(n) && isLooseCast(n):
@@ -295,4 +295,43 @@ func (e *Emitter) spiedNamespace(ns *ast.Node) (string, bool) {
 		found = true
 	}
 	return "rt.Value(" + obj + ")", found
+}
+
+// classMethodDecl is the instance method of a program class that the
+// property access n names, if it names one.
+func (p *Plan) classMethodDecl(n *ast.Node) *ast.Node {
+	if !ast.IsPropertyAccessExpression(n) {
+		return nil
+	}
+	s := p.c.GetSymbolAtLocation(n.Name())
+	if s == nil || s.Flags&ast.SymbolFlagsMethod == 0 || s.ValueDeclaration == nil {
+		return nil
+	}
+	d := s.ValueDeclaration
+	if !ast.IsMethodDeclaration(d) || d.Body() == nil || ast.HasSyntacticModifier(d, ast.ModifierFlagsStatic) ||
+		d.Parent == nil || !ast.IsClassDeclaration(d.Parent) || len(d.Parent.TypeParameters()) > 0 ||
+		ast.GetSourceFileOfNode(d).IsDeclarationFile {
+		return nil
+	}
+	return d
+}
+
+// hookedMethodAt is the class (and its Go name) of the replaceable method
+// the property access n names (hooks.go), or nil.
+func (e *Emitter) hookedMethodAt(n *ast.Node) (*ast.Node, string) {
+	d := e.plan.classMethodDecl(n)
+	if d == nil {
+		return nil, ""
+	}
+	cls := d.Parent
+	if hooked, _ := e.plan.hookedMember(cls, n.Name().Text()); !hooked {
+		return nil, ""
+	}
+	owner := e.plan
+	if e.plan.ws != nil {
+		if o := e.plan.ws.byFile[ast.GetSourceFileOfNode(cls)]; o != nil {
+			owner = o
+		}
+	}
+	return cls, owner.classes[cls]
 }

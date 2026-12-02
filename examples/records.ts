@@ -22,3 +22,8 @@ for (const w of ["a", "bb", "cc", "d"]) {
   byLength[key] = list;
 }
 console.log(byLength, { 10: "ten", 2: "two", b: "b", 1: "one" } as Record<string, string>);
+
+// A spread of a wide record into a literal with declared fields, read back
+// as a record: every property, in the record's order.
+const wide: Record<string, unknown> = JSON.parse('{"type":"chat","id":"a","api":"x"}');
+console.log(JSON.stringify({ list: [wide, { ...wide, id: "b", api: "y" }] }));

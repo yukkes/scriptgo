@@ -211,14 +211,16 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		return "func(" + v + " *" + fromSt.name + ") *rt.SegmentData { if " + v + " == nil { return nil }; return &rt.SegmentData{" + strings.Join(fields, ", ") + "} }(" + x.c + ")"
 	}
 	if fromSt := e.plan.structOf(x.t); fromSt != nil && hasPrefix(want, "*rt.Record[") {
+		// The object's own properties as InspectFields lists them: in their
+		// order, without absent optional fields, with the properties the
+		// type does not declare (a spread of a wider object).
 		valT := want[len("*rt.Record[") : len(want)-1]
 		v := e.fresh("v")
-		var ks, vs []string
-		for _, f := range fromSt.fields {
-			ks = append(ks, strconv.Quote(f.tsName))
-			vs = append(vs, e.coerce(expr{c: v + "." + f.goName, t: f.typ}, valT, n))
+		if valT == Dyn {
+			return "func(" + v + " *" + fromSt.name + ") " + want + " { if " + v + " == nil { return nil }; _, _ks, _vs := " + v + ".InspectFields(); return rt.NewRecord[rt.Value](_ks, _vs) }(" + x.c + ")"
 		}
-		return "func(" + v + " *" + fromSt.name + ") " + want + " { if " + v + " == nil { return nil }; return rt.NewRecord[" + valT + "]([]string{" + strings.Join(ks, ", ") + "}, []" + valT + "{" + strings.Join(vs, ", ") + "}) }(" + x.c + ")"
+		return "func(" + v + " *" + fromSt.name + ") " + want + " { if " + v + " == nil { return nil }; _, _ks, _dv := " + v + ".InspectFields(); _vs := make([]" + valT + ", len(_dv)); for _i, _x := range _dv { _vs[_i] = " +
+			e.coerce(expr{c: "_x", t: Dyn}, valT, n) + " }; return rt.NewRecord[" + valT + "](_ks, _vs) }(" + x.c + ")"
 	}
 	if hasPrefix(x.t, "*rt.Record[") {
 		if toSt := e.plan.structOf(want); toSt != nil {
@@ -321,6 +323,10 @@ func (e *Emitter) truthy(v expr, n *ast.Node) string {
 		return "(" + v.c + " != nil)"
 	case v.t == Dyn:
 		return "rt.Truthy(" + v.c + ")"
+	case e.isTypeParamName(v.t):
+		// (whatever the type argument is: a zero pointer, "", 0 and nil
+		// are falsy as their JS values are)
+		return "rt.Truthy(rt.Value(" + v.c + "))"
 	}
 	if inner, ok := isOptType(v.t); ok {
 		switch inner {
@@ -1614,6 +1620,15 @@ func (e *Emitter) logical(n *ast.Node) expr {
 		test = "!" + e.truthy(lv, be.Left)
 	}
 	keep := e.coerce(lv, t, be.Left)
+	if kind == ast.KindAmpersandAmpersandToken && left.t != t && nilable(left.t) && left.t != "*rt.BigInt" && e.plan.unionOf(left.t) == nil {
+		// A falsy object is nil (undefined): the result's undefined, not
+		// the nil pointer converted to the result's type.
+		if nilable(t) || e.plan.unionOf(t) != nil {
+			keep = "nil"
+		} else if _, ok := isOptType(t); ok {
+			keep = t + "{}"
+		}
+	}
 	right := e.coerce(rightExpr, t, be.Right)
 	return expr{c: "func() " + t + " { if " + v + " := " + left.c + "; " + test + " { return " + keep + " }; return " + right + " }()", t: t}
 }

@@ -55,3 +55,14 @@ const c = new Counter(5);
 const dynObj: any = c;
 dynObj.count = 42;
 console.log("dyn-class", dynObj.count, c.count);
+
+// `obj && obj.list`: an absent object gives undefined, not a converted value.
+interface Holder { list: string[] }
+function listOf(h: Holder | undefined): string[] | undefined {
+	const out = h && h.list;
+	return out;
+}
+console.log(listOf(undefined) === undefined, listOf({ list: ["a"] })?.length);
+const holders: Record<string, Holder> = {};
+const found = holders["x"] && holders["x"].list;
+console.log(found !== undefined && !found.some((s) => s === "a"));

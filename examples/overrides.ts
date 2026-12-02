@@ -49,3 +49,29 @@ try {
 } catch (error) {
 	console.log((error as Error).name);
 }
+
+// A typed instance's method replaced by one that calls the original.
+class Stream {
+	readonly events: string[] = [];
+	push(event: string): void {
+		this.events.push(event);
+	}
+	pushAll(events: string[]): void {
+		for (const e of events) this.push(e);
+	}
+}
+
+function capture(stream: Stream): string[] {
+	const seen: string[] = [];
+	const originalPush = stream.push.bind(stream);
+	stream.push = (event) => {
+		seen.push(event.toUpperCase());
+		originalPush(event);
+	};
+	return seen;
+}
+
+const stream = new Stream();
+const seen = capture(stream);
+stream.pushAll(["a", "b"]);
+console.log(seen.join(","), stream.events.join(","));

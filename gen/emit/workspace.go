@@ -67,23 +67,58 @@ func NewPackagePlan(program *compiler.Program, c *checker.Checker, cfg *Config, 
 		}
 		addMod(sf, strings.HasSuffix(sf.FileName(), ".json"))
 	}
-	// Also include JSON files imported via relative paths (even outside pkgDir, e.g. ../package.json).
-	for _, m := range append([]*Module(nil), p.Modules...) {
+	// Also include the files the package's modules import by relative path
+	// from outside pkgDir and outside every other workspace package: JSON
+	// (../package.json) and sources (a test importing ../examples/x.ts or
+	// ../scripts/y.ts), and what those import in turn.
+	var otherDirs []string
+	for j, other := range cfg.Workspace {
+		if j == idx {
+			continue
+		}
+		d := other.Dir
+		if !filepath.IsAbs(d) && cfg.BaseDir != "" {
+			d = filepath.Join(cfg.BaseDir, d)
+		}
+		otherDirs = append(otherDirs, filepath.Clean(d)+string(filepath.Separator))
+	}
+	inOther := func(name string) bool {
+		name = filepath.Clean(name)
+		for _, d := range otherDirs {
+			if strings.HasPrefix(name, d) {
+				return true
+			}
+		}
+		return false
+	}
+	for i := 0; i < len(p.Modules); i++ {
+		m := p.Modules[i]
 		if m.IsJSON {
 			continue
 		}
 		for _, s := range m.File.Statements.Nodes {
-			if !ast.IsImportDeclaration(s) || ast.IsTypeOnlyImportOrExportDeclaration(s) {
+			var spec *ast.Node
+			switch {
+			case ast.IsImportDeclaration(s) && !ast.IsTypeOnlyImportOrExportDeclaration(s):
+				spec = s.AsImportDeclaration().ModuleSpecifier
+			case ast.IsExportDeclaration(s) && !ast.IsTypeOnlyImportOrExportDeclaration(s):
+				spec = s.AsExportDeclaration().ModuleSpecifier
+			}
+			if spec == nil || !ast.IsStringLiteral(spec) || !strings.HasPrefix(spec.Text(), ".") {
 				continue
 			}
-			spec := s.AsImportDeclaration().ModuleSpecifier
-			if spec == nil || !ast.IsStringLiteral(spec) {
+			sym := c.ResolveExternalModuleName(spec)
+			if sym == nil || sym.ValueDeclaration == nil || !ast.IsSourceFile(sym.ValueDeclaration) {
 				continue
 			}
-			if sym := c.ResolveExternalModuleName(spec); sym != nil && sym.ValueDeclaration != nil && ast.IsSourceFile(sym.ValueDeclaration) {
-				if target := sym.ValueDeclaration.AsSourceFile(); strings.HasSuffix(target.FileName(), ".json") {
-					addMod(target, true)
-				}
+			target := sym.ValueDeclaration.AsSourceFile()
+			name := target.FileName()
+			switch {
+			case strings.HasSuffix(name, ".json"):
+				addMod(target, true)
+			case target.IsDeclarationFile || strings.Contains(name, "/node_modules/") || strings.HasPrefix(filepath.Clean(name), pkgDir) || inOther(name):
+			default:
+				addMod(target, false)
 			}
 		}
 	}

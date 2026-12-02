@@ -2664,14 +2664,14 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 			if src.t == "string" && el == "string" {
 				return expr{c: "rt.NewSetFromString(" + src.c + ")", t: t}
 			}
-			if hasPrefix(src.t, "*rt.Iter[") {
-				return expr{c: "rt.NewSet[" + el + "](" + src.c + ".Values()...)", t: t}
-			}
-			if hasPrefix(src.t, "*rt.OrderedSet[") {
+			// (the fast paths when the source's elements are the set's: a
+			// string array for a set of a string union widened to rt.Value
+			// converts element by element)
+			if src.t == "*rt.Iter["+el+"]" || src.t == "*rt.OrderedSet["+el+"]" {
 				return expr{c: "rt.NewSet[" + el + "](" + src.c + ".Values()...)", t: t}
 			}
 			if hasPrefix(src.t, "*rt.Array[") {
-				return expr{c: "rt.NewSet[" + el + "](" + src.c + ".ItemsOrNil()...)", t: t}
+				return expr{c: "rt.NewSet[" + el + "](" + e.coerce(src, "*rt.Array["+el+"]", args[0]) + ".ItemsOrNil()...)", t: t}
 			}
 			return expr{c: "rt.NewSet[" + el + "](rt.IterToSlice[" + el + "](" + src.c + ", func(_v rt.Value) " + el + " { return " + e.coerce(expr{c: "_v", t: Dyn}, el, args[0]) + " })...)", t: t}
 		case "Map":
@@ -3077,6 +3077,19 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 			t := e.goTypeOf(n)
 			if t == "" {
 				t = Dyn
+			}
+			if cls, goCls := e.hookedMethodAt(n); cls != nil && t != Dyn {
+				// A replaceable method read as a value: the instance's
+				// replacement, else its own body (not the hooked method,
+				// which would find a later replacement: the original a
+				// replacement calls).
+				inst := target
+				if isClassInterface(obj.t) {
+					inst = target + ".As_" + goCls + "()"
+				}
+				v := e.fresh("m")
+				return expr{c: "func() " + t + " { " + v + " := " + inst + "; if _f, ok := " + v + ".OverrideGet(" + strconv.Quote(n.Name().Text()) + "); ok { return " +
+					e.coerce(expr{c: "_f", t: Dyn}, t, nil) + " }; return " + v + "." + goProp + "_impl }()", t: t}
 			}
 			return expr{c: target + "." + goProp, t: t}
 		}
