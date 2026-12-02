@@ -493,7 +493,13 @@ func (m *typeMapper) goType(t *checker.Type) string {
 				}
 				continue
 			}
-			if p.Flags&ast.SymbolFlagsOptional != 0 && (pt == "float64" || pt == "string" || pt == "bool") {
+			// A parameter with a default may be omitted too (the function type
+			// TypeScript infers for (a, b = x) => ... has b optional).
+			// (A default the caller fills in is a plain parameter, as in the
+			// function's own Go signature.)
+			defaulted := p.ValueDeclaration != nil && ast.IsParameterDeclaration(p.ValueDeclaration) && p.ValueDeclaration.Initializer() != nil &&
+				m.plan != nil && !m.plan.callerSafeDefault(p.ValueDeclaration.Initializer())
+			if (p.Flags&ast.SymbolFlagsOptional != 0 || defaulted) && (pt == "float64" || pt == "string" || pt == "bool") {
 				pt = "rt.Opt[" + pt + "]"
 			}
 			params = append(params, pt)

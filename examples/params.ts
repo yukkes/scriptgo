@@ -51,3 +51,27 @@ makeAnySignIn("default-any")(3);
 makeAnySignIn("unused")(4, undefined);
 makeAnySignIn("unused")(5, null);
 makeAnySignIn("unused")(6, "given");
+
+// A closure with a default parameter, passed where the parameter is optional
+// or absent: the default applies when it is omitted.
+{
+	type Push = (keyword: string, message: string, at?: string) => void;
+	function walkStringP(v: string, push: Push): void {
+		if (v.length > 1) push("maxLength", "too long");
+	}
+	function walkNumberP(v: number, push: (k: string, m: string) => void): void {
+		if (v <= 0) push("exclusiveMinimum", "expected > 0");
+	}
+	function walkP(path: string, v: unknown, out: { path: string; keyword: string }[]): void {
+		const push = (keyword: string, message: string, at = path) => {
+			out.push({ path: at, keyword });
+		};
+		if (typeof v === "string") walkStringP(v, push);
+		if (typeof v === "number") walkNumberP(v, push);
+		if (typeof v === "object" && v) for (const [k, x] of Object.entries(v)) walkP(`${path}/${k}`, x, out);
+		if (v === null) push("type", "null", "/explicit");
+	}
+	const out: { path: string; keyword: string }[] = [];
+	walkP("", { s: "abc", n: 0, z: null }, out);
+	console.log(JSON.stringify(out));
+}

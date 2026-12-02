@@ -55,8 +55,12 @@ type BindingSpec struct {
 	// ModuleObject marks a package with a Module() function giving the
 	// module object (Node built-ins that register one).
 	ModuleObject bool `json:"moduleObject,omitempty"`
-	dynSet       map[string]bool
-	dynMember    map[string]bool
+	// Default names the Go value that is the module's default export, when
+	// that is an object whose members are called (typebox's default export
+	// is Type): import T from "m"; T.f() calls <Default>.F().
+	Default   string `json:"default,omitempty"`
+	dynSet    map[string]bool
+	dynMember map[string]bool
 }
 
 // UnmarshalJSON accepts either a Go package path string or a full object.

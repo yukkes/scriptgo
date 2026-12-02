@@ -613,6 +613,9 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			return expr{c: "rt.NewObject()", t: Dyn}
 		}
 		goId := ref.spec.Alias + "." + GoExportName(ref.exportName)
+		if ref.isDefault && ref.spec.Default != "" {
+			return expr{c: "rt.Value(" + ref.spec.Alias + "." + ref.spec.Default + ")", t: Dyn}
+		}
 		if strings.HasPrefix(ref.spec.Alias, "ws_") {
 			// A class of another workspace package used as a value: its
 			// constructor function.

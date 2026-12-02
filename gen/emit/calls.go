@@ -760,6 +760,9 @@ func (e *Emitter) boundCall(callee *ast.Node, args []*ast.Node, n *ast.Node, ret
 			} else if ref.spec.dynSet[method] {
 				rtT = Dyn
 			}
+			if ref.isDefault && ref.spec.Default != "" {
+				return expr{c: ref.spec.Alias + "." + ref.spec.Default + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}, true
+			}
 			if ref.isNamespace || ref.isDefault {
 				if e.plan.spiedBound(ref.spec.Package, method) {
 					// Spied on: the member as the module object has it now.
@@ -1154,7 +1157,12 @@ func zeroOf(t string) string {
 // site with the same result as in the callee: it reads only literals and
 // library values, never program declarations, the callee's parameters,
 // locals or this.
-func (e *Emitter) callerSafe(n *ast.Node) bool {
+func (e *Emitter) callerSafe(n *ast.Node) bool { return e.plan.callerSafeDefault(n) }
+
+// callerSafeDefault reports a parameter default the caller can evaluate in
+// its place (literals and library values): such a parameter is a plain Go
+// parameter, filled in at each call.
+func (p *Plan) callerSafeDefault(n *ast.Node) bool {
 	safe := true
 	var visit func(x *ast.Node) bool
 	visit = func(x *ast.Node) bool {
@@ -1175,7 +1183,7 @@ func (e *Emitter) callerSafe(n *ast.Node) bool {
 			// Only library values: a program declaration may live in another
 			// Go package than the caller's, or be unexported there, and the
 			// callee's Go signature must not depend on who calls it.
-			if !e.isLib(e.c.GetSymbolAtLocation(x)) {
+			if !p.isLibSymbol(p.c.GetSymbolAtLocation(x)) {
 				safe = false
 			}
 			return false
