@@ -3118,7 +3118,13 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 		// The end of an optional chain yields undefined past the array's end.
 		return expr{c: "rt.ArrayElem(" + obj.c + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: Dyn}
 	case hasPrefix(obj.t, "*rt.Array["):
-		return expr{c: obj.c + ".At(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: obj.t[len("*rt.Array[") : len(obj.t)-1]}
+		el := obj.t[len("*rt.Array[") : len(obj.t)-1]
+		if want := e.contextualGoType(n); want == "rt.Opt["+el+"]" {
+			// Read where T | undefined is wanted: undefined past the end,
+			// not T's zero value.
+			return expr{c: obj.c + ".AtOpt(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: want}
+		}
+		return expr{c: obj.c + ".At(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: el}
 	case e.m.isString(e.objectType(ea.Expression)):
 		return expr{c: "rt.StrCharAt(" + e.coerce(obj, "string", ea.Expression) + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: "string"}
 	case hasPrefix(obj.t, "*rt.Record[") && e.inChain[n]:

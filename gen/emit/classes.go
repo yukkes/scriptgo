@@ -1,6 +1,7 @@
 package emit
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -25,6 +26,7 @@ type classMethodInfo struct {
 	goName     string
 	paramTypes []string
 	retType    string
+	owner      *ast.Node // the class declaring it
 }
 
 func (e *Emitter) computedMemberKey(nameNode *ast.Node) (goIdent, keyExpr string, ok bool) {
@@ -299,6 +301,10 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		// The most derived object: methods called on this dispatch through it.
 		e.line("\tself %sLike%s", name, tpUse)
 	}
+	if tp == "" && e.plan.hierarchyHooked(n) && e.ancestorsGeneric(n) {
+		// Members the program replaces at run time (hooks.go).
+		e.line("\trt.ScriptgoOverrides")
+	}
 	// A field a program base class already declares with the same Go type
 	// (an abstract field given its value here) is that base field: declaring
 	// it again would leave the base's methods reading their own copy.
@@ -482,6 +488,9 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		msig := e.methodSignature(n, member)
 		if ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
 			e.line("func %s_%s%s(%s)%s {", name, method, tp, msig.params, retSuffix(msig.ret))
+		} else if hooked, fake := e.memberHook(n, member, tp); hooked {
+			e.emitHookedMember(name, method, member, msig, isGet, fake)
+			e.line("func (this *%s) %s_impl(%s)%s {", name, method, msig.params, retSuffix(msig.ret))
 		} else {
 			e.line("func (this *%s%s) %s(%s)%s {", name, tpUse, method, msig.params, retSuffix(msig.ret))
 		}
@@ -520,6 +529,10 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	if tp == "" {
 		e.plan.classFields[name] = cfields
 		e.recordClassMethods(n, name)
+		if e.plan.classHooked(n) {
+			// Replacements arrive through SetField (rt.SetProp, vi.spyOn).
+			e.plan.markDynClass("*" + name)
+		}
 		if n.AsClassDeclaration().HeritageClauses != nil {
 			for _, hc := range n.AsClassDeclaration().HeritageClauses.Nodes {
 				if hc.AsHeritageClause().Token == ast.KindImplementsKeyword {
@@ -610,6 +623,7 @@ func (e *Emitter) recordClassMethods(n *ast.Node, clsName string) {
 					goName:     e.methodName(m),
 					paramTypes: msig.types,
 					retType:    msig.ret,
+					owner:      c,
 				})
 			case ast.IsGetAccessorDeclaration(m):
 				msig := e.methodSignature(c, m)
@@ -858,4 +872,124 @@ func splitTopLevel(s string) []string {
 		}
 	}
 	return append(out, s[start:])
+}
+
+// memberHook reports whether an instance method or getter checks for a
+// replacement before running its body (hooks.go), and whether its class
+// is fake-able.
+func (e *Emitter) memberHook(cls, member *ast.Node, tp string) (hooked, fake bool) {
+	if tp != "" || ast.IsSetAccessorDeclaration(member) || member.Name() == nil || !ast.IsIdentifier(member.Name()) {
+		return false, false
+	}
+	hooked, fake = e.plan.hookedMember(cls, member.Name().Text())
+	if ast.IsGetAccessorDeclaration(member) && !fake {
+		return false, false
+	}
+	return hooked, fake
+}
+
+// emitHookedMember writes method as a check for a replacement of the
+// member, then a call of its body, method_impl, which the caller emits next.
+func (e *Emitter) emitHookedMember(cls, method string, member *ast.Node, msig signature, isGet, fake bool) {
+	tsName := member.Name().Text()
+	e.line("func (this *%s) %s(%s)%s {", cls, method, msig.params, retSuffix(msig.ret))
+	e.emitHookBody(fmt.Sprintf("this.OverrideGet(%q)", tsName), "this."+method+"_impl", tsName, msig, isGet, fake)
+}
+
+// emitHookBody writes the body of a hooked method or function: the
+// replacement lookup gives it (as `_f, ok :=`), the fake-instance check,
+// then impl, its own body.
+func (e *Emitter) emitHookBody(lookup, impl, tsName string, msig signature, isGet, fake bool) {
+	var dynArgs, implArgs []string
+	rest := ""
+	for _, prm := range splitParams(msig.params) {
+		name, typ, _ := strings.Cut(prm, " ")
+		if strings.HasPrefix(typ, "...") {
+			el := typ[3:]
+			if el == Dyn {
+				rest = name
+			} else {
+				e.line("\t_dyn_%s := make([]rt.Value, len(%s))", name, name)
+				e.line("\tfor _i, _v := range %s { _dyn_%s[_i] = %s }", name, name, e.coerce(expr{c: "_v", t: el}, Dyn, nil))
+				rest = "_dyn_" + name
+			}
+			implArgs = append(implArgs, name+"...")
+			continue
+		}
+		dynArgs = append(dynArgs, e.coerce(expr{c: name, t: typ}, Dyn, nil))
+		implArgs = append(implArgs, name)
+	}
+	e.line("\tif _f, ok := %s; ok {", lookup)
+	var res string
+	switch {
+	case isGet:
+		res = "_f"
+	case rest != "":
+		res = "rt.CallDynamic(_f, append([]rt.Value{" + strings.Join(dynArgs, ", ") + "}, " + rest + "...)...)"
+	default:
+		res = "rt.CallDynamic(_f" + commaList(strings.Join(dynArgs, ", ")) + ")"
+	}
+	if msig.ret == "" {
+		e.line("\t\t_ = %s", res)
+		e.line("\t\treturn")
+	} else {
+		e.line("\t\treturn %s", e.coerce(expr{c: res, t: Dyn}, msig.ret, nil))
+	}
+	e.line("\t}")
+	if fake {
+		e.line("\tif this.IsFake() {")
+		if isGet {
+			if msig.ret == "" {
+				e.line("\t\treturn")
+			} else {
+				e.line("\t\treturn %s", e.coerce(expr{c: "rt.Undefined", t: Dyn}, msig.ret, nil))
+			}
+		} else {
+			e.line("\t\trt.MissingMethod(%q)", tsName)
+		}
+		e.line("\t}")
+	}
+	call := impl + "(" + strings.Join(implArgs, ", ") + ")"
+	if msig.ret == "" {
+		e.line("\t%s", call)
+	} else {
+		e.line("\treturn %s", call)
+	}
+	e.line("}")
+	e.line("")
+}
+
+// splitParams splits a Go parameter list ("a string, b func(x, y int)") at
+// its top-level commas.
+func splitParams(params string) []string {
+	var out []string
+	depth, start := 0, 0
+	for i, r := range params {
+		switch r {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		case ',':
+			if depth == 0 {
+				out = append(out, strings.TrimSpace(params[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	if p := strings.TrimSpace(params[start:]); p != "" {
+		out = append(out, p)
+	}
+	return out
+}
+
+// ancestorsGeneric reports whether every program base class of cls is
+// generic: the first non-generic class of a hierarchy embeds rt.ScriptgoOverrides.
+func (e *Emitter) ancestorsGeneric(cls *ast.Node) bool {
+	for b := e.plan.base[cls]; b != nil; b = e.plan.base[b] {
+		if tps := b.TypeParameters(); len(tps) == 0 {
+			return false
+		}
+	}
+	return true
 }

@@ -586,6 +586,9 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	if ref, ok := e.plan.boundSyms[s]; ok {
 		e.useAlias(ref.spec.Alias, ref.spec.Package)
 		if ref.isNamespace {
+			if obj, ok := e.spiedNamespace(n); ok {
+				return expr{c: obj, t: Dyn}
+			}
 			return expr{c: "rt.NewObject()", t: Dyn}
 		}
 		goId := ref.spec.Alias + "." + GoExportName(ref.exportName)
@@ -622,6 +625,9 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	// A namespace import of a program module used as a value: module
 	// namespace objects are not materialized, so it is an empty object.
 	if s != nil && len(s.Declarations) > 0 && ast.IsNamespaceImport(s.Declarations[0]) {
+		if obj, ok := e.spiedNamespace(n); ok {
+			return expr{c: obj, t: Dyn}
+		}
 		return expr{c: "rt.Value(rt.NewObject())", t: Dyn}
 	}
 	if s != nil && len(s.Declarations) > 0 {

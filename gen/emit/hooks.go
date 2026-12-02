@@ -1,0 +1,298 @@
+package emit
+
+import (
+	"fmt"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/checker"
+)
+
+// hookSet is where the program replaces class members at run time, which a
+// Go method cannot follow on its own:
+//
+//   - vi.spyOn(instance, "name") and an assignment to a method through a
+//     double cast ((client as unknown as Private).send = fn): every class
+//     method of that name checks for a replacement (rt.ScriptgoOverrides);
+//   - a value cast to a class it is not an instance of (session as unknown
+//     as AgentSession, an object literal as Model): the class and the
+//     classes its fields hold are "fake-able", every method and getter
+//     answering from the plain object's own members.
+//
+// Classes get the hooks only where the program has such code, so a program
+// without it (Pi itself, as opposed to its tests) compiles as before.
+type hookSet struct {
+	methodNames map[string]bool
+	classes     map[*ast.Node]bool
+	// funcs are module functions spied on through a namespace import
+	// (vi.spyOn(syntaxHighlight, "highlight")): the function checks a
+	// package variable, which the namespace object's member reads and
+	// writes.
+	funcs map[*ast.Node]bool
+}
+
+// hooks computes the hook set once for the whole program (every workspace
+// package shares it: a test in one package replaces members of classes in
+// another).
+func (p *Plan) hooks() *hookSet {
+	if p.ws != nil && p.ws.hooks != nil {
+		return p.ws.hooks
+	}
+	if p.ws == nil && p.hookCache != nil {
+		return p.hookCache
+	}
+	h := &hookSet{methodNames: map[string]bool{}, classes: map[*ast.Node]bool{}, funcs: map[*ast.Node]bool{}}
+	plans := []*Plan{p}
+	if p.ws != nil {
+		plans = p.ws.plans
+	}
+	for _, pl := range plans {
+		for _, m := range pl.Modules {
+			if m.IsJSON {
+				continue
+			}
+			pl.scanHooks(m.File.AsNode(), h)
+		}
+	}
+	// A fake-able class's bases hold its inherited members, and the classes
+	// its fields hold are made from the plain object's nested objects.
+	work := make([]*ast.Node, 0, len(h.classes))
+	for c := range h.classes {
+		work = append(work, c)
+	}
+	for len(work) > 0 {
+		c := work[len(work)-1]
+		work = work[:len(work)-1]
+		var next []*ast.Node
+		if ext := p.extendsExpression(c); ext != nil {
+			next = append(next, p.classDeclsOfType(p.c.GetTypeAtLocation(ext))...)
+		}
+		for _, m := range c.Members() {
+			if ast.IsPropertyDeclaration(m) && !ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) {
+				if s := m.Symbol(); s != nil {
+					next = append(next, p.classDeclsOfType(p.c.GetTypeOfSymbol(s))...)
+				}
+			}
+		}
+		for _, d := range next {
+			if !h.classes[d] {
+				h.classes[d] = true
+				work = append(work, d)
+			}
+		}
+	}
+	if p.ws != nil {
+		p.ws.hooks = h
+	} else {
+		p.hookCache = h
+	}
+	return h
+}
+
+// classDeclsOfType is the program classes t (or a member of the union t)
+// is an instance of.
+func (p *Plan) classDeclsOfType(t *checker.Type) []*ast.Node {
+	if t == nil {
+		return nil
+	}
+	types := []*checker.Type{t}
+	if t.Flags()&checker.TypeFlagsUnion != 0 {
+		types = t.Types()
+	}
+	var out []*ast.Node
+	for _, u := range types {
+		s := u.Symbol()
+		if s == nil {
+			continue
+		}
+		for _, d := range s.Declarations {
+			if ast.IsClassDeclaration(d) && !ast.GetSourceFileOfNode(d).IsDeclarationFile {
+				out = append(out, d)
+			}
+		}
+	}
+	return out
+}
+
+// isDoubleCast reports `x as unknown as T` (or as any), or an object
+// literal cast: a value that is not of the type it is given.
+func isLooseCast(n *ast.Node) bool {
+	n = ast.SkipParentheses(n)
+	if !ast.IsAsExpression(n) {
+		return false
+	}
+	inner := ast.SkipParentheses(n.Expression())
+	if ast.IsObjectLiteralExpression(inner) {
+		// {} as T is a placeholder (a Proxy target), not a stand-in.
+		return len(inner.AsObjectLiteralExpression().Properties.Nodes) > 0
+	}
+	if ast.IsAsExpression(inner) {
+		k := inner.Type().Kind
+		return k == ast.KindUnknownKeyword || k == ast.KindAnyKeyword
+	}
+	return false
+}
+
+func (p *Plan) scanHooks(root *ast.Node, h *hookSet) {
+	var visit func(n *ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		switch {
+		case ast.IsCallExpression(n):
+			callee := n.Expression()
+			args := n.Arguments()
+			if ast.IsPropertyAccessExpression(callee) && callee.Name().Text() == "spyOn" &&
+				ast.IsIdentifier(callee.Expression()) && callee.Expression().Text() == "vi" &&
+				len(args) >= 2 && ast.IsStringLiteral(args[1]) {
+				if fd := p.namespaceFunc(args[0], args[1].Text()); fd != nil {
+					h.funcs[fd] = true
+				} else if len(args) == 2 || !ast.IsStringLiteral(args[2]) {
+					h.methodNames[args[1].Text()] = true
+				}
+			}
+		case ast.IsBinaryExpression(n) && n.AsBinaryExpression().OperatorToken.Kind == ast.KindEqualsToken:
+			left := n.AsBinaryExpression().Left
+			if ast.IsPropertyAccessExpression(left) && p.isLooseCastValue(left.Expression()) {
+				h.methodNames[left.Name().Text()] = true
+			}
+		case ast.IsAsExpression(n) && isLooseCast(n):
+			for _, d := range p.classDeclsOfType(p.c.GetTypeFromTypeNode(n.Type())) {
+				h.classes[d] = true
+			}
+		}
+		n.ForEachChild(visit)
+		return false
+	}
+	root.ForEachChild(visit)
+}
+
+// isLooseCastValue reports an expression that is a loose cast, or a
+// variable initialized with one.
+func (p *Plan) isLooseCastValue(n *ast.Node) bool {
+	n = ast.SkipParentheses(n)
+	if isLooseCast(n) {
+		return true
+	}
+	if !ast.IsIdentifier(n) {
+		return false
+	}
+	s := p.c.GetSymbolAtLocation(n)
+	if s == nil || len(s.Declarations) != 1 {
+		return false
+	}
+	d := s.Declarations[0]
+	return ast.IsVariableDeclaration(d) && d.Initializer() != nil && isLooseCast(d.Initializer())
+}
+
+// hookedMember reports whether the member tsName of class cls checks for a
+// replacement, and whether cls is fake-able.
+func (p *Plan) hookedMember(cls *ast.Node, tsName string) (hooked, fake bool) {
+	h := p.hooks()
+	fake = h.classes[cls]
+	return fake || h.methodNames[tsName], fake
+}
+
+// classHooked reports whether any member of cls, or of a class in its
+// hierarchy, is hooked: the hierarchy's root then embeds rt.ScriptgoOverrides.
+func (p *Plan) classHooked(cls *ast.Node) bool {
+	h := p.hooks()
+	if h.classes[cls] {
+		return true
+	}
+	for _, m := range cls.Members() {
+		if (ast.IsMethodDeclaration(m) || ast.IsGetAccessorDeclaration(m)) && m.Body() != nil && m.Name() != nil &&
+			ast.IsIdentifier(m.Name()) && !ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) && h.methodNames[m.Name().Text()] {
+			return true
+		}
+	}
+	return false
+}
+
+// hierarchyHooked reports whether a class in the hierarchy of cls (its
+// bases and the classes derived from them) is hooked.
+func (p *Plan) hierarchyHooked(cls *ast.Node) bool {
+	root := cls
+	for b := p.base[root]; b != nil; b = p.base[b] {
+		root = b
+	}
+	for decl := range p.classes {
+		r := decl
+		for b := p.base[r]; b != nil; b = p.base[b] {
+			r = b
+		}
+		if r == root && p.classHooked(decl) {
+			return true
+		}
+	}
+	return false
+}
+
+// namespaceModule is the module a namespace import names (import * as ns),
+// given ns used as a value.
+func (p *Plan) namespaceModule(ns *ast.Node) *ast.Symbol {
+	if !ast.IsIdentifier(ns) {
+		return nil
+	}
+	s := p.c.GetSymbolAtLocation(ns)
+	if s == nil || len(s.Declarations) == 0 || !ast.IsNamespaceImport(s.Declarations[0]) {
+		return nil
+	}
+	return p.c.GetAliasedSymbol(s)
+}
+
+// namespaceFunc is the program function the namespace ns exports as name.
+func (p *Plan) namespaceFunc(ns *ast.Node, name string) *ast.Node {
+	mod := p.namespaceModule(ns)
+	if mod == nil {
+		return nil
+	}
+	for _, exp := range p.c.GetExportsOfModule(mod) {
+		if exp.Name != name {
+			continue
+		}
+		if exp.Flags&ast.SymbolFlagsAlias != 0 {
+			if t := p.c.GetAliasedSymbol(exp); t != nil {
+				exp = t
+			}
+		}
+		for _, d := range exp.Declarations {
+			if ast.IsFunctionDeclaration(d) && d.Body() != nil && len(d.TypeParameters()) == 0 &&
+				!ast.GetSourceFileOfNode(d).IsDeclarationFile {
+				return d
+			}
+		}
+	}
+	return nil
+}
+
+// spiedNamespace is the namespace object of a module some of whose functions
+// are spied on: each spied function a member that reads and replaces it.
+func (e *Emitter) spiedNamespace(ns *ast.Node) (string, bool) {
+	mod := e.plan.namespaceModule(ns)
+	if mod == nil {
+		return "", false
+	}
+	h := e.plan.hooks()
+	obj := "rt.NewObject()"
+	found := false
+	for _, exp := range sortedExports(e.c.GetExportsOfModule(mod)) {
+		fd := e.plan.namespaceFunc(ns, exp.Name)
+		if fd == nil || !h.funcs[fd] {
+			continue
+		}
+		owner, prefix := e.plan, ""
+		if e.plan.ws != nil {
+			if o := e.plan.ws.byFile[ast.GetSourceFileOfNode(fd)]; o != nil && o != e.plan {
+				owner, prefix = o, o.wsAlias+"."
+				e.useAlias(o.wsAlias, o.goPackage)
+			}
+		}
+		goName := owner.nameOf(fd)
+		if goName == "" {
+			continue
+		}
+		v := prefix + goName + "_spy"
+		obj += fmt.Sprintf(".DefineAccessor(%q, func() rt.Value { if %s != nil { return %s }; return rt.Value(%s%s_impl) }, func(v rt.Value) { %s = v })",
+			exp.Name, v, v, prefix, goName, v)
+		found = true
+	}
+	return "rt.Value(" + obj + ")", found
+}

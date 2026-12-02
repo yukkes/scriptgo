@@ -1,0 +1,51 @@
+// Members replaced at run time: a method assigned on an instance through a
+// cast, and a plain object standing in for an instance of a class.
+
+class Client {
+	private count = 0;
+	send(command: string): string {
+		this.count++;
+		return `sent ${command} (${this.count})`;
+	}
+	clear(): string {
+		return this.send("clear");
+	}
+}
+
+type ClientPrivate = { send: (command: string) => string };
+
+const client = new Client();
+console.log(client.clear());
+const priv = client as unknown as ClientPrivate;
+const original = priv.send;
+priv.send = (command: string) => `stubbed ${command}`;
+console.log(client.clear());
+priv.send = original;
+console.log(typeof original, client.clear());
+
+class Session {
+	private files: string[] = [];
+	constructor(readonly name: string) {}
+	get title(): string {
+		return `session ${this.name} (${this.files.length} files)`;
+	}
+	get model(): string | undefined {
+		return this.files[0];
+	}
+	describe(): string {
+		return this.title;
+	}
+}
+
+function label(session: Session): string {
+	return `${session.title} / ${session.model ?? "no model"}`;
+}
+
+console.log(label(new Session("real")));
+const fake = { name: "fake", title: "a stand-in" } as unknown as Session;
+console.log(label(fake));
+try {
+	fake.describe();
+} catch (error) {
+	console.log((error as Error).name);
+}

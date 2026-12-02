@@ -227,6 +227,12 @@ func reshape(v Value, t reflect.Type) (reflect.Value, bool) {
 	if !ok {
 		return reflect.Value{}, false
 	}
+	if f, ok := dst.(interface{ MarkFake() }); ok {
+		// Another value cast to a class (an instance of it was returned
+		// as is): an instance whose members are the value's own
+		// (rt.ScriptgoOverrides).
+		f.MarkFake()
+	}
 	switch x := v.(type) {
 	case *Object:
 		for _, k := range x.keys {

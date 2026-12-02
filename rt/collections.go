@@ -46,6 +46,15 @@ func (a *Array[T]) At(i float64) T {
 	return a.Items[n]
 }
 
+// AtOpt reads a[i] as T | undefined: undefined (None) out of range.
+func (a *Array[T]) AtOpt(i float64) Opt[T] {
+	n := int(i)
+	if float64(n) != i || n < 0 || n >= len(a.Items) {
+		return Opt[T]{}
+	}
+	return Some(a.Items[n])
+}
+
 // Set writes a[i], growing the array as JavaScript does.
 func (a *Array[T]) Set(i float64, v T) {
 	n := int(i)

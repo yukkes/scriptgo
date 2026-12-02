@@ -722,7 +722,16 @@ func (e *Emitter) functionDeclaration(n *ast.Node) {
 		defer func() { e.m.eraseTypeParams = savedErase }()
 	}
 	sig := e.signature(n)
-	e.line("func %s%s(%s)%s {", e.plan.nameOf(n), tp, sig.params, retSuffix(sig.ret))
+	name := e.plan.nameOf(n)
+	if tp == "" && e.plan.hooks().funcs[n] {
+		// Spied on through a namespace (hooks.go): name checks name_spy.
+		e.line("var %s_spy rt.Value", name)
+		e.line("")
+		e.line("func %s(%s)%s {", name, sig.params, retSuffix(sig.ret))
+		e.emitHookBody(name+"_spy, "+name+"_spy != nil", name+"_impl", n.Name().Text(), sig, false, false)
+		name += "_impl"
+	}
+	e.line("func %s%s(%s)%s {", name, tp, sig.params, retSuffix(sig.ret))
 	e.emitFuncBody(n, n.Body(), sig)
 	e.line("}")
 	e.line("")

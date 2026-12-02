@@ -25,6 +25,9 @@ type Module struct {
 // Plan holds what every file's emitter needs to know about the others: the
 // modules, and the Go name of each top-level declaration.
 type Plan struct {
+	// hookCache is the program's run-time member replacements (hooks.go)
+	// outside a workspace build.
+	hookCache   *hookSet
 	Modules     []*Module
 	PackageName string
 	Exported    bool

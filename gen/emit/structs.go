@@ -734,6 +734,10 @@ func (p *Plan) EmitTypesFile() string {
 	}
 
 	// Emit GetField/SetField/HasMethod/CallMethod ONLY for program classes that can enter rt.Value.
+	classDeclByName := map[string]*ast.Node{}
+	for decl, name := range p.classes {
+		classDeclByName[name] = decl
+	}
 	for _, clsName := range p.dynClassOrder {
 		rawFields, ok := p.classFields[clsName]
 		if !ok {
@@ -769,6 +773,44 @@ func (p *Plan) EmitTypesFile() string {
 		getters := dedupAccessors(p.classGetters[clsName])
 		setters := dedupAccessors(p.classSetters[clsName])
 
+		// Deduplicate methods by tsName, keeping derived.
+		rawMethods := p.classMethods[clsName]
+		lastM := map[string]int{}
+		for i, m := range rawMethods {
+			lastM[m.tsName] = i
+		}
+		var methods []classMethodInfo
+		for i, m := range rawMethods {
+			if lastM[m.tsName] == i {
+				methods = append(methods, m)
+			}
+		}
+		// Members replaced at run time (hooks.go): methods read and written
+		// through the instance's overrides, and a fake-able class's getters
+		// written by the plain object it is made from.
+		var hookedMethods []classMethodInfo
+		hookedNames := map[string]bool{}
+		if decl := classDeclByName[clsName]; decl != nil && p.classHooked(decl) {
+			for _, m := range methods {
+				// The method's own class emitted it with a hook (hooks.go,
+				// memberHook): never a generic one.
+				if m.owner == nil || m.keyExpr != "" || len(m.owner.TypeParameters()) > 0 {
+					continue
+				}
+				if hooked, _ := p.hookedMember(m.owner, m.tsName); hooked {
+					hookedMethods = append(hookedMethods, m)
+					hookedNames[m.tsName] = true
+				}
+			}
+			if _, fake := p.hookedMember(decl, ""); fake {
+				for _, g := range getters {
+					hookedNames[g.tsName] = true
+				}
+			}
+			for _, st := range setters {
+				delete(hookedNames, st.tsName)
+			}
+		}
 		b.WriteString(fmt.Sprintf("func (s *%s) GetField(name string) (rt.Value, bool) {\n\tswitch name {\n", clsName))
 		for _, f := range fields {
 			val := "s." + f.goName
@@ -783,6 +825,10 @@ func (p *Plan) EmitTypesFile() string {
 				val += ".OptValue()"
 			}
 			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\treturn %s, true\n", g.tsName, val))
+		}
+		for _, m := range hookedMethods {
+			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\tif _f, ok := s.OverrideGet(%q); ok {\n\t\t\treturn _f, true\n\t\t}\n", m.tsName, m.tsName))
+			b.WriteString(fmt.Sprintf("\t\treturn rt.Value(func(args ...rt.Value) rt.Value { _r, _ := s.callImpl(%q, args...); return _r }), true\n", m.tsName))
 		}
 		b.WriteString("\t}\n" + baseDelegate(p, clsName, "get") + "\treturn nil, false\n}\n\n")
 
@@ -800,20 +846,16 @@ func (p *Plan) EmitTypesFile() string {
 			conv := p.convertFieldExpr("v", Dyn, st.typ)
 			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\ts.%s(%s)\n\t\treturn true\n", st.tsName, st.goName, conv))
 		}
+		var overridable []string
+		for name := range hookedNames {
+			overridable = append(overridable, name)
+		}
+		sort.Strings(overridable)
+		for _, name := range overridable {
+			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\ts.OverrideSet(%q, v)\n\t\treturn true\n", name, name))
+		}
 		b.WriteString("\t}\n" + baseDelegate(p, clsName, "set") + "\treturn false\n}\n\n")
 
-		// Deduplicate methods by tsName, keeping derived.
-		rawMethods := p.classMethods[clsName]
-		lastM := map[string]int{}
-		for i, m := range rawMethods {
-			lastM[m.tsName] = i
-		}
-		var methods []classMethodInfo
-		for i, m := range rawMethods {
-			if lastM[m.tsName] == i {
-				methods = append(methods, m)
-			}
-		}
 		if len(methods) > 0 {
 			b.WriteString(fmt.Sprintf("func (s *%s) HasMethod(name string) bool {\n\tswitch name {\n", clsName))
 			var mnames []string
@@ -823,8 +865,7 @@ func (p *Plan) EmitTypesFile() string {
 			b.WriteString("\tcase " + strings.Join(mnames, ", ") + ":\n\t\treturn true\n")
 			b.WriteString("\t}\n" + baseDelegate(p, clsName, "has") + "\treturn false\n}\n\n")
 
-			b.WriteString(fmt.Sprintf("func (s *%s) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {\n\tswitch name {\n", clsName))
-			for _, m := range methods {
+			writeCall := func(m classMethodInfo, suffix string) {
 				b.WriteString(fmt.Sprintf("\tcase %s:\n", methodCaseKey(m)))
 				var callArgs []string
 				variadic := false
@@ -850,7 +891,7 @@ func (p *Plan) EmitTypesFile() string {
 					callArgs = append(callArgs, argVar)
 				}
 				_ = variadic
-				call := fmt.Sprintf("s.%s(%s)", m.goName, strings.Join(callArgs, ", "))
+				call := fmt.Sprintf("s.%s%s(%s)", m.goName, suffix, strings.Join(callArgs, ", "))
 				if m.retType == "" {
 					b.WriteString(fmt.Sprintf("\t\t%s\n\t\treturn rt.Undefined, true\n", call))
 				} else if _, ok := isOptType(m.retType); ok {
@@ -859,7 +900,19 @@ func (p *Plan) EmitTypesFile() string {
 					b.WriteString(fmt.Sprintf("\t\treturn %s, true\n", call))
 				}
 			}
+			b.WriteString(fmt.Sprintf("func (s *%s) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {\n\tswitch name {\n", clsName))
+			for _, m := range methods {
+				writeCall(m, "")
+			}
 			b.WriteString("\t}\n" + baseDelegate(p, clsName, "call") + "\treturn nil, false\n}\n\n")
+			if len(hookedMethods) > 0 {
+				// The replaced methods' own bodies, for the original a spy wraps.
+				b.WriteString(fmt.Sprintf("func (s *%s) callImpl(name string, args ...rt.Value) (rt.Value, bool) {\n\tswitch name {\n", clsName))
+				for _, m := range hookedMethods {
+					writeCall(m, "_impl")
+				}
+				b.WriteString("\t}\n\treturn nil, false\n}\n\n")
+			}
 		}
 	}
 

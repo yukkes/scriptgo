@@ -22,6 +22,8 @@ type wsContext struct {
 	// answer would depend on such a type (an instantiation with consumer
 	// types), because the owner cannot import its dependents.
 	laterHits int
+	// hooks is the program's run-time member replacements (hooks.go).
+	hooks *hookSet
 }
 
 // LinkWorkspace connects the per-package plans of a workspace build. plans
