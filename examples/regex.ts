@@ -57,3 +57,21 @@ console.log(new RegExp("^b", "i").test("Banana"), /x/i.source);
 	for (const [p, f, s] of reCases) console.log(JSON.stringify(p), f, new RegExp(p, f).test(s));
 	console.log("a b c".split(/\s/).length, "x﻿y".replace(/\s/g, "_"));
 }
+
+// Patterns JavaScript rejects (and accepts) as regexp2 would not.
+{
+	const syntaxPats: [string, string][] = [["\\a","u"],["\\a",""],["(?i)a","u"],["(?P<n>a)","u"],["[]",""],["[^]","u"],["a[]b",""],["\\q","u"],["\\-","u"],["[\\-]","u"],["\\/","u"],["(?<n>a)\\k<n>","u"],["\\c","u"],["\\cA","u"],["\\0","u"],["\\01","u"],["a{","u"],["a{",""],["]","u"],["]",""],["{","u"],["\\_","u"],["a{2}","u"],["a{1,}b","u"],["(?:x)(?=y)(?!z)(?<=w)(?<!v)","u"],["[\\d\\-z]","u"],["\\u{1F600}","u"],["\\p{L}","u"]];
+	for (const [p, f] of syntaxPats) {
+		try {
+			console.log(JSON.stringify(p), f, "ok", new RegExp(p, f).test("ab"));
+		} catch {
+			console.log(JSON.stringify(p), f, "ERR");
+		}
+	}
+}
+
+// v-flag class subtraction with a nested class.
+{
+	const marks = /^(?:[\p{Spacing_Mark}--[᜴〮〯]]|[ٟཿ])+$/v;
+	console.log(marks.test("ः"), marks.test("᜴"), /[a[]/u.test("["));
+}

@@ -264,7 +264,8 @@ func escapePatternRune(b *strings.Builder, r rune) {
 func translateJSRegExp(pattern, flags string) string {
 	isV := strings.ContainsRune(flags, 'v')
 	isU := isV || strings.ContainsRune(flags, 'u')
-	if !strings.Contains(pattern, `\p{`) && !strings.Contains(pattern, `\P{`) &&
+	if !strings.Contains(pattern, "[]") && !strings.Contains(pattern, "[^]") && (isU || !hasMeaninglessLetterEscape(pattern)) &&
+		!strings.Contains(pattern, `\p{`) && !strings.Contains(pattern, `\P{`) &&
 		(!isU || !strings.Contains(pattern, `\u{`)) &&
 		(!isV || !strings.Contains(pattern, "--[")) &&
 		(isU || !hasClassEscapeRange(pattern)) &&
@@ -347,6 +348,12 @@ func translateJSRegExp(pattern, flags string) string {
 				i++
 				continue
 			}
+			if !isU && isASCIILetter(next) && strings.IndexByte("dDwWsSbBfnrtvcxukpP", next) < 0 {
+				// Annex B: an escaped letter with no meaning is the letter.
+				b.WriteByte(next)
+				i++
+				continue
+			}
 			if isU && classDepth == 0 && (next == 'b' || next == 'B') {
 				const w = `[A-Za-z0-9_]`
 				if next == 'b' {
@@ -360,6 +367,16 @@ func translateJSRegExp(pattern, flags string) string {
 			b.WriteByte(c)
 			b.WriteByte(next)
 			i++
+			continue
+		}
+		if c == '[' && classDepth == 0 && strings.HasPrefix(pattern[i:], "[]") {
+			b.WriteString(`(?!)`) // the empty class matches nothing
+			i++
+			continue
+		}
+		if c == '[' && classDepth == 0 && strings.HasPrefix(pattern[i:], "[^]") {
+			b.WriteString(`[\s\S]`) // its negation, anything
+			i += 2
 			continue
 		}
 		if c == '[' {
@@ -449,4 +466,18 @@ func jsClassEscape(c byte, isU bool) (string, bool) {
 		return "A-Za-z0-9_", isU
 	}
 	return "", false
+}
+
+// hasMeaninglessLetterEscape reports an escaped letter that is just the
+// letter without u (\a, \q).
+func hasMeaninglessLetterEscape(p string) bool {
+	for i := 0; i+1 < len(p); i++ {
+		if p[i] == '\\' {
+			if isASCIILetter(p[i+1]) && strings.IndexByte("dDwWsSbBfnrtvcxukpP", p[i+1]) < 0 {
+				return true
+			}
+			i++
+		}
+	}
+	return false
 }

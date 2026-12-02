@@ -110,6 +110,9 @@ func NewRegExp(pattern string, flags ...string) *RegExp {
 				opts = opts&^regexp2.ECMAScript | regexp2.Unicode
 			}
 		}
+		if msg := jsRegExpSyntaxError(pattern, strings.ContainsAny(f, "uv"), strings.ContainsRune(f, 'v')); msg != "" {
+			Throw(&Error{Name: "SyntaxError", Message: "Invalid regular expression: /" + pattern + "/" + f + ": " + msg})
+		}
 		translated := translateJSRegExp(pattern, f)
 		c, err := regexp2.Compile(translated, opts)
 		if err != nil {
@@ -425,3 +428,95 @@ func ReplaceArg(groups []Value, offset float64, input string, i int) Value {
 	}
 	return Undefined
 }
+
+// jsRegExpSyntaxError reports what JavaScript rejects in a pattern that
+// regexp2 would accept: groups starting (? other than (?: (?= (?! (?<= (?<!
+// (?<name>, and with u or v, escapes of letters or digits with no meaning
+// (\a, \q, \01), escaped characters other than syntax characters, and
+// lone ] { }.
+func jsRegExpSyntaxError(p string, isU, isV bool) string {
+	inClass := false
+	depth := 0 // nested classes, with v
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		switch {
+		case c == '\\':
+			if i+1 >= len(p) {
+				return "\\ at end of pattern"
+			}
+			n := p[i+1]
+			i++
+			if !isU {
+				continue
+			}
+			switch {
+			case strings.IndexByte("dDwWsSfnrtv", n) >= 0:
+			case n == 'b' || n == 'B':
+			case n == '0':
+				if i+1 < len(p) && p[i+1] >= '0' && p[i+1] <= '9' {
+					return "Invalid decimal escape"
+				}
+			case n >= '1' && n <= '9':
+				if inClass {
+					return "Invalid class escape"
+				}
+			case n == 'c':
+				if i+1 >= len(p) || !isASCIILetter(p[i+1]) {
+					return "Invalid unicode escape"
+				}
+				i++
+			case n == 'x', n == 'u', n == 'p', n == 'P', n == 'k':
+				// Skip a braced or bracketed body (\u{...}, \p{...}, \k<...>).
+				if i+1 < len(p) && (p[i+1] == '{' || p[i+1] == '<') {
+					close := byte('}')
+					if p[i+1] == '<' {
+						close = '>'
+					}
+					if j := strings.IndexByte(p[i+1:], close); j > 0 {
+						i += j + 1
+					}
+				}
+			case n == '-' && inClass:
+			case strings.IndexByte("^$\\.*+?()[]{}|/", n) >= 0:
+			default:
+				return "Invalid escape"
+			}
+		case c == '[' && !inClass:
+			inClass = true
+			if i+1 < len(p) && p[i+1] == '^' {
+				i++
+			}
+			if i+1 < len(p) && p[i+1] == ']' && !isU {
+				// [] and [^] are classes; a ] first is not literal.
+			}
+		case c == '[' && inClass && isV:
+			depth++
+		case c == ']' && inClass && depth > 0:
+			depth--
+		case c == ']' && inClass:
+			inClass = false
+		case inClass:
+		case c == '(' && i+1 < len(p) && p[i+1] == '?':
+			rest := p[i+2:]
+			if !(strings.HasPrefix(rest, ":") || strings.HasPrefix(rest, "=") || strings.HasPrefix(rest, "!") ||
+				strings.HasPrefix(rest, "<=") || strings.HasPrefix(rest, "<!") ||
+				strings.HasPrefix(rest, "<") && strings.Contains(rest, ">")) {
+				return "Invalid group"
+			}
+		case isU && (c == ']' || c == '}'):
+			return "Lone quantifier brackets"
+		case isU && c == '{':
+			j := i + 1
+			for j < len(p) && (p[j] >= '0' && p[j] <= '9' || p[j] == ',') {
+				j++
+			}
+			if j == i+1 || j >= len(p) || p[j] != '}' {
+				return "Incomplete quantifier"
+			}
+			i = j
+		}
+	}
+	return ""
+}
+
+func isASCIILetter(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
