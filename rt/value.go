@@ -208,3 +208,11 @@ func StringToNumber(s string) float64 {
 
 // IsUndefined reports whether v is undefined, which a default value replaces.
 func IsUndefined(v Value) bool { return isUndefined(v) }
+
+// NilAsNull is v, or null when v is a nil pointer (a T | null value).
+func NilAsNull(v Value) Value {
+	if v == nil || isNilPointer(v) {
+		return Null
+	}
+	return v
+}

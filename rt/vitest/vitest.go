@@ -108,6 +108,12 @@ func (a *TestAPI) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
 	case "each", "for":
 		rows := rt.IterValues(arg)
 		spread := name == "each"
+		// it.each spreads a row into the test's arguments only when every
+		// row is an array; the title reads an array row's values either way.
+		allArrays := true
+		for _, row := range rows {
+			allArrays = allArrays && rt.IsArray(row)
+		}
 		return func(args ...rt.Value) rt.Value {
 			if len(args) < 2 {
 				return rt.Undefined
@@ -115,13 +121,15 @@ func (a *TestAPI) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
 			title, fn := rt.ToString(args[0]), args[1]
 			for i, row := range rows {
 				row := row
-				var callArgs []rt.Value
+				items := []rt.Value{row}
 				if spread && rt.IsArray(row) {
-					callArgs = rt.IterValues(row)
-				} else {
-					callArgs = []rt.Value{row}
+					items = rt.IterValues(row)
 				}
-				rest := append([]rt.Value{formatTitle(title, row, callArgs, i), func(ctx ...rt.Value) rt.Value {
+				callArgs := []rt.Value{row}
+				if spread && allArrays {
+					callArgs = items
+				}
+				rest := append([]rt.Value{formatTitle(title, row, items, i), func(ctx ...rt.Value) rt.Value {
 					cargs := callArgs
 					if !spread {
 						cargs = append(append([]rt.Value(nil), callArgs...), ctx...)

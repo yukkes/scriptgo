@@ -204,6 +204,9 @@ type fieldInspector interface {
 // field by field: erased generics and anonymous object literals give one
 // TypeScript type several Go structs.
 func reshape(v Value, t reflect.Type) (reflect.Value, bool) {
+	if b, ok := embeddedBase(v, t); ok {
+		return b, true
+	}
 	if o, ok := v.(optValuer); ok {
 		// An optional value (rt.Opt) passed where any value goes: its value.
 		return toReflect(o.OptValue(), t), true
@@ -273,4 +276,28 @@ func (*Array[T]) adoptArray(v Value) Value {
 		out.Items[i] = As[T](x)
 	}
 	return out
+}
+
+// embeddedBase is the base class instance a subclass instance embeds, when
+// t is that base's pointer type (a subclass struct starts with its base
+// class pointer): an upcast decided at run time.
+func embeddedBase(v Value, t reflect.Type) (reflect.Value, bool) {
+	if t.Kind() != reflect.Pointer || t.Elem().Kind() != reflect.Struct {
+		return reflect.Value{}, false
+	}
+	rv := reflect.ValueOf(v)
+	for depth := 0; depth < 16 && rv.Kind() == reflect.Pointer && !rv.IsNil() && rv.Elem().Kind() == reflect.Struct; depth++ {
+		s := rv.Elem()
+		if s.NumField() == 0 || !s.Type().Field(0).Anonymous {
+			break
+		}
+		rv = s.Field(0)
+		if rv.Type() == t {
+			if rv.IsNil() {
+				break
+			}
+			return rv, true
+		}
+	}
+	return reflect.Value{}, false
 }

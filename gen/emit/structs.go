@@ -1403,6 +1403,21 @@ func fieldCaseKey(f structField) string {
 	return fmt.Sprintf("%q", f.tsName)
 }
 
+// nullNotUndefined reports a union with null and without undefined.
+func nullNotUndefined(t *checker.Type) bool {
+	if t == nil || !t.IsUnion() {
+		return false
+	}
+	null := false
+	for _, m := range t.Types() {
+		if m.Flags()&(checker.TypeFlagsUndefined|checker.TypeFlagsVoid) != 0 {
+			return false
+		}
+		null = null || m.Flags()&checker.TypeFlagsNull != 0
+	}
+	return null
+}
+
 func hasNullMember(t *checker.Type) bool {
 	if t == nil || !t.IsUnion() {
 		return false

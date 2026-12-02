@@ -2120,7 +2120,11 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		case "toPrecision":
 			return expr{c: "rt.NumberToPrecision(" + strings.Join(append([]string{num}, numArgs(0)...), ", ") + ")", t: "string"}, true
 		case "toLocaleString":
-			return expr{c: "rt.NumberToLocaleString(" + num + ")", t: "string"}, true
+			parts := []string{num}
+			for _, a := range args {
+				parts = append(parts, e.coerce(e.expr(a), Dyn, a))
+			}
+			return expr{c: "rt.NumberToLocaleString(" + strings.Join(parts, ", ") + ")", t: "string"}, true
 		case "unref", "ref":
 			return expr{c: num, t: "float64"}, true
 		}

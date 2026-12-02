@@ -771,8 +771,75 @@ func roundDigits(x float64, p int) (string, int) {
 	return string(d), e
 }
 
-// NumberToLocaleString implements Number.prototype.toLocaleString().
-func NumberToLocaleString(n float64, _ ...Value) string { return NumberToString(n) }
+// NumberToLocaleString implements Number.prototype.toLocaleString(locales?,
+// options?) as en-US formats it: digit groups, at most three fraction digits
+// (minimumFractionDigits and maximumFractionDigits change that), rounding
+// half away from zero on the shortest decimal form, as ICU does.
+func NumberToLocaleString(n float64, args ...Value) string {
+	switch {
+	case n != n:
+		return "NaN"
+	case math.IsInf(n, 1):
+		return "∞"
+	case math.IsInf(n, -1):
+		return "-∞"
+	}
+	minFrac, maxFrac := 0, 3
+	if len(args) > 1 && !IsNullish(args[1]) {
+		if v := GetProp(args[1], "minimumFractionDigits"); !IsNullish(v) {
+			minFrac = int(ToNumber(v))
+			if maxFrac < minFrac {
+				maxFrac = minFrac
+			}
+		}
+		if v := GetProp(args[1], "maximumFractionDigits"); !IsNullish(v) {
+			maxFrac = int(ToNumber(v))
+			if minFrac > maxFrac {
+				minFrac = maxFrac
+			}
+		}
+	}
+	neg := n < 0 || n == 0 && math.Signbit(n)
+	digits := strconv.FormatFloat(math.Abs(n), 'f', -1, 64)
+	intPart, frac, _ := strings.Cut(digits, ".")
+	if len(frac) > maxFrac {
+		up := frac[maxFrac] >= '5'
+		frac = frac[:maxFrac]
+		if up {
+			// Add one unit in the last kept place, carrying into the integer.
+			all := []byte(intPart + frac)
+			i := len(all) - 1
+			for ; i >= 0 && all[i] == '9'; i-- {
+				all[i] = '0'
+			}
+			if i < 0 {
+				all = append([]byte{'1'}, all...)
+			} else {
+				all[i]++
+			}
+			intPart, frac = string(all[:len(all)-len(frac)]), string(all[len(all)-len(frac):])
+		}
+	}
+	frac = strings.TrimRight(frac, "0")
+	for len(frac) < minFrac {
+		frac += "0"
+	}
+	var b strings.Builder
+	if neg {
+		b.WriteByte('-')
+	}
+	for i, c := range intPart {
+		if i > 0 && (len(intPart)-i)%3 == 0 {
+			b.WriteByte(',')
+		}
+		b.WriteRune(c)
+	}
+	if frac != "" {
+		b.WriteByte('.')
+		b.WriteString(frac)
+	}
+	return b.String()
+}
 
 // ArrayLastIndexOf implements Array.prototype.lastIndexOf(val, fromIndex?).
 func ArrayLastIndexOf[T any](a *Array[T], val T, from ...float64) float64 {

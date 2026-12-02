@@ -68,6 +68,11 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		if _, ok := isOptType(x.t); ok {
 			return x.c + ".OptValue()"
 		}
+		if strings.HasPrefix(x.t, "*") && n != nil && nullNotUndefined(e.typeOf(n)) {
+			// T | null is a pointer, nil for null: as a dynamic value a nil
+			// pointer reads as undefined.
+			return "rt.NilAsNull(" + x.c + ")"
+		}
 		return x.c
 	case isClassInterface(want) && (isClassPointer(x.t) || isClassInterface(x.t)):
 		// Go converts a class struct pointer, or a derived class's interface,

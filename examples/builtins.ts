@@ -66,3 +66,16 @@ console.log(graphemeSeg.segment("a😀b").containing(2)?.segment);
 for (const x of [0.000012936, 0.02, 2.5, 1.25, 123.456, 0, -0.000001234, 1e21, 99.99, 9.995, 123456789, 5e-7]) {
 	console.log([1, 2, 3, 5, 8].map((p) => x.toPrecision(p)).join(" "));
 }
+
+// Number.prototype.toLocaleString (en-US).
+for (const x of [1234, 1234.5678, 0.0005, 999.9995, -1234567.891, 0, -0, 1e21, 0.1 + 0.2, 1.0005, 12]) {
+	console.log(x.toLocaleString(), x.toLocaleString("en-US", { minimumFractionDigits: 2 }), x.toLocaleString(undefined, { maximumFractionDigits: 0 }));
+}
+
+// A `T | null` result stays null when it becomes a dynamic value.
+interface Found { name: string }
+function find(name: string): Found | null {
+	return name === "x" ? { name } : null;
+}
+const asAny: unknown = find("y");
+console.log(JSON.stringify({ hit: find("x"), miss: find("y") }), asAny === null, String(asAny));
