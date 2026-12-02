@@ -680,7 +680,11 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			if isProxyVariable(d) || e.castWriteLocal(d) {
 				declT = Dyn
 			}
-			if e.missingElementLocal(d) || e.typeofTestedDynRead(d) {
+			if e.typeofTestedDynRead(d) {
+				// Whatever the data holds, wherever it is read.
+				return expr{c: name, t: Dyn}
+			}
+			if e.missingElementLocal(d) {
 				// Undefined while it is tested for undefined; elsewhere the
 				// element type TypeScript gives it.
 				if e.rawMissing || declT == "" || declT == Dyn {

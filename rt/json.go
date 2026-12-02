@@ -2,7 +2,8 @@ package rt
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"errors"
 	"io"
 	"math"
 	"strconv"
@@ -12,70 +13,75 @@ import (
 // JSONParse is JSON.parse(text). It preserves object key insertion order by
 // decoding JSON objects into *Object and JSON arrays into *Array[Value].
 func JSONParse(text string) Value {
-	dec := json.NewDecoder(strings.NewReader(text))
+	// Duplicate names keep the last value and invalid UTF-8 passes through,
+	// as in JS (Go strings may hold any bytes).
+	dec := jsontext.NewDecoder(strings.NewReader(text), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
 	v, err := decodeJSONValue(dec)
-	if err != nil {
-		Throw(&Error{Name: "SyntaxError", Message: err.Error()})
+	if err == nil {
+		// One value only: anything after it but whitespace is an error.
+		if _, err = dec.ReadToken(); err == io.EOF {
+			return v
+		} else if err == nil {
+			err = errors.New("unexpected non-whitespace character after JSON")
+		}
 	}
-	// Ensure no trailing garbage.
-	if tok, err := dec.Token(); err != io.EOF {
-		Throw(&Error{Name: "SyntaxError", Message: "Unexpected token in JSON: " + ToString(tok)})
-	}
-	return v
+	Throw(&Error{Name: "SyntaxError", Message: err.Error()})
+	return nil
 }
 
-func decodeJSONValue(dec *json.Decoder) (Value, error) {
-	tok, err := dec.Token()
+func decodeJSONValue(dec *jsontext.Decoder) (Value, error) {
+	tok, err := dec.ReadToken()
 	if err != nil {
 		return nil, err
 	}
-	return decodeJSONToken(dec, tok)
-}
-
-func decodeJSONToken(dec *json.Decoder, tok json.Token) (Value, error) {
-	switch t := tok.(type) {
-	case nil:
+	switch tok.Kind() {
+	case 'n':
 		return Null, nil
-	case bool:
-		return t, nil
-	case float64:
-		return t, nil
-	case string:
-		return t, nil
-	case json.Delim:
-		switch t {
-		case '[':
-			items := []Value{}
-			for dec.More() {
-				v, err := decodeJSONValue(dec)
-				if err != nil {
-					return nil, err
-				}
-				items = append(items, v)
-			}
-			if _, err := dec.Token(); err != nil {
-				return nil, err
-			}
-			return &Array[Value]{Items: items}, nil
-		case '{':
-			obj := NewObject()
-			for dec.More() {
-				ktok, err := dec.Token()
-				if err != nil {
-					return nil, err
-				}
-				key, _ := ktok.(string)
-				v, err := decodeJSONValue(dec)
-				if err != nil {
-					return nil, err
-				}
-				obj.Put(key, v)
-			}
-			if _, err := dec.Token(); err != nil {
-				return nil, err
-			}
-			return obj, nil
+	case 't':
+		return true, nil
+	case 'f':
+		return false, nil
+	case '"':
+		return tok.String(), nil
+	case '0':
+		// Out of range gives ±Inf, as JSON.parse("1e400") is Infinity.
+		f, err := tok.Float()
+		if err != nil && !errors.Is(err, strconv.ErrRange) {
+			return nil, err
 		}
+		return f, nil
+	case '[':
+		items := []Value{}
+		for dec.PeekKind() != ']' {
+			v, err := decodeJSONValue(dec)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, v)
+		}
+		if _, err := dec.ReadToken(); err != nil {
+			return nil, err
+		}
+		return &Array[Value]{Items: items}, nil
+	case '{':
+		obj := NewObject()
+		for dec.PeekKind() != '}' {
+			ktok, err := dec.ReadToken()
+			if err != nil {
+				return nil, err
+			}
+			// A token is only valid until the next read.
+			key := ktok.String()
+			v, err := decodeJSONValue(dec)
+			if err != nil {
+				return nil, err
+			}
+			obj.Put(key, v)
+		}
+		if _, err := dec.ReadToken(); err != nil {
+			return nil, err
+		}
+		return obj, nil
 	}
 	return Undefined, nil
 }

@@ -3,4 +3,4 @@
 // shim modules do. Nothing here is published under that path.
 module github.com/microsoft/typescript-go/shim/scriptgo
 
-go 1.26
+go 1.27.0
