@@ -43,4 +43,7 @@ func (d *Date) GetMinutes() float64      { return float64(d.t.Minute()) }
 func (d *Date) GetSeconds() float64      { return float64(d.t.Second()) }
 func (d *Date) GetMilliseconds() float64 { return float64(d.t.Nanosecond() / 1e6) }
 func (d *Date) ToISOString() string      { return d.t.UTC().Format("2006-01-02T15:04:05.000Z") }
+
+// ToUTCString is date.toUTCString().
+func (d *Date) ToUTCString() string { return d.t.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT") }
 func (d *Date) JSString() string         { return d.t.Format(time.RFC1123) }

@@ -45,6 +45,9 @@ func PrependListener(event string, fn rt.Value) rt.Value {
 func GetBuiltinModule(string) rt.Value { return rt.Undefined }
 
 // Emit is process.emit.
+// ListenerCount is process.listenerCount(event).
+func ListenerCount(event string) float64 { return emitter.ListenerCount(event) }
+
 func Emit(event string, args ...rt.Value) bool { return emitter.Emit(event, args...) }
 
 // Uptime is process.uptime().

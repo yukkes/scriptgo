@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // Bytes is the shared zero-copy []byte representation for both Uint8Array and
@@ -563,4 +564,95 @@ func (d *TextDecoder) Decode(args ...Value) string {
 		data = data[:cut]
 	}
 	return BytesFromSlice(data, true).ToString(d.Encoding)
+}
+
+// Write is buf.write(string[, offset[, length]][, encoding]): it writes the
+// encoded string at offset, at most length bytes and never part of a UTF-8
+// character, and returns the number of bytes written.
+func (b *Bytes) Write(s string, args ...Value) float64 {
+	enc, nums := "utf8", []int{}
+	for _, a := range args {
+		if str, ok := a.(string); ok {
+			enc = strings.ToLower(str)
+			break
+		}
+		if IsNullish(a) {
+			continue
+		}
+		nums = append(nums, int(ToNumber(a)))
+	}
+	offset := 0
+	if len(nums) > 0 {
+		offset = nums[0]
+	}
+	if offset < 0 || offset > len(b.Data) {
+		Throw(NewRangeError(`The value of "offset" is out of range.`))
+	}
+	room := len(b.Data) - offset
+	if len(nums) > 1 && nums[1] < room {
+		room = max(nums[1], 0)
+	}
+	data := decodeStringBytes(s, enc)
+	if len(data) > room {
+		data = data[:room]
+		if enc == "utf8" || enc == "utf-8" {
+			for len(data) > 0 && !utf8.Valid(data) {
+				data = data[:len(data)-1]
+			}
+		}
+	}
+	return float64(copy(b.Data[offset:], data))
+}
+
+// SetFrom is typedArray.set(source, offset?): it copies an array or typed
+// array into this one at offset.
+func (b *Bytes) SetFrom(src Value, offset ...float64) {
+	off := 0
+	if len(offset) > 0 {
+		off = int(offset[0])
+	}
+	var data []byte
+	if sb, ok := src.(*Bytes); ok {
+		data = sb.Data
+	} else {
+		for _, v := range IterValues(src) {
+			data = append(data, byte(ToInt32(ToNumber(v))))
+		}
+	}
+	if off < 0 || off+len(data) > len(b.Data) {
+		Throw(NewRangeError("offset is out of bounds"))
+	}
+	copy(b.Data[off:], data)
+}
+
+// Signed writes and reads: the two's-complement bytes of the unsigned ones.
+func (b *Bytes) WriteInt8(val float64, offset ...float64) float64 {
+	return b.WriteUInt8(float64(uint8(int8(int64(val)))), offset...)
+}
+func (b *Bytes) WriteInt16LE(val float64, offset ...float64) float64 {
+	return b.WriteUInt16LE(float64(uint16(int16(int64(val)))), offset...)
+}
+func (b *Bytes) WriteInt16BE(val float64, offset ...float64) float64 {
+	return b.WriteUInt16BE(float64(uint16(int16(int64(val)))), offset...)
+}
+func (b *Bytes) WriteInt32LE(val float64, offset ...float64) float64 {
+	return b.WriteUInt32LE(float64(uint32(int32(int64(val)))), offset...)
+}
+func (b *Bytes) WriteInt32BE(val float64, offset ...float64) float64 {
+	return b.WriteUInt32BE(float64(uint32(int32(int64(val)))), offset...)
+}
+func (b *Bytes) ReadInt8(offset ...float64) float64 {
+	return float64(int8(uint8(b.ReadUInt8(offset...))))
+}
+func (b *Bytes) ReadInt16LE(offset ...float64) float64 {
+	return float64(int16(uint16(b.ReadUInt16LE(offset...))))
+}
+func (b *Bytes) ReadInt16BE(offset ...float64) float64 {
+	return float64(int16(uint16(b.ReadUInt16BE(offset...))))
+}
+func (b *Bytes) ReadInt32LE(offset ...float64) float64 {
+	return float64(int32(uint32(b.ReadUInt32LE(offset...))))
+}
+func (b *Bytes) ReadInt32BE(offset ...float64) float64 {
+	return float64(int32(uint32(b.ReadUInt32BE(offset...))))
 }

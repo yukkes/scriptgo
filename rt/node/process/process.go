@@ -169,6 +169,7 @@ func Self() rt.Value {
 			"cwd", Cwd,
 			"exit", Exit,
 			"nextTick", NextTick,
+			"on", On, "once", Once, "off", Off, "emit", Emit, "listenerCount", ListenerCount,
 		).DefineAccessor("exitCode", func() rt.Value { return ExitCode }, func(v rt.Value) { ExitCode = v }).
 			// Code reads these variables directly; tests redefine them
 			// (Object.defineProperty(process, "platform", ...)).

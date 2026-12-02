@@ -1,7 +1,6 @@
 package path
 
 import (
-	"path"
 	"strings"
 
 	"scriptgo/rt"
@@ -31,215 +30,93 @@ var (
 	}()
 )
 
-// ToNamespacedPath is path.toNamespacedPath: the identity on POSIX.
-func ToNamespacedPath(p string) string { return p }
+// ToNamespacedPath is path.toNamespacedPath for the host platform.
+func ToNamespacedPath(p string) string { return Default.ToNamespacedPath(p) }
 
-// winSplit splits a win32 path into its root ("C:\\", "\\\\server\\share\\",
-// "\\" or "") and the rest, with forward slashes turned into backslashes.
-func winSplit(p string) (string, string) {
-	p = strings.ReplaceAll(p, "/", "\\")
-	if len(p) >= 2 && p[1] == ':' {
-		if len(p) >= 3 && p[2] == '\\' {
-			return p[:3], p[3:]
-		}
-		return p[:2], p[2:]
+func (a *API) ToNamespacedPath(p string) string {
+	if a.win {
+		return win32ToNamespacedPath(p)
 	}
-	if strings.HasPrefix(p, "\\\\") {
-		rest := p[2:]
-		parts := strings.SplitN(rest, "\\", 3)
-		if len(parts) >= 2 {
-			root := "\\\\" + parts[0] + "\\" + parts[1] + "\\"
-			if len(parts) == 3 {
-				return root, parts[2]
-			}
-			return root, ""
-		}
-	}
-	if strings.HasPrefix(p, "\\") {
-		return "\\", p[1:]
-	}
-	return "", p
-}
-
-// winClean normalizes the segments of a win32 path.
-func winClean(p string) string {
-	if p == "" {
-		return "."
-	}
-	root, rest := winSplit(p)
-	trailing := strings.HasSuffix(rest, "\\") && rest != ""
-	var out []string
-	for _, seg := range strings.Split(rest, "\\") {
-		switch seg {
-		case "", ".":
-		case "..":
-			if len(out) > 0 && out[len(out)-1] != ".." {
-				out = out[:len(out)-1]
-			} else if root == "" || !strings.HasSuffix(root, "\\") {
-				out = append(out, "..")
-			}
-		default:
-			out = append(out, seg)
-		}
-	}
-	s := root + strings.Join(out, "\\")
-	if s == "" {
-		return "."
-	}
-	if trailing && len(out) > 0 {
-		s += "\\"
-	}
-	return s
+	return p
 }
 
 func (a *API) Join(parts ...string) string {
-	if !a.win {
-		var kept []string
-		for _, p := range parts {
-			if p != "" {
-				kept = append(kept, p)
-			}
-		}
-		if len(kept) == 0 {
-			return "."
-		}
-		return posixNormalize(strings.Join(kept, "/"))
+	if a.win {
+		return win32Join(parts...)
 	}
-	var kept []string
-	for _, p := range parts {
-		if p != "" {
-			kept = append(kept, p)
-		}
-	}
-	if len(kept) == 0 {
-		return "."
-	}
-	return winClean(strings.Join(kept, "\\"))
-}
-
-// posixNormalize is Node's posix normalize: it keeps a trailing slash.
-func posixNormalize(p string) string {
-	if p == "" {
-		return "."
-	}
-	trailing := strings.HasSuffix(p, "/")
-	c := path.Clean(p)
-	if trailing && c != "/" {
-		c += "/"
-	}
-	return c
+	return posixJoin(parts...)
 }
 
 func (a *API) Normalize(p string) string {
 	if a.win {
-		return winClean(p)
+		return win32Normalize(p)
 	}
 	return posixNormalize(p)
 }
 
 func (a *API) IsAbsolute(p string) bool {
-	if !a.win {
-		return strings.HasPrefix(p, "/")
+	if a.win {
+		return win32IsAbsolute(p)
 	}
-	root, _ := winSplit(p)
-	return strings.HasSuffix(root, "\\")
+	return strings.HasPrefix(p, "/")
 }
 
 func (a *API) Resolve(parts ...string) string {
-	if !a.win {
-		return Resolve(parts...)
+	if a.win {
+		return win32Resolve(parts...)
 	}
-	res := ""
-	for i := len(parts) - 1; i >= 0; i-- {
-		if parts[i] == "" {
-			continue
-		}
-		if res == "" {
-			res = parts[i]
-		} else {
-			res = parts[i] + "\\" + res
-		}
-		if a.IsAbsolute(res) {
-			break
-		}
-	}
-	return winClean(res)
+	return posixResolve(parts...)
 }
 
 func (a *API) Dirname(p string) string {
-	if !a.win {
-		if p == "" {
-			return "."
-		}
-		d := path.Dir(strings.TrimRight(p, "/"))
-		if strings.TrimRight(p, "/") == "" {
-			return "/"
-		}
-		return d
+	if a.win {
+		return win32Dirname(p)
 	}
-	root, rest := winSplit(p)
-	rest = strings.TrimRight(rest, "\\")
-	i := strings.LastIndexByte(rest, '\\')
-	if i < 0 {
-		if root != "" {
-			return root
-		}
-		return "."
-	}
-	return root + rest[:i]
+	return posixDirname(p)
 }
 
 func (a *API) Basename(p string, suffix ...string) string {
-	sep := "/"
+	sfx := ""
+	if len(suffix) > 0 {
+		sfx = suffix[0]
+	}
 	if a.win {
-		_, p = winSplit(p)
-		sep = "\\"
+		return basename(p, sfx, win32DriveStart(p), isWinSep)
 	}
-	p = strings.TrimRight(p, sep)
-	if i := strings.LastIndex(p, sep); i >= 0 {
-		p = p[i+1:]
-	}
-	if len(suffix) > 0 && suffix[0] != "" && suffix[0] != p && strings.HasSuffix(p, suffix[0]) {
-		p = strings.TrimSuffix(p, suffix[0])
-	}
-	return p
+	return basename(p, sfx, 0, isPosixSep)
 }
 
 func (a *API) Extname(p string) string {
-	b := a.Basename(p)
-	i := strings.LastIndexByte(b, '.')
-	if i <= 0 {
-		return ""
+	if a.win {
+		return extname(p, win32DriveStart(p), isWinSep)
 	}
-	return b[i:]
+	return extname(p, 0, isPosixSep)
 }
 
 func (a *API) Relative(from, to string) string {
-	if !a.win {
-		return Relative(from, to)
+	if a.win {
+		return win32Relative(from, to)
 	}
-	f := strings.Split(strings.TrimRight(a.Resolve(from), "\\"), "\\")
-	t := strings.Split(strings.TrimRight(a.Resolve(to), "\\"), "\\")
-	i := 0
-	for i < len(f) && i < len(t) && strings.EqualFold(f[i], t[i]) {
-		i++
-	}
-	var out []string
-	for range f[i:] {
-		out = append(out, "..")
-	}
-	out = append(out, t[i:]...)
-	return strings.Join(out, "\\")
+	return posixRelative(from, to)
 }
 
 func (a *API) Parse(p string) *ParsedPath {
-	if !a.win {
-		return Parse(p)
+	if a.win {
+		return win32Parse(p)
 	}
-	root, _ := winSplit(p)
-	base := a.Basename(p)
-	ext := a.Extname(p)
-	return &ParsedPath{Root: root, Dir: a.Dirname(p), Base: base, Ext: ext, Name: strings.TrimSuffix(base, ext)}
+	return posixParse(p)
+}
+
+// Format is path.format(pathObject).
+func (a *API) Format(obj rt.Value) string {
+	field := func(k string) string {
+		v := rt.GetProp(obj, k)
+		if rt.IsNullish(v) {
+			return ""
+		}
+		return rt.ToString(v)
+	}
+	return format(a.Sep, field("root"), field("dir"), field("base"), field("name"), field("ext"))
 }
 
 func strArgs(args []rt.Value) []string {
@@ -268,7 +145,7 @@ func (a *API) SetField(string, rt.Value) bool { return false }
 
 func (a *API) HasMethod(name string) bool {
 	switch name {
-	case "join", "normalize", "isAbsolute", "resolve", "dirname", "basename", "extname", "relative", "parse", "toNamespacedPath":
+	case "join", "normalize", "isAbsolute", "resolve", "dirname", "basename", "extname", "relative", "parse", "toNamespacedPath", "format":
 		return true
 	}
 	return false
@@ -302,7 +179,12 @@ func (a *API) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
 	case "parse":
 		return a.Parse(arg(0)), true
 	case "toNamespacedPath":
-		return arg(0), true
+		return a.ToNamespacedPath(arg(0)), true
+	case "format":
+		if len(args) == 0 {
+			return nil, false
+		}
+		return a.Format(args[0]), true
 	}
 	return nil, false
 }

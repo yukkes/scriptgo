@@ -164,15 +164,16 @@ func TestStreamReadlineTTYAndHTTP(t *testing.T) {
 		r.WriteHead(200, rt.NewObject("Content-Type", "text/plain"))
 		r.End("hello from node:http")
 	})
-	srv.Listen(0)
-	defer srv.Close()
-	if srv.Addr == "" {
-		t.Fatal("expected bound listen addr")
-	}
 	var body string
 	runLoop(func() {
+		srv.Listen(0)
+		if srv.Addr == "" {
+			t.Fatal("expected bound listen addr")
+		}
 		res := rt.Await(nodefetch.Fetch("http://" + srv.Addr + "/"))
 		body = rt.Await(res.Text())
+		// A listening server keeps the loop alive, as in Node.
+		srv.Close()
 	})
 	if body != "hello from node:http" {
 		t.Fatalf("unexpected http body: %q", body)

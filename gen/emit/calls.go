@@ -1604,6 +1604,14 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 					return expr{c: "rt.PromiseRace[" + el + "](" + arr.c + ")", t: "*rt.Promise[" + el + "]"}, true
 				}
 				return expr{c: "rt.PromiseRaceDyn(" + arr.c + ")", t: "*rt.Promise[rt.Value]"}, true
+			case "withResolvers":
+				inner := Dyn
+				if ta := n.AsCallExpression().TypeArguments; ta != nil && len(ta.Nodes) == 1 {
+					if t := e.m.goType(e.c.GetTypeFromTypeNode(ta.Nodes[0])); t != "" {
+						inner = t
+					}
+				}
+				return expr{c: "rt.PromiseWithResolvers[" + inner + "]()", t: Dyn}, true
 			case "allSettled":
 				arr := e.expr(args[0])
 				if hasPrefix(arr.t, "*rt.Array[*rt.Promise[") {
@@ -1976,6 +1984,16 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: b + ".IndexOf(" + strings.Join(extra, ", ") + ")", t: "float64"}, true
 		case "fill":
 			return expr{c: b + ".Fill(" + strings.Join(numArgs(0), ", ") + ")", t: "*rt.Bytes"}, true
+		case "writeInt8", "writeInt16LE", "writeInt16BE", "writeInt32LE", "writeInt32BE":
+			return expr{c: b + ".W" + method[1:] + "(" + strings.Join(numArgs(0), ", ") + ")", t: "float64"}, true
+		case "readInt8", "readInt16LE", "readInt16BE", "readInt32LE", "readInt32BE":
+			return expr{c: b + ".R" + method[1:] + "(" + strings.Join(numArgs(0), ", ") + ")", t: "float64"}, true
+		case "write":
+			return expr{c: b + ".Write(" + strArg(0) + commaList(e.variadicArgs(args[1:], Dyn, n)) + ")", t: "float64"}, true
+		case "set":
+			extra := []string{e.coerce(e.expr(args[0]), Dyn, args[0])}
+			extra = append(extra, numArgs(1)...)
+			return expr{c: b + ".SetFrom(" + strings.Join(extra, ", ") + ")"}, true
 		}
 		e.fail(n, "Bytes method "+method)
 	}
@@ -2100,6 +2118,8 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: d + ".GetMilliseconds()", t: "float64"}, true
 		case "toISOString":
 			return expr{c: d + ".ToISOString()", t: "string"}, true
+		case "toUTCString":
+			return expr{c: d + ".ToUTCString()", t: "string"}, true
 		case "toString":
 			return expr{c: d + ".JSString()", t: "string"}, true
 		case "toLocaleString":

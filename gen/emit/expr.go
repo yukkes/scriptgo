@@ -640,6 +640,14 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			return expr{c: map[string]string{"encodeURIComponent": "rt.EncodeURIComponent", "decodeURIComponent": "rt.DecodeURIComponent", "encodeURI": "rt.EncodeURI", "decodeURI": "rt.DecodeURI"}[n.Text()], t: "func(string) string"}
 		}
 	}
+	if (n.Text() == "__dirname" || n.Text() == "__filename") && (e.isLib(s) || s == nil || len(s.Declarations) == 0 || e.plan.external(s.Declarations[0])) {
+		// CommonJS's module path globals (vitest defines them in ESM too):
+		// the source file's path, as import.meta.dirname/filename.
+		if n.Text() == "__dirname" {
+			return expr{c: strconv.Quote(filepath.Dir(e.sf.FileName())), t: "string"}
+		}
+		return expr{c: strconv.Quote(e.sf.FileName()), t: "string"}
+	}
 	if n.Text() == "Reflect" && e.isLib(s) {
 		return expr{c: "rt.Reflect", t: Dyn}
 	}

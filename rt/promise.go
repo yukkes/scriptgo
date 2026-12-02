@@ -594,3 +594,12 @@ func OnSettled(v Value, fn func(res Value, rejected bool)) bool {
 	pa.onSettledAny(func() { fn(pa.settledAny()) })
 	return true
 }
+
+// PromiseWithResolvers is Promise.withResolvers(): { promise, resolve, reject }.
+func PromiseWithResolvers[T any]() Value {
+	var resolve, reject func(...Value)
+	p := NewPromiseExecutor[T](func(res func(...Value), rej func(...Value)) { resolve, reject = res, rej })
+	return NewObject("promise", p,
+		"resolve", func(args ...Value) Value { resolve(args...); return Undefined },
+		"reject", func(args ...Value) Value { reject(args...); return Undefined })
+}
