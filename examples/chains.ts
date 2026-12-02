@@ -34,3 +34,28 @@ console.log(callback?.(2));
 
 const config: { title?: string } = { title: "pi" };
 console.log(config.title?.toUpperCase(), ({} as { title?: string }).title?.length);
+
+// Optional chains and conditional assignments written as if statements:
+// the object is evaluated once and the rest only when it is there.
+{
+	interface Node2 { name: string; next?: Node2; visit?: () => void }
+	let calls = 0;
+	const get = (n: Node2 | undefined) => {
+		calls++;
+		return n;
+	};
+	const tail: Node2 = { name: "tail", visit: () => console.log("visited tail") };
+	const head: Node2 = { name: "head", next: tail };
+	const n1 = get(head)?.next?.name;
+	const n2 = get(tail)?.next?.name;
+	get(tail)?.visit?.();
+	get(head)?.visit?.();
+	function nextName(n?: Node2): string | undefined {
+		return get(n)?.next?.name;
+	}
+	let label = "none";
+	label = get(undefined)?.name ?? "fallback";
+	let count = 0;
+	count = calls > 3 ? calls : -1;
+	console.log(n1, n2, nextName(head), nextName(undefined), label, count, calls);
+}

@@ -3,6 +3,7 @@ package emit
 import (
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/checker"
@@ -13,6 +14,17 @@ func (e *Emitter) statement(n *ast.Node) {
 	switch {
 	case ast.IsVariableStatement(n):
 		e.variableStatement(n)
+	case ast.IsExpressionStatement(n) && ast.IsOptionalChain(ast.SkipParentheses(n.Expression())):
+		// x?.f(): if v := x; v != nil { v.f() }.
+		x := ast.SkipParentheses(n.Expression())
+		v, lp := e.lowered(x)
+		if lp == nil || lp.t != "" {
+			e.line("%s", e.simpleStatement(n.Expression()))
+			break
+		}
+		_ = v
+		e.ifHeads(lp.heads, func() { e.line("%s", lp.keep) })
+	case ast.IsExpressionStatement(n) && e.lowerAssignment(n.Expression()):
 	case ast.IsExpressionStatement(n):
 		e.line("%s", e.simpleStatement(n.Expression()))
 	case ast.IsReturnStatement(n):
@@ -213,10 +225,11 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 		}
 		if init := d.Initializer(); init != nil && e.lowersToIf(init) && !(t == Dyn && (e.missingElementLocal(d) || e.typeofTestedDynRead(d))) && !e.castWriteLocal(d) && !e.refersTo(init, sym) {
 			// cond ? a : b as statements: if cond { x = a } else { x = b }.
-			if !top && !e.predeclared[d] {
+			fresh := !top && !e.predeclared[d]
+			if fresh {
 				e.line("var %s %s", name, t)
 			}
-			e.assignLowered(name, t, init)
+			e.assignLoweredTo(name, t, init, fresh)
 		} else if init != nil {
 			var v string
 			if t == Dyn && e.missingElementLocal(d) {
@@ -669,11 +682,7 @@ func (e *Emitter) emitReturn(n *ast.Node) {
 			val = e.returnExpr(v, x, n, ret)
 			break
 		}
-		e.line("if %s {", lp.head)
-		e.indent++
-		e.emitReturnValue(e.returnExpr(expr{c: lp.keep, t: lp.t}, x, n, ret))
-		e.indent--
-		e.line("}")
+		e.ifHeads(lp.heads, func() { e.emitReturnValue(e.returnExpr(expr{c: lp.keep, t: lp.t}, x, n, ret)) })
 		val = e.returnExpr(expr{c: lp.right, t: lp.t}, x, n, ret)
 	default:
 		val = e.returnValue(x, n, ret)
@@ -1568,6 +1577,9 @@ func (e *Emitter) lowersToIf(init *ast.Node) bool {
 }
 
 func isLogicalExpr(x *ast.Node) bool {
+	if ast.IsOptionalChain(x) {
+		return true
+	}
 	if !ast.IsBinaryExpression(x) {
 		return false
 	}
@@ -1592,6 +1604,12 @@ func (e *Emitter) lowered(x *ast.Node) (expr, *logicalParts) {
 // assignLowered writes target = x as statements, a conditional expression
 // (nested ones too) as if/else.
 func (e *Emitter) assignLowered(target, t string, x *ast.Node) {
+	e.assignLoweredTo(target, t, x, false)
+}
+
+// assignLoweredTo is assignLowered; declared says target was just declared
+// (holding its type's Go zero value).
+func (e *Emitter) assignLoweredTo(target, t string, x *ast.Node, declared bool) {
 	x = ast.SkipParentheses(x)
 	if !ast.IsConditionalExpression(x) {
 		v, lp := e.lowered(x)
@@ -1599,10 +1617,20 @@ func (e *Emitter) assignLowered(target, t string, x *ast.Node) {
 			e.line("%s = %s", target, e.coerce(v, t, x))
 			return
 		}
-		e.line("if %s {", lp.head)
-		e.line("\t%s = %s", target, e.coerce(expr{c: lp.keep, t: lp.t}, t, x))
+		keep := e.coerce(expr{c: lp.keep, t: lp.t}, t, x)
+		right := e.coerce(expr{c: lp.right, t: lp.t}, t, x)
+		if lp.zeroRight {
+			// The chain's undefined first, then the value where it is there.
+			if !declared || t == Dyn || right != zeroOf(t) {
+				e.line("%s = %s", target, right)
+			}
+			e.ifHeads(lp.heads, func() { e.line("%s = %s", target, keep) })
+			return
+		}
+		e.line("if %s {", lp.heads[0])
+		e.line("\t%s = %s", target, keep)
 		e.line("} else {")
-		e.line("\t%s = %s", target, e.coerce(expr{c: lp.right, t: lp.t}, t, x))
+		e.line("\t%s = %s", target, right)
 		e.line("}")
 		return
 	}
@@ -1611,14 +1639,69 @@ func (e *Emitter) assignLowered(target, t string, x *ast.Node) {
 		ce := x.AsConditionalExpression()
 		e.line("%s %s {", kw, e.condition(ce.Condition))
 		e.indent++
-		e.assignLowered(target, t, ce.WhenTrue)
+		e.assignLoweredTo(target, t, ce.WhenTrue, false)
 		e.indent--
 		kw = "} else if"
 		x = ast.SkipParentheses(ce.WhenFalse)
 	}
 	e.line("} else {")
 	e.indent++
-	e.assignLowered(target, t, x)
+	e.assignLoweredTo(target, t, x, false)
 	e.indent--
 	e.line("}")
+}
+
+// lowerAssignment writes x = c ? a : b (or a &&, || or ?? expression, or
+// an optional chain) to a plain variable as an if statement; false when the
+// statement is not one.
+func (e *Emitter) lowerAssignment(x *ast.Node) bool {
+	x = ast.SkipParentheses(x)
+	if !ast.IsBinaryExpression(x) || x.AsBinaryExpression().OperatorToken.Kind != ast.KindEqualsToken {
+		return false
+	}
+	be := x.AsBinaryExpression()
+	if !ast.IsIdentifier(be.Left) || !e.lowersToIf(be.Right) {
+		return false
+	}
+	// Only where the store is a plain Go assignment to the variable.
+	const mark = "\x00value"
+	t := e.lvalueType(be.Left)
+	saved := e.storeT
+	e.storeT = ""
+	store := e.store(be.Left, func(string) string { return mark })
+	if e.storeT != "" {
+		t = e.storeT
+	}
+	e.storeT = saved
+	name, ok := strings.CutSuffix(store, " = "+mark)
+	if !ok || !isGoIdent(name) || t == "" {
+		return false
+	}
+	e.assignLowered(name, t, be.Right)
+	return true
+}
+
+func isGoIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if !(r == '_' || unicode.IsLetter(r) || i > 0 && unicode.IsDigit(r)) {
+			return false
+		}
+	}
+	return true
+}
+
+// ifHeads writes body inside nested if statements, one per condition.
+func (e *Emitter) ifHeads(heads []string, body func()) {
+	for _, h := range heads {
+		e.line("if %s {", h)
+		e.indent++
+	}
+	body()
+	for range heads {
+		e.indent--
+		e.line("}")
+	}
 }

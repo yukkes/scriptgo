@@ -1647,16 +1647,22 @@ func (e *Emitter) logical(n *ast.Node) expr {
 	right := e.coerce(rightExpr, t, be.Right)
 	// A statement writing this to a variable or returning it uses the parts
 	// as an if statement (assignLowered, emitReturn).
-	e.lastLogical = &logicalParts{node: n, head: v + " := " + left.c + "; " + test, keep: keep, right: right, t: t}
+	e.lastLogical = &logicalParts{node: n, heads: []string{v + " := " + left.c + "; " + test}, keep: keep, right: right, t: t}
 	return expr{c: "func() " + t + " { if " + v + " := " + left.c + "; " + test + " { return " + keep + " }; return " + right + " }()", t: t}
 }
 
 // logicalParts are the pieces of a &&, || or ?? expression written as
 // if head { keep } else { right }, all values of type t.
 type logicalParts struct {
-	node              *ast.Node
-	head, keep, right string
-	t                 string
+	node *ast.Node
+	// heads are the conditions, each an if statement inside the one before
+	// (an optional chain a?.b?.c has one per ?.).
+	heads       []string
+	keep, right string
+	t           string
+	// zeroRight: right is the type's undefined, a constant (a chain that
+	// stops), so it may be written before the conditions.
+	zeroRight bool
 }
 
 func (e *Emitter) canCoerce(from, want string) bool {
@@ -1811,23 +1817,28 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 	}
 	object := root.Expression()
 	var obj expr
+	var innerParts *logicalParts
 	if ast.IsOptionalChain(object) {
+		e.lastLogical = nil
 		obj = e.optionalChain(object)
+		if lp := e.lastLogical; lp != nil && lp.node == object && lp.t == obj.t {
+			innerParts = lp
+		}
 	} else {
 		obj = e.maybeMissing(object)
 	}
 	v := e.fresh("v")
-	var test string
+	var test, present string
 	presetVal := expr{c: v, t: obj.t}
 	switch {
 	case nilable(obj.t) || e.plan.unionOf(obj.t) != nil:
-		test = v + " == nil"
+		test, present = v+" == nil", v+" != nil"
 	case func() bool { _, ok := isOptType(obj.t); return ok }():
 		inner, _ := isOptType(obj.t)
-		test = "!" + v + ".Ok"
+		test, present = "!"+v+".Ok", v+".Ok"
 		presetVal = expr{c: v + ".V", t: inner}
 	case obj.t == Dyn:
-		test = "rt.IsNullish(" + v + ")"
+		test, present = "rt.IsNullish("+v+")", "!rt.IsNullish("+v+")"
 	}
 	e.preset[object] = presetVal
 	e.plainRoot[root] = true
@@ -1882,6 +1893,14 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 			zero = " " + zeroOf(t)
 		}
 	}
+	// A statement using the chain writes it as if v := obj; present { ... }.
+	keep := strings.TrimPrefix(body, "return ")
+	heads := []string{v + " := " + obj.c + "; " + present}
+	if innerParts != nil {
+		// a?.b?.c: the inner chain's conditions, then this one on its value.
+		heads = append(append([]string(nil), innerParts.heads...), v+" := "+innerParts.keep+"; "+present)
+	}
+	e.lastLogical = &logicalParts{node: n, heads: heads, keep: keep, right: strings.TrimSpace(zero), t: t, zeroRight: true}
 	return expr{c: "func()" + ret + " { " + v + " := " + obj.c + "; if " + test + " { return" + zero + " }; " + body + " }()", t: t}
 }
 
