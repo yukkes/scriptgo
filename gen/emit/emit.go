@@ -101,6 +101,9 @@ type Emitter struct {
 	plainRoot   map[*ast.Node]bool
 	inChain     map[*ast.Node]bool
 	predeclared map[*ast.Node]bool
+	// nsObjs names the cached namespace object of each module used as a
+	// value in this file (one object per module, as in JS).
+	nsObjs map[*ast.Symbol]string
 }
 
 // New prepares an emitter for one module of the plan.

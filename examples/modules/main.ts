@@ -11,3 +11,9 @@ console.log(describeAll(shapes), area(shapes[1]!).toFixedLike);
 console.log(text.shout("modules"), text.helper(), label, renamedLocal);
 console.log("count", counter.next(), counter.next());
 console.log(wrap("ok"), textNs.shout("ns"), re.textNs.shout("nested"), new shapesNs.Circle(3).radius, new ReCircle(4).radius);
+
+// A namespace import used as a value: one object per module, its exports as
+// members.
+const registry: Record<string, unknown> = { text, again: text };
+const ns = registry.text as Record<string, unknown>;
+console.log(registry.text === registry.again, Object.keys(ns).sort().join(","), (ns.shout as (s: string) => string)("dyn"));

@@ -300,6 +300,11 @@ func (p *Plan) namespaceModule(ns *ast.Node) *ast.Symbol {
 		return nil
 	}
 	s := p.c.GetSymbolAtLocation(ns)
+	if ns.Parent != nil && ast.IsShorthandPropertyAssignment(ns.Parent) {
+		if vs := p.c.GetShorthandAssignmentValueSymbol(ns.Parent); vs != nil {
+			s = vs
+		}
+	}
 	if s == nil || len(s.Declarations) == 0 || !ast.IsNamespaceImport(s.Declarations[0]) {
 		return nil
 	}

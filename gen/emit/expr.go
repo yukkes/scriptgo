@@ -617,7 +617,7 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	if ref, ok := e.plan.boundSyms[s]; ok {
 		e.useAlias(ref.spec.Alias, ref.spec.Package)
 		if ref.spec.ModuleObject && (ref.isNamespace ||
-			ref.isDefault && len(e.c.GetSignaturesOfType(e.c.GetTypeAtLocation(n), checker.SignatureKindCall)) == 0) {
+			ref.isDefault && ref.spec.Default == "" && len(e.c.GetSignaturesOfType(e.c.GetTypeAtLocation(n), checker.SignatureKindCall)) == 0) {
 			// The module object, one per module (so a member replaced on it
 			// is seen by calls through it).
 			return expr{c: ref.spec.Alias + ".Module()", t: Dyn}
@@ -625,6 +625,9 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		if ref.isNamespace {
 			if obj, ok := e.spiedNamespace(n); ok {
 				return expr{c: obj, t: Dyn}
+			}
+			if strings.HasPrefix(ref.spec.Alias, "ws_") {
+				return expr{c: e.namespaceObject(n), t: Dyn}
 			}
 			return expr{c: "rt.NewObject()", t: Dyn}
 		}
@@ -668,7 +671,7 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		if obj, ok := e.spiedNamespace(n); ok {
 			return expr{c: obj, t: Dyn}
 		}
-		return expr{c: "rt.Value(rt.NewObject())", t: Dyn}
+		return expr{c: e.namespaceObject(n), t: Dyn}
 	}
 	if s != nil && len(s.Declarations) > 0 {
 		if ic := s.Declarations[0]; ast.IsImportClause(ic) && ic.Parent != nil && ast.IsImportDeclaration(ic.Parent) {
@@ -2511,4 +2514,117 @@ func (e *Emitter) dynUpdate(operand *ast.Node, target expr, op string, post bool
 		return "func() float64 { " + v + " := rt.ToNumber(" + target.c + "); " + target.c + " = " + v + " + " + delta + "; return " + ret + " }()", true
 	}
 	return "", false
+}
+
+// namespaceObject is the module namespace object of a namespace import
+// (import * as ns) used as a value: each value export of the module as a
+// member, a `let` read live through an accessor. An export the converter
+// cannot give as a value (a generic function) is left out.
+func (e *Emitter) namespaceObject(ns *ast.Node) string {
+	mod := e.plan.namespaceModule(ns)
+	if mod == nil {
+		return "rt.Value(rt.NewObject())"
+	}
+	if name, ok := e.nsObjs[mod]; ok {
+		return name + "()"
+	}
+	if e.nsObjs == nil {
+		e.nsObjs = map[*ast.Symbol]string{}
+	}
+	name := fmt.Sprintf("ns%d_%s", len(e.nsObjs)+1, e.module.InitFunc)
+	e.nsObjs[mod] = name
+	e.pkgLines = append(e.pkgLines, "var "+name+"_v rt.Value", "",
+		"func "+name+"() rt.Value {", "\tif "+name+"_v == nil {", "\t\t"+name+"_v = "+e.namespaceValue(mod), "\t}", "\treturn "+name+"_v", "}", "")
+	return name + "()"
+}
+
+func (e *Emitter) namespaceValue(mod *ast.Symbol) string {
+	var pairs []string
+	var accessors strings.Builder
+	for _, exp := range sortedExports(e.c.GetExportsOfModule(mod)) {
+		target := exp
+		if target.Flags&ast.SymbolFlagsAlias != 0 {
+			target = e.c.GetAliasedSymbol(target)
+		}
+		if target == nil || target.Flags&ast.SymbolFlagsValue == 0 {
+			continue
+		}
+		decl := target.ValueDeclaration
+		if decl == nil || decl.Name() == nil || !ast.IsIdentifier(decl.Name()) || ast.GetSourceFileOfNode(decl).IsDeclarationFile {
+			continue
+		}
+		if ast.IsFunctionDeclaration(decl) && len(decl.TypeParameters()) > 0 {
+			continue
+		}
+		code, ok := e.foreignValueOf(decl)
+		if !ok {
+			code, ok = e.tryValueOf(decl.Name())
+		}
+		if !ok {
+			continue
+		}
+		if ast.IsClassDeclaration(decl) {
+			// Code that gets the class from the namespace uses its instances
+			// dynamically.
+			owner := e.plan
+			if e.plan.ws != nil {
+				if o := e.plan.ws.byFile[ast.GetSourceFileOfNode(decl)]; o != nil {
+					owner = o
+				}
+			}
+			if cls := owner.classes[decl]; cls != "" && !strings.ContainsRune(cls, '[') {
+				owner.markDynClass("*" + cls)
+			}
+		}
+		if ast.IsVariableDeclaration(decl) && decl.Parent != nil && decl.Parent.Flags&ast.NodeFlagsConst == 0 {
+			fmt.Fprintf(&accessors, ".DefineAccessor(%q, func() rt.Value { return %s }, nil)", exp.Name, code)
+			continue
+		}
+		pairs = append(pairs, strconv.Quote(exp.Name), code)
+	}
+	return "rt.Value(rt.NewObject(" + strings.Join(pairs, ", ") + ")" + accessors.String() + ")"
+}
+
+// tryValueOf is the declaration name n read as a dynamic value, or false
+// when the converter cannot give it as one.
+func (e *Emitter) tryValueOf(n *ast.Node) (code string, ok bool) {
+	saved := len(e.Unsupported)
+	defer func() {
+		if r := recover(); r != nil {
+			e.Unsupported = e.Unsupported[:saved]
+			code, ok = "", false
+		}
+	}()
+	v := e.identifier(n)
+	return e.coerce(v, Dyn, n), true
+}
+
+// foreignValueOf is the value of a declaration of another workspace package
+// (a function, a class's constructor, a variable), qualified by its package.
+func (e *Emitter) foreignValueOf(decl *ast.Node) (string, bool) {
+	if e.plan.ws == nil {
+		return "", false
+	}
+	owner := e.plan.ws.byFile[ast.GetSourceFileOfNode(decl)]
+	if owner == nil || owner == e.plan || !owner.Exported {
+		return "", false
+	}
+	var name string
+	switch {
+	case ast.IsFunctionDeclaration(decl):
+		name = owner.nameOf(decl)
+	case ast.IsClassDeclaration(decl):
+		cls := owner.classes[decl]
+		if cls == "" || strings.ContainsRune(cls, '[') || len(owner.classTypeParams(decl)) > 0 {
+			return "", false
+		}
+		name = "New" + cls
+	case ast.IsVariableDeclaration(decl):
+		name = owner.nameOf(decl)
+	}
+	if name == "" || !isGoIdent(name) || name[0] < 'A' || name[0] > 'Z' {
+		return "", false
+	}
+	e.useAlias(owner.wsAlias, owner.goPackage)
+	return "rt.Value(" + owner.wsAlias + "." + name + ")", true
 }
