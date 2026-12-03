@@ -219,7 +219,17 @@ func asFunc[T any](v Value) (T, bool) {
 	if t.Kind() != reflect.Func || reflect.ValueOf(v).Kind() != reflect.Func && !callable {
 		return zero, false
 	}
-	return adaptFunc(v, t).Interface().(T), true
+	return adaptFuncNoted(v, t).(T), true
+}
+
+// adaptFuncNoted is adaptFunc as an interface value, noting a callable
+// object's Go func (FuncOrigin). Not generic: asFunc has one copy per type.
+func adaptFuncNoted(v Value, t reflect.Type) any {
+	out := adaptFunc(v, t).Interface()
+	if _, ok := v.(Callable); ok && reflect.ValueOf(v).Kind() != reflect.Func {
+		noteFuncOrigin(out, v)
+	}
+	return out
 }
 
 type fieldInspector interface {

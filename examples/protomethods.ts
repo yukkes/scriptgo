@@ -44,3 +44,20 @@ console.log((Greeter as any).prototype.helper.call({ count: 99 }));
 const table = Greeter.prototype as unknown as Record<string, unknown>;
 const viaKey = table["helper"];
 console.log(typeof viaKey, typeof viaKey === "function" ? (viaKey as Function).bind({ count: 5 })() : viaKey);
+
+// A prototype method stored in a typed field still gets the object it is
+// called on as this.
+class Scope {
+	label = "own";
+	notice(): string {
+		return `<${this.label}>`;
+	}
+	show(): string {
+		return `[${this.notice()}]`;
+	}
+}
+type ScopeCtx = { label: string; notice: () => string };
+type ScopePrivate = { notice(this: ScopeCtx): string; show(this: ScopeCtx): string };
+const scopeProto = Scope.prototype as unknown as ScopePrivate;
+const ctx: ScopeCtx = { label: "ctx", notice: scopeProto.notice };
+console.log(scopeProto.show.call(ctx), new Scope().show());

@@ -367,7 +367,7 @@ func CallMethod(v Value, name string, args ...Value) Value {
 func CallDynamic(fn Value, args ...Value) Value {
 	switch f := fn.(type) {
 	case ThisFunc:
-		return f(Undefined, args...)
+		return f(takeThis(), args...)
 	case func(...Value) Value:
 		return f(args...)
 	case func(...Value):

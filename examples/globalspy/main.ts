@@ -78,3 +78,29 @@ console.log(AbortSignal.name, new AbortController().signal instanceof AbortSigna
 	mock.restoreAll();
 	setTimeout(() => console.log("after restore", delays.join(",")), 10);
 }
+
+// process members replaced on the process object.
+{
+	const exits: number[] = [];
+	mock.method(process, "exit", (code?: number) => {
+		exits.push(code ?? 0);
+	});
+	const events: string[] = [];
+	mock.method(process, "once", (event: string) => {
+		events.push(event);
+		return process;
+	});
+	process.exit(3);
+	process.once("SIGCONT", () => {});
+	mock.restoreAll();
+	console.log("process spies", exits.join(","), events.join(","));
+}
+
+// A mock function held in a typed field is still the mock.
+{
+	const fn = mock.fn(() => 7);
+	const holder: { cb: () => number } = { cb: fn };
+	holder.cb();
+	holder.cb();
+	console.log("mock in field", fn.mock.callCount(), holder.cb === fn);
+}

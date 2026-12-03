@@ -59,6 +59,10 @@ var spyableGlobals = map[string]bool{
 	"AbortSignal.timeout": true, "AbortSignal.any": true, "AbortSignal.abort": true,
 	"globalThis.setTimeout": true, "globalThis.clearTimeout": true, "globalThis.setInterval": true,
 	"globalThis.clearInterval": true, "globalThis.setImmediate": true, "globalThis.clearImmediate": true,
+	// process members: their calls go through the process object, which a
+	// spy replaces members of.
+	"process.exit": true, "process.kill": true, "process.on": true, "process.once": true, "process.off": true,
+	"process.removeListener": true, "process.cwd": true, "process.emit": true, "process.nextTick": true,
 }
 
 // spiedGlobal reports whether the built-in member global.member is spied on.

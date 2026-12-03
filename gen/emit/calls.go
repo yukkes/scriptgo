@@ -1575,6 +1575,23 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		return out
 	}
 	if name, lib := e.libIdentifier(object); lib {
+		if name == "process" && e.plan.spiedGlobal(name, method) {
+			// A spied process member: called through the process object,
+			// whose member a spy replaces.
+			e.useAlias("node_process", "scriptgo/rt/node/process")
+			t := e.goTypeOf(n)
+			if t == "" {
+				t = Dyn
+			}
+			call := "rt.CallMethod(node_process.Self(), " + strconv.Quote(method)
+			for _, a := range args {
+				call += ", " + e.coerce(e.expr(a), Dyn, a)
+			}
+			if t == "rt.Void" {
+				return expr{c: call + ")", t: t}, true
+			}
+			return expr{c: e.coerce(expr{c: call + ")", t: Dyn}, t, n), t: t}, true
+		}
 		if e.plan.spiedGlobal(name, method) && !e.inGlobalSpy {
 			// A spied built-in (hooks.go): the replacement when there is
 			// one, else the built-in.

@@ -276,8 +276,13 @@ func StrictEquals(a, b Value) bool {
 	if isUndefined(a) {
 		return isUndefined(b)
 	}
-	if isFuncValue(a) {
-		return isFuncValue(b) && funcIdentity(a) == funcIdentity(b)
+	if isFuncValue(a) || isFuncValue(b) {
+		// A callable object converted to a Go func is that object.
+		a, b = FuncOrigin(a), FuncOrigin(b)
+		if isFuncValue(a) {
+			return isFuncValue(b) && funcIdentity(a) == funcIdentity(b)
+		}
+		return a == b
 	}
 	if a == b {
 		return true

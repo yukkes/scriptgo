@@ -36,7 +36,7 @@ func newMock(impl rt.Value) *Mock {
 }
 
 func mockOf(v rt.Value) *Mock {
-	if m, ok := v.(*Mock); ok {
+	if m, ok := rt.FuncOrigin(v).(*Mock); ok {
 		return m
 	}
 	fail(show(v) + " is not a spy or a call to a spy!")
@@ -269,7 +269,7 @@ func (v *ViObject) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
 	case "hoisted":
 		return rt.CallDynamic(arg(0)), true
 	case "isMockFunction":
-		_, ok := arg(0).(*Mock)
+		_, ok := rt.FuncOrigin(arg(0)).(*Mock)
 		return ok, true
 	case "stubGlobal":
 		k := rt.ToString(arg(0))

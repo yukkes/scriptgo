@@ -41,13 +41,31 @@ func (p *Proto) SetField(name string, v Value) bool {
 
 func (p *Proto) JSString() string { return "[object Object]" }
 
-// callThis calls fn with this when fn reads this (a ThisFunc), else as a
-// plain function.
+// callThis calls fn as a method of this: a ThisFunc gets this directly; any
+// other function may be a ThisFunc converted to a Go func type (a method
+// taken from a prototype stored in a typed field), which takes this from
+// pendingThis as it starts.
 func callThis(fn Value, this Value, args []Value) Value {
 	if f, ok := fn.(ThisFunc); ok {
 		return f(this, args...)
 	}
+	pendingThis = this
+	defer func() { pendingThis = nil }()
 	return CallDynamic(fn, args...)
+}
+
+// pendingThis is the receiver of the method call callThis is making, for a
+// converted ThisFunc to take (JS runs on one thread).
+var pendingThis Value
+
+// takeThis is the pending receiver, or undefined; it is taken once.
+func takeThis() Value {
+	t := pendingThis
+	pendingThis = nil
+	if t == nil {
+		return Undefined
+	}
+	return t
 }
 
 // IncProp is obj.name++ (post) or ++obj.name on a dynamic object, by delta
