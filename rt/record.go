@@ -94,9 +94,21 @@ func (r *Record[V]) get(k string) V {
 		}
 		return As[V](v)
 	}
-	if r.m == nil {
-		var zero V
-		return zero
+	if r.m == nil || !r.m.Has(k) {
+		// A member the source holds without listing it (a class
+		// prototype's methods are not enumerable).
+		if f, ok := r.src.(*Proto); ok {
+			if v, ok := f.GetField(k); ok {
+				if x, ok := v.(V); ok {
+					return x
+				}
+				return As[V](v)
+			}
+		}
+		if r.m == nil {
+			var zero V
+			return zero
+		}
 	}
 	return r.m.Get(k)
 }

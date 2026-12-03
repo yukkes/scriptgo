@@ -37,6 +37,12 @@ type hookSet struct {
 	// import), keyed "<Go package>.<member>": their calls read the member
 	// from the module object, which the spy replaces.
 	bound map[string]bool
+	// proto are the methods the program takes from a class's prototype
+	// (Reflect.get(C.prototype, "m"), C.prototype.m, C.prototype as unknown
+	// as { m(...) }), by class; "*" is every method (a prototype the code
+	// keeps as a value). Such a method also gets a body that runs on any
+	// object (rt.ThisFunc), which C.prototype (Proto_C) hands out.
+	proto map[*ast.Node]map[string]bool
 }
 
 // spiedBound reports whether member of the bound package pkg is spied on.
@@ -81,7 +87,7 @@ func (p *Plan) hooks() *hookSet {
 	if p.ws == nil && p.hookCache != nil {
 		return p.hookCache
 	}
-	h := &hookSet{methodNames: map[string]bool{}, classes: map[*ast.Node]bool{}, funcs: map[*ast.Node]bool{}, globals: map[string]bool{}, bound: map[string]bool{}}
+	h := &hookSet{methodNames: map[string]bool{}, classes: map[*ast.Node]bool{}, funcs: map[*ast.Node]bool{}, globals: map[string]bool{}, bound: map[string]bool{}, proto: map[*ast.Node]map[string]bool{}}
 	plans := []*Plan{p}
 	if p.ws != nil {
 		plans = p.ws.plans
@@ -177,6 +183,8 @@ func (p *Plan) scanHooks(root *ast.Node, h *hookSet) {
 	var visit func(n *ast.Node) bool
 	visit = func(n *ast.Node) bool {
 		switch {
+		case ast.IsPropertyAccessExpression(n) && n.Name().Text() == "prototype" && ast.IsIdentifier(skipCasts(n.Expression())):
+			p.scanProto(n, h)
 		case ast.IsCallExpression(n):
 			callee := n.Expression()
 			args := n.Arguments()
@@ -390,4 +398,102 @@ func (e *Emitter) hookedMethodAt(n *ast.Node) (*ast.Node, string) {
 		}
 	}
 	return cls, owner.classes[cls]
+}
+
+// scanProto records the methods taken from the prototype C.prototype (n).
+func (p *Plan) scanProto(n *ast.Node, h *hookSet) {
+	var cls *ast.Node
+	if s := p.c.GetSymbolAtLocation(skipCasts(n.Expression())); s != nil && !p.isLibSymbol(s) {
+		if s.Flags&ast.SymbolFlagsAlias != 0 {
+			s = p.c.GetAliasedSymbol(s)
+		}
+		for _, d := range s.Declarations {
+			if ast.IsClassDeclaration(d) && !ast.GetSourceFileOfNode(d).IsDeclarationFile {
+				cls = d
+			}
+		}
+	}
+	if cls == nil {
+		return
+	}
+	names := h.proto[cls]
+	if names == nil {
+		names = map[string]bool{}
+		h.proto[cls] = names
+	}
+	// Walk up through parentheses and casts.
+	at := n
+	var castType *ast.Node
+	for {
+		par := at.Parent
+		if par == nil {
+			break
+		}
+		if ast.IsParenthesizedExpression(par) {
+			at = par
+			continue
+		}
+		if ast.IsAsExpression(par) || par.Kind == ast.KindSatisfiesExpression {
+			if k := par.Type().Kind; k != ast.KindUnknownKeyword && k != ast.KindAnyKeyword {
+				castType = par.Type()
+			}
+			at = par
+			continue
+		}
+		break
+	}
+	par := at.Parent
+	switch {
+	case par != nil && ast.IsPropertyAccessExpression(par) && par.Expression() == at && castType == nil:
+		names[par.Name().Text()] = true
+		return
+	case par != nil && ast.IsCallExpression(par) && len(par.Arguments()) >= 2 && par.Arguments()[0] == at &&
+		ast.IsStringLiteral(par.Arguments()[1]) && ast.IsPropertyAccessExpression(par.Expression()) &&
+		par.Expression().Name().Text() == "get":
+		names[par.Arguments()[1].Text()] = true
+		return
+	case castType != nil:
+		props := p.c.GetPropertiesOfType(p.c.GetTypeFromTypeNode(castType))
+		for _, prop := range props {
+			names[prop.Name] = true
+		}
+		if len(props) > 0 {
+			return
+		}
+		// An index signature (Record<string, unknown>): any method.
+	}
+	names["*"] = true
+}
+
+// protoMethods are the methods of class cls that its prototype hands out.
+func (p *Plan) protoMethods(cls *ast.Node) []*ast.Node {
+	names := p.hooks().proto[cls]
+	if len(names) == 0 {
+		return nil
+	}
+	var out []*ast.Node
+	for _, m := range cls.Members() {
+		if !ast.IsMethodDeclaration(m) || m.Body() == nil || m.Name() == nil || ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) {
+			continue
+		}
+		if !ast.IsIdentifier(m.Name()) || !names["*"] && !names[m.Name().Text()] {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// skipCasts is n without parentheses, `as` and `satisfies` around it.
+func skipCasts(n *ast.Node) *ast.Node {
+	for {
+		switch {
+		case ast.IsParenthesizedExpression(n):
+			n = n.Expression()
+		case ast.IsAsExpression(n) || n.Kind == ast.KindSatisfiesExpression || n.Kind == ast.KindNonNullExpression:
+			n = n.Expression()
+		default:
+			return n
+		}
+	}
 }

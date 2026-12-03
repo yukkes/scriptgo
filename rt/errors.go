@@ -138,6 +138,14 @@ func IsErrorNamed(v Value, name string) bool {
 	return ok && e.Name == name
 }
 
+// ownField is the declared field name of e (code or cause).
+func (e *Error) ownField(name string) Value {
+	if name == "code" {
+		return e.Code
+	}
+	return e.Cause
+}
+
 func (e *Error) GetField(name string) (Value, bool) {
 	switch name {
 	case "name":

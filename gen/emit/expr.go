@@ -1,6 +1,7 @@
 package emit
 
 import (
+	"fmt"
 	"math"
 	"path/filepath"
 	"strconv"
@@ -496,6 +497,9 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 		}
 		target := e.expr(pu.Operand)
 		if target.t != "float64" {
+			if c, ok := e.dynUpdate(pu.Operand, target, op, true); ok {
+				return expr{c: c, t: "float64"}
+			}
 			e.fail(n, "update expression on "+target.t)
 		}
 		v := e.fresh("v")
@@ -1178,6 +1182,9 @@ func (e *Emitter) prefixUnary(n *ast.Node) expr {
 		}
 		target := e.expr(pu.Operand)
 		if target.t != "float64" {
+			if c, ok := e.dynUpdate(pu.Operand, target, op, false); ok {
+				return expr{c: c, t: "float64"}
+			}
 			e.fail(n, "update expression on "+target.t)
 		}
 		return expr{c: "func() float64 { " + target.c + op + "; return " + target.c + " }()", t: "float64"}
@@ -1231,7 +1238,7 @@ func (e *Emitter) binary(n *ast.Node) expr {
 		switch {
 		case hasPrefix(obj.t, "*rt.Record["):
 			return expr{c: obj.c + ".Has(" + key + ")", t: "bool"}
-		case e.plan.structOf(obj.t) != nil || obj.t == Dyn || isClassPointer(obj.t) || isClassInterface(obj.t) || e.plan.unionOf(obj.t) != nil || e.isTypeParamName(obj.t):
+		case e.plan.structOf(obj.t) != nil || obj.t == Dyn || isClassPointer(obj.t) || isClassInterface(obj.t) || e.plan.unionOf(obj.t) != nil || e.isTypeParamName(obj.t) || obj.t == "*rt.Error" || obj.t == "*rt.Object":
 			return expr{c: "rt.HasProp(" + obj.c + ", " + key + ")", t: "bool"}
 		}
 		e.fail(n, "in on "+obj.t)
@@ -2471,4 +2478,34 @@ func (e *Emitter) propertyKey(n *ast.Node) string {
 		return e.coerce(e.expr(n), Dyn, n)
 	}
 	return e.coerce(e.expr(n), "string", n)
+}
+
+// dynUpdate is ++/-- on a dynamic value: a property or element of a dynamic
+// object, or a variable of dynamic type. post selects the old value.
+func (e *Emitter) dynUpdate(operand *ast.Node, target expr, op string, post bool) (string, bool) {
+	if target.t != Dyn {
+		return "", false
+	}
+	delta := "1"
+	if op == "--" {
+		delta = "-1"
+	}
+	operand = ast.SkipParentheses(operand)
+	switch {
+	case ast.IsPropertyAccessExpression(operand) && !ast.IsPrivateIdentifier(operand.Name()):
+		obj := e.coerce(e.expr(operand.Expression()), Dyn, operand.Expression())
+		return fmt.Sprintf("rt.IncProp(%s, %q, %s, %v)", obj, operand.Name().Text(), delta, post), true
+	case ast.IsElementAccessExpression(operand):
+		obj := e.coerce(e.expr(operand.Expression()), Dyn, operand.Expression())
+		arg := operand.AsElementAccessExpression().ArgumentExpression
+		return fmt.Sprintf("rt.IncIndex(%s, %s, %s, %v)", obj, e.coerce(e.expr(arg), Dyn, arg), delta, post), true
+	case ast.IsIdentifier(operand) && isGoIdent(target.c):
+		v := e.fresh("v")
+		ret := v
+		if !post {
+			ret = v + " + " + delta
+		}
+		return "func() float64 { " + v + " := rt.ToNumber(" + target.c + "); " + target.c + " = " + v + " + " + delta + "; return " + ret + " }()", true
+	}
+	return "", false
 }

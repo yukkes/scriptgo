@@ -327,7 +327,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 	// C.prototype.m.call(obj, ...args) / .apply(obj, args): m called on obj.
 	if ast.IsPropertyAccessExpression(callee) && len(args) > 0 {
 		if how := callee.Name().Text(); how == "call" || how == "apply" {
-			if m := callee.Expression(); ast.IsPropertyAccessExpression(m) && ast.IsPropertyAccessExpression(m.Expression()) && m.Expression().Name().Text() == "prototype" {
+			if m := callee.Expression(); ast.IsPropertyAccessExpression(m) && ast.IsPropertyAccessExpression(m.Expression()) && m.Expression().Name().Text() == "prototype" && !e.hasProtoTable(m.Expression().Expression()) {
 				recv := e.coerce(e.expr(args[0]), Dyn, args[0])
 				rest := commaList(e.variadicArgs(args[1:], Dyn, n))
 				if how == "apply" {
@@ -3176,13 +3176,34 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	if id, lib := e.libIdentifier(object); lib && id == "Symbol" && name == "iterator" {
 		return expr{c: "rt.SymbolIterator", t: Dyn}
 	}
+	// (C as any).prototype: the class's prototype all the same.
+	if inner := skipCasts(object); name == "prototype" && inner != object && ast.IsIdentifier(inner) {
+		if s := e.c.GetSymbolAtLocation(inner); s != nil && !e.isLib(s) {
+			if cls := e.classRef(s); cls != "" {
+				if decl := e.plan.declarationOf(s); decl != nil && len(e.plan.protoMethods(decl)) > 0 {
+					pkg, local, _ := strings.Cut(cls, ".")
+					if local == "" {
+						pkg, local = "", cls
+					} else {
+						pkg += "."
+					}
+					return expr{c: pkg + "Proto_" + local + "()", t: Dyn}
+				}
+			}
+		}
+	}
 	if ast.IsIdentifier(object) {
 		if s := e.c.GetSymbolAtLocation(object); s != nil && !e.isLib(s) {
 			if cls := e.classRef(s); cls != "" {
 				if name == "prototype" {
-					_, local, _ := strings.Cut(cls, ".")
+					pkg, local, _ := strings.Cut(cls, ".")
 					if local == "" {
-						local = cls
+						pkg, local = "", cls
+					} else {
+						pkg += "."
+					}
+					if decl := e.plan.declarationOf(s); decl != nil && len(e.plan.protoMethods(decl)) > 0 {
+						return expr{c: pkg + "Proto_" + local + "()", t: Dyn}
 					}
 					return expr{c: "rt.SymbolFor(" + strconv.Quote("prototype:"+local) + ")", t: Dyn}
 				}
@@ -3578,4 +3599,20 @@ func (e *Emitter) classRef(s *ast.Symbol) string {
 	}
 	e.useAlias(owner.wsAlias, owner.goPackage)
 	return owner.wsAlias + "." + cls
+}
+
+// hasProtoTable reports whether cls (an expression naming a class, maybe
+// cast) is a class whose prototype is a Proto_ value: C.prototype.m.call(x)
+// then runs C's own m on x, not x's m.
+func (e *Emitter) hasProtoTable(cls *ast.Node) bool {
+	inner := skipCasts(cls)
+	if !ast.IsIdentifier(inner) {
+		return false
+	}
+	s := e.c.GetSymbolAtLocation(inner)
+	if s == nil || e.isLib(s) {
+		return false
+	}
+	d := e.plan.declarationOf(s)
+	return d != nil && len(e.plan.protoMethods(d)) > 0
 }

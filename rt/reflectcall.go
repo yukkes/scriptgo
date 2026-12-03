@@ -160,6 +160,32 @@ func funcMethod(fn Value, name string, args []Value) (Value, bool) {
 	if reflect.ValueOf(fn).Kind() != reflect.Func {
 		return nil, false
 	}
+	if f, ok := fn.(ThisFunc); ok {
+		var this Value = Undefined
+		if len(args) > 0 {
+			this = args[0]
+		}
+		switch name {
+		case "call":
+			if len(args) > 0 {
+				args = args[1:]
+			}
+			return f(this, args...), true
+		case "apply":
+			if len(args) > 1 {
+				return f(this, IterValues(args[1])...), true
+			}
+			return f(this), true
+		case "bind":
+			var bound []Value
+			if len(args) > 1 {
+				bound = append(bound, args[1:]...)
+			}
+			return func(more ...Value) Value {
+				return f(this, append(append([]Value(nil), bound...), more...)...)
+			}, true
+		}
+	}
 	switch name {
 	case "bind":
 		var bound []Value

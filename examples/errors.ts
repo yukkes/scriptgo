@@ -121,3 +121,10 @@ console.log("loop-try", loopTryJumps());
     errs[0] instanceof Error,
   );
 }
+
+// "code" in err only once code is set.
+{
+	const plain = new Error("x");
+	const coded = Object.assign(new Error("y"), { code: "ENOENT" });
+	console.log("in-code", "code" in plain, "code" in coded, "cause" in plain, "cause" in new Error("z", { cause: 1 }));
+}

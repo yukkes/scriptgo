@@ -613,7 +613,7 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 		b := e.fresh("b")
 		e.line("for _, %s := range %s.Data {", b, src.c)
 		e.line("\t%s := float64(%s)", GoName(target.Text()), b)
-	case isMapType(e, iterable):
+	case src.t != Dyn && isMapType(e, iterable):
 		if !ast.IsArrayBindingPattern(target) || len(target.AsBindingPattern().Elements.Nodes) != 2 {
 			e.fail(target, "for-of over Map")
 		}
@@ -631,7 +631,7 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 				e.line("\t_ = %s", k)
 			}
 		}
-	case e.m.setElement(iterable) != nil:
+	case src.t != Dyn && e.m.setElement(iterable) != nil:
 		if !ast.IsIdentifier(target) {
 			e.fail(target, "destructured for-of over Set")
 		}

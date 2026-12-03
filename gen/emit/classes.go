@@ -666,6 +666,47 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		e.line("")
 		e.genericDynamicMethods(n, name, tpUse)
 	}
+	e.protoTable(n, name)
+}
+
+// protoTable writes Proto_<name>, the class's prototype as a value, for a
+// class whose methods the program takes from the prototype: each such
+// method once more with a dynamic this, so it runs on whatever object it is
+// called with (a test's stand-in for an instance, as in JavaScript).
+func (e *Emitter) protoTable(n *ast.Node, name string) {
+	methods := e.plan.protoMethods(n)
+	if len(methods) == 0 {
+		return
+	}
+	self := e.fresh("self")
+	e.line("var xproto_%s *rt.Proto", name)
+	e.line("")
+	e.line("// Proto_%s is %s.prototype: its methods run on the object they are called with.", name, n.Name().Text())
+	e.line("func Proto_%s() *rt.Proto {", name)
+	e.indent++
+	e.line("if xproto_%s == nil {", name)
+	e.indent++
+	e.line("xproto_%s = rt.NewProto(%q, map[string]rt.ThisFunc{", name, n.Name().Text())
+	e.indent++
+	prev, had := e.objThis[n]
+	e.objThis[n] = self
+	for _, m := range methods {
+		fn := e.functionLiteral(m, nil)
+		e.line("%q: func(%s rt.Value, args ...rt.Value) rt.Value { return rt.CallDynamic(%s, args...) },", m.Name().Text(), self, fn.c)
+	}
+	if had {
+		e.objThis[n] = prev
+	} else {
+		delete(e.objThis, n)
+	}
+	e.indent--
+	e.line("})")
+	e.indent--
+	e.line("}")
+	e.line("return xproto_%s", name)
+	e.indent--
+	e.line("}")
+	e.line("")
 }
 
 // genericDynamicMethods writes HasMethod and CallMethod for a generic class

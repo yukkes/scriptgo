@@ -354,7 +354,7 @@ func CallMethod(v Value, name string, args ...Value) Value {
 		return ToString(v)
 	}
 	if fn := GetProp(v, name); !IsNullish(fn) {
-		return CallDynamic(fn, args...)
+		return callThis(fn, v, args)
 	}
 	if traceThrows {
 		ErrorLog(fmt.Sprintf("scriptgo: %T has no method %q", v, name))
@@ -366,6 +366,8 @@ func CallMethod(v Value, name string, args ...Value) Value {
 // CallDynamic invokes a dynamic function value.
 func CallDynamic(fn Value, args ...Value) Value {
 	switch f := fn.(type) {
+	case ThisFunc:
+		return f(Undefined, args...)
 	case func(...Value) Value:
 		return f(args...)
 	case func(...Value):
@@ -599,6 +601,21 @@ func HasProp(v Value, name string) bool {
 		return x.Has(name)
 	case interface{ Has(string) bool }:
 		return x.Has(name)
+	case *Error:
+		// cause and code are own properties only once set ("code" in err is
+		// false for a plain new Error()).
+		if name == "code" || name == "cause" {
+			if !IsUndefined(x.ownField(name)) {
+				return true
+			}
+			_, ok := x.extra[name]
+			return ok
+		}
+		if _, ok := x.GetField(name); ok {
+			return true
+		}
+		_, ok := expandoGet(v, name)
+		return ok
 	case *Bytes:
 		if name == "length" || name == "byteLength" || name == "byteOffset" {
 			return true
