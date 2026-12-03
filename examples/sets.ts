@@ -50,3 +50,13 @@ const spaces = new Map<string, Space>([
 	extraEntry,
 ]);
 console.log([...spaces.keys()].join(","), spaces.get("b")?.description, spaces.get("c")?.name, spaces.get("d")?.name);
+
+// WeakMap / Map keyed by distinct closures created from the same function literal.
+{
+	const makeCheck = (limit: number) => (x: number) => x <= limit;
+	const a = makeCheck(5);
+	const b = makeCheck(10);
+	const wm = new WeakMap<(x: number) => boolean, number>();
+	wm.set(a, 5);
+	console.log("closure-wm", wm.get(a), wm.get(b), wm.has(a), wm.has(b));
+}

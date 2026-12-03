@@ -638,6 +638,11 @@ func FetchAny(input rt.Value, init ...rt.Value) *rt.Promise[*Response] {
 // HTTPHeader is h as a Go http.Header (a copy).
 func (h *Headers) HTTPHeader() http.Header { return h.h.Clone() }
 
+// GlobalFetch returns globalThis.fetch (the native implementation or any test spy/stub).
+func GlobalFetch() rt.Value {
+	return rt.GlobalThis.Get("fetch")
+}
+
 // nativeFetch is the fetch function globalThis.fetch holds until a program
 // replaces it (a test's vi.stubGlobal("fetch", ...)).
 type nativeFetch func(args ...rt.Value) rt.Value

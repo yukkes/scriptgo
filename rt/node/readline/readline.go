@@ -17,10 +17,13 @@ import (
 type Interface struct {
 	*nodeevents.EventEmitter
 	r        io.Reader
+	sr       *streamReader
+	inVal    rt.Value
 	out      io.Writer
 	prompt   string
 	closed   bool
 	reading  bool
+	rawSet   bool
 	pending  []*pendingQuestion
 	Terminal bool
 	Line     string
@@ -45,19 +48,20 @@ type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
-func readerOf(v rt.Value) io.Reader {
+func readerOf(v rt.Value, onCtrlC func()) (io.Reader, *streamReader) {
 	switch x := v.(type) {
 	case string:
-		return strings.NewReader(x)
+		return strings.NewReader(x), nil
 	case *rt.Bytes:
-		return strings.NewReader(string(x.Data))
+		return strings.NewReader(string(x.Data)), nil
 	case io.Reader:
-		return x
+		return x, nil
 	}
 	if rt.HasMethod(v, "on") {
-		return newStreamReader(v)
+		sr := newStreamReader(v, onCtrlC)
+		return sr, sr
 	}
-	return os.Stdin
+	return os.Stdin, nil
 }
 
 // CreateInterface is readline.createInterface({ input, output, terminal, prompt }).
@@ -65,13 +69,34 @@ func CreateInterface(opts ...rt.Value) *Interface {
 	rl := &Interface{EventEmitter: nodeevents.NewEventEmitter(), r: os.Stdin, prompt: "> "}
 	if len(opts) > 0 && !rt.IsNullish(opts[0]) {
 		o := opts[0]
-		if in := rt.GetProp(o, "input"); !rt.IsNullish(in) {
-			rl.r = readerOf(in)
+		outVal := rt.GetProp(o, "output")
+		rl.out = writerOf(outVal)
+		termOpt := rt.GetProp(o, "terminal")
+		if !rt.IsUndefined(termOpt) {
+			rl.Terminal = rt.Truthy(termOpt)
+		} else if !rt.IsNullish(outVal) {
+			rl.Terminal = rt.Truthy(rt.GetProp(outVal, "isTTY"))
 		}
-		rl.out = writerOf(rt.GetProp(o, "output"))
-		rl.Terminal = rt.Truthy(rt.GetProp(o, "terminal"))
 		if p := rt.GetProp(o, "prompt"); !rt.IsNullish(p) {
 			rl.prompt = rt.ToString(p)
+		}
+		if in := rt.GetProp(o, "input"); !rt.IsNullish(in) {
+			rl.inVal = in
+			var onCtrlC func()
+			if rl.Terminal {
+				onCtrlC = func() {
+					if rl.ListenerCount("SIGINT") > 0 {
+						rl.Emit("SIGINT")
+					} else {
+						rl.Close()
+					}
+				}
+				if rt.HasProp(in, "setRawMode") && rt.TypeOf(rt.GetProp(in, "setRawMode")) == "function" {
+					rt.CallMethod(in, "setRawMode", true)
+					rl.rawSet = true
+				}
+			}
+			rl.r, rl.sr = readerOf(in, onCtrlC)
 		}
 	}
 	return rl
@@ -231,6 +256,15 @@ func (rl *Interface) Close() {
 		return
 	}
 	rl.closed = true
+	if rl.sr != nil {
+		rl.sr.Close()
+	}
+	if rl.rawSet && rl.inVal != nil {
+		rl.rawSet = false
+		if rt.HasProp(rl.inVal, "setRawMode") && rt.TypeOf(rt.GetProp(rl.inVal, "setRawMode")) == "function" {
+			rt.CallMethod(rl.inVal, "setRawMode", false)
+		}
+	}
 	if rl.reading {
 		rl.reading = false
 		rt.UnrefHandle()

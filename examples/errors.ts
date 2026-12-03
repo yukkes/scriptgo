@@ -108,3 +108,16 @@ console.log("try-return", tryReturn(42), tryReturn(-5));
 console.log("finally-override", finallyOverrides(false), finallyOverrides(true));
 console.log("nested-try", nestedTryReturn(true), nestedTryReturn(false));
 console.log("loop-try", loopTryJumps());
+
+// Built-in Error subclasses: EvalError, ReferenceError, URIError.
+{
+  const errs = [new EvalError("no eval"), new ReferenceError("missing ref"), new URIError("bad uri")];
+  console.log(
+    "err-subclasses",
+    errs.map((e) => `${e.name}:${e.message}`).join("|"),
+    errs[0] instanceof EvalError,
+    errs[1] instanceof ReferenceError,
+    errs[2] instanceof URIError,
+    errs[0] instanceof Error,
+  );
+}

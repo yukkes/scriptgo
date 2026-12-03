@@ -1126,6 +1126,20 @@ func ObjectKeysAny(v Value) []string {
 			ks[i] = NumberToString(float64(i))
 		}
 		return ks
+	case *Bytes:
+		n := len(x.Data)
+		ks := make([]string, n)
+		for i := 0; i < n; i++ {
+			ks[i] = NumberToString(float64(i))
+		}
+		return ks
+	case string:
+		n := int(StrLen(x))
+		ks := make([]string, n)
+		for i := 0; i < n; i++ {
+			ks[i] = NumberToString(float64(i))
+		}
+		return ks
 	}
 	return nil
 }

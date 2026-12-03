@@ -162,10 +162,17 @@ declare module "node:child_process" {
 }
 
 declare module "node:stream" {
-	export class PassThrough {
+	export class Readable {
+		static from(iterable: Iterable<string | Uint8Array>): Readable;
+		on(event: string, fn: (...args: any[]) => void): this;
+		read(): { toString(): string } | null;
+		isPaused(): boolean;
+		listenerCount(event: string): number;
+		destroy(): this;
+	}
+	export class PassThrough extends Readable {
 		write(chunk: string): boolean;
 		end(chunk?: string): this;
-		destroy(): this;
 	}
 }
 

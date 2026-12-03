@@ -670,6 +670,9 @@ func (e *Emitter) signature(n *ast.Node) signature {
 		// type without undefined; a callee-scoped default arrives as rt.Opt[T].
 		if pd.Initializer != nil && !e.callerSafe(pd.Initializer) {
 			optT := "rt.Opt[" + t + "]"
+			if _, alreadyOpt := isOptType(t); alreadyOpt {
+				optT = t
+			}
 			s.names = append(s.names, name+"_opt")
 			s.types = append(s.types, optT)
 			parts = append(parts, name+"_opt "+optT)
@@ -884,7 +887,11 @@ func (e *Emitter) paramPrologue(sig signature) {
 			e.line("if %s_opt.Ok {", d.name)
 		}
 		e.indent++
-		e.line("%s = %s_opt.V", d.name, d.name)
+		if _, alreadyOpt := isOptType(d.typ); alreadyOpt {
+			e.line("%s = %s_opt", d.name, d.name)
+		} else {
+			e.line("%s = %s_opt.V", d.name, d.name)
+		}
 		e.indent--
 		e.line("} else {")
 		e.indent++

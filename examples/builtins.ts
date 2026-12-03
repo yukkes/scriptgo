@@ -130,3 +130,21 @@ console.log({ k: "\r" }, new Map([["\n", "\x00"]]), ["both ' \""]);
 		console.log("threw", e);
 	}
 }
+
+// BigInt conversion to number, relational and strict-equality comparisons against unknown.
+{
+	const vals: unknown[] = [null, undefined, 0, 0n, 3n, -1n, 5];
+	console.log("num-bigint", Number(0n), Number(42n));
+	console.log("eq-0n", vals.map((v) => v === 0n).join(","));
+	console.log("rel-0n", vals.map((v) => (typeof v === "number" || typeof v === "bigint") && v >= 0n && v < Infinity).join(","));
+}
+
+// Object.hasOwn and dynamic property reads on arrays, Uint8Array, and strings.
+{
+	const arr: unknown = ["x", "y"];
+	const bytes: unknown = new Uint8Array([10, 20, 30]);
+	const str: unknown = "hi";
+	console.log("hasOwn-arr", Object.hasOwn(arr as object, "0"), Object.hasOwn(arr as object, "2"), (arr as Record<string, unknown>)["1"]);
+	console.log("bytes-len", (bytes as any).length, Object.hasOwn(bytes as object, "1"), (bytes as Record<string, unknown>)["1"]);
+	console.log("str-idx", Object.hasOwn(str as object, "0"), (str as Record<string, unknown>)["1"]);
+}

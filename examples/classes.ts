@@ -85,3 +85,22 @@ anyEB.extra = 5;
 console.log(eb.pending, eb.key, anyEB.extra, "pending" in eb, anyEB.missing);
 const otherBox = new ExpandoBox() as ExpandoExtended;
 console.log(otherBox.pending);
+
+// Phantom generic class hierarchy: instances convert freely across type arguments.
+class PhantomValidator<T = unknown> {
+	readonly check: (v: unknown) => v is T;
+	constructor(check: (v: unknown) => boolean) {
+		this.check = check as (v: unknown) => v is T;
+	}
+	describe(v: unknown): string { return this.check(v) ? "ok" : "bad"; }
+}
+class CoercingPhantomValidator<T = unknown> extends PhantomValidator<T> {
+	coerce(v: unknown): unknown { return typeof v === "string" ? Number(v) : v; }
+}
+function makePhantomValidator<T>(coerce: boolean): PhantomValidator<T> {
+	const fn = (v: unknown) => typeof v === "number";
+	return coerce ? new CoercingPhantomValidator(fn) : new PhantomValidator(fn);
+}
+const pv: PhantomValidator<{ id: number }> = makePhantomValidator<{ id: number }>(false);
+const cpv: PhantomValidator<bigint> = makePhantomValidator<bigint>(true);
+console.log("phantom-generic", pv.check(1), pv.describe("x"), cpv.check(2), cpv instanceof CoercingPhantomValidator);

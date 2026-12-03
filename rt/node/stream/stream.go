@@ -18,10 +18,13 @@ type Writable = PassThrough
 // PassThrough is a bidirectional stream backed by EventEmitter.
 type PassThrough struct {
 	*events.EventEmitter
-	chunks   []rt.Value
-	ended    bool
-	sink     io.WriteCloser
-	Encoding string
+	chunks        []rt.Value
+	readBuf       []rt.Value
+	ended         bool
+	paused        bool
+	fromScheduled bool
+	sink          io.WriteCloser
+	Encoding      string
 	// Readable/Writable report whether the stream can still be read from or
 	// written to (stream.readable / stream.writable).
 	Readable  bool
@@ -69,8 +72,71 @@ func (p *PassThrough) RemoveAllListeners(event ...string) *PassThrough {
 	return p
 }
 
-func NewPassThrough() *PassThrough {
+func NewPassThrough(_ ...rt.Value) *PassThrough {
 	return &PassThrough{EventEmitter: events.NewEventEmitter(), Readable: true, Writable: true}
+}
+
+func NewReadable(_ ...rt.Value) *Readable {
+	return &PassThrough{EventEmitter: events.NewEventEmitter(), Readable: true}
+}
+
+func (p *PassThrough) Pause() *PassThrough {
+	p.paused = true
+	return p
+}
+
+func (p *PassThrough) Resume() *PassThrough {
+	p.paused = false
+	if len(p.readBuf) > 0 && p.ListenerCount("data") > 0 {
+		pending := p.readBuf
+		p.readBuf = nil
+		for _, c := range pending {
+			p.Emit("data", c)
+		}
+	}
+	return p
+}
+
+func (p *PassThrough) IsPaused() bool {
+	return p.paused
+}
+
+// Read pops buffered chunks (returning a Buffer/string or null when empty).
+func (p *PassThrough) Read(_ ...rt.Value) rt.Value {
+	if len(p.readBuf) == 0 {
+		return rt.Null
+	}
+	chunks := p.readBuf
+	p.readBuf = nil
+	if p.Encoding != "" {
+		var out []byte
+		for _, c := range chunks {
+			switch x := c.(type) {
+			case string:
+				out = append(out, x...)
+			case *rt.Bytes:
+				out = append(out, x.Data...)
+			default:
+				out = append(out, rt.ToString(c)...)
+			}
+		}
+		return string(out)
+	}
+	var out []byte
+	for _, c := range chunks {
+		switch x := c.(type) {
+		case string:
+			out = append(out, x...)
+		case *rt.Bytes:
+			out = append(out, x.Data...)
+		default:
+			if len(chunks) == 1 {
+				return c
+			}
+			out = append(out, rt.ToString(c)...)
+		}
+	}
+	return rt.BytesFromSlice(out, true)
 }
 
 // NewWritableSink wraps an io.WriteCloser (such as a child process stdin pipe).
@@ -110,7 +176,11 @@ func (p *PassThrough) Write(chunk rt.Value, _ ...rt.Value) bool {
 		return true
 	}
 	p.chunks = append(p.chunks, chunk)
-	p.Emit("data", chunk)
+	if p.ListenerCount("data") > 0 && !p.paused {
+		p.Emit("data", chunk)
+	} else {
+		p.readBuf = append(p.readBuf, chunk)
+	}
 	return true
 }
 
@@ -148,13 +218,32 @@ func (p *PassThrough) AsyncIterator() *rt.AsyncGenerator[rt.Value] {
 	return p.Chunks()
 }
 
-// ReadableFrom wraps an Array into an AsyncGenerator.
-func ReadableFrom[T any](items *rt.Array[T]) *rt.AsyncGenerator[T] {
-	return rt.NewAsyncGenerator(func(yield func(T)) {
-		for _, it := range items.Items {
-			yield(it)
+// ReadableFrom creates a Readable stream from an iterable (Array, generator, etc.).
+func ReadableFrom(src rt.Value, _ ...rt.Value) *Readable {
+	items := rt.IterValues(src)
+	r := NewReadable()
+	r.chunks = append([]rt.Value(nil), items...)
+	r.readBuf = append([]rt.Value(nil), items...)
+	r.OnListen = func(event string) {
+		if event != "data" || r.fromScheduled {
+			return
 		}
-	})
+		r.fromScheduled = true
+		rt.QueueMicrotask(func() {
+			pending := r.readBuf
+			r.readBuf = nil
+			for _, it := range pending {
+				if r.Destroyed {
+					return
+				}
+				r.Emit("data", it)
+			}
+			if !r.Destroyed && !r.ended {
+				r.End()
+			}
+		})
+	}
+	return r
 }
 
 // ReadableFromWeb is Readable.fromWeb(webStream): the web stream (an async
@@ -206,7 +295,7 @@ func (p *PassThrough) SetField(name string, v rt.Value) bool {
 // HasMethod reports the stream methods callable on a dynamic value.
 func (p *PassThrough) HasMethod(name string) bool {
 	switch name {
-	case "write", "end", "destroy", "setEncoding", "pipe", "resume", "pause", "ref", "unref",
+	case "write", "end", "destroy", "setEncoding", "pipe", "resume", "pause", "isPaused", "ref", "unref",
 		"setDefaultEncoding", "cork", "uncork", "read":
 		return true
 	}
@@ -258,10 +347,16 @@ func (p *PassThrough) CallMethod(name string, args ...rt.Value) (rt.Value, bool)
 	case "setEncoding":
 		p.SetEncoding(rt.ToString(arg(0)))
 		return p, true
-	case "setDefaultEncoding", "resume", "pause", "ref", "unref", "cork", "uncork":
+	case "pause":
+		return p.Pause(), true
+	case "resume":
+		return p.Resume(), true
+	case "isPaused":
+		return p.IsPaused(), true
+	case "setDefaultEncoding", "ref", "unref", "cork", "uncork":
 		return p, true
 	case "read":
-		return rt.Null, true
+		return p.Read(args...), true
 	case "pipe":
 		dst := arg(0)
 		p.EventEmitter.On("data", func(chunk rt.Value) { rt.CallMethod(dst, "write", chunk) })

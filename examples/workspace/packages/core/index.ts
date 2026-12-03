@@ -12,7 +12,10 @@ export class Bucket {
   add(s: string): number {
     return this.items.push(s);
   }
+  header(): string {
+    return this.title;
+  }
   summary(): string {
-    return `${this.title}(${this.items.join(",")})`;
+    return `${this.header()}(${this.items.join(",")})`;
   }
 }

@@ -290,7 +290,8 @@ func (m *typeMapper) goType(t *checker.Type) string {
 	}
 	if cls := m.className(t); cls != "" {
 		base := m.classType(t.Symbol())
-		if d := m.plan.declarationOf(t.Symbol()); d != nil && len(d.TypeParameters()) > 0 {
+		if d := m.plan.declarationOf(t.Symbol()); d != nil && len(m.plan.classTypeParams(d)) > 0 {
+			tps := m.plan.classTypeParams(d)
 			if t.ObjectFlags()&checker.ObjectFlagsReference != 0 {
 				if ta := m.c.GetTypeArguments(t); len(ta) > 0 {
 					args := make([]string, len(ta))
@@ -304,8 +305,8 @@ func (m *typeMapper) goType(t *checker.Type) string {
 					return base + "[" + strings.Join(args, ", ") + "]"
 				}
 			}
-			args := make([]string, len(d.TypeParameters()))
-			for i, tp := range d.TypeParameters() {
+			args := make([]string, len(tps))
+			for i, tp := range tps {
 				args[i] = GoName(tp.Name().Text())
 			}
 			return base + "[" + strings.Join(args, ", ") + "]"
@@ -319,13 +320,13 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			if owner := m.plan.foreignOwner(t); owner != nil {
 				if base := owner.classType(s); base != "" {
 					base = m.plan.qualify(owner, base)
-					if d := owner.declarationOf(s); d != nil && len(d.TypeParameters()) > 0 {
+					if d := owner.declarationOf(s); d != nil && len(owner.classTypeParams(d)) > 0 {
 						var args []string
 						var ta []*checker.Type
 						if t.ObjectFlags()&checker.ObjectFlagsReference != 0 {
 							ta = m.c.GetTypeArguments(t)
 						}
-						for i := range d.TypeParameters() {
+						for i := range owner.classTypeParams(d) {
 							gt := Dyn
 							if i < len(ta) {
 								if g := m.goType(ta[i]); g != "" {
@@ -353,7 +354,7 @@ func (m *typeMapper) goType(t *checker.Type) string {
 	}
 	if s := t.Symbol(); s != nil && m.isLib(s) {
 		switch s.Name {
-		case "Error", "TypeError", "RangeError", "SyntaxError":
+		case "Error", "TypeError", "RangeError", "SyntaxError", "EvalError", "ReferenceError", "URIError":
 			return "*rt.Error"
 		case "Date":
 			return "*rt.Date"

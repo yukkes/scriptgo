@@ -522,13 +522,30 @@ func GetProp(v Value, name string) Value {
 		if f, ok := x.GetField(name); ok {
 			return f
 		}
+	case *Bytes:
+		switch name {
+		case "length", "byteLength":
+			return float64(len(x.Data))
+		case "byteOffset":
+			return float64(0)
+		}
+		if idx, ok := arrayIndex(name); ok && int(idx) < len(x.Data) {
+			return float64(x.Data[idx])
+		}
 	case string:
 		if name == "length" {
 			return StrLen(x)
 		}
+		if idx, ok := arrayIndex(name); ok && float64(idx) < StrLen(x) {
+			return StrCharAt(x, float64(idx))
+		}
 	case arrayLike:
+		items := x.inspectValues()
 		if name == "length" {
-			return float64(len(x.inspectValues()))
+			return float64(len(items))
+		}
+		if idx, ok := arrayIndex(name); ok && int(idx) < len(items) {
+			return items[idx]
 		}
 	case Fields:
 		if f, ok := x.GetField(name); ok {
@@ -578,6 +595,27 @@ func HasProp(v Value, name string) bool {
 		return x.Has(name)
 	case interface{ Has(string) bool }:
 		return x.Has(name)
+	case *Bytes:
+		if name == "length" || name == "byteLength" || name == "byteOffset" {
+			return true
+		}
+		if idx, ok := arrayIndex(name); ok && int(idx) < len(x.Data) {
+			return true
+		}
+	case arrayLike:
+		if name == "length" {
+			return true
+		}
+		if idx, ok := arrayIndex(name); ok && int(idx) < len(x.inspectValues()) {
+			return true
+		}
+	case string:
+		if name == "length" {
+			return true
+		}
+		if idx, ok := arrayIndex(name); ok && float64(idx) < StrLen(x) {
+			return true
+		}
 	case Fields:
 		val, ok := x.GetField(name)
 		if ok && IsUndefined(val) {

@@ -1,5 +1,5 @@
 /// <reference path="./node.d.ts" />
-import { PassThrough } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import { createInterface } from "node:readline/promises";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -221,4 +221,22 @@ await (async () => {
 	}
 	console.log("read", read, spins < 100000);
 	fs.rmSync(dir, { recursive: true, force: true });
+})();
+
+// Readable.from emits chunks as a Readable stream; PassThrough.read pops buffered output;
+// readline.close detaches its input listeners and pauses the stream.
+await (async () => {
+	const chunks: string[] = [];
+	const r = Readable.from(["line1\n", "line2\n"]);
+	await new Promise<void>((resolve) => {
+		r.on("data", (c: any) => chunks.push(String(c)));
+		r.on("end", resolve);
+	});
+	const out = new PassThrough();
+	out.write("prompt> ");
+	const got = out.read()?.toString();
+	const inp = new PassThrough();
+	const rl = createInterface({ input: inp, output: out });
+	rl.close();
+	console.log("stream-rl", chunks.join(""), got, inp.listenerCount("data"), inp.isPaused());
 })();

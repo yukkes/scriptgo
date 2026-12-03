@@ -6,6 +6,7 @@ package rt
 
 import (
 	"math"
+	"math/big"
 	"strings"
 )
 
@@ -115,9 +116,125 @@ func ToNumber(v Value) float64 {
 		return StringToNumber(x)
 	case *Date:
 		return x.GetTime()
+	case *BigInt:
+		if x != nil && x.V != nil {
+			f, _ := new(big.Float).SetInt(x.V).Float64()
+			return f
+		}
+		return 0
 	}
 	return math.NaN()
 }
+
+// relCmp compares two dynamic JS values for <, <=, >, >=.
+// ok is false when the comparison is undefined (e.g. NaN), so all 4 operators return false.
+func relCmp(a, b Value) (int, bool) {
+	a, b = unwrapOpt(a), unwrapOpt(b)
+	if sa, ok := a.(string); ok {
+		if sb, ok := b.(string); ok {
+			if sa < sb {
+				return -1, true
+			}
+			if sa > sb {
+				return 1, true
+			}
+			return 0, true
+		}
+	}
+	_, ab := a.(*BigInt)
+	_, bb := b.(*BigInt)
+	if ab || bb {
+		return relCmpBigInt(a, b)
+	}
+	fa, fb := ToNumber(a), ToNumber(b)
+	if math.IsNaN(fa) || math.IsNaN(fb) {
+		return 0, false
+	}
+	if fa < fb {
+		return -1, true
+	}
+	if fa > fb {
+		return 1, true
+	}
+	return 0, true
+}
+
+func relCmpBigInt(a, b Value) (int, bool) {
+	ba, okA := a.(*BigInt)
+	bb, okB := b.(*BigInt)
+	if okA && okB {
+		if ba == nil || ba.V == nil || bb == nil || bb.V == nil {
+			return 0, false
+		}
+		return ba.V.Cmp(bb.V), true
+	}
+	if okA {
+		if ba == nil || ba.V == nil {
+			return 0, false
+		}
+		if s, ok := b.(string); ok {
+			bi, ok := parseBigIntString(s)
+			if !ok {
+				return 0, false
+			}
+			return ba.V.Cmp(bi), true
+		}
+		fb := ToNumber(b)
+		return cmpBigIntFloat(ba.V, fb)
+	}
+	if bb == nil || bb.V == nil {
+		return 0, false
+	}
+	if s, ok := a.(string); ok {
+		bi, ok := parseBigIntString(s)
+		if !ok {
+			return 0, false
+		}
+		return bi.Cmp(bb.V), true
+	}
+	fa := ToNumber(a)
+	c, ok := cmpBigIntFloat(bb.V, fa)
+	return -c, ok
+}
+
+func cmpBigIntFloat(bi *big.Int, f float64) (int, bool) {
+	if math.IsNaN(f) {
+		return 0, false
+	}
+	if math.IsInf(f, 1) {
+		return -1, true
+	}
+	if math.IsInf(f, -1) {
+		return 1, true
+	}
+	rb := new(big.Rat).SetInt(bi)
+	rf := new(big.Rat).SetFloat64(f)
+	if rf == nil {
+		return 0, false
+	}
+	return rb.Cmp(rf), true
+}
+
+func parseBigIntString(s string) (*big.Int, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return big.NewInt(0), true
+	}
+	v, ok := new(big.Int).SetString(s, 0)
+	return v, ok
+}
+
+// RelLt implements a < b on dynamic JS values (including BigInt and strings).
+func RelLt(a, b Value) bool { c, ok := relCmp(a, b); return ok && c < 0 }
+
+// RelLe implements a <= b on dynamic JS values (including BigInt and strings).
+func RelLe(a, b Value) bool { c, ok := relCmp(a, b); return ok && c <= 0 }
+
+// RelGt implements a > b on dynamic JS values (including BigInt and strings).
+func RelGt(a, b Value) bool { c, ok := relCmp(a, b); return ok && c > 0 }
+
+// RelGe implements a >= b on dynamic JS values (including BigInt and strings).
+func RelGe(a, b Value) bool { c, ok := relCmp(a, b); return ok && c >= 0 }
 
 // ToString is the ToString abstract operation.
 func ToString(v Value) string {

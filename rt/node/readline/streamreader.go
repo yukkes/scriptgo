@@ -1,6 +1,7 @@
 package readline
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"sync"
@@ -12,15 +13,21 @@ import (
 // on("end")) as an io.Reader: chunks arrive on the JS thread and are
 // buffered for the line scanner, which reads off the JS thread.
 type streamReader struct {
-	mu   sync.Mutex
-	cond *sync.Cond
-	buf  []byte
-	done bool
-	err  error
+	mu      sync.Mutex
+	cond    *sync.Cond
+	buf     []byte
+	done    bool
+	closed  bool
+	err     error
+	src     rt.Value
+	dataFn  rt.Value
+	endFn   rt.Value
+	closeFn rt.Value
+	errFn   rt.Value
 }
 
-func newStreamReader(src rt.Value) *streamReader {
-	s := &streamReader{}
+func newStreamReader(src rt.Value, onCtrlC func()) *streamReader {
+	s := &streamReader{src: src}
 	s.cond = sync.NewCond(&s.mu)
 	push := func(b []byte, end bool, err error) {
 		s.mu.Lock()
@@ -34,20 +41,56 @@ func newStreamReader(src rt.Value) *streamReader {
 		s.mu.Unlock()
 		s.cond.Broadcast()
 	}
-	rt.CallMethod(src, "on", "data", func(chunk rt.Value) {
+	s.dataFn = func(chunk rt.Value) {
+		var b []byte
 		switch x := chunk.(type) {
 		case string:
-			push([]byte(x), false, nil)
+			b = []byte(x)
 		case *rt.Bytes:
-			push(append([]byte(nil), x.Data...), false, nil)
+			b = append([]byte(nil), x.Data...)
 		default:
-			push([]byte(rt.ToString(chunk)), false, nil)
+			b = []byte(rt.ToString(chunk))
 		}
-	})
-	rt.CallMethod(src, "on", "end", func() { push(nil, true, nil) })
-	rt.CallMethod(src, "on", "close", func() { push(nil, true, nil) })
-	rt.CallMethod(src, "on", "error", func(e rt.Value) { push(nil, true, errors.New(rt.ToString(rt.GetProp(e, "message")))) })
+		if onCtrlC != nil && bytes.IndexByte(b, 0x03) >= 0 {
+			onCtrlC()
+			return
+		}
+		push(b, false, nil)
+	}
+	s.endFn = func() { push(nil, true, nil) }
+	s.closeFn = func() { push(nil, true, nil) }
+	s.errFn = func(e rt.Value) { push(nil, true, errors.New(rt.ToString(rt.GetProp(e, "message")))) }
+	rt.CallMethod(src, "on", "data", s.dataFn)
+	rt.CallMethod(src, "on", "end", s.endFn)
+	rt.CallMethod(src, "on", "close", s.closeFn)
+	rt.CallMethod(src, "on", "error", s.errFn)
 	return s
+}
+
+func (s *streamReader) Close() {
+	s.mu.Lock()
+	already := s.closed
+	s.closed = true
+	s.done = true
+	s.mu.Unlock()
+	s.cond.Broadcast()
+	if already || s.src == nil {
+		return
+	}
+	if rt.HasMethod(s.src, "off") {
+		rt.CallMethod(s.src, "off", "data", s.dataFn)
+		rt.CallMethod(s.src, "off", "end", s.endFn)
+		rt.CallMethod(s.src, "off", "close", s.closeFn)
+		rt.CallMethod(s.src, "off", "error", s.errFn)
+	} else if rt.HasMethod(s.src, "removeListener") {
+		rt.CallMethod(s.src, "removeListener", "data", s.dataFn)
+		rt.CallMethod(s.src, "removeListener", "end", s.endFn)
+		rt.CallMethod(s.src, "removeListener", "close", s.closeFn)
+		rt.CallMethod(s.src, "removeListener", "error", s.errFn)
+	}
+	if rt.HasMethod(s.src, "pause") {
+		rt.CallMethod(s.src, "pause")
+	}
 }
 
 func (s *streamReader) Read(p []byte) (int, error) {

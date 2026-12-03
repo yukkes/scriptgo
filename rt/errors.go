@@ -67,6 +67,27 @@ func NewSyntaxError(message string, opts ...Value) *Error {
 	return e
 }
 
+// NewEvalError is new EvalError(message, options?).
+func NewEvalError(message string, opts ...Value) *Error {
+	e := NewError(message, opts...)
+	e.Name = "EvalError"
+	return e
+}
+
+// NewReferenceError is new ReferenceError(message, options?).
+func NewReferenceError(message string, opts ...Value) *Error {
+	e := NewError(message, opts...)
+	e.Name = "ReferenceError"
+	return e
+}
+
+// NewURIError is new URIError(message, options?).
+func NewURIError(message string, opts ...Value) *Error {
+	e := NewError(message, opts...)
+	e.Name = "URIError"
+	return e
+}
+
 // errorBase is promoted to every type that embeds *Error (Error subclasses
 // in generated code and runtime/SDK error types), so they count as Errors.
 func (e *Error) errorBase() *Error { return e }

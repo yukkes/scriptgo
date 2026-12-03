@@ -94,7 +94,8 @@ type Plan struct {
 	ownM        *typeMapper
 	qualStructs map[string]*structInfo
 	qualUnions  map[string]*unionInfo
-	keepGeneric map[*ast.Node]bool
+	keepGeneric      map[*ast.Node]bool
+	classKeepGeneric map[*ast.Node]bool
 }
 
 // SetConfig attaches a scriptgo.json configuration to the plan and indexes
@@ -144,8 +145,127 @@ func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		wsDepInits:      map[*Module][]wsDep{},
 		qualStructs:     map[string]*structInfo{},
 		qualUnions:      map[string]*unionInfo{},
-		keepGeneric:     map[*ast.Node]bool{},
+		keepGeneric:      map[*ast.Node]bool{},
+		classKeepGeneric: map[*ast.Node]bool{},
 	}
+}
+
+// classKeepsGenerics reports whether a generic class declaration is emitted
+// with Go type parameters. When none of its type parameters appear in its Go
+// fields, constructor, methods, or generic base type arguments (e.g. a phantom
+// type parameter like Validator<T>), the class is emitted non-generically so
+// instances convert across instantiations freely as in TypeScript.
+func (p *Plan) classKeepsGenerics(n *ast.Node) bool {
+	if n == nil || !ast.IsClassDeclaration(n) || len(n.TypeParameters()) == 0 {
+		return false
+	}
+	if p.ws != nil {
+		if sf := ast.GetSourceFileOfNode(n); sf != nil {
+			if owner := p.ws.byFile[sf]; owner != nil && owner != p {
+				return owner.classKeepsGenerics(n)
+			}
+		}
+	}
+	if v, ok := p.classKeepGeneric[n]; ok {
+		return v
+	}
+	// Guard against re-entry while probing member types.
+	p.classKeepGeneric[n] = true
+	keep := p.probeClassGenerics(n)
+	p.classKeepGeneric[n] = keep
+	return keep
+}
+
+// classTypeParams returns n's type parameters if n is emitted as a Go generic
+// class, or nil otherwise.
+func (p *Plan) classTypeParams(n *ast.Node) []*ast.Node {
+	if !p.classKeepsGenerics(n) {
+		return nil
+	}
+	return n.TypeParameters()
+}
+
+func (p *Plan) probeClassGenerics(n *ast.Node) bool {
+	tps := n.TypeParameters()
+	tpNames := make(map[string]bool, len(tps))
+	for _, tp := range tps {
+		tpNames[GoName(tp.Name().Text())] = true
+	}
+	m := &typeMapper{
+		c:               p.c,
+		plan:            p,
+		classOf:         p.className,
+		classType:       p.classType,
+		isLib:           p.isLibSymbol,
+		inScopeTP:       tpNames,
+		eraseTypeParams: false,
+	}
+	mentionsTP := func(gt string) bool {
+		for name := range tpNames {
+			if containsGoIdent(gt, name) {
+				return true
+			}
+		}
+		return false
+	}
+	if base := p.base[n]; base != nil && p.classKeepsGenerics(base) {
+		cd := n.AsClassDeclaration()
+		if cd.HeritageClauses != nil {
+			for _, hc := range cd.HeritageClauses.Nodes {
+				if hc.AsHeritageClause().Token != ast.KindExtendsKeyword {
+					continue
+				}
+				for _, t := range hc.AsHeritageClause().Types.Nodes {
+					eta := t.AsExpressionWithTypeArguments()
+					if eta.TypeArguments != nil {
+						for _, ta := range eta.TypeArguments.Nodes {
+							if mentionsTP(m.goType(p.c.GetTypeFromTypeNode(ta))) {
+								return true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, member := range n.Members() {
+		if ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
+			continue
+		}
+		switch {
+		case ast.IsPropertyDeclaration(member):
+			if ast.HasSyntacticModifier(member, ast.ModifierFlagsAmbient) && member.Initializer() == nil && !ast.IsIdentifier(member.Name()) {
+				continue
+			}
+			if mentionsTP(m.goType(p.c.GetTypeAtLocation(member.Name()))) {
+				return true
+			}
+		case ast.IsConstructorDeclaration(member):
+			if member.Body() == nil {
+				continue
+			}
+			for _, param := range member.Parameters() {
+				if mentionsTP(m.goType(p.c.GetTypeAtLocation(param.Name()))) {
+					return true
+				}
+			}
+		case ast.IsMethodDeclaration(member), ast.IsGetAccessorDeclaration(member), ast.IsSetAccessorDeclaration(member):
+			if member.Body() == nil {
+				continue
+			}
+			if sig := p.c.GetSignatureFromDeclaration(member); sig != nil {
+				for _, param := range sig.Parameters() {
+					if mentionsTP(m.goType(p.c.GetTypeOfSymbol(param))) {
+						return true
+					}
+				}
+				if mentionsTP(m.goType(p.c.GetReturnTypeOfSignature(sig))) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // NewPlan collects the program's own source files: every file that is not a

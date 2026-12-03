@@ -793,7 +793,7 @@ func (p *Plan) EmitTypesFile() string {
 			for _, m := range methods {
 				// The method's own class emitted it with a hook (hooks.go,
 				// memberHook): never a generic one.
-				if m.owner == nil || m.keyExpr != "" || len(m.owner.TypeParameters()) > 0 {
+				if m.owner == nil || m.keyExpr != "" || len(p.classTypeParams(m.owner)) > 0 {
 					continue
 				}
 				if hooked, _ := p.hookedMember(m.owner, m.tsName); hooked {
@@ -1421,6 +1421,19 @@ func (p *Plan) isAccessorTarget(t *checker.Type) bool {
 // members the class's own switch does not list.
 func baseDelegate(p *Plan, clsName string, kind string) string {
 	bb, ok := p.boundBases[clsName]
+	if !ok {
+		for decl, name := range p.classes {
+			if name == clsName {
+				for anc := p.base[decl]; anc != nil; anc = p.base[anc] {
+					if abb, aok := p.boundBases[p.nameOf(anc)]; aok {
+						bb, ok = abb, true
+						break
+					}
+				}
+				break
+			}
+		}
+	}
 	if !ok || bb.field == "" {
 		return ""
 	}

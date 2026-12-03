@@ -86,7 +86,7 @@ func replaced(name string) (rt.Value, bool) {
 	}
 	v := rt.GetProp(self, name)
 	switch v.(type) {
-	case func(...rt.Value), func() string:
+	case func(...rt.Value), func() string, func(float64, ...rt.Value) bool:
 		return nil, false
 	}
 	return v, !rt.IsNullish(v)
@@ -124,6 +124,12 @@ func NextTick(fn rt.Value, args ...rt.Value) {
 }
 
 func Kill(pid float64, sig ...rt.Value) bool {
+	if f, ok := replaced("kill"); ok {
+		args := make([]rt.Value, 0, 1+len(sig))
+		args = append(args, pid)
+		args = append(args, sig...)
+		return rt.Truthy(rt.CallDynamic(f, args...))
+	}
 	p, err := os.FindProcess(int(pid))
 	if err != nil {
 		rt.Throw(rt.ErrorFromGo(err))
@@ -174,6 +180,7 @@ func Self() rt.Value {
 			"stderr", Stderr,
 			"cwd", Cwd,
 			"exit", Exit,
+			"kill", Kill,
 			"nextTick", NextTick,
 			"on", On, "once", Once, "off", Off, "emit", Emit, "listenerCount", ListenerCount,
 		).DefineAccessor("exitCode", func() rt.Value { return ExitCode }, func(v rt.Value) { ExitCode = v }).

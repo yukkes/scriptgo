@@ -43,6 +43,34 @@ func LinkWorkspace(plans []*Plan, cfg *Config) {
 	for _, p := range plans {
 		p.resolveWorkspaceImports()
 	}
+	for _, p := range plans {
+		p.markWorkspaceDerivedBases()
+	}
+}
+
+// markWorkspaceDerivedBases marks a non-generic class in an earlier workspace
+// package as derived when a class in this package extends it, so virtual
+// methods (like Editor.renderTopBorder overridden by CustomEditor) dispatch
+// polymorphically across workspace package boundaries.
+func (p *Plan) markWorkspaceDerivedBases() {
+	for cls := range p.classes {
+		ext := p.extendsExpression(cls)
+		if ext == nil || p.base[cls] != nil || !ast.IsIdentifier(ext) {
+			continue
+		}
+		sym := p.c.GetSymbolAtLocation(ext)
+		ref, ok := p.boundSyms[sym]
+		if !ok || ref.isNamespace || !strings.HasPrefix(ref.spec.Alias, "ws_") {
+			continue
+		}
+		owner := p.planByAlias(ref.spec.Alias)
+		if owner == nil || owner == p {
+			continue
+		}
+		if bdecl := owner.declarationOf(sym); bdecl != nil && ast.IsClassDeclaration(bdecl) && len(owner.classTypeParams(bdecl)) == 0 {
+			owner.derived[bdecl] = true
+		}
+	}
 }
 
 // resolveWorkspaceImports points each value imported from another workspace

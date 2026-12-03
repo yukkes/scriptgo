@@ -57,7 +57,7 @@ func (e *Emitter) computedMemberKey(nameNode *ast.Node) (goIdent, keyExpr string
 // passed to a generic base class in an extends clause, or "" if non-generic.
 func (e *Emitter) baseTypeArgs(n *ast.Node) string {
 	base := e.plan.base[n]
-	if base == nil || len(base.TypeParameters()) == 0 {
+	if base == nil || len(e.plan.classTypeParams(base)) == 0 {
 		return ""
 	}
 	cd := n.AsClassDeclaration()
@@ -77,7 +77,7 @@ func (e *Emitter) baseTypeArgs(n *ast.Node) string {
 						}
 						args = append(args, gt)
 					}
-					for len(args) < len(base.TypeParameters()) {
+					for len(args) < len(e.plan.classTypeParams(base)) {
 						args = append(args, Dyn)
 					}
 					return "[" + strings.Join(args, ", ") + "]"
@@ -86,7 +86,7 @@ func (e *Emitter) baseTypeArgs(n *ast.Node) string {
 		}
 	}
 	var args []string
-	for range base.TypeParameters() {
+	for range e.plan.classTypeParams(base) {
 		args = append(args, Dyn)
 	}
 	return "[" + strings.Join(args, ", ") + "]"
@@ -140,6 +140,12 @@ func (e *Emitter) boundBaseClass(n *ast.Node) (*boundClassInfo, string) {
 			return &boundClassInfo{goType: "*rt.Error", newFunc: "rt.NewRangeError"}, "Error"
 		case "SyntaxError":
 			return &boundClassInfo{goType: "*rt.Error", newFunc: "rt.NewSyntaxError"}, "Error"
+		case "EvalError":
+			return &boundClassInfo{goType: "*rt.Error", newFunc: "rt.NewEvalError"}, "Error"
+		case "ReferenceError":
+			return &boundClassInfo{goType: "*rt.Error", newFunc: "rt.NewReferenceError"}, "Error"
+		case "URIError":
+			return &boundClassInfo{goType: "*rt.Error", newFunc: "rt.NewURIError"}, "Error"
 		}
 	}
 	var bi *boundClassInfo
@@ -256,10 +262,17 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	name := e.plan.nameOf(n)
 	hier := e.plan.inHierarchy(n)
 	base := e.plan.base[n]
-	defer e.pushTypeParams(n)()
+	var tp, tpUse string
+	if e.plan.classKeepsGenerics(n) {
+		defer e.pushTypeParams(n)()
+		tp, tpUse = e.typeParams(n)
+	} else if len(n.TypeParameters()) > 0 {
+		savedErase := e.m.eraseTypeParams
+		e.m.eraseTypeParams = true
+		defer func() { e.m.eraseTypeParams = savedErase }()
+	}
 	fields, ctor := e.fields(n)
 	sfields := e.staticFields(n)
-	tp, tpUse := e.typeParams(n)
 	baseTA := e.baseTypeArgs(n)
 
 	for _, sf := range sfields {
@@ -274,15 +287,39 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	}
 
 	if hier {
+		// When extending a class from another workspace package that itself
+		// uses a Like interface (e.g. ContainerLike), embed it so inherited
+		// methods (render, addChild, ...) are available through this interface.
+		var boundBaseLike string
+		var boundBaseOwner *Plan
+		var boundBaseDecl *ast.Node
+		if base == nil && boundBase != nil && boundBase.spec != nil && strings.HasPrefix(boundBase.spec.Alias, "ws_") {
+			if x := e.plan.extendsExpression(n); x != nil {
+				if owner := e.plan.planByAlias(boundBase.spec.Alias); owner != nil {
+					if sym := e.c.GetSymbolAtLocation(x); sym != nil {
+						if bdecl := owner.declarationOf(sym); bdecl != nil && owner.inHierarchy(bdecl) {
+							boundBaseLike = owner.wsAlias + "." + owner.nameOf(bdecl) + "Like"
+							boundBaseOwner = owner
+							boundBaseDecl = bdecl
+						}
+					}
+				}
+			}
+		}
 		// The interface every value of the class is held through.
 		e.line("type %sLike%s interface {", name, tp)
 		if base != nil {
 			e.line("\t%sLike%s", e.plan.nameOf(base), baseTA)
+		} else if boundBaseLike != "" {
+			e.line("\t%s", boundBaseLike)
 		}
 		e.line("\tAs_%s() *%s%s", name, name, tpUse)
 		for _, m := range n.Members() {
 			if method, sig, ok := e.instanceMethod(n, m); ok {
 				if base != nil && e.hasBaseMethod(base, method) {
+					continue
+				}
+				if boundBaseDecl != nil && hasWorkspaceBaseMethod(boundBaseOwner, boundBaseDecl, method) {
 					continue
 				}
 				e.line("\t%s(%s)%s", method, strings.Join(sig.types, ", "), retSuffix(sig.ret))
@@ -328,6 +365,9 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	e.line("")
 	if hier {
 		e.line("func (this *%s%s) As_%s() *%s%s { return this }", name, tpUse, name, name, tpUse)
+		if base == nil {
+			e.line("func (this *%s%s) SetSelf(s %sLike%s) { this.self = s }", name, tpUse, name, tpUse)
+		}
 		e.line("")
 	}
 	if tp != "" {
@@ -386,26 +426,32 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 
 	e.line("func (this *%s%s) init_%s(%s) {", name, tpUse, name, sig.params)
 	e.indent++
-	for _, l := range sig.prologue {
-		e.line("%s", l)
-	}
-	for _, d := range sig.defaults {
-		e.line("var %s %s", d.name, d.typ)
-		if hasPrefix(d.typ, "*rt.Array[") || hasPrefix(d.typ, "*rt.Record[") {
-			// A nil array or record is undefined (`split?.content`), which
-			// takes the default as an omitted argument does.
-			e.line("if %s_opt.Ok && %s_opt.V != nil {", d.name, d.name)
-		} else {
-			e.line("if %s_opt.Ok {", d.name)
+	if ctor != nil {
+		for _, l := range sig.prologue {
+			e.line("%s", l)
 		}
-		e.indent++
-		e.line("%s = %s_opt.V", d.name, d.name)
-		e.indent--
-		e.line("} else {")
-		e.indent++
-		e.line("%s = %s", d.name, e.coerce(e.expr(d.init), d.typ, d.init))
-		e.indent--
-		e.line("}")
+		for _, d := range sig.defaults {
+			e.line("var %s %s", d.name, d.typ)
+			if hasPrefix(d.typ, "*rt.Array[") || hasPrefix(d.typ, "*rt.Record[") {
+				// A nil array or record is undefined (`split?.content`), which
+				// takes the default as an omitted argument does.
+				e.line("if %s_opt.Ok && %s_opt.V != nil {", d.name, d.name)
+			} else {
+				e.line("if %s_opt.Ok {", d.name)
+			}
+			e.indent++
+			if _, alreadyOpt := isOptType(d.typ); alreadyOpt {
+				e.line("%s = %s_opt", d.name, d.name)
+			} else {
+				e.line("%s = %s_opt.V", d.name, d.name)
+			}
+			e.indent--
+			e.line("} else {")
+			e.indent++
+			e.line("%s = %s", d.name, e.coerce(e.expr(d.init), d.typ, d.init))
+			e.indent--
+			e.line("}")
+		}
 	}
 	initFields := func() {
 		for _, f := range fields {
@@ -415,6 +461,33 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 				e.line("this.%s = %s", f.name, GoName(f.tsParamName))
 			}
 		}
+	}
+	// Wire cross-package polymorphic dispatch (e.g. CustomEditor -> Editor.self).
+	bindBoundBaseSelf := func() {
+		if base != nil || boundBase == nil || boundBase.spec == nil || !strings.HasPrefix(boundBase.spec.Alias, "ws_") {
+			return
+		}
+		x := e.plan.extendsExpression(n)
+		if x == nil {
+			return
+		}
+		owner := e.plan.planByAlias(boundBase.spec.Alias)
+		if owner == nil {
+			return
+		}
+		sym := e.c.GetSymbolAtLocation(x)
+		if sym == nil {
+			return
+		}
+		bdecl := owner.declarationOf(sym)
+		if bdecl == nil || !owner.inHierarchy(bdecl) || len(owner.classTypeParams(bdecl)) > 0 {
+			return
+		}
+		selfExpr := "this"
+		if hier {
+			selfExpr = "this.self"
+		}
+		e.line("this.%s.SetSelf(%s)", boundBaseField, selfExpr)
 	}
 	switch {
 	case ctor == nil && base != nil:
@@ -434,6 +507,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		} else {
 			e.line("this.%s = %s()", boundBaseField, boundBase.newFunc)
 		}
+		bindBoundBaseSelf()
 		initFields()
 	case ctor == nil:
 		initFields()
@@ -455,6 +529,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 						e.line("this.%s = %s(%s)", boundBaseField, boundBase.newFunc,
 							e.boundArguments(call.Arguments(), e.c.GetResolvedSignature(call), call))
 					}
+					bindBoundBaseSelf()
 				} else {
 					e.line("this.%s.init_%s(%s)", e.plan.nameOf(base), e.plan.nameOf(base),
 						e.arguments(call.Arguments(), e.c.GetResolvedSignature(call), call))
@@ -602,7 +677,7 @@ func (e *Emitter) genericDynamicMethods(n *ast.Node, name, tpUse string) {
 				!ast.IsIdentifier(m.Name()) || seen[m.Name().Text()] {
 				continue
 			}
-			if c != n && len(c.TypeParameters()) > 0 {
+			if c != n && len(e.plan.classTypeParams(c)) > 0 {
 				continue // a generic base's type parameters are not ours
 			}
 			seen[m.Name().Text()] = true
@@ -805,7 +880,30 @@ func (e *Emitter) methodName(m *ast.Node) string {
 	case ast.IsSetAccessorDeclaration(m):
 		return "Set_" + m.Name().Text()
 	}
+	if m.Parent != nil && ast.IsClassDeclaration(m.Parent) && e.plan.overridesExportedBaseMethod(m.Parent, m.Name().Text()) {
+		return GoExportName(m.Name().Text())
+	}
 	return e.plan.memberGoName(m.Name().Text())
+}
+
+func (p *Plan) overridesExportedBaseMethod(cls *ast.Node, name string) bool {
+	if p.Exported || cls == nil || p.ws == nil {
+		return false
+	}
+	for c := cls; c != nil; c = p.base[c] {
+		if x := p.extendsExpression(c); x != nil && p.base[c] == nil && ast.IsIdentifier(x) {
+			if sym := p.c.GetSymbolAtLocation(x); sym != nil {
+				if ref, ok := p.boundSyms[sym]; ok && !ref.isNamespace && strings.HasPrefix(ref.spec.Alias, "ws_") {
+					if owner := p.planByAlias(ref.spec.Alias); owner != nil && owner.Exported {
+						if bdecl := owner.declarationOf(sym); bdecl != nil {
+							return hasWorkspaceBaseMethod(owner, bdecl, GoExportName(name))
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 func callArgs(sig signature) string {
@@ -872,7 +970,7 @@ func (e *Emitter) alignOverride(cls, member *ast.Node, sig signature) signature 
 	if baseMember == nil {
 		return sig
 	}
-	if base != direct && len(base.TypeParameters()) > 0 {
+	if base != direct && len(e.plan.classTypeParams(base)) > 0 {
 		// Type arguments would have to be composed along the chain.
 		return sig
 	}
@@ -915,7 +1013,7 @@ func (e *Emitter) alignOverride(cls, member *ast.Node, sig signature) signature 
 // typeParamSubst maps Go types written with base's type parameters to the
 // type arguments cls passes to its direct base.
 func (e *Emitter) typeParamSubst(cls, base *ast.Node) func(string) string {
-	tps := base.TypeParameters()
+	tps := e.plan.classTypeParams(base)
 	ta := strings.TrimSuffix(strings.TrimPrefix(e.baseTypeArgs(cls), "["), "]")
 	if len(tps) == 0 || ta == "" {
 		return func(t string) string { return t }
@@ -1070,9 +1168,39 @@ func splitParams(params string) []string {
 // generic: the first non-generic class of a hierarchy embeds rt.ScriptgoOverrides.
 func (e *Emitter) ancestorsGeneric(cls *ast.Node) bool {
 	for b := e.plan.base[cls]; b != nil; b = e.plan.base[b] {
-		if tps := b.TypeParameters(); len(tps) == 0 {
+		if tps := e.plan.classTypeParams(b); len(tps) == 0 {
 			return false
 		}
 	}
 	return true
+}
+
+// hasWorkspaceBaseMethod reports whether a class (or any of its bases in the
+// same workspace package) already lists goName in its Like interface.
+func hasWorkspaceBaseMethod(owner *Plan, cls *ast.Node, goName string) bool {
+	for c := cls; c != nil; c = owner.base[c] {
+		for _, m := range c.Members() {
+			if ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) || m.Name() == nil || !ast.IsIdentifier(m.Name()) {
+				continue
+			}
+			switch {
+			case ast.IsMethodDeclaration(m):
+				if m.Body() == nil && !ast.HasSyntacticModifier(m, ast.ModifierFlagsAbstract) {
+					continue
+				}
+				if owner.memberGoName(m.Name().Text()) == goName {
+					return true
+				}
+			case ast.IsGetAccessorDeclaration(m):
+				if "Get_"+m.Name().Text() == goName {
+					return true
+				}
+			case ast.IsSetAccessorDeclaration(m):
+				if "Set_"+m.Name().Text() == goName {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

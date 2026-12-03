@@ -125,16 +125,16 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 	if inner, ok := isOptType(want); ok {
 		switch {
 		case x.t == inner:
-			return "rt.Some(" + x.c + ")"
-		case x.t == Dyn:
-			return "rt.OptFrom[" + inner + "](" + x.c + ")"
+			return "rt.Some[" + inner + "](" + x.c + ")"
 		case x.c == "rt.Undefined" || x.c == "nil":
 			return want + "{}"
+		case x.t == Dyn && e.plan.structOf(inner) == nil && !hasPrefix(inner, "*rt.Array[") && !hasPrefix(inner, "*rt.Record["):
+			return "rt.OptFrom[" + inner + "](" + x.c + ")"
 		default:
 			if _, isOpt := isOptType(x.t); !isOpt && x.t != "" && inner != Dyn && (nilable(inner) || e.plan.structOf(inner) != nil) {
 				// A present value converted to the inner type (nil stays absent).
 				v := e.fresh("v")
-				return "func(" + v + " " + inner + ") " + want + " { if " + v + " == nil { return " + want + "{} }; return rt.Some(" + v + ") }(" + e.coerce(x, inner, n) + ")"
+				return "func(" + v + " " + inner + ") " + want + " { if " + v + " == nil { return " + want + "{} }; return rt.Some[" + inner + "](" + v + ") }(" + e.coerce(x, inner, n) + ")"
 			}
 			return "rt.OptFrom[" + inner + "](" + e.coerce(x, Dyn, n) + ")"
 		}
@@ -448,7 +448,7 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 		}
 		// In a class's own methods, this is the struct pointer the method
 		// receives, even when the class is held through its interface.
-		if cls := enclosingClass(n); cls != nil && e.plan.classes[cls] != "" && len(cls.TypeParameters()) == 0 {
+		if cls := enclosingClass(n); cls != nil && e.plan.classes[cls] != "" && len(e.plan.classTypeParams(cls)) == 0 {
 			return expr{c: "this", t: "*" + e.plan.classes[cls]}
 		}
 		return expr{c: "this", t: e.goTypeOf(n)}
@@ -620,7 +620,7 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			// A class of another workspace package used as a value: its
 			// constructor function.
 			if target := e.c.GetAliasedSymbol(s); target != nil && target.Flags&ast.SymbolFlagsClass != 0 {
-				if d := e.plan.declarationOf(target); d != nil && len(d.TypeParameters()) == 0 {
+				if d := e.plan.declarationOf(target); d != nil && len(e.plan.classTypeParams(d)) == 0 {
 					return expr{c: "rt.Value(" + ref.spec.Alias + ".New" + ref.exportName + ")", t: Dyn}
 				}
 			}
@@ -666,6 +666,10 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	if n.Text() == "process" && e.isLib(s) {
 		e.useAlias("node_process", "scriptgo/rt/node/process")
 		return expr{c: "node_process.Self()", t: Dyn}
+	}
+	if n.Text() == "fetch" && e.isLib(s) {
+		e.useAlias("node_fetch", "scriptgo/rt/node/fetch")
+		return expr{c: "node_fetch.GlobalFetch()", t: Dyn}
 	}
 	if e.isLib(s) {
 		switch n.Text() {
@@ -755,7 +759,7 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		}
 		// A class used as a value (stored, passed): its constructor.
 		if ast.IsClassDeclaration(d) && e.plan.classes[d] != "" {
-			if len(d.TypeParameters()) == 0 {
+			if len(e.plan.classTypeParams(d)) == 0 {
 				return expr{c: "rt.Value(New" + e.plan.classes[d] + ")", t: Dyn}
 			}
 			return expr{c: "rt.Value(rt.NewObject(\"name\", " + strconv.Quote(d.Name().Text()) + "))", t: Dyn}
@@ -1274,7 +1278,7 @@ func (e *Emitter) binary(n *ast.Node) expr {
 		var target string
 		switch cls := e.plan.classType(s); {
 		case cls != "":
-			if decl := e.plan.declarationOf(s); decl != nil && len(decl.TypeParameters()) > 0 {
+			if decl := e.plan.declarationOf(s); decl != nil && len(e.plan.classTypeParams(decl)) > 0 {
 				target = "is_" + e.plan.nameOf(decl)
 			} else {
 				target = cls
@@ -1286,7 +1290,7 @@ func (e *Emitter) binary(n *ast.Node) expr {
 			case "Headers", "Request", "Response", "ReadableStream":
 				e.useAlias("node_fetch", "scriptgo/rt/node/fetch")
 				target = "*node_fetch." + s.Name
-			case "TypeError", "RangeError", "SyntaxError":
+			case "TypeError", "RangeError", "SyntaxError", "EvalError", "ReferenceError", "URIError":
 				return expr{c: "rt.IsErrorNamed(" + v.c + ", " + strconv.Quote(s.Name) + ")", t: "bool"}
 			case "Date":
 				target = "*rt.Date"
@@ -1355,6 +1359,7 @@ func (e *Emitter) binary(n *ast.Node) expr {
 		}
 	}
 	if left.t == "*rt.BigInt" || right.t == "*rt.BigInt" {
+		bothBig := left.t == "*rt.BigInt" && right.t == "*rt.BigInt"
 		lb := left.c
 		if left.t != "*rt.BigInt" {
 			lb = "rt.BigIntFrom(" + left.c + ")"
@@ -1387,21 +1392,17 @@ func (e *Emitter) binary(n *ast.Node) expr {
 		case ">>":
 			return expr{c: lb + ".Rsh(" + rb + ")", t: "*rt.BigInt"}
 		case "===", "==":
-			if nilBig(rb) {
-				return expr{c: lb + " == nil", t: "bool"}
-			} else if nilBig(lb) {
-				return expr{c: rb + " == nil", t: "bool"}
+			if bothBig {
+				return expr{c: lb + ".Eq(" + rb + ")", t: "bool"}
 			}
-			return expr{c: lb + ".Eq(" + rb + ")", t: "bool"}
 		case "!==", "!=":
-			if nilBig(rb) {
-				return expr{c: lb + " != nil", t: "bool"}
-			} else if nilBig(lb) {
-				return expr{c: rb + " != nil", t: "bool"}
+			if bothBig {
+				return expr{c: "!" + lb + ".Eq(" + rb + ")", t: "bool"}
 			}
-			return expr{c: "!" + lb + ".Eq(" + rb + ")", t: "bool"}
 		case "<", "<=", ">", ">=":
-			return expr{c: lb + ".Cmp(" + rb + ") " + op + " 0", t: "bool"}
+			if bothBig {
+				return expr{c: lb + ".Cmp(" + rb + ") " + op + " 0", t: "bool"}
+			}
 		}
 	}
 	return expr{c: e.binaryCode(op, left, right, be.Left, be.Right, n), t: binaryResultType(op, left, right)}
@@ -1469,6 +1470,23 @@ func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) s
 	case "<", ">", "<=", ">=":
 		if left.t == "string" && right.t == "string" {
 			return left.c + " " + op + " " + right.c
+		}
+		if left.t == "float64" && right.t == "float64" {
+			return left.c + " " + op + " " + right.c
+		}
+		if left.t == Dyn || right.t == Dyn || left.t == "*rt.BigInt" || right.t == "*rt.BigInt" {
+			var fn string
+			switch op {
+			case "<":
+				fn = "rt.RelLt"
+			case "<=":
+				fn = "rt.RelLe"
+			case ">":
+				fn = "rt.RelGt"
+			case ">=":
+				fn = "rt.RelGe"
+			}
+			return fn + "(" + e.coerce(left, Dyn, ln) + ", " + e.coerce(right, Dyn, rn) + ")"
 		}
 		return numc(left, ln) + " " + op + " " + numc(right, rn)
 	case "===", "!==", "==", "!=":

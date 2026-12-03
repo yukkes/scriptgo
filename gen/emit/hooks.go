@@ -359,7 +359,7 @@ func (p *Plan) classMethodDecl(n *ast.Node) *ast.Node {
 	}
 	d := s.ValueDeclaration
 	if !ast.IsMethodDeclaration(d) || d.Body() == nil || ast.HasSyntacticModifier(d, ast.ModifierFlagsStatic) ||
-		d.Parent == nil || !ast.IsClassDeclaration(d.Parent) || len(d.Parent.TypeParameters()) > 0 ||
+		d.Parent == nil || !ast.IsClassDeclaration(d.Parent) || len(p.classTypeParams(d.Parent)) > 0 ||
 		ast.GetSourceFileOfNode(d).IsDeclarationFile {
 		return nil
 	}

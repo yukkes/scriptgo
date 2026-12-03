@@ -35,6 +35,9 @@ func (e *Emitter) memberPropGoName(nameNode *ast.Node) string {
 				return owner.memberGoName(nameNode.Text())
 			}
 		}
+		if d := s.Declarations[0]; d.Parent != nil && ast.IsClassDeclaration(d.Parent) && e.plan.overridesExportedBaseMethod(d.Parent, nameNode.Text()) {
+			return GoExportName(nameNode.Text())
+		}
 		if e.plan.byFile[f] == nil && (e.plan.ws == nil || e.plan.ws.byFile[f] == nil) {
 			if d := s.Declarations[0]; d.Parent != nil && (ast.IsClassLike(d.Parent) || ast.IsInterfaceDeclaration(d.Parent)) {
 				return GoExportName(nameNode.Text())
@@ -81,7 +84,7 @@ func (e *Emitter) foreignDynamicImport(sym *ast.Symbol, sf *ast.SourceFile) (exp
 		}
 		goName = owner.wsAlias + "." + goName
 		if ast.IsClassDeclaration(ed) {
-			if len(ed.TypeParameters()) > 0 || owner.classes[ed] == "" {
+			if len(owner.classTypeParams(ed)) > 0 || owner.classes[ed] == "" {
 				continue
 			}
 			goName = "rt.Value(" + owner.wsAlias + ".New" + owner.classes[ed] + ")"
@@ -145,7 +148,7 @@ func (e *Emitter) moduleNamespace(sym *ast.Symbol, sf *ast.SourceFile) (expr, bo
 		}
 		if ast.IsClassDeclaration(ed) {
 			// A class export is its constructor.
-			if len(ed.TypeParameters()) > 0 {
+			if len(e.plan.classTypeParams(ed)) > 0 {
 				continue
 			}
 			goName = "rt.Value(New" + e.plan.classes[ed] + ")"
@@ -315,10 +318,33 @@ func (e *Emitter) call(n *ast.Node) expr {
 			if impl := e.implementationOf(d); impl != nil {
 				d = impl
 			}
-			if ast.IsFunctionDeclaration(d) && len(d.TypeParameters()) > 0 && d.Body() != nil && !e.keepsGoGenerics(d) {
-				// An erased generic function returns its erased type; the
-				// caller converts it to the instantiated type where used.
-				return e.erasedSignature(d).ret
+			if ast.IsFunctionDeclaration(d) && len(d.TypeParameters()) > 0 && d.Body() != nil {
+				if !e.keepsGoGenerics(d) {
+					// An erased generic function returns its erased type; the
+					// caller converts it to the instantiated type where used.
+					return e.erasedSignature(d).ret
+				}
+				// Even a Go-generic function may return a concrete Go type
+				// whose type parameter was erased inside a struct/union (e.g.
+				// *rt.Promise[Union1244]): report that exact Go return type.
+				pop := e.pushTypeParams(d)
+				savedErase := e.m.eraseTypeParams
+				e.m.eraseTypeParams = false
+				declRet := e.signature(d).ret
+				e.m.eraseTypeParams = savedErase
+				pop()
+				if declRet != "" {
+					mentionsTP := false
+					for _, tp := range d.TypeParameters() {
+						if containsGoIdent(declRet, GoName(tp.Name().Text())) {
+							mentionsTP = true
+							break
+						}
+					}
+					if !mentionsTP {
+						return declRet
+					}
+				}
 			}
 			if dsig := e.c.GetSignatureFromDeclaration(d); dsig != nil {
 				if dt := e.m.goType(e.c.GetReturnTypeOfSignature(dsig)); dt == Dyn {
@@ -467,16 +493,39 @@ func (e *Emitter) call(n *ast.Node) expr {
 				}
 			}
 		}
-		if spec := e.plan.isBoundType(obj.t); spec != nil {
-			e.useAlias(spec.Alias, spec.Package)
-			sig := e.c.GetResolvedSignature(n)
-			rtT := retType(sig, "")
-			if rtOverride, ok := spec.RetTypes[method]; ok {
-				rtT = rtOverride
-			} else if spec.dynSet[method] {
-				rtT = Dyn
+			if spec := e.plan.isBoundType(obj.t); spec != nil {
+				e.useAlias(spec.Alias, spec.Package)
+				sig := e.c.GetResolvedSignature(n)
+				rtT := retType(sig, "")
+				if strings.HasPrefix(spec.Alias, "ws_") && sig != nil && sig.Declaration() != nil && len(sig.Declaration().TypeParameters()) > 0 {
+					savedErase := e.m.eraseTypeParams
+					e.m.eraseTypeParams = true
+					if dsig := e.c.GetSignatureFromDeclaration(sig.Declaration()); dsig != nil {
+						if et := e.m.goType(e.c.GetReturnTypeOfSignature(dsig)); et != "" {
+							rtT = et
+						}
+					}
+					e.m.eraseTypeParams = savedErase
+				}
+				if rtOverride, ok := spec.RetTypes[method]; ok {
+					rtT = rtOverride
+				} else if spec.dynSet[method] {
+					rtT = Dyn
+				}
+				return expr{c: obj.c + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}
 			}
-			return expr{c: obj.c + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}
+		if hasPrefix(obj.t, "*rt.Record[") {
+			valT := obj.t[len("*rt.Record[") : len(obj.t)-1]
+			if hasPrefix(valT, "func(") {
+				sig := e.c.GetResolvedSignature(n)
+				if fParams, fRet, ok := parseGoFuncSig(valT); ok {
+					return expr{c: obj.c + ".Get(" + strconv.Quote(method) + ")(" + e.typedArguments(args, fParams, sig, n) + ")", t: fRet}
+				}
+				return expr{c: obj.c + ".Get(" + strconv.Quote(method) + ")(" + e.arguments(args, sig, n) + ")", t: retType(sig, valT)}
+			}
+			if valT == Dyn {
+				return expr{c: "rt.CallDynamic(" + obj.c + ".Get(" + strconv.Quote(method) + ")" + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+			}
 		}
 		if hasPrefix(obj.t, "*rt.Iter[") && method == "next" {
 			el := obj.t[len("*rt.Iter[") : len(obj.t)-1]
@@ -840,6 +889,16 @@ func (e *Emitter) boundCall(callee *ast.Node, args []*ast.Node, n *ast.Node, ret
 		}
 		sig := e.c.GetResolvedSignature(n)
 		rtT := retType(sig, "")
+		if strings.HasPrefix(spec.Alias, "ws_") && sig != nil && sig.Declaration() != nil && len(sig.Declaration().TypeParameters()) > 0 {
+			savedErase := e.m.eraseTypeParams
+			e.m.eraseTypeParams = true
+			if dsig := e.c.GetSignatureFromDeclaration(sig.Declaration()); dsig != nil {
+				if et := e.m.goType(e.c.GetReturnTypeOfSignature(dsig)); et != "" {
+					rtT = et
+				}
+			}
+			e.m.eraseTypeParams = savedErase
+		}
 		if rtOverride, ok := spec.RetTypes[method]; ok {
 			rtT = rtOverride
 		} else if spec.dynSet[method] {
@@ -861,7 +920,7 @@ func (e *Emitter) boundArguments(args []*ast.Node, sig *checker.Signature, n *as
 	// A function of another workspace package was compiled by scriptgo
 	// itself, so it takes arguments the way local functions do.
 	if d := e.implOrDecl(sig.Declaration()); e.plan.declaredInWorkspace(d) {
-		if ast.IsFunctionDeclaration(d) && len(d.TypeParameters()) > 0 && d.Body() != nil && !e.keepsGoGenerics(d) {
+		if (ast.IsFunctionDeclaration(d) || ast.IsMethodDeclaration(d)) && len(d.TypeParameters()) > 0 && d.Body() != nil && !e.keepsGoGenerics(d) {
 			return e.typedArguments(args, e.erasedSignature(d).types, sig, n)
 		}
 		return e.arguments(args, sig, n)
@@ -1038,21 +1097,29 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 			e.fail(args[i], "spread argument")
 		}
 		if pd.Initializer != nil && !e.callerSafe(pd.Initializer) {
-			// The callee takes rt.Opt of its declared parameter type.
+			// The callee takes rt.Opt of its declared parameter type (unless already rt.Opt).
 			t = e.paramType(decl)
 		}
 		if i < len(args) && !(pd.Initializer != nil && isUndefinedLiteral(args[i])) {
-			val := e.coerce(e.expr(args[i]), t, args[i])
 			if pd.Initializer != nil && !e.callerSafe(pd.Initializer) {
-				val = "rt.Some[" + t + "](" + val + ")"
+				optT := "rt.Opt[" + t + "]"
+				if _, alreadyOpt := isOptType(t); alreadyOpt {
+					optT = t
+				}
+				out = append(out, e.coerce(e.expr(args[i]), optT, args[i]))
+			} else {
+				out = append(out, e.coerce(e.expr(args[i]), t, args[i]))
 			}
-			out = append(out, val)
 			continue
 		}
 		switch {
 		case pd.Initializer != nil:
 			if !e.callerSafe(pd.Initializer) {
-				out = append(out, "rt.None["+t+"]()")
+				if _, alreadyOpt := isOptType(t); alreadyOpt {
+					out = append(out, t+"{}")
+				} else {
+					out = append(out, "rt.None["+t+"]()")
+				}
 			} else {
 				out = append(out, e.coerce(e.expr(pd.Initializer), t, pd.Initializer))
 			}
@@ -1163,6 +1230,14 @@ func (e *Emitter) callerSafe(n *ast.Node) bool { return e.plan.callerSafeDefault
 // its place (literals and library values): such a parameter is a plain Go
 // parameter, filled in at each call.
 func (p *Plan) callerSafeDefault(n *ast.Node) bool {
+	// Primitive defaults (bool, number, string) must arrive via rt.Opt[T]
+	// whenever their value differs from Go's zero value (or for consistency across
+	// overrides / dynamic calls / function-type conversions like IsTime(s, strict = true)).
+	if t := p.c.GetTypeAtLocation(n); t != nil {
+		if t.Flags()&(checker.TypeFlagsBooleanLike|checker.TypeFlagsNumberLike|checker.TypeFlagsStringLike) != 0 {
+			return false
+		}
+	}
 	safe := true
 	var visit func(x *ast.Node) bool
 	visit = func(x *ast.Node) bool {
@@ -2641,7 +2716,7 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 			}
 			exec := e.callback(args[0], []string{"func(...rt.Value)", "func(...rt.Value)"}, "")
 			return expr{c: "rt.NewPromiseExecutor[" + inner + "](" + exec + ")", t: "*rt.Promise[" + inner + "]"}
-		case "Error", "TypeError", "RangeError", "SyntaxError":
+		case "Error", "TypeError", "RangeError", "SyntaxError", "EvalError", "ReferenceError", "URIError":
 			msg := `""`
 			if len(args) > 0 {
 				msg = e.coerce(e.expr(args[0]), "string", args[0])
@@ -2653,6 +2728,8 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 			fn := map[string]string{
 				"Error": "rt.NewError", "TypeError": "rt.NewTypeError",
 				"RangeError": "rt.NewRangeError", "SyntaxError": "rt.NewSyntaxError",
+				"EvalError": "rt.NewEvalError", "ReferenceError": "rt.NewReferenceError",
+				"URIError": "rt.NewURIError",
 			}[name]
 			return expr{c: fn + "(" + msg + extra + ")", t: "*rt.Error"}
 		case "WeakMap":
@@ -2999,7 +3076,11 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		case "stderr":
 			return expr{c: "node_process.Stderr", t: "*node_process.StreamWriter"}
 		}
-		return expr{c: "node_process." + GoExportName(name), t: e.goTypeOf(n)}
+		t := e.goTypeOf(n)
+		if hasPrefix(t, "func(") {
+			return expr{c: "rt.GetProp(node_process.Self(), " + strconv.Quote(name) + ")", t: Dyn}
+		}
+		return expr{c: "node_process." + GoExportName(name), t: t}
 	}
 	if id, lib := e.libIdentifier(object); lib && id == "Number" {
 		switch name {
@@ -3301,7 +3382,10 @@ func (e *Emitter) virtualThis(member *ast.Node) string {
 	if decl == nil || e.plan.base[decl] == nil {
 		return "this.self"
 	}
-	_, tpUse := e.typeParams(decl)
+	var tpUse string
+	if e.plan.classKeepsGenerics(decl) {
+		_, tpUse = e.typeParams(decl)
+	}
 	return "this.self.(" + e.plan.nameOf(decl) + "Like" + tpUse + ")"
 }
 

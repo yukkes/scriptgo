@@ -75,3 +75,18 @@ makeAnySignIn("unused")(6, "given");
 	walkP("", { s: "abc", n: 0, z: null }, out);
 	console.log(JSON.stringify(out));
 }
+
+// Primitive default parameter preserved when called through a narrower function type,
+// and an optional-union defaulted parameter (string | undefined = "def").
+{
+	function checkStrict(s: string, strict: boolean = true): boolean {
+		return strict ? s.endsWith("Z") : true;
+	}
+	const table: Record<string, (s: string) => boolean> = { t: checkStrict };
+	console.log("narrow-default", table.t("12:00"), table.t("12:00Z"), checkStrict("12:00", false));
+
+	function pickPath(p: string | undefined = "default.json"): string {
+		return p;
+	}
+	console.log("opt-union-default", pickPath(), pickPath(undefined), pickPath("custom.json"));
+}

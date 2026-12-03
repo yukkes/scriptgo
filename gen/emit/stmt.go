@@ -532,7 +532,12 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 		items, i := e.fresh("items"), e.fresh("i")
 		e.line("for %s, %s := %s, 0; %s < len(%s.Items); %s++ {", items, i, src.c, i, items, i)
 		if ast.IsIdentifier(target) {
-			e.line("\t%s := %s.Items[%s]", GoName(target.Text()), items, i)
+			t := e.goTypeOf(target)
+			if t != "" && t != elem {
+				e.line("\tvar %s %s = %s", GoName(target.Text()), t, e.coerce(expr{c: items + ".Items[" + i + "]", t: elem}, t, target))
+			} else {
+				e.line("\t%s := %s.Items[%s]", GoName(target.Text()), items, i)
+			}
 			if e.unused(target) {
 				e.line("\t_ = %s", GoName(target.Text()))
 			}

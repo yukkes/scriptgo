@@ -400,7 +400,7 @@ func mapKey(k any) any {
 	rv := reflect.ValueOf(k)
 	switch rv.Kind() {
 	case reflect.Func:
-		return funcKey{ptr: rv.Pointer()}
+		return funcKey{ptr: funcIdentity(k)}
 	case reflect.Slice, reflect.Map:
 		return funcKey{ptr: rv.Pointer()}
 	}

@@ -5,6 +5,7 @@ package vitest
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 
@@ -173,8 +174,18 @@ func formatTitle(title string, row rt.Value, args []rt.Value, index int) string 
 				v = rt.GetProp(v, k)
 			}
 			if s, ok := v.(string); ok {
-				// $name shows a string quoted, as vitest's objDisplay does.
-				return "'" + s + "'"
+				// $name shows a string quoted and truncated at 40 chars, as vitest's objDisplay does.
+				q := "'" + s + "'"
+				if rs := []rune(q); len(rs) > 40 {
+					return string(rs[:38]) + "…'"
+				}
+				return q
+			}
+			if f, ok := v.(float64); ok && f == 0 {
+				if math.Signbit(f) {
+					return "-0"
+				}
+				return "+0"
 			}
 			return show(v)
 		}
