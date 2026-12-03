@@ -513,28 +513,9 @@ func (p *Plan) structConv(from, to *structInfo) string {
 	return fn
 }
 
-// structFromDyn registers and returns the name of a dynamic-to-struct converter.
+// structFromDyn returns the expression converting a dynamic rt.Value to *to.
 func (p *Plan) structFromDyn(to *structInfo) string {
-	key := "dyn->" + to.name
-	if fn, ok := p.convNames[key]; ok {
-		return fn
-	}
-	fn := "as_" + localIdent(to.name)
-	p.convNames[key] = fn
-	var b strings.Builder
-	b.WriteString(fmt.Sprintf("func %s(v rt.Value) *%s {\n", fn, to.name))
-	b.WriteString("\tif rt.IsNullish(v) {\n\t\treturn nil\n\t}\n")
-	b.WriteString(fmt.Sprintf("\tif s, ok := v.(*%s); ok {\n\t\treturn s\n\t}\n", to.name))
-	b.WriteString(fmt.Sprintf("\tout := &%s{\n", to.name))
-	for _, tf := range to.fields {
-		raw := "rt.GetProp(v, " + strconv.Quote(tf.tsName) + ")"
-		val := p.convertFieldExpr(raw, Dyn, tf.typ)
-		b.WriteString(fmt.Sprintf("\t\t%s: %s,\n", tf.goName, val))
-	}
-	b.WriteString("\t}\n\tout.X_rest = rt.UndeclaredProps(v, out)\n\treturn rt.KeysFrom(out, v)\n}\n")
-	p.convOrder = append(p.convOrder, key)
-	p.convBodies[key] = b.String()
-	return fn
+	return "rt.AsStruct[*" + to.name + "]"
 }
 
 func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
@@ -731,6 +712,9 @@ func (p *Plan) EmitTypesFile() string {
 	for _, name := range p.unionOrder {
 		u := p.unions[name]
 		b.WriteString(fmt.Sprintf("type %s interface {\n\tis%s()\n\t%s() string\n}\n\n", u.name, u.name, u.tagMethod))
+		// Always register each union's dynamic converter so rt.structSetField /
+		// rt.AsStruct can convert union-typed struct fields at run time.
+		p.unionFromDyn(u)
 	}
 
 	for _, name := range p.structOrder {
@@ -742,17 +726,33 @@ func (p *Plan) EmitTypesFile() string {
 		b.WriteString(fmt.Sprintf("type %s struct {\n", st.name))
 		for _, f := range st.fields {
 			b.WriteString(fmt.Sprintf("\t%s %s\n", f.goName, f.typ))
+			// Dynamic property reads (rt.GetProp via FieldOrder) box a
+			// class-typed field into rt.Value, where its methods are called dynamically.
+			p.markDynClass(f.typ)
 		}
 		b.WriteString("\tX_rest *rt.Object // properties the type does not declare (rt/rest.go)\n")
 		b.WriteString("\tX_keys *rt.Keys   // property order when not the field order (rt/keys.go)\n")
 		b.WriteString("}\n\n")
 		var names []string
-		for _, f := range st.fields {
+		hasOpt := false
+		optBuf := make([]byte, len(st.fields))
+		for i, f := range st.fields {
 			names = append(names, f.tsName)
+			if f.optional {
+				optBuf[i] = '1'
+				hasOpt = true
+			} else {
+				optBuf[i] = '0'
+			}
 		}
-		// Static data: no init code.
+		// Static data: no init code. InspectFields/GetField/SetField/AsStruct
+		// are handled generically by rt via XKeys() + FieldOrder.
 		orderVar := "xorder_" + localIdent(st.name)
-		b.WriteString(fmt.Sprintf("var %s = rt.FieldOrder{Names: %s}\n\n", orderVar, strconv.Quote(strings.Join(names, "\x00"))))
+		if hasOpt {
+			b.WriteString(fmt.Sprintf("var %s = rt.FieldOrder{Names: %s, Opts: %s}\n\n", orderVar, strconv.Quote(strings.Join(names, "\x00")), strconv.Quote(string(optBuf))))
+		} else {
+			b.WriteString(fmt.Sprintf("var %s = rt.FieldOrder{Names: %s}\n\n", orderVar, strconv.Quote(strings.Join(names, "\x00"))))
+		}
 		b.WriteString(fmt.Sprintf("func (s *%s) XKeys() (**rt.Keys, *rt.FieldOrder) { return &s.X_keys, &%s }\n\n", st.name, orderVar))
 
 		// Union interface markers if this struct is a variant of any union.
@@ -768,61 +768,6 @@ func (p *Plan) EmitTypesFile() string {
 		if len(p.structUnions[st.name]) > 0 {
 			b.WriteString("\n")
 		}
-
-		// InspectFields for console.log.
-		b.WriteString(fmt.Sprintf("func (s *%s) InspectFields() (string, []string, []rt.Value) {\n", st.name))
-		b.WriteString("\tvar ks []string\n\tvar vs []rt.Value\n")
-		for _, f := range st.fields {
-			if strings.HasPrefix(f.tsName, "\xfe") {
-				// A unique-symbol key: not a string-keyed property.
-				continue
-			}
-			if f.optional {
-				if _, ok := isOptType(f.typ); ok {
-					b.WriteString(fmt.Sprintf("\tif s.%s.Ok {\n\t\tks = append(ks, %q)\n\t\tvs = append(vs, s.%s.V)\n\t}\n", f.goName, f.tsName, f.goName))
-					continue
-				}
-				if nilable(f.typ) {
-					b.WriteString(fmt.Sprintf("\tif s.%s != nil {\n\t\tks = append(ks, %q)\n\t\tvs = append(vs, s.%s)\n\t}\n", f.goName, f.tsName, f.goName))
-					continue
-				}
-				if f.typ == Dyn {
-					b.WriteString(fmt.Sprintf("\tif !rt.IsUndefined(s.%s) {\n\t\tks = append(ks, %q)\n\t\tvs = append(vs, s.%s)\n\t}\n", f.goName, f.tsName, f.goName))
-					continue
-				}
-			}
-			val := "s." + f.goName
-			if _, ok := isOptType(f.typ); ok {
-				val += ".OptValue()"
-			}
-			b.WriteString(fmt.Sprintf("\tks = append(ks, %q)\n\tvs = append(vs, %s)\n", f.tsName, val))
-		}
-		b.WriteString("\treturn rt.FinishFields(s.X_rest, s.X_keys, ks, vs)\n}\n\n")
-
-		// GetField and SetField for dynamic interoperability.
-		b.WriteString(fmt.Sprintf("func (s *%s) GetField(name string) (rt.Value, bool) {\n\tswitch name {\n", st.name))
-		for _, f := range st.fields {
-			// GetField boxes a class-typed field into rt.Value, where its
-			// methods are called dynamically.
-			p.markDynClass(f.typ)
-			val := "s." + f.goName
-			if _, ok := isOptType(f.typ); ok {
-				val += ".OptValue()"
-			}
-			b.WriteString(fmt.Sprintf("\tcase %q:\n\t\treturn %s, true\n", f.tsName, val))
-		}
-		b.WriteString("\t}\n\treturn rt.RestGet(s.X_rest, name)\n}\n\n")
-
-		b.WriteString(fmt.Sprintf("func (s *%s) SetField(name string, v rt.Value) bool {\n\tswitch name {\n", st.name))
-		for _, f := range st.fields {
-			conv := p.convertFieldExpr("v", Dyn, f.typ)
-			touch := ""
-			if f.optional {
-				touch = "\t\trt.KeyTouch(s, name)\n"
-			}
-			b.WriteString(fmt.Sprintf("\tcase %s:\n%s\t\ts.%s = %s\n\t\treturn true\n", fieldCaseKey(f), touch, f.goName, conv))
-		}
-		b.WriteString("\t}\n\trt.KeyTouch(s, name)\n\ts.X_rest = rt.RestPut(s.X_rest, name, v)\n\treturn true\n}\n\n")
 	}
 
 	// Emit GetField/SetField/HasMethod/CallMethod ONLY for program classes that can enter rt.Value.

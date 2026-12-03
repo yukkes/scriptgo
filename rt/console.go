@@ -174,44 +174,7 @@ type Inspectable interface {
 	InspectFields() (className string, names []string, values []Value)
 }
 
-// arrayLike is satisfied by every *Array[T]. arrayLen and arrayAt read
-// without copying the elements, as inspectValues does.
-type arrayLike interface {
-	inspectValues() []Value
-	arrayLen() int
-	arrayAt(i int) Value
-}
-
-func (a *Array[T]) arrayLen() int {
-	if a == nil {
-		return 0
-	}
-	return len(a.Items)
-}
-
-func (a *Array[T]) arrayAt(i int) Value { return a.Items[i] }
-
-func (a *Array[T]) inspectValues() []Value {
-	if a == nil {
-		return nil
-	}
-	out := make([]Value, len(a.Items))
-	for i, v := range a.Items {
-		out[i] = v
-	}
-	return out
-}
-
 type mapLike interface{ inspectEntries() ([]Value, []Value) }
-
-func (m *OrderedMap[K, V]) inspectEntries() ([]Value, []Value) {
-	var ks, vs []Value
-	m.Entries(func(k K, v V) bool {
-		ks, vs = append(ks, k), append(vs, v)
-		return true
-	})
-	return ks, vs
-}
 
 // Log is console.log.
 func Log(args ...Value) {
@@ -331,8 +294,8 @@ func inspect(v Value, depth int) string {
 		return "[" + kind + ": " + inspect(x.V, 1) + "]"
 	case *Bytes:
 		return x.InspectBytes()
-	case arrayLike:
-		items := x.inspectValues()
+	case goArray, *MatchArray:
+		items, _ := asArrayValues(x)
 		if len(items) == 0 {
 			return "[]"
 		}
@@ -384,6 +347,9 @@ func inspect(v Value, depth int) string {
 		return inspectFields("", keys, func(i int) Value { return values[i] }, depth)
 	case Inspectable:
 		name, names, values := x.InspectFields()
+		return inspectFields(name, names, func(i int) Value { return values[i] }, depth)
+	case Ordered:
+		name, names, values := structInspect(x)
 		return inspectFields(name, names, func(i int) Value { return values[i] }, depth)
 	}
 	return ToString(v)

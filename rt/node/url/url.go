@@ -60,6 +60,11 @@ func NewURLSearchParams(init ...rt.Value) *URLSearchParams {
 		for i, k := range ks {
 			p.entries = append(p.entries, searchEntry{key: k, val: rt.ToString(vs[i])})
 		}
+	case rt.Ordered:
+		_, ks, vs := rt.InspectOf(v)
+		for i, k := range ks {
+			p.entries = append(p.entries, searchEntry{key: k, val: rt.ToString(vs[i])})
+		}
 	default:
 		if rt.TypeOf(init[0]) == "object" && !rt.IsArray(init[0]) && !isIterable(init[0]) {
 			// A record: its own keys and values.

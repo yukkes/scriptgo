@@ -11,6 +11,8 @@ type Array[T any] struct {
 	Items []T
 }
 
+func (*Array[T]) isGoArray() {}
+
 // NewArray builds an array from its elements.
 func NewArray[T any](items ...T) *Array[T] {
 	return &Array[T]{Items: items}
@@ -228,8 +230,13 @@ func IsArray(v Value) bool {
 	if r, ok := v.(interface{ arrayOrigin() bool }); ok {
 		return r.arrayOrigin()
 	}
-	_, ok := v.(arrayLike)
-	return ok && !isNilPointer(v) // a nil *Array[T] is undefined
+	if _, ok := v.(goArray); ok {
+		return !isNilPointer(v) // a nil *Array[T] is undefined
+	}
+	if ma, ok := v.(*MatchArray); ok {
+		return ma != nil
+	}
+	return false
 }
 
 // ArrayFromString splits a string into its Unicode code points (Array.from(s)).
@@ -314,17 +321,8 @@ func (a *Array[T]) Join(sep ...string) string {
 	if len(sep) > 0 {
 		s = sep[0]
 	}
-	parts := make([]string, len(a.Items))
-	for i, v := range a.Items {
-		if !IsNullish(any(v)) {
-			parts[i] = ToString(any(v))
-		}
-	}
-	return strJoin(parts, s)
+	return arrayJoinDyn(a, s)
 }
-
-// JSString makes String(array) and template literals print like JavaScript.
-func (a *Array[T]) JSString() string { return a.Join() }
 
 // IndexOf is Array.prototype.indexOf.
 func (a *Array[T]) IndexOf(v T) float64 {
@@ -409,25 +407,21 @@ func mapKey(k any) any {
 
 // OrderedMap is a JavaScript Map: iteration follows insertion order.
 type OrderedMap[K any, V any] struct {
-	index map[any]int
-	keys  []K
-	vals  []V
-	live  []bool
-	size  int
+	orderedMapCore
 }
 
 // NewMap builds an empty Map.
 func NewMap[K any, V any]() *OrderedMap[K, V] {
-	return &OrderedMap[K, V]{index: map[any]int{}}
+	return &OrderedMap[K, V]{orderedMapCore: orderedMapCore{index: map[any]int{}}}
 }
-
-// Size is the size property.
-func (m *OrderedMap[K, V]) Size() float64 { return float64(m.size) }
 
 // Get is Map.prototype.get; a missing key yields the zero value.
 func (m *OrderedMap[K, V]) Get(k K) V {
-	if i, ok := m.index[mapKey(k)]; ok {
-		return m.vals[i]
+	if raw, ok := m.orderedMapCore.getOK(k); ok {
+		if v, ok := raw.(V); ok {
+			return v
+		}
+		return As[V](raw)
 	}
 	var zero V
 	return zero
@@ -436,10 +430,7 @@ func (m *OrderedMap[K, V]) Get(k K) V {
 // GetValue is Map.prototype.get returning Value, so missing keys yield undefined
 // even when V is a primitive type such as float64 or string.
 func (m *OrderedMap[K, V]) GetValue(k K) Value {
-	if i, ok := m.index[mapKey(k)]; ok {
-		return m.vals[i]
-	}
-	return Undefined
+	return m.orderedMapCore.getValue(k)
 }
 
 // KeysArray returns a snapshot array of keys in insertion order.
@@ -458,45 +449,40 @@ func (m *OrderedMap[K, V]) ValuesArray() *Array[V] {
 
 // Has is Map.prototype.has.
 func (m *OrderedMap[K, V]) Has(k K) bool {
-	_, ok := m.index[mapKey(k)]
-	return ok
+	return m.orderedMapCore.hasKey(k)
 }
 
 // Set is Map.prototype.set.
 func (m *OrderedMap[K, V]) Set(k K, v V) *OrderedMap[K, V] {
-	mk := mapKey(k)
-	if i, ok := m.index[mk]; ok {
-		m.vals[i] = v
-		return m
-	}
-	m.index[mk] = len(m.keys)
-	m.keys = append(m.keys, k)
-	m.vals = append(m.vals, v)
-	m.live = append(m.live, true)
-	m.size++
+	m.orderedMapCore.setKV(k, v)
 	return m
 }
 
 // Delete is Map.prototype.delete.
 func (m *OrderedMap[K, V]) Delete(k K) bool {
-	mk := mapKey(k)
-	i, ok := m.index[mk]
-	if !ok {
-		return false
-	}
-	delete(m.index, mk)
-	m.live[i] = false
-	var zero V
-	m.vals[i] = zero
-	m.size--
-	return true
+	return m.orderedMapCore.deleteKey(k)
 }
 
 // Entries visits the live entries in insertion order, including entries added
 // during the visit, as a for-of over a Map does.
 func (m *OrderedMap[K, V]) Entries(f func(K, V) bool) {
 	for i := 0; i < len(m.keys); i++ {
-		if m.live[i] && !f(m.keys[i], m.vals[i]) {
+		if !m.live[i] {
+			continue
+		}
+		var k K
+		if kv, ok := m.keys[i].(K); ok {
+			k = kv
+		} else {
+			k = As[K](m.keys[i])
+		}
+		var v V
+		if vv, ok := m.vals[i].(V); ok {
+			v = vv
+		} else {
+			v = As[V](m.vals[i])
+		}
+		if !f(k, v) {
 			return
 		}
 	}
@@ -514,58 +500,58 @@ func ArrayElem[T any](a *Array[T], i float64) Value {
 
 // OrderedSet is a JavaScript Set: iteration follows insertion order.
 type OrderedSet[T any] struct {
-	m *OrderedMap[T, struct{}]
+	orderedSetCore
 }
 
 // NewSet builds a Set from initial values.
 func NewSet[T any](values ...T) *OrderedSet[T] {
-	s := &OrderedSet[T]{m: NewMap[T, struct{}]()}
+	s := &OrderedSet[T]{orderedSetCore: orderedSetCore{m: orderedMapCore{index: map[any]int{}}}}
 	for _, v := range values {
-		s.m.Set(v, struct{}{})
+		s.m.setKV(v, struct{}{})
 	}
 	return s
 }
 
-// Size is the size property.
-func (s *OrderedSet[T]) Size() float64 { return s.m.Size() }
-
 // Add is Set.prototype.add.
 func (s *OrderedSet[T]) Add(v T) *OrderedSet[T] {
-	s.m.Set(v, struct{}{})
+	s.m.setKV(v, struct{}{})
 	return s
 }
 
 // Has is Set.prototype.has.
-func (s *OrderedSet[T]) Has(v T) bool { return s.m.Has(v) }
+func (s *OrderedSet[T]) Has(v T) bool { return s.m.hasKey(v) }
 
 // Delete is Set.prototype.delete.
-func (s *OrderedSet[T]) Delete(v T) bool { return s.m.Delete(v) }
-
-// Clear is Set.prototype.clear.
-func (s *OrderedSet[T]) Clear() { *s.m = *NewMap[T, struct{}]() }
+func (s *OrderedSet[T]) Delete(v T) bool { return s.m.deleteKey(v) }
 
 // All iterates the values in insertion order, as for-of over a Set does.
 func (s *OrderedSet[T]) All() func(yield func(T) bool) {
 	return func(yield func(T) bool) {
-		s.m.Entries(func(k T, _ struct{}) bool { return yield(k) })
+		for i := 0; i < len(s.m.keys); i++ {
+			if !s.m.live[i] {
+				continue
+			}
+			var k T
+			if kv, ok := s.m.keys[i].(T); ok {
+				k = kv
+			} else {
+				k = As[T](s.m.keys[i])
+			}
+			if !yield(k) {
+				return
+			}
+		}
 	}
 }
 
 // Values copies the values into a slice, for spreading.
 func (s *OrderedSet[T]) Values() []T {
 	var out []T
-	s.m.Entries(func(k T, _ struct{}) bool { out = append(out, k); return true })
+	for v := range s.All() {
+		out = append(out, v)
+	}
 	return out
 }
-
-func (s *OrderedSet[T]) inspectSet() []Value {
-	var out []Value
-	s.m.Entries(func(k T, _ struct{}) bool { out = append(out, k); return true })
-	return out
-}
-
-// Clear is Map.prototype.clear.
-func (m *OrderedMap[K, V]) Clear() { *m = *NewMap[K, V]() }
 
 // Concat builds an array from the parts of a spread array literal.
 func Concat[T any](parts ...[]T) *Array[T] {
@@ -588,24 +574,6 @@ func ToValues[T any](xs []T) []Value {
 	return out
 }
 
-func (a *Array[T]) getIndexDyn(k Value) Value {
-	return ArrayElem(a, ToNumber(k))
-}
-
-func (a *Array[T]) setIndexDyn(k Value, val Value) {
-	if v, ok := val.(T); ok {
-		a.Set(ToNumber(k), v)
-	}
-}
-
-func (a *Array[T]) iterValuesDyn() []Value {
-	return ToValues(a.Items)
-}
-
-func (s *OrderedSet[T]) iterValuesDyn() []Value {
-	return s.inspectSet()
-}
-
 // NewSetFromString creates a Set of single-character strings from s (new Set("abc")).
 func NewSetFromString(s string) *OrderedSet[string] {
 	return NewSet(StrChars(s)...)
@@ -626,10 +594,36 @@ func ArrayFromLen[T any](length float64, mapFn func(Value, float64) T) *Array[T]
 	return &Array[T]{Items: out}
 }
 
+type iterBase struct {
+	pos int
+}
+
+type iterCoreProvider interface {
+	iterBasePtr() *iterBase
+}
+
+func (b *iterBase) iterBasePtr() *iterBase { return b }
+
+//go:noinline
+func iterValuesReflect(v Value) []Value {
+	b := v.(iterCoreProvider).iterBasePtr()
+	s := reflect.ValueOf(v).Elem().Field(0)
+	pos := b.pos
+	n := s.Len()
+	if pos >= n {
+		return nil
+	}
+	out := make([]Value, n-pos)
+	for i := pos; i < n; i++ {
+		out[i-pos] = s.Index(i).Interface()
+	}
+	return out
+}
+
 // Iter is a stateful JavaScript iterator returned by Map.keys() / Map.values() / Set.values().
 type Iter[T any] struct {
 	Items []T
-	pos   int
+	iterBase
 }
 
 func (it *Iter[T]) Next() *GenResult[T] {
@@ -642,33 +636,17 @@ func (it *Iter[T]) Next() *GenResult[T] {
 	return &GenResult[T]{Value: v, Done: false}
 }
 
-func (it *Iter[T]) Values() []T            { return it.Items[it.pos:] }
-func (it *Iter[T]) iterValuesDyn() []Value { return ToValues(it.Items[it.pos:]) }
+func (it *Iter[T]) Values() []T { return it.Items[it.pos:] }
 
 func (m *OrderedMap[K, V]) KeysIter() *Iter[K]   { return &Iter[K]{Items: m.KeysArray().Items} }
 func (m *OrderedMap[K, V]) ValuesIter() *Iter[V] { return &Iter[V]{Items: m.ValuesArray().Items} }
-func (m *OrderedMap[K, V]) EntriesIter() *Iter[*Array[Value]] {
-	var out []*Array[Value]
-	m.Entries(func(k K, v V) bool {
-		out = append(out, NewArray[Value](k, v))
-		return true
-	})
-	return &Iter[*Array[Value]]{Items: out}
-}
-func (m *OrderedMap[K, V]) iterValuesDyn() []Value {
-	var out []Value
-	m.Entries(func(k K, v V) bool {
-		out = append(out, NewArray[Value](k, v))
-		return true
-	})
-	return out
-}
 func (m *OrderedMap[K, V]) Clone() *OrderedMap[K, V] {
 	out := NewMap[K, V]()
-	m.Entries(func(k K, v V) bool {
-		out.Set(k, v)
-		return true
-	})
+	for i := 0; i < len(m.keys); i++ {
+		if m.live[i] {
+			out.orderedMapCore.setKV(m.keys[i], m.vals[i])
+		}
+	}
 	return out
 }
 func NewIter[T any](items []T) *Iter[T]       { return &Iter[T]{Items: items} }

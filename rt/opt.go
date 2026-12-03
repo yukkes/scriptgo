@@ -100,6 +100,11 @@ func SpreadObject(parts ...Value) *Object {
 			for i, k := range ks {
 				out.Put(k, vs[i])
 			}
+		case Ordered:
+			_, ks, vs := structInspect(s)
+			for i, k := range ks {
+				out.Put(k, vs[i])
+			}
 		}
 	}
 	return out
@@ -142,6 +147,13 @@ func OmitObject(src Value, omit ...string) *Object {
 		}
 	case Inspectable:
 		_, ks, vs := s.InspectFields()
+		for i, k := range ks {
+			if !skip[k] {
+				out.Put(k, vs[i])
+			}
+		}
+	case Ordered:
+		_, ks, vs := structInspect(s)
 		for i, k := range ks {
 			if !skip[k] {
 				out.Put(k, vs[i])

@@ -10,13 +10,27 @@ const (
 	promiseRejected
 )
 
-// Promise is a JavaScript Promise<T> driven by the cooperative event loop.
-type Promise[T any] struct {
+// promiseCore holds the non-generic state and settlement logic shared by every
+// Promise[T], avoiding monomorphization of waiters, microtasks, and dynamic
+// await/settlement methods for every T.
+type promiseCore struct {
 	state   promiseState
-	val     T
+	val     Value
 	reason  Value
 	handled bool
 	waiters []func()
+}
+
+type promiseCoreProvider interface {
+	pCore() *promiseCore
+}
+
+func (c *promiseCore) pCore() *promiseCore { return c }
+
+// Promise is a JavaScript Promise<T> driven by the cooperative event loop.
+type Promise[T any] struct {
+	promiseCore
+	_ [0]T
 }
 
 // promiseAny is satisfied by every *Promise[T] for dynamic awaiting.
@@ -33,9 +47,7 @@ func NewPromise[T any]() *Promise[T] {
 	return &Promise[T]{}
 }
 
-// NewPromiseExecutor is `new Promise((resolve, reject) => ...)`.
-func NewPromiseExecutor[T any](executor func(resolve func(...Value), reject func(...Value))) *Promise[T] {
-	p := NewPromise[T]()
+func newPromiseExecutorCore(c *promiseCore, valType reflect.Type, executor func(resolve func(...Value), reject func(...Value))) {
 	resolve := func(args ...Value) {
 		var v Value = Undefined
 		if len(args) > 0 {
@@ -45,20 +57,20 @@ func NewPromiseExecutor[T any](executor func(resolve func(...Value), reject func
 			pa.onSettledAny(func() {
 				res, rejected := pa.settledAny()
 				if rejected {
-					p.Reject(res)
+					c.Reject(res)
 					return
 				}
-				p.Resolve(convertTo[T](res))
+				c.resolveVal(convertToReflect(res, valType))
 			})
 			return
 		}
-		p.Resolve(convertTo[T](v))
+		c.resolveVal(convertToReflect(v, valType))
 	}
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
 				if t, ok := r.(*Thrown); ok {
-					p.Reject(t.Value)
+					c.Reject(t.Value)
 					return
 				}
 				panic(r)
@@ -69,69 +81,110 @@ func NewPromiseExecutor[T any](executor func(resolve func(...Value), reject func
 			if len(args) > 0 {
 				reason = args[0]
 			}
-			p.Reject(reason)
+			c.Reject(reason)
 		}
 		executor(resolve, reject)
 	}()
+}
+
+// NewPromiseExecutor is `new Promise((resolve, reject) => ...)`.
+func NewPromiseExecutor[T any](executor func(resolve func(...Value), reject func(...Value))) *Promise[T] {
+	p := NewPromise[T]()
+	newPromiseExecutorCore(&p.promiseCore, reflect.TypeFor[T](), executor)
 	return p
+}
+
+//go:noinline
+func (c *promiseCore) resolveVal(v Value) {
+	if c.state != promisePending {
+		return
+	}
+	if pa, ok := v.(promiseAny); ok {
+		pa.onSettledAny(func() {
+			res, rejected := pa.settledAny()
+			if rejected {
+				c.Reject(res)
+				return
+			}
+			c.resolveVal(res)
+		})
+		return
+	}
+	c.state = promiseFulfilled
+	c.val = v
+	ws := c.waiters
+	c.waiters = nil
+	for _, w := range ws {
+		QueueMicrotask(w)
+	}
 }
 
 // Resolve fulfills a pending Promise and schedules waiting reactions as microtasks.
 func (p *Promise[T]) Resolve(v T) {
-	if p.state != promisePending {
-		return
-	}
-	// If T is Value and v is itself a *Promise, adopt its settlement.
-	if pa, ok := any(v).(promiseAny); ok {
-		pa.onSettledAny(func() {
-			res, rejected := pa.settledAny()
-			if rejected {
-				p.Reject(res)
-				return
-			}
-			tv, _ := res.(T)
-			p.Resolve(tv)
-		})
-		return
-	}
-	p.state = promiseFulfilled
-	p.val = v
-	ws := p.waiters
-	p.waiters = nil
-	for _, w := range ws {
-		QueueMicrotask(w)
-	}
+	p.promiseCore.resolveVal(v)
 }
 
 // Reject rejects a pending Promise and schedules waiting reactions as microtasks.
-func (p *Promise[T]) Reject(reason Value) {
-	if p.state != promisePending {
+func (c *promiseCore) Reject(reason Value) {
+	if c.state != promisePending {
 		return
 	}
-	p.state = promiseRejected
-	p.reason = reason
-	ws := p.waiters
-	p.waiters = nil
+	c.state = promiseRejected
+	c.reason = reason
+	ws := c.waiters
+	c.waiters = nil
 	if len(ws) == 0 {
-		loop.unhandled = append(loop.unhandled, &unhandledEntry{reason: reason, handled: &p.handled})
+		loop.unhandled = append(loop.unhandled, &unhandledEntry{reason: reason, handled: &c.handled})
 		return
 	}
-	p.handled = true
+	c.handled = true
 	for _, w := range ws {
 		QueueMicrotask(w)
 	}
 }
 
-func (p *Promise[T]) onSettled(fn func()) {
-	if p.state == promisePending {
-		p.waiters = append(p.waiters, fn)
+func (c *promiseCore) onSettled(fn func()) {
+	if c.state == promisePending {
+		c.waiters = append(c.waiters, fn)
 		return
 	}
-	p.handled = true
+	c.handled = true
 	QueueMicrotask(fn)
 }
 
-func (p *Promise[T]) onSettledAny(fn func()) { p.onSettled(fn) }
+func (c *promiseCore) onSettledAny(fn func()) { c.onSettled(fn) }
+
+func (c *promiseCore) settledAny() (Value, bool) {
+	c.handled = true
+	if c.state == promiseRejected {
+		return c.reason, true
+	}
+	return c.val, false
+}
+
+//go:noinline
+func (c *promiseCore) awaitAny() Value {
+	c.handled = true
+	wake := make(chan struct{}, 1)
+	c.onSettled(func() {
+		loop.resumeGoroutine(wake)
+	})
+	loop.finishTurn()
+	<-wake
+	if c.state == promiseRejected {
+		Throw(c.reason)
+	}
+	return c.val
+}
+
+func (c *promiseCore) awaitValue() Value { return c.awaitAny() }
+
+func (p *Promise[T]) valT() T {
+	if v, ok := p.val.(T); ok {
+		return v
+	}
+	return As[T](p.val)
+}
 
 // Await suspends the current async goroutine until p settles (always yielding
 // at least one microtask turn, as required by ECMA-262) and returns its value
@@ -141,29 +194,11 @@ func Await[T any](p *Promise[T]) T {
 		var zero T
 		return zero
 	}
-	p.handled = true
-	wake := make(chan struct{}, 1)
-	p.onSettled(func() {
-		loop.resumeGoroutine(wake)
-	})
-	loop.finishTurn()
-	<-wake
-	if p.state == promiseRejected {
-		Throw(p.reason)
+	raw := p.promiseCore.awaitAny()
+	if v, ok := raw.(T); ok {
+		return v
 	}
-	return p.val
-}
-
-func (p *Promise[T]) settledAny() (Value, bool) {
-	p.handled = true
-	if p.state == promiseRejected {
-		return p.reason, true
-	}
-	return p.val, false
-}
-
-func (p *Promise[T]) awaitAny() Value {
-	return Await(p)
+	return As[T](raw)
 }
 
 // AwaitValue awaits a dynamic value: if it is a Promise it awaits it, otherwise
@@ -197,8 +232,8 @@ func Then[T, U any](p *Promise[T], onFulfilled func(T) U, onRejected ...func(Val
 		}()
 		if p.state == promiseFulfilled {
 			if onFulfilled != nil {
-				out.Resolve(onFulfilled(p.val))
-			} else if v, ok := any(p.val).(U); ok {
+				out.Resolve(onFulfilled(p.valT()))
+			} else if v, ok := p.val.(U); ok {
 				out.Resolve(v)
 			} else {
 				var zero U
@@ -229,7 +264,7 @@ func ThenPromise[T, U any](p *Promise[T], onFulfilled func(T) *Promise[U], onRej
 		inner.handled = true
 		inner.onSettled(func() {
 			if inner.state == promiseFulfilled {
-				out.Resolve(inner.val)
+				out.Resolve(inner.valT())
 			} else {
 				out.Reject(inner.reason)
 			}
@@ -247,8 +282,8 @@ func ThenPromise[T, U any](p *Promise[T], onFulfilled func(T) *Promise[U], onRej
 		}()
 		if p.state == promiseFulfilled {
 			if onFulfilled != nil {
-				adopt(onFulfilled(p.val))
-			} else if v, ok := any(p.val).(U); ok {
+				adopt(onFulfilled(p.valT()))
+			} else if v, ok := p.val.(U); ok {
 				out.Resolve(v)
 			} else {
 				var zero U
@@ -281,7 +316,7 @@ func ThenVoid[T any](p *Promise[T], onFulfilled func(T), onRejected ...func(Valu
 		}()
 		if p.state == promiseFulfilled {
 			if onFulfilled != nil {
-				onFulfilled(p.val)
+				onFulfilled(p.valT())
 			}
 			out.Resolve(Void{})
 		} else {
@@ -311,7 +346,7 @@ func Catch[T any](p *Promise[T], onRejected func(Value) T) *Promise[T] {
 			}
 		}()
 		if p.state == promiseFulfilled {
-			out.Resolve(p.val)
+			out.Resolve(p.valT())
 		} else {
 			out.Resolve(onRejected(p.reason))
 		}
@@ -335,7 +370,7 @@ func Finally[T any](p *Promise[T], fn func()) *Promise[T] {
 		}()
 		fn()
 		if p.state == promiseFulfilled {
-			out.Resolve(p.val)
+			out.Resolve(p.valT())
 		} else {
 			out.Reject(p.reason)
 		}
@@ -384,7 +419,7 @@ func PromiseAll[T any](ps *Array[*Promise[T]]) *Promise[*Array[T]] {
 				out.Reject(pr.reason)
 				return
 			}
-			results[idx] = pr.val
+			results[idx] = pr.valT()
 			remaining--
 			if remaining == 0 {
 				out.Resolve(&Array[T]{Items: results})
@@ -407,7 +442,7 @@ func PromiseRace[T any](ps *Array[*Promise[T]]) *Promise[T] {
 			if pr.state == promiseRejected {
 				out.Reject(pr.reason)
 			} else {
-				out.Resolve(pr.val)
+				out.Resolve(pr.valT())
 			}
 		})
 	}
@@ -446,8 +481,6 @@ func PromiseAllSettled[T any](ps *Array[*Promise[T]]) *Promise[*Array[Value]] {
 type anyPromise interface {
 	awaitValue() Value
 }
-
-func (p *Promise[T]) awaitValue() Value { return Await(p) }
 
 // AwaitAny awaits any *Promise[T] held as a dynamic Value.
 func AwaitAny(p anyPromise) Value { return p.awaitValue() }
@@ -557,23 +590,30 @@ func PromiseRaceDyn(items Value) *Promise[Value] {
 	return out
 }
 
-// promiseTarget is implemented by every *Promise[T]; a nil receiver builds a
-// new *Promise[T] that settles with src, converting its value with As[T].
-type promiseTarget interface {
-	adopt(src promiseAny) Value
-}
-
-func (*Promise[T]) adopt(src promiseAny) Value {
-	p := NewPromise[T]()
+// adoptPromiseReflect builds a new *Promise[T] (described by pointer type target)
+// that settles with v (a promise or plain value), converting its value to T with asValueReflect.
+//
+//go:noinline
+func adoptPromiseReflect(v Value, target reflect.Type) (reflect.Value, bool) {
+	if target.Kind() != reflect.Pointer {
+		return reflect.Value{}, false
+	}
+	if _, ok := reflect.Zero(target).Interface().(promiseCoreProvider); !ok {
+		return reflect.Value{}, false
+	}
+	src := promiseOf(v)
+	out := reflect.New(target.Elem())
+	core := out.Interface().(promiseCoreProvider).pCore()
+	valType := target.Elem().Field(1).Type.Elem()
 	src.onSettledAny(func() {
 		res, rejected := src.settledAny()
 		if rejected {
-			p.Reject(res)
+			core.Reject(res)
 			return
 		}
-		p.Resolve(As[T](res))
+		core.resolveVal(asValueReflect(res, valType).Interface())
 	})
-	return p
+	return out, true
 }
 
 // promiseOf is v as a promise: v itself, or one resolved with v.
@@ -586,17 +626,18 @@ func promiseOf(v Value) promiseAny {
 	return p
 }
 
-// convertTo converts a dynamic value to T at a typed boundary (as generated
-// code would): Opt, numbers, strings and reshaped objects included.
-func convertTo[T any](v Value) T {
-	if tv, ok := v.(T); ok {
-		return tv
-	}
+// convertToReflect converts a dynamic value to target at a typed boundary.
+//
+//go:noinline
+func convertToReflect(v Value, target reflect.Type) Value {
 	if v == nil {
-		var zero T
-		return zero
+		return reflect.Zero(target).Interface()
 	}
-	return toReflect(v, reflect.TypeFor[T]()).Interface().(T)
+	rv := reflect.ValueOf(v)
+	if rv.Type().AssignableTo(target) {
+		return rv.Convert(target).Interface()
+	}
+	return toReflect(v, target).Interface()
 }
 
 // PromiseResolveVoidOf is Promise.resolve(v) for a Promise<void>: a promise
@@ -607,7 +648,16 @@ func PromiseResolveVoidOf(v Value) *Promise[Void] {
 		return p
 	}
 	if src, ok := v.(promiseAny); ok {
-		return (*Promise[Void])(nil).adopt(src).(*Promise[Void])
+		p := NewPromise[Void]()
+		src.onSettledAny(func() {
+			res, rejected := src.settledAny()
+			if rejected {
+				p.Reject(res)
+				return
+			}
+			p.Resolve(Void{})
+		})
+		return p
 	}
 	return PromiseResolveVoid()
 }

@@ -87,12 +87,11 @@ func deepEq(a, b Value, o *DeepOpts, seen map[[2]any]bool) bool {
 		y, ok := b.(*Bytes)
 		return ok && string(x.Data) == string(y.Data)
 	}
-	if xa, ok := a.(arrayLike); ok {
-		ya, ok := b.(arrayLike)
+	if xs, ok := asArrayValues(a); ok {
+		ys, ok := asArrayValues(b)
 		if !ok {
 			return false
 		}
-		xs, ys := xa.inspectValues(), ya.inspectValues()
 		if len(xs) != len(ys) {
 			return false
 		}
@@ -103,7 +102,7 @@ func deepEq(a, b Value, o *DeepOpts, seen map[[2]any]bool) bool {
 		}
 		return true
 	}
-	if _, ok := b.(arrayLike); ok {
+	if _, ok := asArrayValues(b); ok {
 		return false
 	}
 	if xm, ok := a.(mapLike); ok {

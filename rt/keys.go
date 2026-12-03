@@ -22,6 +22,7 @@ type Keys struct{ names []string }
 // it as static data (Names separated by NUL) and it is indexed on first use.
 type FieldOrder struct {
 	Names string
+	Opts  string // '1' at index i when declared field i is optional; "" if none
 	once  sync.Once
 	names []string
 	index map[string]int
@@ -45,10 +46,9 @@ func (f *FieldOrder) init() *FieldOrder {
 	return f
 }
 
-// Ordered is a generated struct: XKeys gives its key-order record and its
+// Ordered is a generated data struct: XKeys gives its key-order record and its
 // type's field order.
 type Ordered interface {
-	Inspectable
 	XKeys() (**Keys, *FieldOrder)
 }
 
@@ -79,9 +79,16 @@ func normalKeys(names []string, decl *FieldOrder) *Keys {
 	return nil
 }
 
-func presentKeys(s Inspectable) []string {
-	_, names, _ := s.InspectFields()
-	return names
+func presentKeys(s Value) []string {
+	if ins, ok := s.(Inspectable); ok {
+		_, names, _ := ins.InspectFields()
+		return names
+	}
+	if ord, ok := s.(Ordered); ok {
+		_, names, _ := structInspect(ord)
+		return names
+	}
+	return nil
 }
 
 // KeyTouch is called before property name of s is assigned: a property the
@@ -130,6 +137,8 @@ func keysOf(src Value) []string {
 		ks, _ := x.inspectRecord()
 		return ks
 	case Inspectable:
+		return presentKeys(x)
+	case Ordered:
 		return presentKeys(x)
 	}
 	return nil
@@ -296,6 +305,9 @@ func (l *KeyList) Apply(s Ordered) {
 func InspectOf(v Value) (string, []string, []Value) {
 	if x, ok := v.(Inspectable); ok {
 		return x.InspectFields()
+	}
+	if x, ok := v.(Ordered); ok {
+		return structInspect(x)
 	}
 	ks := ObjectKeysAny(v)
 	vs := make([]Value, len(ks))

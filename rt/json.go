@@ -230,6 +230,10 @@ func writeJSON(buf *bytes.Buffer, v Value, indent string, depth int) bool {
 		if f := o.Get("toJSON"); TypeOf(f) == "function" {
 			v = unwrapOpt(CallMethod(o, "toJSON", ""))
 		}
+	} else if o, ok := v.(Ordered); ok {
+		if fn, ok := structGetField(o, "toJSON"); ok && TypeOf(fn) == "function" {
+			v = unwrapOpt(CallDynamic(fn, ""))
+		}
 	} else if f, ok := v.(Fields); ok {
 		// A struct with a toJSON function property.
 		if fn, ok := f.GetField("toJSON"); ok && TypeOf(fn) == "function" {
@@ -265,8 +269,8 @@ func writeJSON(buf *bytes.Buffer, v Value, indent string, depth int) bool {
 	case string:
 		writeJSONString(buf, x)
 		return true
-	case arrayLike:
-		items := x.inspectValues()
+	case goArray, *MatchArray:
+		items, _ := asArrayValues(x)
 		if len(items) == 0 {
 			buf.WriteString("[]")
 			return true
@@ -299,6 +303,10 @@ func writeJSON(buf *bytes.Buffer, v Value, indent string, depth int) bool {
 		return true
 	case Inspectable:
 		_, ks, vs := x.InspectFields()
+		writeJSONObject(buf, ks, func(i int) Value { return vs[i] }, indent, depth)
+		return true
+	case Ordered:
+		_, ks, vs := structInspect(x)
 		writeJSONObject(buf, ks, func(i int) Value { return vs[i] }, indent, depth)
 		return true
 	}
@@ -431,8 +439,8 @@ func replaceJSON(key string, v Value, fn Value, allow map[string]bool) Value {
 	switch x := v.(type) {
 	case nil, UndefinedType, NullType, bool, float64, string, Func, *Symbol:
 		return v
-	case arrayLike:
-		items := x.inspectValues()
+	case goArray, *MatchArray:
+		items, _ := asArrayValues(x)
 		out := make([]Value, len(items))
 		for i, it := range items {
 			out[i] = replaceJSON(strconv.Itoa(i), it, fn, allow)
@@ -445,6 +453,9 @@ func replaceJSON(key string, v Value, fn Value, allow map[string]bool) Value {
 		return object(ks, func(i int) Value { return vs[i] })
 	case Inspectable:
 		_, ks, vs := x.InspectFields()
+		return object(ks, func(i int) Value { return vs[i] })
+	case Ordered:
+		_, ks, vs := structInspect(x)
 		return object(ks, func(i int) Value { return vs[i] })
 	}
 	return v

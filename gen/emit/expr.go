@@ -224,9 +224,9 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		valT := want[len("*rt.Record[") : len(want)-1]
 		v := e.fresh("v")
 		if valT == Dyn {
-			return "func(" + v + " *" + fromSt.name + ") " + want + " { if " + v + " == nil { return nil }; _, _ks, _vs := " + v + ".InspectFields(); return rt.NewRecord[rt.Value](_ks, _vs) }(" + x.c + ")"
+			return "func(" + v + " *" + fromSt.name + ") " + want + " { if " + v + " == nil { return nil }; _, _ks, _vs := rt.InspectOf(" + v + "); return rt.NewRecord[rt.Value](_ks, _vs) }(" + x.c + ")"
 		}
-		return "func(" + v + " *" + fromSt.name + ") " + want + " { if " + v + " == nil { return nil }; _, _ks, _dv := " + v + ".InspectFields(); _vs := make([]" + valT + ", len(_dv)); for _i, _x := range _dv { _vs[_i] = " +
+		return "func(" + v + " *" + fromSt.name + ") " + want + " { if " + v + " == nil { return nil }; _, _ks, _dv := rt.InspectOf(" + v + "); _vs := make([]" + valT + ", len(_dv)); for _i, _x := range _dv { _vs[_i] = " +
 			e.coerce(expr{c: "_x", t: Dyn}, valT, n) + " }; return rt.NewRecord[" + valT + "](_ks, _vs) }(" + x.c + ")"
 	}
 	if hasPrefix(x.t, "*rt.Record[") {

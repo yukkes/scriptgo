@@ -10,10 +10,23 @@ package rt
 // UndeclaredProps collects the own properties of src that dst does not declare.
 //
 //go:noinline
-func UndeclaredProps(src Value, dst Fields) *Object {
+func UndeclaredProps(src Value, dst Value) *Object {
 	var rest *Object
+	hasDeclared := func(k string) bool {
+		if ord, ok := dst.(Ordered); ok {
+			_, decl := ord.XKeys()
+			decl.init()
+			_, has := decl.index[k]
+			return has
+		}
+		if f, ok := dst.(Fields); ok {
+			_, has := f.GetField(k)
+			return has
+		}
+		return false
+	}
 	add := func(k string, v Value) {
-		if _, ok := dst.GetField(k); ok {
+		if hasDeclared(k) {
 			return
 		}
 		if rest == nil {
@@ -33,6 +46,11 @@ func UndeclaredProps(src Value, dst Fields) *Object {
 		}
 	case Inspectable:
 		_, ks, vs := x.InspectFields()
+		for i, k := range ks {
+			add(k, vs[i])
+		}
+	case Ordered:
+		_, ks, vs := structInspect(x)
 		for i, k := range ks {
 			add(k, vs[i])
 		}
@@ -95,12 +113,20 @@ func RestPutDefined(rest *Object, name string, v Value) *Object {
 // those dst declares go to its fields, the others to its own X_rest.
 //
 //go:noinline
-func CopyRest(rest *Object, dst Fields) {
+func CopyRest(rest *Object, dst Value) {
 	if rest == nil {
 		return
 	}
-	for _, k := range rest.keys {
-		dst.SetField(k, rest.Get(k))
+	if ord, ok := dst.(Ordered); ok {
+		for _, k := range rest.keys {
+			structSetField(ord, k, rest.Get(k))
+		}
+		return
+	}
+	if f, ok := dst.(Fields); ok {
+		for _, k := range rest.keys {
+			f.SetField(k, rest.Get(k))
+		}
 	}
 }
 

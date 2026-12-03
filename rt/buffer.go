@@ -65,8 +65,8 @@ func NewUint8Array(arg ...Value) *Bytes {
 			out[i] = byte(ToInt32(v))
 		}
 		return &Bytes{Data: out}
-	case arrayLike:
-		items := x.inspectValues()
+	case goArray, *MatchArray:
+		items, _ := asArrayValues(x)
 		out := make([]byte, len(items))
 		for i, v := range items {
 			out[i] = byte(ToInt32(ToNumber(v)))
@@ -93,8 +93,8 @@ func BufferFrom(src Value, encoding ...string) *Bytes {
 			out[i] = byte(ToInt32(v))
 		}
 		return &Bytes{Data: out, IsBuffer: true}
-	case arrayLike:
-		items := x.inspectValues()
+	case goArray, *MatchArray:
+		items, _ := asArrayValues(x)
 		out := make([]byte, len(items))
 		for i, v := range items {
 			out[i] = byte(ToInt32(ToNumber(v)))

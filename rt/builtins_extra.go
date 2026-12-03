@@ -600,10 +600,19 @@ func ObjectGetPrototypeOf(v Value) Value {
 	case *Bytes, *Date, *RegExp, *Error, *AbortSignal, *AbortController:
 		return typeProto(reflect.TypeOf(v))
 	}
-	if _, ok := v.(arrayLike); ok {
+	if _, ok := v.(goArray); ok {
+		return ArrayPrototype
+	}
+	if _, ok := v.(*MatchArray); ok {
 		return ArrayPrototype
 	}
 	if _, ok := v.(Methods); ok {
+		return typeProto(reflect.TypeOf(v))
+	}
+	if _, ok := v.(mapCoreProvider); ok {
+		return typeProto(reflect.TypeOf(v))
+	}
+	if _, ok := v.(setCoreProvider); ok {
 		return typeProto(reflect.TypeOf(v))
 	}
 	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Pointer && !rv.IsNil() && rv.Elem().Kind() == reflect.Struct {
@@ -1184,8 +1193,8 @@ func ArrayFlat[T any](a *Array[T], depth ...float64) *Array[Value] {
 	flatten = func(items []Value, rem int) {
 		for _, v := range items {
 			if rem > 0 {
-				if al, ok := v.(arrayLike); ok {
-					flatten(al.inspectValues(), rem-1)
+				if vals, ok := asArrayValues(v); ok {
+					flatten(vals, rem-1)
 					continue
 				}
 			}
@@ -1212,8 +1221,11 @@ func ObjectKeysAny(v Value) []string {
 	case Inspectable:
 		_, ks, _ := x.InspectFields()
 		return ks
-	case arrayLike:
-		n := x.arrayLen()
+	case Ordered:
+		_, ks, _ := structInspect(x)
+		return ks
+	case goArray, *MatchArray:
+		n := arrayLenDyn(x)
 		ks := make([]string, n)
 		for i := 0; i < n; i++ {
 			ks[i] = NumberToString(float64(i))

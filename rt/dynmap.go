@@ -1,7 +1,8 @@
 package rt
 
-// Dynamic access to Map and Set values whose static type was erased (for
-// example a ReadonlyMap held as rt.Value): m.get(k), m.keys(), m.size, ...
+// Dynamic access and shared non-generic storage for Map and Set values.
+// Putting the core storage and dynamic methods on non-generic types avoids
+// monomorphizing them for every (K, V) instantiation.
 
 func argOr(args []Value, i int) Value {
 	if i < len(args) {
@@ -10,101 +11,226 @@ func argOr(args []Value, i int) Value {
 	return Undefined
 }
 
-func (m *OrderedMap[K, V]) HasMethod(name string) bool {
-	switch name {
-	case "get", "set", "has", "delete", "clear", "keys", "values", "entries", "forEach":
-		return true
-	}
-	return false
+type orderedMapCore struct {
+	index map[any]int
+	keys  []Value
+	vals  []Value
+	live  []bool
+	size  int
 }
 
-func (m *OrderedMap[K, V]) CallMethod(name string, args ...Value) (Value, bool) {
+type mapCoreProvider interface {
+	mapCore() *orderedMapCore
+}
+
+func (c *orderedMapCore) mapCore() *orderedMapCore { return c }
+
+func (c *orderedMapCore) Size() float64 { return float64(c.size) }
+
+func (c *orderedMapCore) hasKey(k Value) bool {
+	if c.index == nil {
+		return false
+	}
+	_, ok := c.index[mapKey(k)]
+	return ok
+}
+
+func (c *orderedMapCore) getOK(k Value) (Value, bool) {
+	if c.index == nil {
+		return nil, false
+	}
+	if i, ok := c.index[mapKey(k)]; ok {
+		return c.vals[i], true
+	}
+	return nil, false
+}
+
+func (c *orderedMapCore) getValue(k Value) Value {
+	if v, ok := c.getOK(k); ok {
+		return v
+	}
+	return Undefined
+}
+
+func (c *orderedMapCore) setKV(k Value, v Value) {
+	if c.index == nil {
+		c.index = map[any]int{}
+	}
+	mk := mapKey(k)
+	if i, ok := c.index[mk]; ok {
+		c.vals[i] = v
+		return
+	}
+	c.index[mk] = len(c.keys)
+	c.keys = append(c.keys, k)
+	c.vals = append(c.vals, v)
+	c.live = append(c.live, true)
+	c.size++
+}
+
+func (c *orderedMapCore) deleteKey(k Value) bool {
+	if c.index == nil {
+		return false
+	}
+	mk := mapKey(k)
+	i, ok := c.index[mk]
+	if !ok {
+		return false
+	}
+	delete(c.index, mk)
+	c.live[i] = false
+	c.vals[i] = nil
+	c.size--
+	return true
+}
+
+func (c *orderedMapCore) Clear() {
+	*c = orderedMapCore{index: map[any]int{}}
+}
+
+func (c *orderedMapCore) inspectEntries() ([]Value, []Value) {
+	var ks, vs []Value
+	for i := 0; i < len(c.keys); i++ {
+		if c.live[i] {
+			ks = append(ks, c.keys[i])
+			vs = append(vs, c.vals[i])
+		}
+	}
+	return ks, vs
+}
+
+func (c *orderedMapCore) EntriesIter() *Iter[*Array[Value]] {
+	var out []*Array[Value]
+	for i := 0; i < len(c.keys); i++ {
+		if c.live[i] {
+			out = append(out, NewArray[Value](c.keys[i], c.vals[i]))
+		}
+	}
+	return &Iter[*Array[Value]]{Items: out}
+}
+
+func (c *orderedMapCore) iterValuesDyn() []Value {
+	var out []Value
+	for i := 0; i < len(c.keys); i++ {
+		if c.live[i] {
+			out = append(out, NewArray[Value](c.keys[i], c.vals[i]))
+		}
+	}
+	return out
+}
+
+func (c *orderedMapCore) GetField(name string) (Value, bool) {
+	if name == "size" {
+		return c.Size(), true
+	}
+	return nil, false
+}
+
+func (c *orderedMapCore) SetField(string, Value) bool { return false }
+
+var mapMethods = map[string]bool{
+	"get": true, "set": true, "has": true, "delete": true, "clear": true,
+	"keys": true, "values": true, "entries": true, "forEach": true,
+}
+
+//go:noinline
+func mapCallMethod(outer Value, c *orderedMapCore, name string, args []Value) (Value, bool) {
 	switch name {
 	case "get":
-		k := As[K](argOr(args, 0))
-		if !m.Has(k) {
-			return Undefined, true
-		}
-		return m.GetValue(k), true
+		return c.getValue(argOr(args, 0)), true
 	case "set":
-		m.Set(As[K](argOr(args, 0)), As[V](argOr(args, 1)))
-		return m, true
+		c.setKV(argOr(args, 0), argOr(args, 1))
+		return outer, true
 	case "has":
-		return m.Has(As[K](argOr(args, 0))), true
+		return c.hasKey(argOr(args, 0)), true
 	case "delete":
-		return m.Delete(As[K](argOr(args, 0))), true
+		return c.deleteKey(argOr(args, 0)), true
 	case "clear":
-		m.Clear()
+		c.Clear()
 		return Undefined, true
 	case "keys":
-		return m.KeysIter(), true
+		ks, _ := c.inspectEntries()
+		return &Iter[Value]{Items: ks}, true
 	case "values":
-		return m.ValuesIter(), true
+		_, vs := c.inspectEntries()
+		return &Iter[Value]{Items: vs}, true
 	case "entries":
-		return m.EntriesIter(), true
+		return c.EntriesIter(), true
 	case "forEach":
 		fn := argOr(args, 0)
-		m.Entries(func(k K, v V) bool {
-			CallDynamic(fn, v, k, m)
-			return true
-		})
+		for i := 0; i < len(c.keys); i++ {
+			if c.live[i] {
+				CallDynamic(fn, c.vals[i], c.keys[i], outer)
+			}
+		}
 		return Undefined, true
 	}
 	return nil, false
 }
 
-func (m *OrderedMap[K, V]) GetField(name string) (Value, bool) {
+type orderedSetCore struct {
+	m orderedMapCore
+}
+
+type setCoreProvider interface {
+	setCore() *orderedSetCore
+}
+
+func (s *orderedSetCore) setCore() *orderedSetCore { return s }
+
+func (s *orderedSetCore) Size() float64 { return s.m.Size() }
+
+func (s *orderedSetCore) Clear() { s.m.Clear() }
+
+func (s *orderedSetCore) inspectSet() []Value {
+	ks, _ := s.m.inspectEntries()
+	return ks
+}
+
+func (s *orderedSetCore) iterValuesDyn() []Value { return s.inspectSet() }
+
+func (s *orderedSetCore) GetField(name string) (Value, bool) {
 	if name == "size" {
-		return m.Size(), true
+		return s.m.Size(), true
 	}
 	return nil, false
 }
 
-func (m *OrderedMap[K, V]) SetField(string, Value) bool { return false }
+func (s *orderedSetCore) SetField(string, Value) bool { return false }
 
-func (s *OrderedSet[T]) HasMethod(name string) bool {
-	switch name {
-	case "add", "has", "delete", "clear", "keys", "values", "entries", "forEach":
-		return true
-	}
-	return false
+var setMethods = map[string]bool{
+	"add": true, "has": true, "delete": true, "clear": true,
+	"keys": true, "values": true, "entries": true, "forEach": true,
 }
 
-func (s *OrderedSet[T]) CallMethod(name string, args ...Value) (Value, bool) {
+//go:noinline
+func setCallMethod(outer Value, s *orderedSetCore, name string, args []Value) (Value, bool) {
 	switch name {
 	case "add":
-		s.Add(As[T](argOr(args, 0)))
-		return s, true
+		s.m.setKV(argOr(args, 0), struct{}{})
+		return outer, true
 	case "has":
-		return s.Has(As[T](argOr(args, 0))), true
+		return s.m.hasKey(argOr(args, 0)), true
 	case "delete":
-		return s.Delete(As[T](argOr(args, 0))), true
+		return s.m.deleteKey(argOr(args, 0)), true
 	case "clear":
-		s.Clear()
+		s.m.Clear()
 		return Undefined, true
 	case "keys", "values":
-		return s.ValuesIter(), true
+		return &Iter[Value]{Items: s.inspectSet()}, true
 	case "entries":
-		var out []*Array[Value]
-		for _, v := range s.Values() {
-			out = append(out, NewArray[Value](v, v))
+		vals := s.inspectSet()
+		out := make([]*Array[Value], len(vals))
+		for i, v := range vals {
+			out[i] = NewArray[Value](v, v)
 		}
 		return &Iter[*Array[Value]]{Items: out}, true
 	case "forEach":
 		fn := argOr(args, 0)
-		for _, v := range s.Values() {
-			CallDynamic(fn, v, v, s)
+		for _, v := range s.inspectSet() {
+			CallDynamic(fn, v, v, outer)
 		}
 		return Undefined, true
 	}
 	return nil, false
 }
-
-func (s *OrderedSet[T]) GetField(name string) (Value, bool) {
-	if name == "size" {
-		return s.Size(), true
-	}
-	return nil, false
-}
-
-func (s *OrderedSet[T]) SetField(string, Value) bool { return false }

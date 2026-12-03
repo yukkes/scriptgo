@@ -256,6 +256,8 @@ func ToString(v Value) string {
 		return NumberToString(x)
 	case string:
 		return x
+	case goArray:
+		return arrayJoinDyn(x, ",")
 	case interface{ JSString() string }:
 		return x.JSString()
 	}

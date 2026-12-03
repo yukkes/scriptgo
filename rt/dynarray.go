@@ -1,7 +1,19 @@
 package rt
 
-// Dynamic method calls on arrays held as rt.Value (an erased or npm-typed
-// array): a.map(fn), a.filter(fn), a.join(","), ...
+import (
+	"reflect"
+	"sort"
+)
+
+// Dynamic method calls and indexing on arrays held as rt.Value (an erased or
+// npm-typed array): a.map(fn), a.filter(fn), a.join(","), ...
+//
+// All dynamic logic lives in non-generic functions operating via reflect on
+// Array[T].Items (field 0) so it is NOT monomorphized per element type T.
+
+type goArray interface {
+	isGoArray()
+}
 
 var arrayMethods = map[string]bool{
 	"map": true, "filter": true, "forEach": true, "find": true, "findIndex": true,
@@ -12,31 +24,184 @@ var arrayMethods = map[string]bool{
 	"fill": true, "toString": true,
 }
 
-func (a *Array[T]) HasMethod(name string) bool { return arrayMethods[name] }
+func goArraySlice(v Value) (reflect.Value, bool) {
+	if _, ok := v.(goArray); !ok {
+		return reflect.Value{}, false
+	}
+	rv := reflect.ValueOf(v)
+	if !rv.IsValid() || rv.IsNil() {
+		return reflect.Value{}, false
+	}
+	return rv.Elem().Field(0), true
+}
 
-func (a *Array[T]) callback(args []Value) Value { return argOr(args, 0) }
-
-func (a *Array[T]) CallMethod(name string, args ...Value) (Value, bool) {
-	if a == nil {
+//go:noinline
+func asArrayValues(v Value) ([]Value, bool) {
+	if ma, ok := v.(*MatchArray); ok {
+		if ma == nil {
+			return nil, true
+		}
+		return ma.Items, true
+	}
+	if _, ok := v.(goArray); !ok {
 		return nil, false
 	}
-	items := a.Items
-	call := func(fn Value, v T, i int) Value { return CallDynamic(fn, v, float64(i), a) }
+	rv := reflect.ValueOf(v)
+	if !rv.IsValid() || rv.IsNil() {
+		return nil, true
+	}
+	s := rv.Elem().Field(0)
+	n := s.Len()
+	out := make([]Value, n)
+	for i := 0; i < n; i++ {
+		out[i] = s.Index(i).Interface()
+	}
+	return out, true
+}
+
+//go:noinline
+func arrayLenDyn(v Value) int {
+	if ma, ok := v.(*MatchArray); ok {
+		if ma == nil {
+			return 0
+		}
+		return len(ma.Items)
+	}
+	s, ok := goArraySlice(v)
+	if !ok {
+		return 0
+	}
+	return s.Len()
+}
+
+//go:noinline
+func arrayAtDyn(v Value, i int) Value {
+	if ma, ok := v.(*MatchArray); ok {
+		if ma == nil || i < 0 || i >= len(ma.Items) {
+			return Undefined
+		}
+		return ma.Items[i]
+	}
+	s, ok := goArraySlice(v)
+	if !ok || i < 0 || i >= s.Len() {
+		return Undefined
+	}
+	return s.Index(i).Interface()
+}
+
+//go:noinline
+func arrayJoinDyn(v Value, sep string) string {
+	vals, ok := asArrayValues(v)
+	if !ok {
+		return ""
+	}
+	parts := make([]string, len(vals))
+	for i, x := range vals {
+		if IsNullish(x) {
+			parts[i] = ""
+		} else {
+			parts[i] = ToString(x)
+		}
+	}
+	return strJoin(parts, sep)
+}
+
+//go:noinline
+func arrayGetIndex(v Value, k Value) Value {
+	f := ToNumber(k)
+	n := int(f)
+	if float64(n) != f || n < 0 {
+		return Undefined
+	}
+	s, ok := goArraySlice(v)
+	if !ok || n >= s.Len() {
+		return Undefined
+	}
+	return s.Index(n).Interface()
+}
+
+//go:noinline
+func arraySetIndex(v Value, k Value, val Value) {
+	s, ok := goArraySlice(v)
+	if !ok {
+		return
+	}
+	elemType := s.Type().Elem()
+	rv := reflect.ValueOf(val)
+	var elem reflect.Value
+	if rv.IsValid() && rv.Type().AssignableTo(elemType) {
+		elem = rv.Convert(elemType)
+	} else {
+		return
+	}
+	n := int(ToNumber(k))
+	if n < 0 {
+		return
+	}
+	for s.Len() <= n {
+		s = reflect.Append(s, reflect.Zero(elemType))
+	}
+	s.Index(n).Set(elem)
+	reflect.ValueOf(v).Elem().Field(0).Set(s)
+}
+
+//go:noinline
+func adoptArrayReflect(v Value, target reflect.Type) (reflect.Value, bool) {
+	if target.Kind() != reflect.Pointer {
+		return reflect.Value{}, false
+	}
+	if _, ok := reflect.Zero(target).Interface().(goArray); !ok {
+		return reflect.Value{}, false
+	}
+	if !IsArray(v) {
+		return reflect.Value{}, false
+	}
+	items := IterValues(v)
+	out := reflect.New(target.Elem())
+	sliceField := out.Elem().Field(0)
+	sliceType := sliceField.Type()
+	elemType := sliceType.Elem()
+	sl := reflect.MakeSlice(sliceType, len(items), len(items))
+	for i, x := range items {
+		sl.Index(i).Set(asValueReflect(x, elemType))
+	}
+	sliceField.Set(sl)
+	return out, true
+}
+
+//go:noinline
+func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
+	itemsF, ok := goArraySlice(a)
+	if !ok {
+		return nil, false
+	}
+	arrType := reflect.TypeOf(a).Elem()
+	sliceType := itemsF.Type()
+	elemType := sliceType.Elem()
+	n := itemsF.Len()
+	at := func(i int) Value { return itemsF.Index(i).Interface() }
+	call := func(fn Value, v Value, i int) Value { return CallDynamic(fn, v, float64(i), a) }
+	newSame := func(sl reflect.Value) Value {
+		res := reflect.New(arrType)
+		res.Elem().Field(0).Set(sl)
+		return res.Interface()
+	}
+
 	switch name {
 	case "map":
-		fn := a.callback(args)
-		out := make([]Value, len(items))
-		for i, v := range items {
-			out[i] = call(fn, v, i)
+		fn := argOr(args, 0)
+		out := make([]Value, n)
+		for i := 0; i < n; i++ {
+			out[i] = call(fn, at(i), i)
 		}
 		return &Array[Value]{Items: out}, true
 	case "flatMap":
-		fn := a.callback(args)
+		fn := argOr(args, 0)
 		var out []Value
-		for i, v := range items {
-			r := call(fn, v, i)
-			if al, ok := r.(arrayLike); ok {
-				out = append(out, al.inspectValues()...)
+		for i := 0; i < n; i++ {
+			r := call(fn, at(i), i)
+			if vals, ok := asArrayValues(r); ok {
+				out = append(out, vals...)
 			} else {
 				out = append(out, r)
 			}
@@ -44,32 +209,35 @@ func (a *Array[T]) CallMethod(name string, args ...Value) (Value, bool) {
 		return &Array[Value]{Items: out}, true
 	case "flat":
 		var out []Value
-		for _, v := range items {
-			if al, ok := any(v).(arrayLike); ok {
-				out = append(out, al.inspectValues()...)
+		for i := 0; i < n; i++ {
+			v := at(i)
+			if vals, ok := asArrayValues(v); ok {
+				out = append(out, vals...)
 			} else {
 				out = append(out, v)
 			}
 		}
 		return &Array[Value]{Items: out}, true
 	case "filter":
-		fn := a.callback(args)
-		out := []T{}
-		for i, v := range items {
-			if Truthy(call(fn, v, i)) {
-				out = append(out, v)
+		fn := argOr(args, 0)
+		out := reflect.MakeSlice(sliceType, 0, 0)
+		for i := 0; i < n; i++ {
+			el := itemsF.Index(i)
+			if Truthy(call(fn, el.Interface(), i)) {
+				out = reflect.Append(out, el)
 			}
 		}
-		return &Array[T]{Items: out}, true
+		return newSame(out), true
 	case "forEach":
-		fn := a.callback(args)
-		for i, v := range items {
-			call(fn, v, i)
+		fn := argOr(args, 0)
+		for i := 0; i < n; i++ {
+			call(fn, at(i), i)
 		}
 		return Undefined, true
 	case "find", "findIndex":
-		fn := a.callback(args)
-		for i, v := range items {
+		fn := argOr(args, 0)
+		for i := 0; i < n; i++ {
+			v := at(i)
 			if Truthy(call(fn, v, i)) {
 				if name == "find" {
 					return v, true
@@ -82,11 +250,12 @@ func (a *Array[T]) CallMethod(name string, args ...Value) (Value, bool) {
 		}
 		return -1.0, true
 	case "findLast", "findLastIndex":
-		fn := a.callback(args)
-		for i := len(items) - 1; i >= 0; i-- {
-			if Truthy(call(fn, items[i], i)) {
+		fn := argOr(args, 0)
+		for i := n - 1; i >= 0; i-- {
+			v := at(i)
+			if Truthy(call(fn, v, i)) {
 				if name == "findLast" {
-					return items[i], true
+					return v, true
 				}
 				return float64(i), true
 			}
@@ -96,9 +265,9 @@ func (a *Array[T]) CallMethod(name string, args ...Value) (Value, bool) {
 		}
 		return -1.0, true
 	case "some", "every":
-		fn := a.callback(args)
-		for i, v := range items {
-			t := Truthy(call(fn, v, i))
+		fn := argOr(args, 0)
+		for i := 0; i < n; i++ {
+			t := Truthy(call(fn, at(i), i))
 			if name == "some" && t {
 				return true, true
 			}
@@ -109,7 +278,8 @@ func (a *Array[T]) CallMethod(name string, args ...Value) (Value, bool) {
 		return name == "every", true
 	case "includes", "indexOf":
 		x := argOr(args, 0)
-		for i, v := range items {
+		for i := 0; i < n; i++ {
+			v := at(i)
 			if StrictEquals(v, x) || (name == "includes" && isNaNValue(v) && isNaNValue(x)) {
 				if name == "includes" {
 					return true, true
@@ -122,12 +292,13 @@ func (a *Array[T]) CallMethod(name string, args ...Value) (Value, bool) {
 		}
 		return -1.0, true
 	case "join":
+		sep := ","
 		if len(args) > 0 && !IsNullish(args[0]) {
-			return a.Join(ToString(args[0])), true
+			sep = ToString(args[0])
 		}
-		return a.Join(), true
+		return arrayJoinDyn(a, sep), true
 	case "toString":
-		return a.Join(), true
+		return arrayJoinDyn(a, ","), true
 	case "slice":
 		var bounds []float64
 		for _, x := range args {
@@ -136,108 +307,172 @@ func (a *Array[T]) CallMethod(name string, args ...Value) (Value, bool) {
 			}
 			bounds = append(bounds, ToNumber(x))
 		}
-		return a.Slice(bounds...), true
+		start, end := sliceBounds(n, bounds)
+		out := reflect.MakeSlice(sliceType, end-start, end-start)
+		reflect.Copy(out, itemsF.Slice(start, end))
+		return newSame(out), true
 	case "push":
+		sl := itemsF
 		for _, x := range args {
-			a.Push(As[T](x))
+			sl = reflect.Append(sl, asValueReflect(x, elemType))
 		}
-		return float64(len(a.Items)), true
+		itemsF.Set(sl)
+		return float64(sl.Len()), true
 	case "unshift":
-		vs := make([]T, len(args))
-		for i, x := range args {
-			vs[i] = As[T](x)
+		if len(args) > 0 {
+			next := reflect.MakeSlice(sliceType, len(args)+n, len(args)+n)
+			for i, x := range args {
+				next.Index(i).Set(asValueReflect(x, elemType))
+			}
+			reflect.Copy(next.Slice(len(args), len(args)+n), itemsF)
+			itemsF.Set(next)
 		}
-		return a.Unshift(vs...), true
+		return float64(itemsF.Len()), true
 	case "pop", "shift":
-		if len(a.Items) == 0 {
+		if n == 0 {
 			return Undefined, true
 		}
-		var v T
+		var v Value
 		if name == "pop" {
-			v = a.Items[len(a.Items)-1]
-			a.Items = a.Items[:len(a.Items)-1]
+			v = itemsF.Index(n - 1).Interface()
+			itemsF.Set(itemsF.Slice(0, n-1))
 		} else {
-			v = a.Items[0]
-			a.Items = a.Items[1:]
+			v = itemsF.Index(0).Interface()
+			itemsF.Set(itemsF.Slice(1, n))
 		}
 		return v, true
 	case "concat":
-		out := append([]Value(nil), a.inspectValues()...)
+		vals, _ := asArrayValues(a)
+		out := append([]Value(nil), vals...)
 		for _, x := range args {
-			if al, ok := x.(arrayLike); ok {
-				out = append(out, al.inspectValues()...)
+			if xs, ok := asArrayValues(x); ok {
+				out = append(out, xs...)
 			} else {
 				out = append(out, x)
 			}
 		}
 		return &Array[Value]{Items: out}, true
 	case "reduce":
-		fn := a.callback(args)
+		fn := argOr(args, 0)
 		i := 0
 		var acc Value
 		if len(args) > 1 {
 			acc = args[1]
 		} else {
-			if len(items) == 0 {
+			if n == 0 {
 				Throw(NewTypeError("Reduce of empty array with no initial value"))
 			}
-			acc = items[0]
+			acc = at(0)
 			i = 1
 		}
-		for ; i < len(items); i++ {
-			acc = CallDynamic(fn, acc, items[i], float64(i), a)
+		for ; i < n; i++ {
+			acc = CallDynamic(fn, acc, at(i), float64(i), a)
 		}
 		return acc, true
 	case "sort":
-		if fn := argOr(args, 0); !IsNullish(fn) {
-			return a.Sort(func(x, y T) float64 { return ToNumber(CallDynamic(fn, x, y)) }), true
+		fn := argOr(args, 0)
+		idx := make([]int, n)
+		for i := range idx {
+			idx[i] = i
 		}
-		return a.Sort(), true
+		vals := make([]Value, n)
+		for i := 0; i < n; i++ {
+			vals[i] = at(i)
+		}
+		if !IsNullish(fn) {
+			sort.SliceStable(idx, func(i, j int) bool {
+				return ToNumber(CallDynamic(fn, vals[idx[i]], vals[idx[j]])) < 0
+			})
+		} else {
+			sort.SliceStable(idx, func(i, j int) bool {
+				return ToString(vals[idx[i]]) < ToString(vals[idx[j]])
+			})
+		}
+		next := reflect.MakeSlice(sliceType, n, n)
+		for i, orig := range idx {
+			next.Index(i).Set(itemsF.Index(orig))
+		}
+		itemsF.Set(next)
+		return a, true
 	case "reverse":
-		return a.Reverse(), true
-	case "at":
-		n := int(ToNumber(argOr(args, 0)))
-		if n < 0 {
-			n += len(items)
+		tmp := reflect.New(elemType).Elem()
+		for i, j := 0, n-1; i < j; i, j = i+1, j-1 {
+			tmp.Set(itemsF.Index(i))
+			itemsF.Index(i).Set(itemsF.Index(j))
+			itemsF.Index(j).Set(tmp)
 		}
-		if n < 0 || n >= len(items) {
+		return a, true
+	case "at":
+		idx := int(ToNumber(argOr(args, 0)))
+		if idx < 0 {
+			idx += n
+		}
+		if idx < 0 || idx >= n {
 			return Undefined, true
 		}
-		return items[n], true
+		return at(idx), true
 	case "keys":
-		out := make([]float64, len(items))
-		for i := range items {
+		out := make([]float64, n)
+		for i := 0; i < n; i++ {
 			out[i] = float64(i)
 		}
 		return &Iter[float64]{Items: out}, true
 	case "values":
-		return &Iter[T]{Items: append([]T(nil), items...)}, true
+		vals, _ := asArrayValues(a)
+		return &Iter[Value]{Items: vals}, true
 	case "entries":
-		out := make([]*Array[Value], len(items))
-		for i, v := range items {
-			out[i] = NewArray[Value](float64(i), v)
+		out := make([]*Array[Value], n)
+		for i := 0; i < n; i++ {
+			out[i] = NewArray[Value](float64(i), at(i))
 		}
 		return &Iter[*Array[Value]]{Items: out}, true
 	case "splice":
-		start := ToNumber(argOr(args, 0))
-		hasCount := len(args) > 1
-		count := 0.0
-		if hasCount {
-			count = ToNumber(args[1])
+		startF := ToNumber(argOr(args, 0))
+		s := int(startF)
+		if startF < 0 {
+			s = n + int(startF)
 		}
-		var ins []T
-		if len(args) > 2 {
-			for _, x := range args[2:] {
-				ins = append(ins, As[T](x))
+		if s < 0 {
+			s = 0
+		}
+		if s > n {
+			s = n
+		}
+		dc := n - s
+		if len(args) > 1 {
+			dc = int(ToNumber(args[1]))
+			if dc < 0 {
+				dc = 0
+			}
+			if dc > n-s {
+				dc = n - s
 			}
 		}
-		return a.Splice(start, hasCount, count, ins...), true
+		removed := reflect.MakeSlice(sliceType, dc, dc)
+		reflect.Copy(removed, itemsF.Slice(s, s+dc))
+		insCount := 0
+		if len(args) > 2 {
+			insCount = len(args) - 2
+		}
+		next := reflect.MakeSlice(sliceType, 0, n-dc+insCount)
+		next = reflect.AppendSlice(next, itemsF.Slice(0, s))
+		for i := 2; i < len(args); i++ {
+			next = reflect.Append(next, asValueReflect(args[i], elemType))
+		}
+		next = reflect.AppendSlice(next, itemsF.Slice(s+dc, n))
+		itemsF.Set(next)
+		return newSame(removed), true
 	case "fill":
 		var bounds []float64
 		for _, x := range args[min(1, len(args)):] {
 			bounds = append(bounds, ToNumber(x))
 		}
-		return a.Fill(As[T](argOr(args, 0)), bounds...), true
+		start, end := sliceBounds(n, bounds)
+		fv := asValueReflect(argOr(args, 0), elemType)
+		for i := start; i < end; i++ {
+			itemsF.Index(i).Set(fv)
+		}
+		return a, true
 	}
 	return nil, false
 }

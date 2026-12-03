@@ -5,12 +5,8 @@ import (
 	"strconv"
 )
 
-// Record is a plain object used as a dictionary: a TypeScript type made only
-// of a string index signature, such as Record<string, V>. Its keys follow
-// JavaScript's property order: integer keys ascending, then the other keys in
-// insertion order.
-type Record[V any] struct {
-	m *OrderedMap[string, V]
+type recordCore struct {
+	m *orderedMapCore
 	// obj, when set, is the plain object this record views: a dynamic
 	// object used as Record<string, unknown> stays one object, so writes
 	// through either are seen by both (JavaScript has only the one).
@@ -27,11 +23,26 @@ type Record[V any] struct {
 	src Value
 }
 
-func (r *Record[V]) identity() Value {
-	if r.obj != nil {
-		return r.obj
+type recordCoreProvider interface {
+	recCore() *recordCore
+}
+
+func (c *recordCore) recCore() *recordCore { return c }
+
+// Record is a plain object used as a dictionary: a TypeScript type made only
+// of a string index signature, such as Record<string, V>. Its keys follow
+// JavaScript's property order: integer keys ascending, then the other keys in
+// insertion order.
+type Record[V any] struct {
+	recordCore
+	_ [0]V
+}
+
+func (c *recordCore) identity() Value {
+	if c.obj != nil {
+		return c.obj
 	}
-	return r.src
+	return c.src
 }
 
 // ObjectIdentity is the object a converted value stands for (a record
@@ -44,7 +55,7 @@ func ObjectIdentity(v Value) Value {
 	return nil
 }
 
-func (r *Record[V]) arrayOrigin() bool { return r != nil && r.fromArray }
+func (c *recordCore) arrayOrigin() bool { return c != nil && c.fromArray }
 
 // asArrayView is the value v stands for when v is a record converted from a
 // non-object (a value typed as a record that is an array or a primitive at
@@ -68,16 +79,16 @@ func asArrayView(v Value) Value {
 	return &Array[Value]{Items: vals}
 }
 
-func (r *Record[V]) primOrigin() Value {
-	if r == nil {
+func (c *recordCore) primOrigin() Value {
+	if c == nil {
 		return nil
 	}
-	return r.prim
+	return c.prim
 }
 
 // viewObject is a Record[Value] over o (nil for other element types).
 func (*Record[V]) viewObject(o *Object) Value {
-	var r any = &Record[Value]{obj: o}
+	var r any = &Record[Value]{recordCore: recordCore{obj: o}}
 	if t, ok := r.(*Record[V]); ok {
 		return t
 	}
@@ -94,7 +105,7 @@ func (r *Record[V]) get(k string) V {
 		}
 		return As[V](v)
 	}
-	if r.m == nil || !r.m.Has(k) {
+	if r.m == nil || !r.m.hasKey(k) {
 		// A member the source holds without listing it (a class
 		// prototype's methods are not enumerable).
 		if f, ok := r.src.(*Proto); ok {
@@ -110,21 +121,28 @@ func (r *Record[V]) get(k string) V {
 			return zero
 		}
 	}
-	return r.m.Get(k)
+	if raw, ok := r.m.getOK(k); ok {
+		if x, ok := raw.(V); ok {
+			return x
+		}
+		return As[V](raw)
+	}
+	var zero V
+	return zero
 }
 
-func (r *Record[V]) has(k string) bool {
-	if r.obj != nil {
-		return r.obj.Has(k)
+func (c *recordCore) has(k string) bool {
+	if c.obj != nil {
+		return c.obj.Has(k)
 	}
-	return r.m != nil && r.m.Has(k)
+	return c.m != nil && c.m.hasKey(k)
 }
 
 // NewRecord builds a record from an object literal's keys and values.
 func NewRecord[V any](keys []string, values []V) *Record[V] {
-	r := &Record[V]{m: NewMap[string, V]()}
+	r := &Record[V]{recordCore: recordCore{m: &orderedMapCore{index: map[any]int{}}}}
 	for i, k := range keys {
-		r.m.Set(k, values[i])
+		r.m.setKV(k, values[i])
 	}
 	return r
 }
@@ -145,7 +163,7 @@ func (r *Record[V]) Elem(k string) Value {
 }
 
 // Has is the in operator.
-func (r *Record[V]) Has(k string) bool { return r.has(k) }
+func (c *recordCore) Has(k string) bool { return c.has(k) }
 
 // Set writes r[k] = v.
 func (r *Record[V]) Set(k string, v V) {
@@ -155,18 +173,18 @@ func (r *Record[V]) Set(k string, v V) {
 	}
 	if r.m == nil {
 		// A zero Record (reflect.New in reshape).
-		r.m = NewMap[string, V]()
+		r.m = &orderedMapCore{index: map[any]int{}}
 	}
-	r.m.Set(k, v)
+	r.m.setKV(k, v)
 }
 
 // Delete is the delete operator.
-func (r *Record[V]) Delete(k string) bool {
-	if r.obj != nil {
-		return r.obj.Delete(k)
+func (c *recordCore) Delete(k string) bool {
+	if c.obj != nil {
+		return c.obj.Delete(k)
 	}
-	if r.m != nil {
-		r.m.Delete(k)
+	if c.m != nil {
+		c.m.deleteKey(k)
 	}
 	return true
 }
@@ -204,7 +222,7 @@ func arrayIndex(k string) (uint64, bool) {
 }
 
 // keys lists the keys in JavaScript's property order.
-func (r *Record[V]) keys() []string {
+func (c *recordCore) keys() []string {
 	var ints, rest []string
 	add := func(k string) {
 		if _, ok := arrayIndex(k); ok {
@@ -213,15 +231,18 @@ func (r *Record[V]) keys() []string {
 			rest = append(rest, k)
 		}
 	}
-	if r.obj != nil {
-		for _, k := range r.obj.keys {
+	if c.obj != nil {
+		for _, k := range c.obj.keys {
 			add(k)
 		}
-	} else if r.m != nil {
-		r.m.Entries(func(k string, _ V) bool {
-			add(k)
-			return true
-		})
+	} else if c.m != nil {
+		for i := 0; i < len(c.m.keys); i++ {
+			if c.m.live[i] {
+				if ks, ok := c.m.keys[i].(string); ok {
+					add(ks)
+				}
+			}
+		}
 	}
 	sort.Slice(ints, func(i, j int) bool {
 		a, _ := arrayIndex(ints[i])
@@ -232,7 +253,7 @@ func (r *Record[V]) keys() []string {
 }
 
 // Keys is Object.keys.
-func (r *Record[V]) Keys() *Array[string] { return NewArray(r.keys()...) }
+func (c *recordCore) Keys() *Array[string] { return NewArray(c.keys()...) }
 
 // Values is Object.values.
 func (r *Record[V]) Values() *Array[V] {
@@ -264,7 +285,7 @@ func (r *Record[V]) inspectRecord() ([]string, []Value) {
 }
 
 // JSString is the object's String() form.
-func (r *Record[V]) JSString() string { return "[object Object]" }
+func (c *recordCore) JSString() string { return "[object Object]" }
 
 func (r *Record[V]) getIndexDyn(k Value) Value {
 	return r.Elem(ToString(k))

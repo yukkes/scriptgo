@@ -77,12 +77,15 @@ func toReflect(v Value, t reflect.Type) reflect.Value {
 			// A stream with an encoding delivers strings to a Buffer listener.
 			return reflect.ValueOf(BufferFrom(str))
 		}
-		if pt, ok := reflect.Zero(t).Interface().(promiseTarget); ok {
-			return reflect.ValueOf(pt.adopt(promiseOf(v)))
+		if r, ok := adoptPromiseReflect(v, t); ok {
+			return r
 		}
-		if at, ok := reflect.Zero(t).Interface().(arrayTarget); ok && IsArray(v) {
+		if r, ok := adoptArrayReflect(v, t); ok {
 			// An array of other elements: each converted.
-			return reflect.ValueOf(at.adoptArray(v))
+			return r
+		}
+		if _, ok := reflect.Zero(t).Interface().(Ordered); ok {
+			return structFromDynReflect(v, t)
 		}
 		if r, ok := reshape(v, t); ok {
 			return r
@@ -209,19 +212,68 @@ func funcMethod(fn Value, name string, args []Value) (Value, bool) {
 	return nil, false
 }
 
-// asFunc converts a dynamic function value to the Go function type of T.
-func asFunc[T any](v Value) (T, bool) {
-	var zero T
-	t := reflect.TypeOf((*T)(nil)).Elem()
-	_, callable := v.(Callable)
-	if t.Kind() != reflect.Func || reflect.ValueOf(v).Kind() != reflect.Func && !callable {
-		return zero, false
+// asSlow is the non-generic slow path of As[T], keeping each As[T]
+// instantiation tiny even across hundreds of distinct func/interface shapes.
+//
+//go:noinline
+func asSlow(v Value, target reflect.Type) (any, bool) {
+	if v == nil || v == Undefined || v == Null {
+		return nil, false
 	}
-	return adaptFuncNoted(v, t).(T), true
+	if e, ok := ErrorOf(v); ok {
+		if reflect.TypeOf(e).AssignableTo(target) {
+			return e, true
+		}
+		if e.outer != nil && reflect.TypeOf(e.outer).AssignableTo(target) {
+			return e.outer, true
+		}
+	}
+	if target.Kind() == reflect.Func {
+		_, callable := v.(Callable)
+		if reflect.ValueOf(v).Kind() == reflect.Func || callable {
+			return adaptFuncNoted(v, target), true
+		}
+	}
+	if c, ok := v.(ViewAs); ok {
+		if r, ok := c.ViewAs(reflect.Zero(target).Interface()); ok && r != nil {
+			if reflect.TypeOf(r).AssignableTo(target) {
+				return r, true
+			}
+		}
+	}
+	if r, ok := adoptPromiseReflect(v, target); ok {
+		return r.Interface(), true
+	}
+	if r, ok := reshape(v, target); ok {
+		return r.Interface(), true
+	}
+	// A TypeScript cast never fails at runtime: a value of another shape is
+	// seen as the zero value of the Go type (traced when debugging).
+	if traceThrows {
+		ErrorLog(fmt.Sprintf("scriptgo: As[%v] of %T\n%s", target, v, debug.Stack()))
+	}
+	return nil, false
+}
+
+// asValueReflect converts v to target with the same semantics as As[T](v).
+//
+//go:noinline
+func asValueReflect(v Value, target reflect.Type) reflect.Value {
+	if v != nil {
+		if rv := reflect.ValueOf(v); rv.Type().AssignableTo(target) {
+			return rv.Convert(target)
+		}
+	}
+	if r, ok := asSlow(v, target); ok && r != nil {
+		if rv := reflect.ValueOf(r); rv.Type().AssignableTo(target) {
+			return rv.Convert(target)
+		}
+	}
+	return reflect.Zero(target)
 }
 
 // adaptFuncNoted is adaptFunc as an interface value, noting a callable
-// object's Go func (FuncOrigin). Not generic: asFunc has one copy per type.
+// object's Go func (FuncOrigin).
 func adaptFuncNoted(v Value, t reflect.Type) any {
 	out := adaptFunc(v, t).Interface()
 	if _, ok := v.(Callable); ok && reflect.ValueOf(v).Kind() != reflect.Func {
@@ -264,30 +316,39 @@ func reshape(v Value, t reflect.Type) (reflect.Value, bool) {
 		return reflect.Value{}, false
 	}
 	out := reflect.New(t.Elem())
-	dst, ok := out.Interface().(Fields)
-	if !ok {
+	var setField func(k string, val Value)
+	if ord, ok := out.Interface().(Ordered); ok {
+		setField = func(k string, val Value) { structSetField(ord, k, val) }
+	} else if dst, ok := out.Interface().(Fields); ok {
+		if f, ok := dst.(interface{ MarkFake() }); ok {
+			// Another value cast to a class (an instance of it was returned
+			// as is): an instance whose members are the value's own
+			// (rt.ScriptgoOverrides).
+			f.MarkFake()
+		}
+		setField = func(k string, val Value) { dst.SetField(k, val) }
+	} else {
 		return reflect.Value{}, false
-	}
-	if f, ok := dst.(interface{ MarkFake() }); ok {
-		// Another value cast to a class (an instance of it was returned
-		// as is): an instance whose members are the value's own
-		// (rt.ScriptgoOverrides).
-		f.MarkFake()
 	}
 	switch x := v.(type) {
 	case *Object:
 		for _, k := range x.keys {
-			dst.SetField(k, x.Get(k))
+			setField(k, x.Get(k))
 		}
 	case interface{ inspectRecord() ([]string, []Value) }:
 		names, vals := x.inspectRecord()
 		for i, k := range names {
-			dst.SetField(k, vals[i])
+			setField(k, vals[i])
 		}
 	case fieldInspector:
 		_, names, vals := x.InspectFields()
 		for i, k := range names {
-			dst.SetField(k, vals[i])
+			setField(k, vals[i])
+		}
+	case Ordered:
+		_, names, vals := structInspect(x)
+		for i, k := range names {
+			setField(k, vals[i])
 		}
 	default:
 		return reflect.Value{}, false
@@ -330,17 +391,6 @@ type Callable interface{ Call(args ...Value) Value }
 // AssignAs stores v, converted to the type of *p, in *p (a dynamic write
 // of a field whose Go type the caller does not spell).
 func AssignAs[T any](p *T, v Value) { *p = As[T](v) }
-
-type arrayTarget interface{ adoptArray(v Value) Value }
-
-func (*Array[T]) adoptArray(v Value) Value {
-	items := IterValues(v)
-	out := &Array[T]{Items: make([]T, len(items))}
-	for i, x := range items {
-		out.Items[i] = As[T](x)
-	}
-	return out
-}
 
 // embeddedBase is the base class instance a subclass instance embeds, when
 // t is that base's pointer type (a subclass struct starts with its base

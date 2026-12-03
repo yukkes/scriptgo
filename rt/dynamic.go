@@ -5,7 +5,6 @@ import (
 	"iter"
 	"math"
 	"reflect"
-	"runtime/debug"
 	"strings"
 	"sync"
 )
@@ -33,45 +32,9 @@ func As[T any](v Value) T {
 	if t, ok := v.(T); ok {
 		return t
 	}
-	if v == nil || v == Undefined || v == Null {
-		var zero T
-		return zero
-	}
-	if e, ok := ErrorOf(v); ok {
-		if t, ok := any(e).(T); ok {
-			return t
-		}
-		if e.outer != nil {
-			if t, ok := e.outer.(T); ok {
-				return t
-			}
-		}
-	}
-	if f, ok := asFunc[T](v); ok {
-		return f
-	}
-	if c, ok := v.(ViewAs); ok {
-		var zero T
-		if r, ok := c.ViewAs(zero); ok {
-			if t, ok := r.(T); ok {
-				return t
-			}
-		}
-	}
-	var zeroT T
-	if pt, ok := any(zeroT).(promiseTarget); ok {
-		// A promise of other values is followed; any other value (a function
-		// typed async returned it directly) is awaited as it is, as in JS.
-		return pt.adopt(promiseOf(v)).(T)
-	}
-	if r, ok := reshape(v, reflect.TypeFor[T]()); ok {
-		return r.Interface().(T)
-	}
-	// A TypeScript cast never fails at runtime: a value of another shape is
-	// seen as the zero value of the Go type (traced when debugging).
 	var zero T
-	if traceThrows {
-		ErrorLog(fmt.Sprintf("scriptgo: As[%T] of %T\n%s", zero, v, debug.Stack()))
+	if r, ok := asSlow(v, reflect.TypeFor[T]()); ok {
+		return r.(T)
 	}
 	return zero
 }
@@ -86,10 +49,9 @@ func AsArray[T any](v Value, conv func(Value) T) *Array[T] {
 	if a, ok := v.(*Array[T]); ok {
 		return a
 	}
-	if a, ok := v.(arrayLike); ok {
-		vals := a.inspectValues()
+	if vals, ok := asArrayValues(v); ok {
 		if vals == nil {
-			if n, ok := v.(interface{ isNil() bool }); ok && n.isNil() {
+			if isNilPointer(v) {
 				return nil
 			}
 		}
@@ -143,6 +105,40 @@ type iterLike interface {
 	iterValuesDyn() []Value
 }
 
+func hasDynMethod(v Value, name string) bool {
+	if m, ok := v.(Methods); ok && m.HasMethod(name) {
+		return true
+	}
+	if _, ok := v.(goArray); ok {
+		return arrayMethods[name]
+	}
+	if _, ok := v.(mapCoreProvider); ok {
+		return mapMethods[name]
+	}
+	if _, ok := v.(setCoreProvider); ok {
+		return setMethods[name]
+	}
+	return false
+}
+
+func callDynMethod(v Value, name string, args []Value) (Value, bool) {
+	if m, ok := v.(Methods); ok {
+		if res, found := m.CallMethod(name, args...); found {
+			return res, true
+		}
+	}
+	if _, ok := v.(goArray); ok {
+		return arrayCallMethod(v, name, args)
+	}
+	if mp, ok := v.(mapCoreProvider); ok {
+		return mapCallMethod(v, mp.mapCore(), name, args)
+	}
+	if sp, ok := v.(setCoreProvider); ok {
+		return setCallMethod(v, sp.setCore(), name, args)
+	}
+	return nil, false
+}
+
 // GetIndex reads v[k] on a dynamic value.
 func GetIndex(v Value, k Value) Value {
 	if IsNullish(v) {
@@ -163,6 +159,9 @@ func GetIndex(v Value, k Value) Value {
 			return r
 		}
 	}
+	if _, ok := v.(goArray); ok {
+		return arrayGetIndex(v, k)
+	}
 	if x, ok := v.(indexedValue); ok {
 		return x.getIndexDyn(k)
 	}
@@ -179,10 +178,9 @@ func GetIndex(v Value, k Value) Value {
 			return b.At(n)
 		}
 	}
-	if m, ok := v.(Methods); ok && m.HasMethod(ToString(k)) {
-		name := ToString(k)
+	if name := ToString(k); hasDynMethod(v, name) {
 		return func(args ...Value) Value {
-			res, _ := m.CallMethod(name, args...)
+			res, _ := callDynMethod(v, name, args)
 			return res
 		}
 	}
@@ -199,6 +197,10 @@ func SetIndex(v Value, k Value, val Value) {
 			o.SymSet(sym, val)
 			return
 		}
+	}
+	if _, ok := v.(goArray); ok {
+		arraySetIndex(v, k, val)
+		return
 	}
 	if x, ok := v.(indexedValue); ok {
 		x.setIndexDyn(k, val)
@@ -218,7 +220,7 @@ func HasMethod(v Value, name string) bool {
 	if IsNullish(v) {
 		return false
 	}
-	if m, ok := v.(Methods); ok && m.HasMethod(name) {
+	if hasDynMethod(v, name) {
 		return true
 	}
 	if _, ok := v.(*Bytes); ok {
@@ -238,10 +240,8 @@ func CallMethod(v Value, name string, args ...Value) Value {
 	if IsNullish(v) {
 		Throw(NewTypeError("Cannot read properties of " + ToString(v) + " (reading '" + name + "')"))
 	}
-	if m, ok := v.(Methods); ok {
-		if res, found := m.CallMethod(name, args...); found {
-			return res
-		}
+	if res, found := callDynMethod(v, name, args); found {
+		return res
 	}
 	if res, ok := funcMethod(v, name, args); ok {
 		return res
@@ -460,6 +460,12 @@ func IsIterable(v Value) bool {
 	if _, ok := v.(iterLike); ok {
 		return true
 	}
+	if _, ok := v.(goArray); ok {
+		return true
+	}
+	if _, ok := v.(iterCoreProvider); ok {
+		return true
+	}
 	if _, ok := v.(interface{ IteratorDyn() DynIter }); ok {
 		return true
 	}
@@ -474,6 +480,13 @@ func IsIterable(v Value) bool {
 func IterValues(v Value) []Value {
 	if IsNullish(v) {
 		return nil
+	}
+	if _, ok := v.(goArray); ok {
+		vals, _ := asArrayValues(v)
+		return vals
+	}
+	if _, ok := v.(iterCoreProvider); ok {
+		return iterValuesReflect(v)
 	}
 	if it, ok := v.(iterLike); ok {
 		return it.iterValuesDyn()
@@ -574,21 +587,25 @@ func GetProp(v Value, name string) Value {
 		if idx, ok := arrayIndex(name); ok && float64(idx) < StrLen(x) {
 			return StrCharAt(x, float64(idx))
 		}
-	case arrayLike:
+	case goArray:
 		if name == "length" {
-			return float64(x.arrayLen())
+			return float64(arrayLenDyn(x))
 		}
-		if idx, ok := arrayIndex(name); ok && int(idx) < x.arrayLen() {
-			return x.arrayAt(int(idx))
+		if idx, ok := arrayIndex(name); ok && int(idx) < arrayLenDyn(x) {
+			return arrayAtDyn(x, int(idx))
+		}
+	case Ordered:
+		if f, ok := structGetField(x, name); ok {
+			return f
 		}
 	case Fields:
 		if f, ok := x.GetField(name); ok {
 			return f
 		}
 	}
-	if m, ok := v.(Methods); ok && m.HasMethod(name) {
+	if hasDynMethod(v, name) {
 		return func(args ...Value) Value {
-			res, _ := m.CallMethod(name, args...)
+			res, _ := callDynMethod(v, name, args)
 			return res
 		}
 	}
@@ -607,6 +624,10 @@ func SetProp(v Value, name string, value Value) {
 	case *Object:
 		x.Put(name, value)
 		return
+	case Ordered:
+		if structSetField(x, name, value) {
+			return
+		}
 	case Fields:
 		if x.SetField(name, value) {
 			return
@@ -621,7 +642,7 @@ func HasProp(v Value, name string) bool {
 	if IsNullish(v) {
 		Throw(NewTypeError("Cannot use 'in' operator to search for '" + name + "' in " + ToString(v)))
 	}
-	if m, ok := v.(Methods); ok && m.HasMethod(name) {
+	if hasDynMethod(v, name) {
 		return true
 	}
 	switch x := v.(type) {
@@ -651,11 +672,18 @@ func HasProp(v Value, name string) bool {
 		if idx, ok := arrayIndex(name); ok && int(idx) < len(x.Data) {
 			return true
 		}
-	case arrayLike:
+	case goArray:
 		if name == "length" {
 			return true
 		}
-		if idx, ok := arrayIndex(name); ok && int(idx) < x.arrayLen() {
+		if idx, ok := arrayIndex(name); ok && int(idx) < arrayLenDyn(x) {
+			return true
+		}
+	case *MatchArray:
+		if name == "length" || name == "index" || name == "input" || name == "groups" {
+			return true
+		}
+		if idx, ok := arrayIndex(name); ok && int(idx) < len(x.Items) {
 			return true
 		}
 	case string:
@@ -663,6 +691,19 @@ func HasProp(v Value, name string) bool {
 			return true
 		}
 		if idx, ok := arrayIndex(name); ok && float64(idx) < StrLen(x) {
+			return true
+		}
+	case Ordered:
+		val, ok := structGetField(x, name)
+		if ok && IsUndefined(val) {
+			for _, k := range presentKeys(x) {
+				if k == name {
+					return true
+				}
+			}
+			return false
+		}
+		if ok {
 			return true
 		}
 	case Fields:
@@ -761,6 +802,9 @@ func ObjectKeys(v Value) *Array[string] {
 	case Inspectable:
 		_, ks, _ := x.InspectFields()
 		return NewArray(ks...)
+	case Ordered:
+		_, ks, _ := structInspect(x)
+		return NewArray(ks...)
 	}
 	return NewArray[string]()
 }
@@ -782,6 +826,9 @@ func ObjectValues(v Value) *Array[Value] {
 		return &Array[Value]{Items: vs}
 	case Inspectable:
 		_, _, vs := x.InspectFields()
+		return &Array[Value]{Items: vs}
+	case Ordered:
+		_, _, vs := structInspect(x)
 		return &Array[Value]{Items: vs}
 	}
 	return NewArray[Value]()
@@ -813,6 +860,13 @@ func ObjectEntries(v Value) *Array[*Array[Value]] {
 			out[i] = NewArray[Value](k, vs[i])
 		}
 		return &Array[*Array[Value]]{Items: out}
+	case Ordered:
+		_, ks, vs := structInspect(x)
+		out := make([]*Array[Value], len(ks))
+		for i, k := range ks {
+			out[i] = NewArray[Value](k, vs[i])
+		}
+		return &Array[*Array[Value]]{Items: out}
 	}
 	return NewArray[*Array[Value]]()
 }
@@ -835,6 +889,11 @@ func ObjectAssign(target Value, sources ...Value) Value {
 			}
 		case Inspectable:
 			_, ks, vs := s.InspectFields()
+			for i, k := range ks {
+				SetProp(target, k, vs[i])
+			}
+		case Ordered:
+			_, ks, vs := structInspect(s)
 			for i, k := range ks {
 				SetProp(target, k, vs[i])
 			}
@@ -984,8 +1043,6 @@ func SameFunc(a, b Value) bool {
 	return StrictEquals(a, b)
 }
 
-func (a *Array[T]) isNil() bool { return a == nil }
-
 // SetPropOK is SetProp reporting whether the property could be written (a
 // Go method of a struct cannot be replaced).
 func SetPropOK(v Value, name string, value Value) bool {
@@ -993,6 +1050,8 @@ func SetPropOK(v Value, name string, value Value) bool {
 	case *Object:
 		x.Put(name, value)
 		return true
+	case Ordered:
+		return structSetField(x, name, value)
 	case Fields:
 		return x.SetField(name, value)
 	}
