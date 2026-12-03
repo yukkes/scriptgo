@@ -2459,6 +2459,38 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				// Mutating methods act on the array itself, in its own Go type.
 				if hasPrefix(arrObj.t, "*rt.Array[") {
 					arrGoT = arrObj.t
+				} else if arrObj.t == Dyn && method != "copyWithin" {
+					// A dynamic array (e.g. a prototype method's this.items)
+					// must be mutated in place rather than copied by rt.AsArray.
+					hasSpread := false
+					for _, a := range args {
+						if ast.IsSpreadElement(a) {
+							hasSpread = true
+							break
+						}
+					}
+					var call string
+					if hasSpread {
+						var parts []string
+						for _, a := range args {
+							if ast.IsSpreadElement(a) {
+								parts = append(parts, "rt.IterValues("+e.coerce(e.expr(a.Expression()), Dyn, a.Expression())+")")
+							} else {
+								parts = append(parts, "[]rt.Value{"+e.coerce(e.expr(a), Dyn, a)+"}")
+							}
+						}
+						call = "rt.CallMethod(" + arrObj.c + ", " + strconv.Quote(method) + ", rt.Concat(" + strings.Join(parts, ", ") + ").Items...)"
+					} else {
+						dynArgs := []string{arrObj.c, strconv.Quote(method)}
+						for _, a := range args {
+							dynArgs = append(dynArgs, e.coerce(e.expr(a), Dyn, a))
+						}
+						call = "rt.CallMethod(" + strings.Join(dynArgs, ", ") + ")"
+					}
+					if method == "push" || method == "unshift" {
+						return expr{c: "rt.ToNumber(" + call + ")", t: "float64"}, true
+					}
+					return expr{c: call, t: Dyn}, true
 				} else {
 					arrObj = expr{c: e.coerce(arrObj, arrGoT, object), t: arrGoT}
 				}

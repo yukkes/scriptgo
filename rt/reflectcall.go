@@ -69,7 +69,7 @@ func toReflect(v Value, t reflect.Type) reflect.Value {
 	case reflect.Bool:
 		return reflect.ValueOf(Truthy(v))
 	case reflect.Func:
-		if _, ok := v.(Callable); rv.Kind() == reflect.Func || ok {
+		if _, ok := v.(Callable); (rv.Kind() == reflect.Func && !rv.IsNil()) || ok {
 			return adaptFunc(v, t)
 		}
 	case reflect.Pointer:
@@ -230,7 +230,8 @@ func asSlow(v Value, target reflect.Type) (any, bool) {
 	}
 	if target.Kind() == reflect.Func {
 		_, callable := v.(Callable)
-		if reflect.ValueOf(v).Kind() == reflect.Func || callable {
+		rv := reflect.ValueOf(v)
+		if (rv.Kind() == reflect.Func && !rv.IsNil()) || callable {
 			return adaptFuncNoted(v, target), true
 		}
 	}

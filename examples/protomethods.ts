@@ -61,3 +61,32 @@ type ScopePrivate = { notice(this: ScopeCtx): string; show(this: ScopeCtx): stri
 const scopeProto = Scope.prototype as unknown as ScopePrivate;
 const ctx: ScopeCtx = { label: "ctx", notice: scopeProto.notice };
 console.log(scopeProto.show.call(ctx), new Scope().show());
+
+// Prototype methods mutating a dynamic array field act on the live array in place,
+// and omitted optional callback fields stay undefined across dynamic struct conversions.
+class StackBox {
+	private stack: { id: string }[] = [];
+	pushItem(id: string, opts?: { onDone?: (x: string) => void }): void {
+		this.stack.push({ id });
+		if (opts?.onDone) opts.onDone(id);
+	}
+	dropFirst(): void {
+		this.stack.splice(0, 1);
+	}
+}
+{
+	const proto = StackBox.prototype as unknown as Record<string, unknown>;
+	const raw = { stack: [] as unknown[] };
+	const proxy = new Proxy(raw, {
+		get(target, key, receiver) {
+			if (key in target) return Reflect.get(target, key, receiver);
+			const v = proto[key as string];
+			return typeof v === "function" ? v.bind(receiver) : v;
+		},
+	}) as unknown as { pushItem(id: string, opts?: { onDone?: (x: string) => void }): void; dropFirst(): void };
+	const doneLog: string[] = [];
+	proxy.pushItem("a", {});
+	proxy.pushItem("b", { onDone: (x) => doneLog.push(x) });
+	proxy.dropFirst();
+	console.log("proto-stack", raw.stack.length, (raw.stack[0] as { id: string }).id, doneLog.join(","));
+}
