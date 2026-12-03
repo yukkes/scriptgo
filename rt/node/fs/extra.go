@@ -184,6 +184,27 @@ func (w *FSWatcher) Close() {
 func (w *FSWatcher) Ref() *FSWatcher   { rt.RefTimer(w.timer); return w }
 func (w *FSWatcher) Unref() *FSWatcher { rt.UnrefTimer(w.timer); return w }
 
+func (w *FSWatcher) HasMethod(name string) bool {
+	switch name {
+	case "close", "ref", "unref":
+		return true
+	}
+	return w.PassThrough.HasMethod(name)
+}
+
+func (w *FSWatcher) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
+	switch name {
+	case "close":
+		w.Close()
+		return rt.Undefined, true
+	case "ref":
+		return w.Ref(), true
+	case "unref":
+		return w.Unref(), true
+	}
+	return w.PassThrough.CallMethod(name, args...)
+}
+
 func dirSnapshot(p string) map[string]float64 {
 	out := map[string]float64{}
 	info, err := os.Stat(p)
@@ -208,9 +229,14 @@ func dirSnapshot(p string) map[string]float64 {
 func Watch(path rt.Value, args ...rt.Value) *FSWatcher {
 	p := PathOf(path)
 	var listener rt.Value
+	persistent := true
 	for _, a := range args {
 		if rt.TypeOf(a) == "function" {
 			listener = a
+		} else if !rt.IsNullish(a) && rt.TypeOf(a) == "object" {
+			if pVal := rt.GetProp(a, "persistent"); pVal == false {
+				persistent = false
+			}
 		}
 	}
 	if _, err := os.Stat(p); err != nil {
@@ -251,6 +277,9 @@ func Watch(path rt.Value, args ...rt.Value) *FSWatcher {
 		}
 		last = cur
 	}, 250)
+	if !persistent {
+		w.Unref()
+	}
 	return w
 }
 
@@ -460,14 +489,24 @@ var fsModule rt.Value
 func init() {
 	rt.RegisterBuiltinModule("fs", func() rt.Value {
 		if fsModule == nil {
-			fsModule = rt.NewObject(
+			o := rt.NewObject(
 				"readFileSync", ReadFileSync, "writeFileSync", WriteFileSync, "appendFileSync", AppendFileSync,
 				"existsSync", ExistsSync, "statSync", StatSync, "lstatSync", LstatSync, "readdirSync", ReaddirSync,
-				"mkdirSync", MkdirSync, "rmSync", RmSync, "unlinkSync", UnlinkSync, "renameSync", RenameSync,
-				"realpathSync", RealpathSync, "copyFileSync", CopyFileSync, "accessSync", AccessSync,
-				"openSync", OpenSync, "closeSync", CloseSync, "readSync", ReadSync, "writeSync", WriteSync,
+				"mkdirSync", MkdirSync, "mkdtempSync", MkdtempSync, "rmdirSync", RmdirSync, "rmSync", RmSync,
+				"unlinkSync", UnlinkSync, "renameSync", RenameSync, "realpathSync", RealpathSync,
+				"readlinkSync", ReadlinkSync, "symlinkSync", SymlinkSync, "chmodSync", ChmodSync,
+				"utimesSync", UtimesSync, "truncateSync", TruncateSync, "copyFileSync", CopyFileSync,
+				"accessSync", AccessSync, "openSync", OpenSync, "closeSync", CloseSync, "readSync", ReadSync,
+				"writeSync", WriteSync, "fsyncSync", FsyncSync, "fstatSync", FstatSync,
+				"createReadStream", CreateReadStream, "createWriteStream", CreateWriteStream,
+				"watch", Watch, "watchFile", WatchFile, "unwatchFile", UnwatchFile, "globSync", GlobSync,
 				"constants", Constants,
 			)
+			o.DefineAccessor("promises", func() rt.Value {
+				m, _ := rt.BuiltinModule("fs/promises")
+				return m
+			}, nil)
+			fsModule = o
 		}
 		return fsModule
 	})

@@ -89,3 +89,31 @@ class StringSub extends GenericBase<string> {
 }
 const fakeSub = { result: () => "overridden" } as unknown as StringSub;
 console.log("generic-fake", fakeSub.result());
+
+// Overriding a subclass method that calls super.m() does not recurse when the base method is also hooked.
+class GenericStream<T> {
+	private items: T[] = [];
+	push(item: T): void {
+		this.items.push(item);
+	}
+	values(): T[] {
+		return this.items;
+	}
+}
+class TaggedStream extends GenericStream<string> {
+	override push(item: string): void {
+		super.push(`tag:${item}`);
+	}
+}
+{
+	const ts = new TaggedStream();
+	const logged: string[] = [];
+	const orig = ts.push.bind(ts);
+	ts.push = (item: string) => {
+		logged.push(item);
+		orig(item);
+	};
+	ts.push("x");
+	ts.push("y");
+	console.log("super-override", logged.join(","), ts.values().join(","));
+}

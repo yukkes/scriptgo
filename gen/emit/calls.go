@@ -485,10 +485,27 @@ func (e *Emitter) call(n *ast.Node) expr {
 				}
 				e.fail(n, "super call outside a derived class")
 			}
-			if baseCount, ok := e.plan.varOverrideArity(base, method); ok {
-				return expr{c: "this." + e.plan.nameOf(base) + "." + e.memberPropGoName(callee.Name()) + "(" + e.varOverrideArguments(args, sig, baseCount, n) + ")", t: retType(sig, "")}
+			goMethod := e.memberPropGoName(callee.Name())
+			for cur := base; cur != nil; cur = e.plan.base[cur] {
+				var found *ast.Node
+				for _, mem := range cur.Members() {
+					if ast.IsMethodDeclaration(mem) && !ast.HasSyntacticModifier(mem, ast.ModifierFlagsStatic) &&
+						mem.Name() != nil && ast.IsIdentifier(mem.Name()) && mem.Name().Text() == method {
+						found = mem
+						break
+					}
+				}
+				if found != nil {
+					if hooked, _ := e.memberHook(cur, found); hooked {
+						goMethod += "_impl"
+					}
+					break
+				}
 			}
-			return expr{c: "this." + e.plan.nameOf(base) + "." + e.memberPropGoName(callee.Name()) + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
+			if baseCount, ok := e.plan.varOverrideArity(base, method); ok {
+				return expr{c: "this." + e.plan.nameOf(base) + "." + goMethod + "(" + e.varOverrideArguments(args, sig, baseCount, n) + ")", t: retType(sig, "")}
+			}
+			return expr{c: "this." + e.plan.nameOf(base) + "." + goMethod + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, "")}
 		}
 		if e.m.className(e.objectType(object)) != "" {
 			obj := e.expr(object)

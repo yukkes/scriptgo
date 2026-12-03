@@ -873,47 +873,102 @@ func SymbolFor(key string) *Symbol {
 	return sym.(*Symbol)
 }
 
-// StructuredClone deep-clones JSON-like values, arrays, objects, Maps, Sets, and RegExps.
+// StructuredClone deep-clones JSON-like values, arrays, objects, Maps, Sets, Dates, Bytes, and RegExps,
+// preserving circular references.
 func StructuredClone[T any](v T) T {
-	return cloneValue(any(v)).(T)
+	return cloneValue(any(v), map[any]Value{}).(T)
 }
 
-func cloneValue(v Value) Value {
+func cloneValue(v Value, seen map[any]Value) Value {
 	switch x := v.(type) {
 	case nil, UndefinedType, NullType, bool, float64, string, *Symbol:
 		return v
 	case *RegExp:
+		if x == nil {
+			return v
+		}
 		return NewRegExp(x.Source, x.Flags)
+	case *Date:
+		if x == nil {
+			return v
+		}
+		return NewDate(x.GetTime())
+	case *Bytes:
+		if x == nil {
+			return v
+		}
+		cp := make([]byte, len(x.Data))
+		copy(cp, x.Data)
+		return BytesFromSlice(cp, x.IsBuffer)
 	case *Object:
+		if x == nil {
+			return v
+		}
+		if c, ok := seen[x]; ok {
+			return c
+		}
 		o := NewObject()
+		seen[x] = o
 		for _, k := range x.keys {
-			o.Put(k, cloneValue(x.Get(k)))
+			o.Put(k, cloneValue(x.Get(k), seen))
 		}
 		return o
 	case *Array[Value]:
-		out := make([]Value, len(x.Items))
-		for i, it := range x.Items {
-			out[i] = cloneValue(it)
+		if x == nil {
+			return v
 		}
-		return &Array[Value]{Items: out}
+		if c, ok := seen[x]; ok {
+			return c
+		}
+		out := &Array[Value]{Items: make([]Value, len(x.Items))}
+		seen[x] = out
+		for i, it := range x.Items {
+			out.Items[i] = cloneValue(it, seen)
+		}
+		return out
 	case *Array[float64]:
+		if x == nil {
+			return v
+		}
 		return &Array[float64]{Items: append([]float64(nil), x.Items...)}
 	case *Array[string]:
+		if x == nil {
+			return v
+		}
 		return &Array[string]{Items: append([]string(nil), x.Items...)}
 	case *Array[bool]:
+		if x == nil {
+			return v
+		}
 		return &Array[bool]{Items: append([]bool(nil), x.Items...)}
 	case *Record[Value]:
-		ks, vs := x.inspectRecord()
-		out := make([]Value, len(vs))
-		for i, it := range vs {
-			out[i] = cloneValue(it)
+		if x == nil {
+			return v
 		}
-		return NewRecord(ks, out)
+		if c, ok := seen[x]; ok {
+			return c
+		}
+		rec := NewRecord[Value](nil, nil)
+		seen[x] = rec
+		ks, vs := x.inspectRecord()
+		for i, k := range ks {
+			rec.Set(k, cloneValue(vs[i], seen))
+		}
+		return rec
 	case *Record[float64]:
+		if x == nil {
+			return v
+		}
 		return NewRecord(x.Keys().Items, x.Values().Items)
 	case *Record[string]:
+		if x == nil {
+			return v
+		}
 		return NewRecord(x.Keys().Items, x.Values().Items)
 	case *Record[bool]:
+		if x == nil {
+			return v
+		}
 		return NewRecord(x.Keys().Items, x.Values().Items)
 	}
 	return v

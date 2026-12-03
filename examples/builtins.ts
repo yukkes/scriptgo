@@ -193,3 +193,11 @@ console.log({ k: "\r" }, new Map([["\n", "\x00"]]), ["both ' \""]);
 		(2.5).toFixed(0),
 	);
 }
+
+// structuredClone preserves circular references.
+{
+	const cyclic: Record<string, unknown> = { name: "root" };
+	cyclic.self = cyclic;
+	const cloned = structuredClone(cyclic);
+	console.log("clone-cycle", cloned !== cyclic, cloned.name, cloned.self === cloned);
+}
