@@ -91,7 +91,11 @@ func (e *Emitter) foreignDynamicImport(sym *ast.Symbol, sf *ast.SourceFile) (exp
 			if len(owner.classTypeParams(ed)) > 0 || owner.classes[ed] == "" {
 				continue
 			}
-			goName = "rt.Value(" + owner.wsAlias + ".New" + owner.classes[ed] + ")"
+			if owner.classHasStaticSpy(ed) {
+				goName = "rt.Value(" + owner.wsAlias + "." + owner.classes[ed] + "_StaticObject())"
+			} else {
+				goName = "rt.Value(" + owner.wsAlias + ".New" + owner.classes[ed] + ")"
+			}
 		} else if ast.IsInterfaceDeclaration(ed) || ast.IsTypeAliasDeclaration(ed) {
 			continue
 		}
@@ -226,11 +230,15 @@ func (e *Emitter) moduleNamespace(sym *ast.Symbol, sf *ast.SourceFile) (expr, bo
 			continue
 		}
 		if ast.IsClassDeclaration(ed) {
-			// A class export is its constructor.
+			// A class export is its constructor (or static spy object).
 			if len(e.plan.classTypeParams(ed)) > 0 {
 				continue
 			}
-			goName = "rt.Value(New" + e.plan.classes[ed] + ")"
+			if e.plan.classHasStaticSpy(ed) {
+				goName = "rt.Value(" + e.plan.classes[ed] + "_StaticObject())"
+			} else {
+				goName = "rt.Value(New" + e.plan.classes[ed] + ")"
+			}
 		}
 		kv = append(kv, strconv.Quote(exp.Name), goName)
 	}
@@ -1051,11 +1059,17 @@ func (e *Emitter) boundArguments(args []*ast.Node, sig *checker.Signature, n *as
 			if ast.IsSpreadElement(args[i]) {
 				e.fail(args[i], "spread argument")
 			}
-			arg := e.expr(args[i])
+			argNode := args[i]
+			// Passing `x as unknown as { ... }` to a dynamic parameter (e.g. vi.spyOn(obj as unknown as Private, "m"))
+			// must keep the original value identity instead of copying into a fresh anonymous struct.
+			if t == Dyn && isLooseCast(argNode) && e.plan.structOf(e.goTypeOf(argNode)) != nil {
+				argNode = skipCasts(argNode)
+			}
+			arg := e.expr(argNode)
 			if strings.HasPrefix(t, "func(") && strings.HasPrefix(arg.t, "func(") && arg.t != t {
 				out = append(out, arg.c)
 			} else {
-				out = append(out, e.coerce(arg, t, args[i]))
+				out = append(out, e.coerce(arg, t, argNode))
 			}
 			continue
 		}

@@ -58,4 +58,12 @@ console.log(config.title?.toUpperCase(), ({} as { title?: string }).title?.lengt
 	let count = 0;
 	count = calls > 3 ? calls : -1;
 	console.log(n1, n2, nextName(head), nextName(undefined), label, count, calls);
+
+	// Side-effecting optional chain / numeric expression in a boolean condition is evaluated once.
+	const bag = new Map<string, number>([["a", 1]]);
+	const deleted = !bag?.delete("a");
+	let numCalls = 0;
+	const nextNum = (): number => { numCalls++; return 3; };
+	const numOk = nextNum() ? "yes" : "no";
+	console.log("once-truthy", deleted, bag.size, numOk, numCalls);
 }

@@ -119,3 +119,27 @@ console.debug("d");
 console.error("e");
 Object.assign(con, saved);
 console.log(seen.join("|"));
+
+// Static class method replaced via mock.method, and spying through a loose cast.
+class Factory {
+	static create(tag: string): string {
+		return `real:${tag}`;
+	}
+	private secret(): string {
+		return "real-secret";
+	}
+	run(): string {
+		return this.secret();
+	}
+}
+console.log("static-before", Factory.create("a"));
+mock.method(Factory, "create", (tag: string) => `mock:${tag}`);
+console.log("static-mocked", Factory.create("a"));
+mock.restoreAll();
+console.log("static-restored", Factory.create("a"));
+
+const f = new Factory();
+mock.method(f as unknown as { secret: () => string }, "secret", () => "mock-secret");
+console.log("cast-spy", f.run());
+mock.restoreAll();
+console.log("cast-restored", f.run());

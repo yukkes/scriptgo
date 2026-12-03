@@ -29,6 +29,10 @@ type hookSet struct {
 	// package variable, which the namespace object's member reads and
 	// writes.
 	funcs map[*ast.Node]bool
+	// statics are static class methods spied on through the class object
+	// (vi.spyOn(ModelRuntime, "create")): the static method checks a
+	// package variable, which the class's static object reads and writes.
+	statics map[*ast.Node]bool
 	// globals are members of built-in globals spied on ("Math.random",
 	// from vi.spyOn(Math, "random")): their calls check rt.GlobalOverride.
 	globals map[string]bool
@@ -91,7 +95,7 @@ func (p *Plan) hooks() *hookSet {
 	if p.ws == nil && p.hookCache != nil {
 		return p.hookCache
 	}
-	h := &hookSet{methodNames: map[string]bool{}, classes: map[*ast.Node]bool{}, funcs: map[*ast.Node]bool{}, globals: map[string]bool{}, bound: map[string]bool{}, proto: map[*ast.Node]map[string]bool{}}
+	h := &hookSet{methodNames: map[string]bool{}, classes: map[*ast.Node]bool{}, funcs: map[*ast.Node]bool{}, statics: map[*ast.Node]bool{}, globals: map[string]bool{}, bound: map[string]bool{}, proto: map[*ast.Node]map[string]bool{}}
 	plans := []*Plan{p}
 	if p.ws != nil {
 		plans = p.ws.plans
@@ -193,26 +197,39 @@ func (p *Plan) scanHooks(root *ast.Node, h *hookSet) {
 			callee := n.Expression()
 			args := n.Arguments()
 			// vi.spyOn(Math, "random"), (t.)mock.method(Math, "random", fn):
-			// a member of a built-in global.
+			// a member of a built-in global, bound module, or class static method.
+			matchedStaticOrGlobal := false
 			if ast.IsPropertyAccessExpression(callee) && len(args) >= 2 && ast.IsStringLiteral(args[1]) && ast.IsIdentifier(args[0]) &&
 				(callee.Name().Text() == "spyOn" || callee.Name().Text() == "method") {
 				if key := args[0].Text() + "." + args[1].Text(); spyableGlobals[key] && p.isLibSymbol(p.c.GetSymbolAtLocation(args[0])) {
 					h.globals[key] = true
+					matchedStaticOrGlobal = true
 				} else if g := args[0].Text(); (g == "globalThis" || g == "global") && spyableGlobals["globalThis."+args[1].Text()] {
 					if s := p.c.GetSymbolAtLocation(args[0]); s == nil || len(s.Declarations) == 0 || p.isLibSymbol(s) {
 						h.globals["globalThis."+args[1].Text()] = true
+						matchedStaticOrGlobal = true
 					}
 				}
 				if ref, ok := p.boundSyms[p.c.GetSymbolAtLocation(args[0])]; ok && (ref.isDefault || ref.isNamespace) {
 					h.bound[ref.spec.Package+"."+args[1].Text()] = true
+					matchedStaticOrGlobal = true
+				}
+				if sm := p.classStaticMethod(args[0], args[1].Text()); sm != nil {
+					h.statics[sm] = true
+					matchedStaticOrGlobal = true
 				}
 			}
-			if ast.IsPropertyAccessExpression(callee) && callee.Name().Text() == "spyOn" &&
-				ast.IsIdentifier(callee.Expression()) && callee.Expression().Text() == "vi" &&
-				len(args) >= 2 && ast.IsStringLiteral(args[1]) {
+			isViSpyOn := ast.IsPropertyAccessExpression(callee) && callee.Name().Text() == "spyOn" &&
+				ast.IsIdentifier(callee.Expression()) && callee.Expression().Text() == "vi"
+			isMockMethod := ast.IsPropertyAccessExpression(callee) && callee.Name().Text() == "method" &&
+				((ast.IsIdentifier(callee.Expression()) && callee.Expression().Text() == "mock") ||
+					(ast.IsPropertyAccessExpression(callee.Expression()) && callee.Expression().Name().Text() == "mock"))
+			if (isViSpyOn || isMockMethod) && len(args) >= 2 && ast.IsStringLiteral(args[1]) {
 				if fd := p.namespaceFunc(args[0], args[1].Text()); fd != nil {
 					h.funcs[fd] = true
-				} else if len(args) == 2 || !ast.IsStringLiteral(args[2]) {
+				} else if sm := p.classStaticMethod(args[0], args[1].Text()); sm != nil {
+					h.statics[sm] = true
+				} else if !matchedStaticOrGlobal && (isMockMethod || len(args) == 2 || !ast.IsStringLiteral(args[2])) {
 					h.methodNames[args[1].Text()] = true
 				}
 			}
@@ -359,6 +376,54 @@ func (e *Emitter) spiedExportAccessor(exportName string, target *ast.Symbol, h *
 			exportName, v, v, prefix, goName, v), true
 	}
 	return "", false
+}
+
+// classStaticMethod is the static method named name on the program class that
+// clsExpr refers to (vi.spyOn(C, "create")), or nil.
+func (p *Plan) classStaticMethod(clsExpr *ast.Node, name string) *ast.Node {
+	clsExpr = skipCasts(clsExpr)
+	if !ast.IsIdentifier(clsExpr) {
+		return nil
+	}
+	s := p.c.GetSymbolAtLocation(clsExpr)
+	if s == nil {
+		return nil
+	}
+	if s.Flags&ast.SymbolFlagsAlias != 0 {
+		if t := p.c.GetAliasedSymbol(s); t != nil {
+			s = t
+		}
+	}
+	for _, d := range s.Declarations {
+		if !ast.IsClassDeclaration(d) || ast.GetSourceFileOfNode(d).IsDeclarationFile || len(p.classTypeParams(d)) > 0 {
+			continue
+		}
+		for _, m := range d.Members() {
+			if ast.IsMethodDeclaration(m) && ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) &&
+				m.Body() != nil && m.Name() != nil && ast.IsIdentifier(m.Name()) &&
+				m.Name().Text() == name && len(m.TypeParameters()) == 0 {
+				return m
+			}
+		}
+	}
+	return nil
+}
+
+// spiedStaticMethods returns the static methods of class cls that are spied on.
+func (p *Plan) spiedStaticMethods(cls *ast.Node) []*ast.Node {
+	h := p.hooks()
+	var out []*ast.Node
+	for _, m := range cls.Members() {
+		if ast.IsMethodDeclaration(m) && ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) && h.statics[m] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// classHasStaticSpy reports whether any static method of class cls is spied on.
+func (p *Plan) classHasStaticSpy(cls *ast.Node) bool {
+	return len(p.spiedStaticMethods(cls)) > 0
 }
 
 // classMethodDecl is the instance method of a program class that the

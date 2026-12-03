@@ -522,6 +522,9 @@ func Spawn(file string, rest ...rt.Value) *ChildProcess {
 	cp.Pid = rt.Some(float64(cmd.Process.Pid))
 	cp.referenced = true
 	rt.RefHandle()
+	rt.QueueMicrotask(func() {
+		cp.Emit("spawn")
+	})
 	var wg sync.WaitGroup
 	var files []*os.File
 	var streams []*nodestream.Readable

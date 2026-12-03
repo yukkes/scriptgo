@@ -159,6 +159,7 @@ declare module "node:child_process" {
 	export function spawnSync(file: string, args: string[], options?: { encoding?: string }): SpawnSyncReturns;
 	export interface ChildProcess {
 		stdout: { on(event: "data", fn: (chunk: { toString(): string }) => void): void; destroy(): void };
+		on(event: string, fn: (...args: any[]) => void): this;
 		once(event: "exit" | "close", fn: (code: number | null) => void): void;
 	}
 	export function spawn(file: string, args: string[], options?: { stdio?: string[] }): ChildProcess;
@@ -174,7 +175,7 @@ declare module "node:stream" {
 		destroy(): this;
 	}
 	export class PassThrough extends Readable {
-		write(chunk: string): boolean;
+		write(chunk: string, cb?: (err?: Error | null) => void): boolean;
 		end(chunk?: string): this;
 	}
 }
@@ -182,7 +183,7 @@ declare module "node:stream" {
 declare module "node:readline/promises" {
 	export interface Interface {
 		question(query: string, options?: { signal?: AbortSignal }): Promise<string>;
-		on(event: string, listener: () => void): this;
+		on(event: string, listener: (...args: any[]) => void): this;
 		close(): void;
 	}
 	export function createInterface(options: { input: unknown; output?: unknown }): Interface;

@@ -884,9 +884,8 @@ func (p *Plan) EmitTypesFile() string {
 		hookedNames := map[string]bool{}
 		if decl := classDeclByName[clsName]; decl != nil && p.classHooked(decl) {
 			for _, m := range methods {
-				// The method's own class emitted it with a hook (hooks.go,
-				// memberHook): never a generic one.
-				if m.owner == nil || m.keyExpr != "" || len(p.classTypeParams(m.owner)) > 0 {
+				// The method's own class emitted it with a hook (hooks.go, memberHook).
+				if m.owner == nil || m.keyExpr != "" {
 					continue
 				}
 				if hooked, _ := p.hookedMember(m.owner, m.tsName); hooked {

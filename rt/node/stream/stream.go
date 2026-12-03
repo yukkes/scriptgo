@@ -163,23 +163,42 @@ func (p *PassThrough) Destroy(_ ...rt.Value) *PassThrough {
 	return p
 }
 
-func (p *PassThrough) Write(chunk rt.Value, _ ...rt.Value) bool {
+func (p *PassThrough) Write(chunk rt.Value, rest ...rt.Value) bool {
+	var cb rt.Value
+	for _, a := range rest {
+		if rt.TypeOf(a) == "function" {
+			cb = a
+			break
+		}
+	}
 	if p.sink != nil {
+		var err error
 		switch x := chunk.(type) {
 		case string:
-			_, _ = p.sink.Write([]byte(x))
+			_, err = p.sink.Write([]byte(x))
 		case *rt.Bytes:
-			_, _ = p.sink.Write(x.Data)
+			_, err = p.sink.Write(x.Data)
 		default:
-			_, _ = p.sink.Write([]byte(rt.ToString(chunk)))
+			_, err = p.sink.Write([]byte(rt.ToString(chunk)))
 		}
-		return true
+		if cb != nil {
+			if err != nil {
+				jsErr := rt.ErrorFromGo(err)
+				rt.QueueMicrotask(func() { rt.CallDynamic(cb, jsErr) })
+			} else {
+				rt.QueueMicrotask(func() { rt.CallDynamic(cb) })
+			}
+		}
+		return err == nil
 	}
 	p.chunks = append(p.chunks, chunk)
 	if p.ListenerCount("data") > 0 && !p.paused {
 		p.Emit("data", chunk)
 	} else {
 		p.readBuf = append(p.readBuf, chunk)
+	}
+	if cb != nil {
+		rt.QueueMicrotask(func() { rt.CallDynamic(cb) })
 	}
 	return true
 }
@@ -313,16 +332,11 @@ func (p *PassThrough) CallMethod(name string, args ...rt.Value) (rt.Value, bool)
 	}
 	switch name {
 	case "write":
-		ok := p.Write(arg(0))
-		// A trailing callback is called once the chunk is handled.
-		for _, a := range args[min(1, len(args)):] {
-			if rt.TypeOf(a) == "function" {
-				cb := a
-				rt.QueueMicrotask(func() { rt.CallDynamic(cb) })
-				break
-			}
+		var rest []rt.Value
+		if len(args) > 1 {
+			rest = args[1:]
 		}
-		return ok, true
+		return p.Write(arg(0), rest...), true
 	case "end":
 		var cb rt.Value
 		var rest []rt.Value

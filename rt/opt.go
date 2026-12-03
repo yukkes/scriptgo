@@ -20,6 +20,18 @@ func OptEq[T comparable](o Opt[T], v T) bool { return o.Ok && o.V == v }
 // OptNe reports whether o is absent or not equal to v.
 func OptNe[T comparable](o Opt[T], v T) bool { return !o.Ok || o.V != v }
 
+// OptTruthyBool reports whether an optional boolean is present and true.
+func OptTruthyBool(o Opt[bool]) bool { return o.Ok && o.V }
+
+// OptTruthyString reports whether an optional string is present and non-empty.
+func OptTruthyString(o Opt[string]) bool { return o.Ok && o.V != "" }
+
+// OptTruthyNumber reports whether an optional number is present, non-zero, and not NaN.
+func OptTruthyNumber(o Opt[float64]) bool { return o.Ok && o.V != 0 && o.V == o.V }
+
+// NumberTruthy reports whether a JS number is truthy (non-zero and not NaN).
+func NumberTruthy(x float64) bool { return x != 0 && x == x }
+
 // Or returns the value if present, otherwise fallback.
 func (o Opt[T]) Or(fallback T) T {
 	if o.Ok {

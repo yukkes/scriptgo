@@ -181,4 +181,15 @@ console.log({ k: "\r" }, new Map([["\n", "\x00"]]), ["both ' \""]);
 	const before = getterCalls;
 	const val = copy.lazy;
 	console.log("lazy-desc", before, getterCalls, val, copy.plain);
+
+	// Number.prototype.toFixed uses round-half-away-from-zero on exact IEEE-754 values.
+	console.log(
+		"toFixed",
+		(0.125).toFixed(2),
+		(-0.125).toFixed(2),
+		(1.005).toFixed(2),
+		(-0.004).toFixed(2),
+		(-0).toFixed(2),
+		(2.5).toFixed(0),
+	);
 }

@@ -239,6 +239,9 @@ func RelGe(a, b Value) bool { c, ok := relCmp(a, b); return ok && c >= 0 }
 // ToString is the ToString abstract operation.
 func ToString(v Value) string {
 	v = unwrapOpt(v)
+	if isNilPointer(v) {
+		return "undefined"
+	}
 	switch x := v.(type) {
 	case nil, UndefinedType:
 		return "undefined"

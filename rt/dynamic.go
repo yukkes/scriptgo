@@ -527,6 +527,9 @@ func GetProp(v Value, name string) Value {
 	if name == selfKey {
 		return v
 	}
+	if IsNullish(v) {
+		Throw(NewTypeError("Cannot read properties of " + ToString(v) + " (reading '" + name + "')"))
+	}
 	switch x := v.(type) {
 	case *Object:
 		return x.Get(name)
@@ -589,9 +592,6 @@ func GetProp(v Value, name string) Value {
 			return res
 		}
 	}
-	if IsNullish(v) {
-		Throw(NewTypeError("Cannot read properties of " + ToString(v) + " (reading '" + name + "')"))
-	}
 	if x, ok := expandoGet(v, name); ok {
 		return x
 	}
@@ -600,6 +600,9 @@ func GetProp(v Value, name string) Value {
 
 // SetProp writes v[name] = value on a dynamic value.
 func SetProp(v Value, name string, value Value) {
+	if IsNullish(v) {
+		Throw(NewTypeError("Cannot set properties of " + ToString(v) + " (setting '" + name + "')"))
+	}
 	switch x := v.(type) {
 	case *Object:
 		x.Put(name, value)
@@ -609,15 +612,15 @@ func SetProp(v Value, name string, value Value) {
 			return
 		}
 	}
-	if IsNullish(v) {
-		Throw(NewTypeError("Cannot set properties of " + ToString(v) + " (setting '" + name + "')"))
-	}
 	// A property the value's type does not declare.
 	expandoSet(v, name, value)
 }
 
 // HasProp is the in operator on a dynamic value.
 func HasProp(v Value, name string) bool {
+	if IsNullish(v) {
+		Throw(NewTypeError("Cannot use 'in' operator to search for '" + name + "' in " + ToString(v)))
+	}
 	if m, ok := v.(Methods); ok && m.HasMethod(name) {
 		return true
 	}
@@ -681,9 +684,6 @@ func HasProp(v Value, name string) bool {
 		}
 		return ok
 	}
-	if IsNullish(v) {
-		Throw(NewTypeError("Cannot use 'in' operator to search for '" + name + "' in " + ToString(v)))
-	}
 	if _, ok := expandoGet(v, name); ok {
 		return true
 	}
@@ -692,14 +692,14 @@ func HasProp(v Value, name string) bool {
 
 // DeleteProp is the delete operator on a dynamic value.
 func DeleteProp(v Value, name string) bool {
+	if IsNullish(v) {
+		Throw(NewTypeError("Cannot convert undefined or null to object"))
+	}
 	switch x := v.(type) {
 	case *Object:
 		return x.Delete(name)
 	case interface{ Delete(string) bool }:
 		return x.Delete(name)
-	}
-	if IsNullish(v) {
-		Throw(NewTypeError("Cannot convert undefined or null to object"))
 	}
 	return true
 }
@@ -749,6 +749,9 @@ func MathRound(x float64) float64 {
 
 // ObjectKeys is Object.keys for dynamic values.
 func ObjectKeys(v Value) *Array[string] {
+	if IsNullish(v) {
+		return NewArray[string]()
+	}
 	switch x := v.(type) {
 	case *Object:
 		return x.Keys()
@@ -764,6 +767,9 @@ func ObjectKeys(v Value) *Array[string] {
 
 // ObjectValues is Object.values for dynamic values.
 func ObjectValues(v Value) *Array[Value] {
+	if IsNullish(v) {
+		return NewArray[Value]()
+	}
 	switch x := v.(type) {
 	case *Object:
 		out := make([]Value, len(x.keys))
@@ -783,6 +789,9 @@ func ObjectValues(v Value) *Array[Value] {
 
 // ObjectEntries is Object.entries for dynamic values.
 func ObjectEntries(v Value) *Array[*Array[Value]] {
+	if IsNullish(v) {
+		return NewArray[*Array[Value]]()
+	}
 	switch x := v.(type) {
 	case *Object:
 		out := make([]*Array[Value], len(x.keys))

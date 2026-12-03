@@ -196,7 +196,11 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 					if name == "_" {
 						continue
 					}
-					e.line("var %s %s", name, e.paramType(el))
+					t := e.paramType(el)
+					if e.missingElementLocal(el) {
+						t = Dyn
+					}
+					e.line("var %s %s", name, t)
 					if e.unused(el.Name()) {
 						e.line("_ = %s", name)
 					}

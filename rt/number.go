@@ -1,8 +1,8 @@
 package rt
 
 import (
-	"fmt"
 	"math"
+	"math/big"
 	"math/rand/v2"
 	"reflect"
 	"strconv"
@@ -145,9 +145,35 @@ func NumberToFixed(x float64, digits ...float64) string {
 		return NumberToString(x)
 	}
 	if x == 0 {
-		x = 0
+		if d == 0 {
+			return "0"
+		}
+		return "0." + strings.Repeat("0", d)
 	}
-	return fmt.Sprintf("%.*f", d, x)
+	neg := x < 0
+	abs := math.Abs(x)
+	// Exact IEEE-754 decimal expansion rounded half-away-from-zero (ECMA-262 21.1.3.3).
+	r := new(big.Rat).SetFloat64(abs)
+	if d > 0 {
+		scale := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(d)), nil)
+		r.Mul(r, new(big.Rat).SetInt(scale))
+	}
+	q, rem := new(big.Int).QuoRem(r.Num(), r.Denom(), new(big.Int))
+	rem2 := new(big.Int).Lsh(rem, 1)
+	if rem2.Cmp(r.Denom()) >= 0 {
+		q.Add(q, big.NewInt(1))
+	}
+	s := q.String()
+	if d > 0 {
+		if len(s) <= d {
+			s = strings.Repeat("0", d-len(s)+1) + s
+		}
+		s = s[:len(s)-d] + "." + s[len(s)-d:]
+	}
+	if neg {
+		return "-" + s
+	}
+	return s
 }
 
 // NumberToStringRadix is Number.prototype.toString(radix).

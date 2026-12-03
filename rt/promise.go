@@ -454,76 +454,104 @@ func AwaitAny(p anyPromise) Value { return p.awaitValue() }
 
 // PromiseAllDyn implements Promise.all on heterogeneous/dynamic iterables (e.g. tuples of different Promise types).
 func PromiseAllDyn(items Value) *Promise[*Array[Value]] {
-	return RunAsync[*Array[Value]](func() *Array[Value] {
-		raw := IterValues(items)
-		out := make([]Value, len(raw))
-		for i, item := range raw {
-			if ap, ok := item.(anyPromise); ok {
-				out[i] = AwaitAny(ap)
-			} else {
-				out[i] = item
-			}
+	out := NewPromise[*Array[Value]]()
+	raw := IterValues(items)
+	n := len(raw)
+	if n == 0 {
+		out.Resolve(NewArray[Value]())
+		return out
+	}
+	results := make([]Value, n)
+	remaining := n
+	for i, item := range raw {
+		idx := i
+		if pa, ok := item.(promiseAny); ok && !IsNullish(item) {
+			pa.onSettledAny(func() {
+				res, rejected := pa.settledAny()
+				if out.state != promisePending {
+					return
+				}
+				if rejected {
+					out.Reject(res)
+					return
+				}
+				results[idx] = res
+				remaining--
+				if remaining == 0 {
+					out.Resolve(&Array[Value]{Items: results})
+				}
+			})
+		} else {
+			results[idx] = item
+			remaining--
 		}
-		return &Array[Value]{Items: out}
-	})
+	}
+	if remaining == 0 && out.state == promisePending {
+		out.Resolve(&Array[Value]{Items: results})
+	}
+	return out
 }
 
 // PromiseAllSettledDyn implements Promise.allSettled on heterogeneous/dynamic iterables.
 func PromiseAllSettledDyn(items Value) *Promise[*Array[Value]] {
-	return RunAsync[*Array[Value]](func() *Array[Value] {
-		raw := IterValues(items)
-		out := make([]Value, len(raw))
-		for i, item := range raw {
-			if ap, ok := item.(anyPromise); ok {
-				var val Value
-				var reason Value
-				rejected := false
-				Try(func() {
-					val = AwaitAny(ap)
-				}, func(e Value) {
-					reason = e
-					rejected = true
-				}, nil)
+	out := NewPromise[*Array[Value]]()
+	raw := IterValues(items)
+	n := len(raw)
+	if n == 0 {
+		out.Resolve(NewArray[Value]())
+		return out
+	}
+	results := make([]Value, n)
+	remaining := n
+	for i, item := range raw {
+		idx := i
+		if pa, ok := item.(promiseAny); ok && !IsNullish(item) {
+			pa.onSettledAny(func() {
+				res, rejected := pa.settledAny()
 				if rejected {
-					out[i] = NewObject("status", "rejected", "reason", reason)
+					results[idx] = NewObject("status", "rejected", "reason", res)
 				} else {
-					out[i] = NewObject("status", "fulfilled", "value", val)
+					results[idx] = NewObject("status", "fulfilled", "value", res)
 				}
-			} else {
-				out[i] = NewObject("status", "fulfilled", "value", item)
-			}
+				remaining--
+				if remaining == 0 {
+					out.Resolve(&Array[Value]{Items: results})
+				}
+			})
+		} else {
+			results[idx] = NewObject("status", "fulfilled", "value", item)
+			remaining--
 		}
-		return &Array[Value]{Items: out}
-	})
+	}
+	if remaining == 0 && out.state == promisePending {
+		out.Resolve(&Array[Value]{Items: results})
+	}
+	return out
 }
 
 // PromiseRaceDyn implements Promise.race on heterogeneous/dynamic iterables.
 func PromiseRaceDyn(items Value) *Promise[Value] {
 	out := NewPromise[Value]()
 	for _, item := range IterValues(items) {
-		if ap, ok := item.(anyPromise); ok {
-			p := ap
-			RunAsyncVoid(func() {
-				var val Value
-				var reason Value
-				rejected := false
-				Try(func() {
-					val = AwaitAny(p)
-				}, func(e Value) {
-					reason = e
-					rejected = true
-				}, nil)
+		if pa, ok := item.(promiseAny); ok && !IsNullish(item) {
+			pa.onSettledAny(func() {
+				res, rejected := pa.settledAny()
 				if out.state != promisePending {
 					return
 				}
 				if rejected {
-					out.Reject(reason)
+					out.Reject(res)
 				} else {
+					out.Resolve(res)
+				}
+			})
+		} else {
+			val := item
+			QueueMicrotask(func() {
+				if out.state == promisePending {
 					out.Resolve(val)
 				}
 			})
-		} else if out.state == promisePending {
-			out.Resolve(item)
 		}
 	}
 	return out

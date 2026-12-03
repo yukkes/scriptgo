@@ -75,3 +75,17 @@ const stream = new Stream();
 const seen = capture(stream);
 stream.pushAll(["a", "b"]);
 console.log(seen.join(","), stream.events.join(","));
+
+// A fake stand-in for a subclass of a generic base class overrides inherited methods.
+class GenericBase<T> {
+	result(): T {
+		throw new Error("base");
+	}
+}
+class StringSub extends GenericBase<string> {
+	tag(): string {
+		return "sub";
+	}
+}
+const fakeSub = { result: () => "overridden" } as unknown as StringSub;
+console.log("generic-fake", fakeSub.result());

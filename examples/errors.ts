@@ -128,3 +128,17 @@ console.log("loop-try", loopTryJumps());
 	const coded = Object.assign(new Error("y"), { code: "ENOENT" });
 	console.log("in-code", "code" in plain, "code" in coded, "cause" in plain, "cause" in new Error("z", { cause: 1 }));
 }
+
+// Error subclass with shadowed code field narrowed from Error.
+class CodedError extends Error {
+	readonly code: string;
+	constructor(code: string, message: string) {
+		super(message);
+		this.code = code;
+	}
+}
+{
+	const list: Error[] = [new CodedError("oauth", "stale"), new Error("other")];
+	const tags = list.map((e) => (e instanceof CodedError && e.code === "oauth" ? `coded:${e.code}` : `plain:${e.message}`));
+	console.log("err-narrow", tags.join("|"));
+}

@@ -307,3 +307,32 @@ await (async () => {
 	const profile = profiler.stop();
 	console.log("v8-gc", used > 0, Array.isArray(profile.statistics));
 }
+
+// readline delivers all lines from child.stdout before child "close" fires;
+// child_process.spawn emits "spawn"; PassThrough.write invokes its callback.
+await (async () => {
+	const spawned: boolean[] = [];
+	const lineCount = await new Promise<number>((resolve, reject) => {
+		const child = cp.spawn("sh", ["-c", 'i=0; while [ $i -lt 300 ]; do printf "%03d%0197d\\n" $i 0; i=$((i+1)); done'], {
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		child.on("spawn", () => spawned.push(true));
+		const rl = createInterface({ input: child.stdout });
+		let count = 0;
+		let bytes = 0;
+		rl.on("line", (line) => {
+			count++;
+			bytes += line.length;
+		});
+		child.on("error", reject);
+		child.on("close", () => {
+			rl.close();
+			resolve(count * 1000000 + bytes);
+		});
+	});
+	const pt = new PassThrough();
+	const cbDone = await new Promise<boolean>((resolve) => {
+		pt.write("hello", (err) => resolve(!err));
+	});
+	console.log("rl-child-close", spawned.length, lineCount, cbDone);
+})();

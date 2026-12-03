@@ -160,3 +160,17 @@ async function firstDecision(handlers: Array<(n: number) => Promise<{ ok: boolea
 }
 const plain: unknown = (n: number) => ({ ok: n > 0 });
 firstDecision([plain as (n: number) => Promise<{ ok: boolean }>]).then((r) => console.log("plain handler", r));
+
+// Heterogeneous Promise.all attaches handlers to every promise concurrently so
+// simultaneous rejections do not trigger unhandled rejections.
+(async () => {
+	let rejA!: (e: Error) => void;
+	let rejB!: (e: Error) => void;
+	const pA = new Promise<number>((_, r) => { rejA = r; });
+	const pB = new Promise<string>((_, r) => { rejB = r; });
+	const all = Promise.all([pA, pB]);
+	rejB(new Error("b-fail"));
+	rejA(new Error("a-fail"));
+	const msg = await all.then(() => "ok", (e: Error) => e.message);
+	console.log("hetero-all-rej", msg);
+})();

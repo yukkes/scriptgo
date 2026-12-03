@@ -302,7 +302,11 @@ func (e *Emitter) EmitFile(entry bool) string {
 			for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
 				if !ast.IsIdentifier(d.Name()) {
 					forEachBinding(d.Name(), func(el *ast.Node) {
-						e.pkgLines = append(e.pkgLines, fmt.Sprintf("var %s %s", e.plan.nameOf(el), e.paramType(el)))
+						t := e.paramType(el)
+						if e.missingElementLocal(el) {
+							t = Dyn
+						}
+						e.pkgLines = append(e.pkgLines, fmt.Sprintf("var %s %s", e.plan.nameOf(el), t))
 					})
 					continue
 				}
@@ -442,36 +446,57 @@ func (e *Emitter) declaredType(d *ast.Node) string {
 // it holds undefined when the key is absent, so it is a dynamic value
 // initialized through maybeMissing.
 func (e *Emitter) missingElementLocal(d *ast.Node) bool {
-	if !ast.IsVariableDeclaration(d) || d.Type() != nil || !ast.IsIdentifier(d.Name()) ||
-		d.Parent == nil || d.Parent.Flags&ast.NodeFlagsConst == 0 {
-		return false
-	}
-	init := d.Initializer()
-	for init != nil && ast.IsParenthesizedExpression(init) {
-		init = init.Expression()
-	}
-	if init == nil || ast.IsOptionalChain(init) {
-		return false
-	}
-	var obj *ast.Node
-	switch {
-	case ast.IsElementAccessExpression(init):
-		obj = init.Expression()
-		if t := e.m.goType(e.typeOf(obj)); !hasPrefix(t, "*rt.Record[") && !hasPrefix(t, "*rt.Array[") && t != Dyn && t != "string" {
-			// (a dynamic object too: a regular expression's match, whose
-			// groups TypeScript types as string, may hold undefined)
+	if ast.IsBindingElement(d) {
+		be := d.AsBindingElement()
+		if be.DotDotDotToken != nil || be.Initializer != nil || d.Name() == nil || !ast.IsIdentifier(d.Name()) {
 			return false
 		}
-	case ast.IsPropertyAccessExpression(init):
-		obj = init.Expression()
-		if t := e.m.goType(e.typeOf(obj)); !hasPrefix(t, "*rt.Record[") {
+		pat := d.Parent
+		if pat == nil || !ast.IsArrayBindingPattern(pat) || pat.Parent == nil || !ast.IsVariableDeclaration(pat.Parent) {
 			return false
 		}
-	default:
-		return false
+		vd := pat.Parent
+		if vd.Initializer() == nil || vd.Parent == nil || vd.Parent.Flags&ast.NodeFlagsConst == 0 {
+			return false
+		}
+		if vs := vd.Parent.Parent; vs != nil && ast.IsVariableStatement(vs) && ast.HasSyntacticModifier(vs, ast.ModifierFlagsExport) {
+			return false
+		}
+		if t := e.m.goType(e.typeOf(vd.Initializer())); !hasPrefix(t, "*rt.Array[") && t != Dyn {
+			return false
+		}
+	} else {
+		if !ast.IsVariableDeclaration(d) || d.Type() != nil || !ast.IsIdentifier(d.Name()) ||
+			d.Parent == nil || d.Parent.Flags&ast.NodeFlagsConst == 0 {
+			return false
+		}
+		init := d.Initializer()
+		for init != nil && ast.IsParenthesizedExpression(init) {
+			init = init.Expression()
+		}
+		if init == nil || ast.IsOptionalChain(init) {
+			return false
+		}
+		var obj *ast.Node
+		switch {
+		case ast.IsElementAccessExpression(init):
+			obj = init.Expression()
+			if t := e.m.goType(e.typeOf(obj)); !hasPrefix(t, "*rt.Record[") && !hasPrefix(t, "*rt.Array[") && t != Dyn && t != "string" {
+				// (a dynamic object too: a regular expression's match, whose
+				// groups TypeScript types as string, may hold undefined)
+				return false
+			}
+		case ast.IsPropertyAccessExpression(init):
+			obj = init.Expression()
+			if t := e.m.goType(e.typeOf(obj)); !hasPrefix(t, "*rt.Record[") {
+				return false
+			}
+		default:
+			return false
+		}
 	}
-	if t := e.m.goType(e.c.GetTypeAtLocation(d.Name())); t == Dyn || t == "" || strings.HasPrefix(t, "*") && !strings.HasPrefix(t, "*rt.") {
-		// Dynamic already, or a pointer whose nil is undefined.
+	if t := e.m.goType(e.c.GetTypeAtLocation(d.Name())); t == Dyn || t == "" || hasPrefix(t, "rt.Opt[") || strings.HasPrefix(t, "*") && !strings.HasPrefix(t, "*rt.") {
+		// Dynamic already, Opt[T], or a pointer whose nil is undefined.
 		return false
 	}
 	sym := e.c.GetSymbolAtLocation(d.Name())

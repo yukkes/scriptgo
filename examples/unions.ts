@@ -79,3 +79,26 @@ recordEvent("a");
 recordEvent("b");
 recordEvent("c");
 console.log(seenEvents.slice(-2).join(","), seenEvents.length, seenEvents[0]);
+
+// Discriminated object literal in a mixed union keeps its struct identity on mutation.
+interface UserMsg {
+	role: "user";
+	text: string;
+}
+interface BotMsg {
+	role: "bot";
+	text: string;
+}
+type MixedMsg = UserMsg | BotMsg | string;
+{
+	const seen = new WeakSet<object>();
+	const msg: MixedMsg = { role: "user", text: "before" };
+	seen.add(msg);
+	function mutateUser(u: UserMsg): void {
+		u.text = "after";
+	}
+	if (typeof msg !== "string" && msg.role === "user") {
+		mutateUser(msg);
+	}
+	console.log("mixed-union-id", seen.has(msg), typeof msg !== "string" ? msg.text : "");
+}

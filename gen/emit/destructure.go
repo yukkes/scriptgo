@@ -50,7 +50,7 @@ func (e *Emitter) destructure(pattern *ast.Node, src expr, declare bool) {
 			seenKeys = append(seenKeys, key.Text())
 			part = e.memberOf(value, key.Text(), pattern, el)
 		} else {
-			part = e.elementOf(value, i, be.Initializer != nil, el)
+			part = e.elementOf(value, i, be.Initializer != nil || e.missingElementLocal(el) || hasPrefix(e.paramType(el), "rt.Opt["), el)
 		}
 		if be.Initializer != nil {
 			part = e.withDefault(part, be.Initializer, el)
@@ -61,6 +61,9 @@ func (e *Emitter) destructure(pattern *ast.Node, src expr, declare bool) {
 			continue
 		}
 		t := e.paramType(el)
+		if e.missingElementLocal(el) {
+			t = Dyn
+		}
 		goName := GoName(name.Text())
 		if top := e.plan.nameOf(el); top != "" {
 			goName = top

@@ -34,4 +34,16 @@ console.log(pairs([[1, 2], [30, 40]]));
   const { runner, trigger } = makeSelfRef(() => { results.push(runner.ping()); });
   trigger();
   console.log("selfref", results.join(","));
+
+  // Array destructuring of a dynamic-length array preserves undefined when tested.
+  const checkArgs = (args: string[]) => {
+    const [head, ...rest] = args;
+    return `${head === undefined ? "missing" : head}:${rest.length}`;
+  };
+  console.log("arr-undef", checkArgs([]), checkArgs(["only"]), checkArgs(["a", "b"]));
 }
+
+// Top-level array destructuring with optional element type.
+const [topOpt]: (string | undefined)[] = [undefined];
+const [topMiss] = [] as string[];
+console.log("top-arr-undef", topOpt === undefined, topMiss === undefined);

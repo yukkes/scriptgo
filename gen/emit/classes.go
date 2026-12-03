@@ -339,7 +339,7 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		// The most derived object: methods called on this dispatch through it.
 		e.line("\tself %sLike%s", name, tpUse)
 	}
-	if tp == "" && e.plan.hierarchyHooked(n) && e.ancestorsGeneric(n) {
+	if base == nil && e.plan.hierarchyHooked(n) {
 		// Members the program replaces at run time (hooks.go).
 		e.line("\trt.ScriptgoOverrides")
 	}
@@ -571,10 +571,19 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 		msig := e.methodSignature(n, member)
 		e.leadingComments(member)
 		if ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
-			e.line("func %s_%s%s(%s)%s {", name, method, tp, msig.params, retSuffix(msig.ret))
-		} else if hooked, fake := e.memberHook(n, member, tp); hooked {
-			e.emitHookedMember(name, method, member, msig, isGet, fake)
-			e.line("func (this *%s) %s_impl(%s)%s {", name, method, msig.params, retSuffix(msig.ret))
+			if tp == "" && e.plan.hooks().statics[member] {
+				fnName := name + "_" + method
+				e.line("var %s_spy rt.Value", fnName)
+				e.line("")
+				e.line("func %s(%s)%s {", fnName, msig.params, retSuffix(msig.ret))
+				e.emitHookBody(fnName+"_spy, "+fnName+"_spy != nil", fnName+"_impl", member.Name().Text(), msig, false, false)
+				e.line("func %s_impl(%s)%s {", fnName, msig.params, retSuffix(msig.ret))
+			} else {
+				e.line("func %s_%s%s(%s)%s {", name, method, tp, msig.params, retSuffix(msig.ret))
+			}
+		} else if hooked, fake := e.memberHook(n, member); hooked {
+			e.emitHookedMember(name, tpUse, method, member, msig, isGet, fake)
+			e.line("func (this *%s%s) %s_impl(%s)%s {", name, tpUse, method, msig.params, retSuffix(msig.ret))
 		} else {
 			e.line("func (this *%s%s) %s(%s)%s {", name, tpUse, method, msig.params, retSuffix(msig.ret))
 		}
@@ -637,6 +646,19 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	if tp != "" {
 		// A generic class is not in the plan's dynamic-class tables: its
 		// fields are readable dynamically (rt.GetProp) from here.
+		var genericHooked []string
+		if e.plan.classHooked(n) {
+			seenH := map[string]bool{}
+			for _, m := range n.Members() {
+				if (ast.IsMethodDeclaration(m) || ast.IsGetAccessorDeclaration(m)) && m.Body() != nil && !ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) && m.Name() != nil && ast.IsIdentifier(m.Name()) {
+					tsName := m.Name().Text()
+					if hooked, _ := e.memberHook(n, m); hooked && !seenH[tsName] {
+						seenH[tsName] = true
+						genericHooked = append(genericHooked, tsName)
+					}
+				}
+			}
+		}
 		e.line("func (this *%s%s) GetField(name string) (rt.Value, bool) {", name, tpUse)
 		e.line("	switch name {")
 		for _, f := range cfields {
@@ -646,7 +668,19 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 			e.line("	case %q:", f.tsName)
 			e.line("		return this.%s, true", f.goName)
 		}
+		for _, tsName := range genericHooked {
+			e.line("	case %q:", tsName)
+			e.line("		if _f, ok := this.OverrideGet(%q); ok {", tsName)
+			e.line("			return _f, true")
+			e.line("		}")
+		}
 		e.line("	}")
+		if boundBaseField != "" {
+			f := "this." + boundBaseField
+			e.line("\tif b, ok := any(%s).(rt.Fields); ok && %s != nil {", f, f)
+			e.line("\t\treturn b.GetField(name)")
+			e.line("\t}")
+		}
 		e.line("	return nil, false")
 		e.line("}")
 		e.line("")
@@ -660,13 +694,52 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 			e.line("\t\tthis.%s = rt.As[%s](v)", f.goName, f.typ)
 			e.line("\t\treturn true")
 		}
+		for _, tsName := range genericHooked {
+			e.line("\tcase %q:", tsName)
+			e.line("\t\tthis.OverrideSet(%q, v)", tsName)
+			e.line("\t\treturn true")
+		}
 		e.line("\t}")
+		if boundBaseField != "" {
+			f := "this." + boundBaseField
+			e.line("\tif b, ok := any(%s).(rt.Fields); ok && %s != nil {", f, f)
+			e.line("\t\treturn b.SetField(name, v)")
+			e.line("\t}")
+		}
 		e.line("\treturn false")
 		e.line("}")
 		e.line("")
-		e.genericDynamicMethods(n, name, tpUse)
+		e.genericDynamicMethods(n, name, tpUse, boundBaseField)
 	}
 	e.protoTable(n, name)
+	e.staticSpyObject(n, name)
+}
+
+// staticSpyObject writes <Name>_StaticObject for a class whose static methods
+// are spied on (vi.spyOn(C, "create")): an object with accessors backed by each
+// spied static method's _spy variable.
+func (e *Emitter) staticSpyObject(n *ast.Node, name string) {
+	spied := e.plan.spiedStaticMethods(n)
+	if len(spied) == 0 {
+		return
+	}
+	displayName := name
+	if n.Name() != nil {
+		displayName = n.Name().Text()
+	}
+	var chain strings.Builder
+	chain.WriteString("rt.NewObject(\"name\", " + strconv.Quote(displayName) + ")")
+	for _, m := range spied {
+		tsName := m.Name().Text()
+		fnName := name + "_" + e.methodName(m)
+		v := fnName + "_spy"
+		chain.WriteString(fmt.Sprintf(".DefineAccessor(%q, func() rt.Value { if %s != nil { return %s }; return rt.Value(%s_impl) }, func(v rt.Value) { %s = v })",
+			tsName, v, v, fnName, v))
+	}
+	e.line("func %s_StaticObject() *rt.Object {", name)
+	e.line("\treturn %s", chain.String())
+	e.line("}")
+	e.line("")
 }
 
 // protoTable writes Proto_<name>, the class's prototype as a value, for a
@@ -712,7 +785,7 @@ func (e *Emitter) protoTable(n *ast.Node, name string) {
 // genericDynamicMethods writes HasMethod and CallMethod for a generic class
 // (not in the plan's dynamic-class tables): a value of it held as rt.Value
 // has its methods called dynamically.
-func (e *Emitter) genericDynamicMethods(n *ast.Node, name, tpUse string) {
+func (e *Emitter) genericDynamicMethods(n *ast.Node, name, tpUse, boundBaseField string) {
 	type method struct {
 		ts, goName string
 		sig        signature
@@ -732,7 +805,8 @@ func (e *Emitter) genericDynamicMethods(n *ast.Node, name, tpUse string) {
 			methods = append(methods, method{m.Name().Text(), e.methodName(m), e.methodSignature(c, m)})
 		}
 	}
-	if len(methods) == 0 {
+	hasBound := boundBaseField != ""
+	if len(methods) == 0 && !hasBound {
 		return
 	}
 	var names []string
@@ -740,50 +814,66 @@ func (e *Emitter) genericDynamicMethods(n *ast.Node, name, tpUse string) {
 		names = append(names, strconv.Quote(m.ts))
 	}
 	e.line("func (this *%s%s) HasMethod(name string) bool {", name, tpUse)
-	e.line("\tswitch name {")
-	e.line("\tcase %s:", strings.Join(names, ", "))
-	e.line("\t\treturn true")
-	e.line("\t}")
+	if len(names) > 0 {
+		e.line("\tswitch name {")
+		e.line("\tcase %s:", strings.Join(names, ", "))
+		e.line("\t\treturn true")
+		e.line("\t}")
+	}
+	if hasBound {
+		f := "this." + boundBaseField
+		e.line("\tif b, ok := any(%s).(rt.Methods); ok && %s != nil {", f, f)
+		e.line("\t\treturn b.HasMethod(name)")
+		e.line("\t}")
+	}
 	e.line("\treturn false")
 	e.line("}")
 	e.line("")
 	e.line("func (this *%s%s) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {", name, tpUse)
-	e.line("\targ := func(i int) rt.Value {")
-	e.line("\t\tif i < len(args) {")
-	e.line("\t\t\treturn args[i]")
-	e.line("\t\t}")
-	e.line("\t\treturn rt.Undefined")
-	e.line("\t}")
-	e.line("\t_ = arg")
-	e.line("\tswitch name {")
-	for _, m := range methods {
-		var callArgs []string
-		ok := true
-		for i, t := range m.sig.types {
-			if strings.HasPrefix(t, "...") {
-				el := t[3:]
-				rest := fmt.Sprintf("args[min(%d, len(args)):]", i)
-				if el != Dyn {
-					conv := e.coerce(expr{c: "_v", t: Dyn}, el, n)
-					rest = fmt.Sprintf("func() []%s { var _r []%s; for _, _v := range %s { _r = append(_r, %s) }; return _r }()", el, el, rest, conv)
+	if len(methods) > 0 {
+		e.line("\targ := func(i int) rt.Value {")
+		e.line("\t\tif i < len(args) {")
+		e.line("\t\t\treturn args[i]")
+		e.line("\t\t}")
+		e.line("\t\treturn rt.Undefined")
+		e.line("\t}")
+		e.line("\t_ = arg")
+		e.line("\tswitch name {")
+		for _, m := range methods {
+			var callArgs []string
+			ok := true
+			for i, t := range m.sig.types {
+				if strings.HasPrefix(t, "...") {
+					el := t[3:]
+					rest := fmt.Sprintf("args[min(%d, len(args)):]", i)
+					if el != Dyn {
+						conv := e.coerce(expr{c: "_v", t: Dyn}, el, n)
+						rest = fmt.Sprintf("func() []%s { var _r []%s; for _, _v := range %s { _r = append(_r, %s) }; return _r }()", el, el, rest, conv)
+					}
+					callArgs = append(callArgs, rest+"...")
+					continue
 				}
-				callArgs = append(callArgs, rest+"...")
-				continue
+				callArgs = append(callArgs, e.coerce(expr{c: fmt.Sprintf("arg(%d)", i), t: Dyn}, t, n))
 			}
-			callArgs = append(callArgs, e.coerce(expr{c: fmt.Sprintf("arg(%d)", i), t: Dyn}, t, n))
+			_ = ok
+			call := "this." + m.goName + "(" + strings.Join(callArgs, ", ") + ")"
+			e.line("\tcase %q:", m.ts)
+			switch {
+			case m.sig.ret == "":
+				e.line("\t\t%s", call)
+				e.line("\t\treturn rt.Undefined, true")
+			default:
+				e.line("\t\treturn %s, true", e.coerce(expr{c: call, t: m.sig.ret}, Dyn, n))
+			}
 		}
-		_ = ok
-		call := "this." + m.goName + "(" + strings.Join(callArgs, ", ") + ")"
-		e.line("\tcase %q:", m.ts)
-		switch {
-		case m.sig.ret == "":
-			e.line("\t\t%s", call)
-			e.line("\t\treturn rt.Undefined, true")
-		default:
-			e.line("\t\treturn %s, true", e.coerce(expr{c: call, t: m.sig.ret}, Dyn, n))
-		}
+		e.line("\t}")
 	}
-	e.line("\t}")
+	if hasBound {
+		f := "this." + boundBaseField
+		e.line("\tif b, ok := any(%s).(rt.Methods); ok && %s != nil {", f, f)
+		e.line("\t\treturn b.CallMethod(name, args...)")
+		e.line("\t}")
+	}
 	e.line("\treturn nil, false")
 	e.line("}")
 	e.line("")
@@ -1106,8 +1196,8 @@ func splitTopLevel(s string) []string {
 // memberHook reports whether an instance method or getter checks for a
 // replacement before running its body (hooks.go), and whether its class
 // is fake-able.
-func (e *Emitter) memberHook(cls, member *ast.Node, tp string) (hooked, fake bool) {
-	if tp != "" || ast.IsSetAccessorDeclaration(member) || member.Name() == nil || !ast.IsIdentifier(member.Name()) {
+func (e *Emitter) memberHook(cls, member *ast.Node) (hooked, fake bool) {
+	if ast.IsSetAccessorDeclaration(member) || member.Name() == nil || !ast.IsIdentifier(member.Name()) {
 		return false, false
 	}
 	hooked, fake = e.plan.hookedMember(cls, member.Name().Text())
@@ -1119,9 +1209,9 @@ func (e *Emitter) memberHook(cls, member *ast.Node, tp string) (hooked, fake boo
 
 // emitHookedMember writes method as a check for a replacement of the
 // member, then a call of its body, method_impl, which the caller emits next.
-func (e *Emitter) emitHookedMember(cls, method string, member *ast.Node, msig signature, isGet, fake bool) {
+func (e *Emitter) emitHookedMember(cls, tpUse, method string, member *ast.Node, msig signature, isGet, fake bool) {
 	tsName := member.Name().Text()
-	e.line("func (this *%s) %s(%s)%s {", cls, method, msig.params, retSuffix(msig.ret))
+	e.line("func (this *%s%s) %s(%s)%s {", cls, tpUse, method, msig.params, retSuffix(msig.ret))
 	e.emitHookBody(fmt.Sprintf("this.OverrideGet(%q)", tsName), "this."+method+"_impl", tsName, msig, isGet, fake)
 }
 

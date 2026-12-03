@@ -3,6 +3,7 @@ package readline
 
 import (
 	"bufio"
+	"bytes"
 	"io"
 	"os"
 	"strings"
@@ -16,18 +17,25 @@ import (
 // as "line" events, answers question(), and iterates lines with for await.
 type Interface struct {
 	*nodeevents.EventEmitter
-	r        io.Reader
-	sr       *streamReader
-	inVal    rt.Value
-	out      io.Writer
-	prompt   string
-	closed   bool
-	reading  bool
-	rawSet   bool
-	pending  []*pendingQuestion
-	Terminal bool
-	Line     string
-	once     sync.Once
+	r             io.Reader
+	streamSrc     rt.Value
+	streamDataFn  rt.Value
+	streamEndFn   rt.Value
+	streamCloseFn rt.Value
+	streamErrFn   rt.Value
+	streamBuf     []byte
+	streamCR      bool
+	streamEnded   bool
+	inVal         rt.Value
+	out           io.Writer
+	prompt        string
+	closed        bool
+	reading       bool
+	rawSet        bool
+	pending       []*pendingQuestion
+	Terminal      bool
+	Line          string
+	once          sync.Once
 }
 
 func writerOf(v rt.Value) io.Writer {
@@ -48,20 +56,120 @@ type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
-func readerOf(v rt.Value, onCtrlC func()) (io.Reader, *streamReader) {
+func readerOf(v rt.Value) (io.Reader, bool) {
 	switch x := v.(type) {
 	case string:
-		return strings.NewReader(x), nil
+		return strings.NewReader(x), false
 	case *rt.Bytes:
-		return strings.NewReader(string(x.Data)), nil
+		return strings.NewReader(string(x.Data)), false
 	case io.Reader:
-		return x, nil
+		return x, false
 	}
 	if rt.HasMethod(v, "on") {
-		sr := newStreamReader(v, onCtrlC)
-		return sr, sr
+		return nil, true
 	}
-	return os.Stdin, nil
+	return os.Stdin, false
+}
+
+// attachStream hooks a JS readable stream directly on the JS thread so
+// "line" events are delivered synchronously during "data"/"end", before
+// downstream "close" events (such as child_process close) can fire.
+func (rl *Interface) attachStream(src rt.Value, onCtrlC func()) {
+	rl.streamSrc = src
+	rl.streamDataFn = func(chunk rt.Value) {
+		if rl.closed {
+			return
+		}
+		var b []byte
+		switch x := chunk.(type) {
+		case string:
+			b = []byte(x)
+		case *rt.Bytes:
+			b = x.Data
+		default:
+			b = []byte(rt.ToString(chunk))
+		}
+		if onCtrlC != nil && bytes.IndexByte(b, 0x03) >= 0 {
+			onCtrlC()
+			return
+		}
+		rl.streamBuf = append(rl.streamBuf, b...)
+		if rl.reading {
+			rl.drainStream(false)
+		}
+	}
+	onEnd := func() {
+		rl.streamEnded = true
+		if rl.reading && !rl.closed {
+			rl.drainStream(true)
+			rt.Post(func() { rl.Close() })
+		}
+	}
+	rl.streamEndFn = onEnd
+	rl.streamCloseFn = onEnd
+	rl.streamErrFn = func(rt.Value) { onEnd() }
+	rt.CallMethod(src, "on", "data", rl.streamDataFn)
+	rt.CallMethod(src, "on", "end", rl.streamEndFn)
+	rt.CallMethod(src, "on", "close", rl.streamCloseFn)
+	rt.CallMethod(src, "on", "error", rl.streamErrFn)
+}
+
+func (rl *Interface) detachStream() {
+	src := rl.streamSrc
+	if src == nil {
+		return
+	}
+	rl.streamSrc = nil
+	if rt.HasMethod(src, "off") {
+		rt.CallMethod(src, "off", "data", rl.streamDataFn)
+		rt.CallMethod(src, "off", "end", rl.streamEndFn)
+		rt.CallMethod(src, "off", "close", rl.streamCloseFn)
+		rt.CallMethod(src, "off", "error", rl.streamErrFn)
+	} else if rt.HasMethod(src, "removeListener") {
+		rt.CallMethod(src, "removeListener", "data", rl.streamDataFn)
+		rt.CallMethod(src, "removeListener", "end", rl.streamEndFn)
+		rt.CallMethod(src, "removeListener", "close", rl.streamCloseFn)
+		rt.CallMethod(src, "removeListener", "error", rl.streamErrFn)
+	}
+	if rt.HasMethod(src, "pause") {
+		rt.CallMethod(src, "pause")
+	}
+}
+
+func (rl *Interface) drainStream(eof bool) {
+	if rl.streamCR && len(rl.streamBuf) > 0 {
+		if rl.streamBuf[0] == '\n' {
+			rl.streamBuf = rl.streamBuf[1:]
+		}
+		rl.streamCR = false
+	}
+	for !rl.closed {
+		idx := bytes.IndexAny(rl.streamBuf, "\r\n")
+		if idx < 0 {
+			break
+		}
+		line := string(rl.streamBuf[:idx])
+		if rl.streamBuf[idx] == '\r' {
+			if idx+1 < len(rl.streamBuf) {
+				if rl.streamBuf[idx+1] == '\n' {
+					rl.streamBuf = rl.streamBuf[idx+2:]
+				} else {
+					rl.streamBuf = rl.streamBuf[idx+1:]
+				}
+			} else {
+				rl.streamBuf = rl.streamBuf[:0]
+				rl.streamCR = true
+			}
+		} else {
+			rl.streamBuf = rl.streamBuf[idx+1:]
+		}
+		rl.deliver(line)
+	}
+	if eof && !rl.closed && len(rl.streamBuf) > 0 {
+		line := string(rl.streamBuf)
+		rl.streamBuf = rl.streamBuf[:0]
+		rl.deliver(line)
+	}
 }
 
 // CreateInterface is readline.createInterface({ input, output, terminal, prompt }).
@@ -96,19 +204,34 @@ func CreateInterface(opts ...rt.Value) *Interface {
 					rl.rawSet = true
 				}
 			}
-			rl.r, rl.sr = readerOf(in, onCtrlC)
+			r, isStream := readerOf(in)
+			if isStream {
+				rl.r = nil
+				rl.attachStream(in, onCtrlC)
+			} else {
+				rl.r = r
+			}
 		}
 	}
 	return rl
 }
 
-// start begins reading lines on a background goroutine; each line is
-// delivered on the JS thread. The reader keeps the event loop alive until
-// the input ends or the interface is closed.
+// start begins reading lines; JS streams deliver synchronously on the JS
+// thread, while io.Reader inputs scan on a background goroutine.
 func (rl *Interface) start() {
 	rl.once.Do(func() {
+		if rl.closed {
+			return
+		}
 		rl.reading = true
 		rt.RefHandle()
+		if rl.streamSrc != nil {
+			rl.drainStream(rl.streamEnded)
+			if rl.streamEnded {
+				rt.Post(func() { rl.Close() })
+			}
+			return
+		}
 		go func() {
 			sc := bufio.NewScanner(rl.r)
 			sc.Buffer(make([]byte, 64*1024), 64*1024*1024)
@@ -256,9 +379,7 @@ func (rl *Interface) Close() {
 		return
 	}
 	rl.closed = true
-	if rl.sr != nil {
-		rl.sr.Close()
-	}
+	rl.detachStream()
 	if rl.rawSet && rl.inVal != nil {
 		rl.rawSet = false
 		if rt.HasProp(rl.inVal, "setRawMode") && rt.TypeOf(rt.GetProp(rl.inVal, "setRawMode")) == "function" {
@@ -276,6 +397,45 @@ func (rl *Interface) AsyncIterator() *rt.AsyncGenerator[string] { return rl.Line
 
 // Lines returns an AsyncGenerator yielding each line without blocking the JS loop.
 func (rl *Interface) Lines() *rt.AsyncGenerator[string] {
+	if rl.streamSrc != nil {
+		return rt.NewAsyncGenerator(func(yield func(string)) {
+			var queue []string
+			var closed bool
+			var wake func()
+			notify := func() {
+				if wake != nil {
+					w := wake
+					wake = nil
+					w()
+				}
+			}
+			rl.On("close", func() {
+				closed = true
+				notify()
+			})
+			rl.On("line", func(line string) {
+				queue = append(queue, line)
+				notify()
+			})
+			if rl.closed {
+				closed = true
+			}
+			for {
+				if len(queue) > 0 {
+					line := queue[0]
+					queue = queue[1:]
+					yield(line)
+					continue
+				}
+				if closed {
+					return
+				}
+				p := rt.NewPromise[rt.Void]()
+				wake = func() { p.Resolve(rt.Void{}) }
+				rt.Await(p)
+			}
+		})
+	}
 	return rt.NewAsyncGenerator(func(yield func(string)) {
 		sc := bufio.NewScanner(rl.r)
 		sc.Buffer(make([]byte, 64*1024), 64*1024*1024)

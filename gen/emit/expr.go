@@ -325,7 +325,7 @@ func (e *Emitter) truthy(v expr, n *ast.Node) string {
 	case v.t == "bool":
 		return v.c
 	case v.t == "float64":
-		return "(" + v.c + " != 0 && " + v.c + " == " + v.c + ")"
+		return "rt.NumberTruthy(" + v.c + ")"
 	case v.t == "string":
 		return "(" + v.c + ` != "")`
 	case hasPrefix(v.t, "func(") && strings.Contains(v.c, "."):
@@ -342,11 +342,11 @@ func (e *Emitter) truthy(v expr, n *ast.Node) string {
 	if inner, ok := isOptType(v.t); ok {
 		switch inner {
 		case "bool":
-			return "(" + v.c + ".Ok && " + v.c + ".V)"
+			return "rt.OptTruthyBool(" + v.c + ")"
 		case "string":
-			return "(" + v.c + `.Ok && ` + v.c + `.V != "")`
+			return "rt.OptTruthyString(" + v.c + ")"
 		case "float64":
-			return "(" + v.c + ".Ok && " + v.c + ".V != 0 && " + v.c + ".V == " + v.c + ".V)"
+			return "rt.OptTruthyNumber(" + v.c + ")"
 		}
 	}
 	e.fail(n, "truthiness of "+v.t)
@@ -639,9 +639,12 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		}
 		if strings.HasPrefix(ref.spec.Alias, "ws_") {
 			// A class of another workspace package used as a value: its
-			// constructor function.
+			// constructor function (or static spy object when spied on).
 			if target := e.c.GetAliasedSymbol(s); target != nil && target.Flags&ast.SymbolFlagsClass != 0 {
 				if d := e.plan.declarationOf(target); d != nil && len(e.plan.classTypeParams(d)) == 0 {
+					if e.plan.classHasStaticSpy(d) {
+						return expr{c: "rt.Value(" + ref.spec.Alias + "." + ref.exportName + "_StaticObject())", t: Dyn}
+					}
 					return expr{c: "rt.Value(" + ref.spec.Alias + ".New" + ref.exportName + ")", t: Dyn}
 				}
 			}
@@ -780,14 +783,23 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			if e.plan.unionOf(declT) != nil && t != declT && e.plan.structOf(t) != nil {
 				return expr{c: name + ".(" + t + ")", t: t}
 			}
+			if declT == "*rt.Error" && t != "*rt.Error" && isClassPointer(t) {
+				// An Error variable narrowed to an Error subclass (if (err instanceof SubError)):
+				// unwrap the outer subclass so subclass fields/methods (even those shadowing
+				// rt.Error.Code etc.) read from the subclass.
+				return expr{c: "rt.As[" + t + "](rt.ErrorOuter(" + name + "))", t: t}
+			}
 			t = declT
 		}
 		if ast.IsFunctionDeclaration(d) {
 			t = e.m.goType(e.c.GetTypeOfSymbolAtLocation(s, n))
 		}
-		// A class used as a value (stored, passed): its constructor.
+		// A class used as a value (stored, passed): its constructor (or static spy object).
 		if ast.IsClassDeclaration(d) && e.plan.classes[d] != "" {
 			if len(e.plan.classTypeParams(d)) == 0 {
+				if e.plan.classHasStaticSpy(d) {
+					return expr{c: "rt.Value(" + e.plan.classes[d] + "_StaticObject())", t: Dyn}
+				}
 				return expr{c: "rt.Value(New" + e.plan.classes[d] + ")", t: Dyn}
 			}
 			return expr{c: "rt.Value(rt.NewObject(\"name\", " + strconv.Quote(d.Name().Text()) + "))", t: Dyn}
@@ -919,6 +931,8 @@ func (e *Emitter) taggedVariantLiteral(n *ast.Node, ctxType *checker.Type) *stru
 	if ctxType.Flags()&checker.TypeFlagsUnion == 0 {
 		return nil
 	}
+	// Fast path: every non-nullish branch is a struct participating in a local union.
+	allStructs := true
 	var found *structInfo
 	for _, m := range ctxType.Types() {
 		if m.Flags()&(checker.TypeFlagsNull|checker.TypeFlagsUndefined) != 0 {
@@ -926,18 +940,131 @@ func (e *Emitter) taggedVariantLiteral(n *ast.Node, ctxType *checker.Type) *stru
 		}
 		st := e.plan.structOf(e.m.goType(m))
 		if st == nil {
-			return nil
+			allStructs = false
+			break
 		}
 		for _, u := range e.plan.structUnions[st.name] {
 			if v := e.matchUnionVariant(n, u); v == st {
 				if found != nil && found != st {
-					return nil
+					found = nil
+					allStructs = false
+					break
 				}
 				found = st
 			}
 		}
 	}
-	return found
+	if allStructs && found != nil {
+		return found
+	}
+
+	// Fallback for unions that cannot form a single local unionInfo (e.g., cross-package
+	// unions like AgentMessage): match a string-literal discriminant property directly
+	// against the TypeScript union branches, provided every literal property belongs to
+	// the uniquely matched struct.
+	props := n.AsObjectLiteralExpression().Properties.Nodes
+	var litTags [][2]string
+	var propNames []string
+	for _, p := range props {
+		switch {
+		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
+			k := p.Name().Text()
+			propNames = append(propNames, k)
+			init := p.Initializer()
+			if ast.IsStringLiteral(init) || init.Kind == ast.KindNoSubstitutionTemplateLiteral {
+				litTags = append(litTags, [2]string{k, init.Text()})
+			}
+		case ast.IsShorthandPropertyAssignment(p):
+			propNames = append(propNames, p.Name().Text())
+		default:
+			return nil
+		}
+	}
+	if len(litTags) == 0 {
+		return nil
+	}
+	for _, tag := range litTags {
+		tagProp, tagVal := tag[0], tag[1]
+		var matched *checker.Type
+		usable := true
+		for _, m := range ctxType.Types() {
+			if m.Flags()&(checker.TypeFlagsNull|checker.TypeFlagsUndefined) != 0 {
+				continue
+			}
+			prop := e.c.GetPropertyOfType(m, tagProp)
+			if prop == nil {
+				// Non-object primitives cannot match an object literal; any object
+				// branch without this discriminant makes the tag ambiguous.
+				if m.Flags()&(checker.TypeFlagsObject|checker.TypeFlagsIntersection|checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
+					usable = false
+					break
+				}
+				continue
+			}
+			pt := e.c.GetTypeOfSymbol(prop)
+			if pt == nil {
+				usable = false
+				break
+			}
+			matchesVal, isLit := matchStringLiteralType(pt, tagVal)
+			if !isLit {
+				usable = false
+				break
+			}
+			if matchesVal {
+				if matched != nil {
+					usable = false
+					break
+				}
+				matched = m
+			}
+		}
+		if !usable || matched == nil {
+			continue
+		}
+		st := e.plan.structOf(e.m.goType(matched))
+		if st == nil {
+			continue
+		}
+		foreign := strings.Contains(st.name, ".")
+		allFieldsPresent := true
+		for _, k := range propNames {
+			f, ok := st.fieldMap[k]
+			if !ok || (foreign && (len(f.goName) == 0 || f.goName[0] < 'A' || f.goName[0] > 'Z')) {
+				allFieldsPresent = false
+				break
+			}
+		}
+		if allFieldsPresent {
+			return st
+		}
+	}
+	return nil
+}
+
+// matchStringLiteralType checks whether t is a string literal (or union of string literals)
+// and reports whether one of its literal values equals want.
+func matchStringLiteralType(t *checker.Type, want string) (matches bool, allStringLiterals bool) {
+	if t.IsStringLiteral() {
+		s, ok := t.AsLiteralType().Value().(string)
+		return ok && s == want, ok
+	}
+	if t.Flags()&checker.TypeFlagsUnion != 0 {
+		for _, m := range t.Types() {
+			if !m.IsStringLiteral() {
+				return false, false
+			}
+			s, ok := m.AsLiteralType().Value().(string)
+			if !ok {
+				return false, false
+			}
+			if s == want {
+				matches = true
+			}
+		}
+		return matches, true
+	}
+	return false, false
 }
 
 func (e *Emitter) matchUnionVariant(n *ast.Node, u *unionInfo) *structInfo {
@@ -2664,7 +2791,11 @@ func (e *Emitter) foreignValueOf(decl *ast.Node, typeArgs string) (string, bool)
 		if cls == "" || strings.ContainsRune(cls, '[') || len(owner.classTypeParams(decl)) > 0 {
 			return "", false
 		}
-		name = "New" + cls
+		if owner.classHasStaticSpy(decl) {
+			name = cls + "_StaticObject()"
+		} else {
+			name = "New" + cls
+		}
 	case ast.IsVariableDeclaration(decl):
 		name = owner.nameOf(decl)
 	}
