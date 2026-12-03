@@ -472,6 +472,12 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		return gn
 	}
 	sigs := m.c.GetSignaturesOfType(t, checker.SignatureKindCall)
+	if len(sigs) == 1 && len(m.c.GetPropertiesOfType(t)) == 0 && declaresThis(m.c, sigs[0]) {
+		// A function that reads `this` (this: T) is called with a receiver
+		// (f.call(obj, ...)): a Go func has no place for one, so the value
+		// stays dynamic, where calls carry it.
+		return Dyn
+	}
 	if len(sigs) == 1 && len(m.c.GetPropertiesOfType(t)) == 0 {
 		sig := sigs[0]
 		savedErase := m.eraseTypeParams
@@ -522,4 +528,15 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		}
 	}
 	return Dyn
+}
+
+// declaresThis reports whether sig declares a `this` parameter of a type
+// other than void.
+func declaresThis(c *checker.Checker, sig *checker.Signature) bool {
+	tp := sig.ThisParameter()
+	if tp == nil {
+		return false
+	}
+	t := c.GetTypeOfSymbol(tp)
+	return t != nil && t.Flags()&checker.TypeFlagsVoid == 0
 }

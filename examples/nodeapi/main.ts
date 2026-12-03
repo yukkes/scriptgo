@@ -76,6 +76,11 @@ console.log("buffer:", Buffer.byteLength("日本語"), Buffer.isBuffer(Buffer.fr
 const zst = zlib.zstdCompressSync(src, { params: { [zlib.constants.ZSTD_c_compressionLevel]: 3 } });
 console.log("zstd roundtrip:", new TextDecoder().decode(zlib.zstdDecompressSync(zst)) === src);
 console.log("zstd empty:", zlib.zstdDecompressSync(zlib.zstdCompressSync("")).length);
+const json = JSON.stringify(Array.from({ length: 500 }, (_, i) => ({ role: "user", content: `message ${i % 7}`, id: i })));
+const zj = zlib.zstdCompressSync(json);
+console.log("zstd shrinks:", zj.length < json.length / 4, new TextDecoder().decode(zlib.zstdDecompressSync(zj)) === json);
+const zc = zlib.zstdCompressSync(json, { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1, [zlib.constants.ZSTD_c_compressionLevel]: 19 } });
+console.log("zstd level 19 + checksum:", zc.length < json.length / 4, new TextDecoder().decode(zlib.zstdDecompressSync(zc)) === json);
 // process.getBuiltinModule finds a linked built-in, and no other.
 const builtinZlib = process.getBuiltinModule("node:zlib") as typeof zlib | undefined;
 console.log("getBuiltinModule:", typeof builtinZlib?.zstdCompressSync, builtinZlib?.constants.ZSTD_c_compressionLevel, process.getBuiltinModule("node:no-such-module"), typeof process.versions.node);

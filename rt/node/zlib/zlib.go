@@ -10,7 +10,6 @@ import (
 	"io"
 
 	"scriptgo/rt"
-	"scriptgo/rt/node/zlib/internal/zstd"
 )
 
 func toBytes(v rt.Value) []byte {
@@ -87,19 +86,3 @@ func Crc32(data rt.Value, value ...float64) float64 {
 	return float64(crc32.Update(init, crc32.IEEETable, toBytes(data)))
 }
 
-// ZstdCompressSync is zlib.zstdCompressSync(data, options?): a zstd frame
-// of the data (stored, not shrunk; options are accepted and ignored).
-func ZstdCompressSync(data rt.Value, _ ...rt.Value) *rt.Bytes {
-	return rt.BytesFromSlice(zstd.Encode(toBytes(data)), true)
-}
-
-// ZstdDecompressSync is zlib.zstdDecompressSync(data, options?).
-func ZstdDecompressSync(data rt.Value, _ ...rt.Value) *rt.Bytes {
-	out, err := io.ReadAll(zstd.NewReader(bytes.NewReader(toBytes(data))))
-	if err != nil {
-		e := rt.NewError("zstd decompression failed: " + err.Error())
-		e.Code = "ERR_ZSTD_INVALID_INPUT"
-		rt.Throw(e)
-	}
-	return rt.BytesFromSlice(out, true)
-}

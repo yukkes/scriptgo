@@ -123,7 +123,7 @@ declare module "node:zlib" {
 	export function inflateSync(buf: Uint8Array): Uint8Array;
 	export function zstdCompressSync(buf: string | Uint8Array, options?: { params?: Record<number, number> }): Uint8Array;
 	export function zstdDecompressSync(buf: Uint8Array): Uint8Array;
-	export const constants: { ZSTD_c_compressionLevel: number; Z_BEST_COMPRESSION: number };
+	export const constants: { ZSTD_c_compressionLevel: number; ZSTD_c_checksumFlag: number; Z_BEST_COMPRESSION: number };
 }
 
 declare module "node:buffer" {
