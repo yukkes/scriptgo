@@ -27,6 +27,65 @@ func (*bufferNS) IsBuffer(v rt.Value) bool {
 	return rt.BufferIsBuffer(v)
 }
 
+func (*bufferNS) HasMethod(name string) bool {
+	switch name {
+	case "from", "alloc", "allocUnsafe", "concat", "byteLength", "isBuffer":
+		return true
+	}
+	return false
+}
+
+func (b *bufferNS) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
+	switch name {
+	case "from":
+		if len(args) == 0 {
+			return rt.BufferFrom(rt.Undefined), true
+		}
+		if len(args) > 1 && !rt.IsNullish(args[1]) {
+			return b.From(args[0], rt.ToString(args[1])), true
+		}
+		return b.From(args[0]), true
+	case "alloc":
+		if len(args) == 0 {
+			return b.Alloc(0), true
+		}
+		return b.Alloc(rt.ToNumber(args[0]), args[1:]...), true
+	case "allocUnsafe":
+		if len(args) == 0 {
+			return b.AllocUnsafe(0), true
+		}
+		return b.AllocUnsafe(rt.ToNumber(args[0])), true
+	case "concat":
+		if len(args) == 0 {
+			return rt.BufferConcat(rt.NewArray[*rt.Bytes]()), true
+		}
+		arr := rt.AsArray[*rt.Bytes](args[0], func(v rt.Value) *rt.Bytes {
+			if bs, ok := v.(*rt.Bytes); ok {
+				return bs
+			}
+			return rt.BufferFrom(v)
+		})
+		if len(args) > 1 && !rt.IsNullish(args[1]) {
+			return b.Concat(arr, rt.ToNumber(args[1])), true
+		}
+		return b.Concat(arr), true
+	case "byteLength":
+		if len(args) == 0 {
+			return 0.0, true
+		}
+		if len(args) > 1 && !rt.IsNullish(args[1]) {
+			return b.ByteLength(args[0], rt.ToString(args[1])), true
+		}
+		return b.ByteLength(args[0]), true
+	case "isBuffer":
+		if len(args) == 0 {
+			return false, true
+		}
+		return b.IsBuffer(args[0]), true
+	}
+	return nil, false
+}
+
 // ConstantsT is buffer.constants.
 type ConstantsT struct {
 	MAX_LENGTH        float64

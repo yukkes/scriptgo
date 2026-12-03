@@ -504,10 +504,44 @@ func (e *TextEncoder) Encode(s string) *Bytes {
 	return &Bytes{Data: []byte(UTF8(s)), IsBuffer: false}
 }
 
+func (*TextEncoder) GetField(name string) (Value, bool) {
+	if name == "encoding" {
+		return "utf-8", true
+	}
+	return nil, false
+}
+func (*TextEncoder) SetField(string, Value) bool { return false }
+func (*TextEncoder) HasMethod(name string) bool  { return name == "encode" }
+func (e *TextEncoder) CallMethod(name string, args ...Value) (Value, bool) {
+	if name == "encode" {
+		s := ""
+		if len(args) > 0 && !IsUndefined(args[0]) {
+			s = ToString(args[0])
+		}
+		return e.Encode(s), true
+	}
+	return nil, false
+}
+
 // TextDecoder is the Web/Node TextDecoder.
 type TextDecoder struct {
 	Encoding string
 	pending  []byte
+}
+
+func (d *TextDecoder) GetField(name string) (Value, bool) {
+	if name == "encoding" {
+		return d.Encoding, true
+	}
+	return nil, false
+}
+func (*TextDecoder) SetField(string, Value) bool { return false }
+func (*TextDecoder) HasMethod(name string) bool  { return name == "decode" }
+func (d *TextDecoder) CallMethod(name string, args ...Value) (Value, bool) {
+	if name == "decode" {
+		return d.Decode(args...), true
+	}
+	return nil, false
 }
 
 func NewTextDecoder(label ...string) *TextDecoder {

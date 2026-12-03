@@ -20,6 +20,22 @@ type AbortController struct {
 	Signal *AbortSignal
 }
 
+func (c *AbortController) GetField(name string) (Value, bool) {
+	if name == "signal" {
+		return c.Signal, true
+	}
+	return nil, false
+}
+func (*AbortController) SetField(string, Value) bool { return false }
+func (*AbortController) HasMethod(name string) bool  { return name == "abort" }
+func (c *AbortController) CallMethod(name string, args ...Value) (Value, bool) {
+	if name == "abort" {
+		c.Abort(args...)
+		return Undefined, true
+	}
+	return nil, false
+}
+
 // NewAbortController creates an AbortController backed by a cancellable Go context.
 func NewAbortController() *AbortController {
 	ctx, cancel := context.WithCancel(context.Background())

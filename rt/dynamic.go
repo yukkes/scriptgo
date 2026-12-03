@@ -221,6 +221,12 @@ func HasMethod(v Value, name string) bool {
 	if m, ok := v.(Methods); ok && m.HasMethod(name) {
 		return true
 	}
+	if _, ok := v.(*Bytes); ok {
+		switch name {
+		case "toString", "subarray", "slice", "equals", "indexOf", "includes":
+			return true
+		}
+	}
 	if f := GetProp(v, name); !IsNullish(f) {
 		return true
 	}

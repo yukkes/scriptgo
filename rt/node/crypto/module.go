@@ -7,6 +7,7 @@ func init() {
 		return rt.NewObject(
 			"createHash", CreateHash, "createHmac", CreateHmac, "randomBytes", RandomBytes,
 			"randomUUID", RandomUUID, "getRandomValues", GetRandomValues, "timingSafeEqual", TimingSafeEqual,
+			"subtle", rt.NewObject("digest", SubtleDigest),
 		)
 	})
 }
