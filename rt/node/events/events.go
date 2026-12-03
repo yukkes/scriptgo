@@ -193,6 +193,8 @@ func GetEventListeners(target rt.Value, name string) *rt.Array[rt.Value] {
 			return rt.NewArray[rt.Value]()
 		}
 		return rt.NewArray[rt.Value](t.Listeners()...)
+	case interface{ EventListeners(string) []rt.Value }:
+		return rt.NewArray[rt.Value](t.EventListeners(name)...)
 	}
 	return rt.NewArray[rt.Value]()
 }

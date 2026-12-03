@@ -148,3 +148,37 @@ console.log({ k: "\r" }, new Map([["\n", "\x00"]]), ["both ' \""]);
 	console.log("bytes-len", (bytes as any).length, Object.hasOwn(bytes as object, "1"), (bytes as Record<string, unknown>)["1"]);
 	console.log("str-idx", Object.hasOwn(str as object, "0"), (str as Record<string, unknown>)["1"]);
 }
+
+// String indexing out of bounds yields undefined; widened empty array literal stays mutable;
+// Object.getPrototypeOf and lazy accessor preservation in Object.getOwnPropertyDescriptors.
+{
+	const s = "ab";
+	const ch1 = s[1];
+	const ch2 = s[2];
+	console.log("str-oob", ch1 === "b", ch2 === undefined);
+
+	const makeContainer = (isArr: boolean): Record<string, unknown> | unknown[] => (isArr ? [] : {});
+	const arr = makeContainer(true) as unknown[];
+	arr[0] = "x";
+	arr[1] = "y";
+	console.log("widened-arr", arr.length, arr.join(","));
+
+	console.log(
+		"protos",
+		Object.getPrototypeOf({}) === Object.prototype,
+		Object.getPrototypeOf([]) === Array.prototype,
+	);
+
+	let getterCalls = 0;
+	const src: any = {
+		get lazy() {
+			getterCalls++;
+			return 42;
+		},
+		plain: 1,
+	};
+	const copy: any = Object.defineProperties({}, Object.getOwnPropertyDescriptors(src));
+	const before = getterCalls;
+	const val = copy.lazy;
+	console.log("lazy-desc", before, getterCalls, val, copy.plain);
+}

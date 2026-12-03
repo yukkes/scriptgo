@@ -183,12 +183,12 @@ func Self() rt.Value {
 			"kill", Kill,
 			"nextTick", NextTick,
 			"on", On, "once", Once, "off", Off, "emit", Emit, "listenerCount", ListenerCount,
-		).DefineAccessor("exitCode", func() rt.Value { return ExitCode }, func(v rt.Value) { ExitCode = v }).
+		).DefineVar("exitCode", func() rt.Value { return ExitCode }, func(v rt.Value) { ExitCode = v }).
 			// Code reads these variables directly; tests redefine them
 			// (Object.defineProperty(process, "platform", ...)).
-			DefineAccessor("platform", func() rt.Value { return Platform }, func(v rt.Value) { Platform = rt.ToString(v) }).
-			DefineAccessor("arch", func() rt.Value { return Arch }, func(v rt.Value) { Arch = rt.ToString(v) }).
-			DefineAccessor("execPath", func() rt.Value { return ExecPath }, func(v rt.Value) { ExecPath = rt.ToString(v) })
+			DefineVar("platform", func() rt.Value { return Platform }, func(v rt.Value) { Platform = rt.ToString(v) }).
+			DefineVar("arch", func() rt.Value { return Arch }, func(v rt.Value) { Arch = rt.ToString(v) }).
+			DefineVar("execPath", func() rt.Value { return ExecPath }, func(v rt.Value) { ExecPath = rt.ToString(v) })
 	}
 	return self
 }

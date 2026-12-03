@@ -1,6 +1,7 @@
 package rt
 
 import (
+	"math"
 	"strings"
 	"sync/atomic"
 	"unicode"
@@ -119,6 +120,15 @@ func StrSubstring(s string, start float64, end ...float64) string {
 func StrCharAt(s string, i float64) string {
 	if i < 0 || i >= StrLen(s) {
 		return ""
+	}
+	return StrSlice(s, i, i+1)
+}
+
+// StrElem is s[i] as a dynamic value: the 1-code-unit string in range,
+// or Undefined out of range (unlike charAt, which yields "").
+func StrElem(s string, i float64) Value {
+	if math.IsNaN(i) || i < 0 || i >= StrLen(s) || math.Trunc(i) != i {
+		return Undefined
 	}
 	return StrSlice(s, i, i+1)
 }

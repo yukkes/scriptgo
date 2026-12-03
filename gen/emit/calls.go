@@ -65,6 +65,10 @@ func (e *Emitter) foreignDynamicImport(sym *ast.Symbol, sf *ast.SourceFile) (exp
 	e.useAlias(owner.wsAlias, owner.goPackage)
 	var kv []string
 	for _, exp := range sortedExports(e.c.GetExportsOfModule(sym)) {
+		if v, ok := e.boundReexportValue(exp); ok {
+			kv = append(kv, strconv.Quote(exp.Name), v)
+			continue
+		}
 		ed := owner.declarationOf(exp)
 		if ed == nil {
 			continue
@@ -126,6 +130,38 @@ func (e *Emitter) dynamicImport(args []*ast.Node, n *ast.Node) expr {
 	return expr{c: "rt.ImportModule(" + pathExpr + ")", t: "*rt.Promise[rt.Value]"}
 }
 
+// boundReexportValue resolves `export { x [as y] } from "bound-pkg"` to the
+// Go value in the bound package, so dynamic import() includes bound re-exports.
+func (e *Emitter) boundReexportValue(exp *ast.Symbol) (string, bool) {
+	for _, decl := range exp.Declarations {
+		if !ast.IsExportSpecifier(decl) {
+			continue
+		}
+		es := decl.AsExportSpecifier()
+		if es.IsTypeOnly {
+			continue
+		}
+		if decl.Parent == nil || decl.Parent.Parent == nil || !ast.IsExportDeclaration(decl.Parent.Parent) {
+			continue
+		}
+		ed := decl.Parent.Parent.AsExportDeclaration()
+		if ed.IsTypeOnly || ed.ModuleSpecifier == nil || !ast.IsStringLiteral(ed.ModuleSpecifier) {
+			continue
+		}
+		bspec := e.plan.lookupBinding(ed.ModuleSpecifier.Text())
+		if bspec == nil || strings.HasPrefix(bspec.Alias, "ws_") {
+			continue
+		}
+		origName := es.Name().Text()
+		if es.PropertyName != nil {
+			origName = es.PropertyName.Text()
+		}
+		e.useAlias(bspec.Alias, bspec.Package)
+		return "rt.Value(" + bspec.Alias + "." + GoExportName(origName) + ")", true
+	}
+	return "", false
+}
+
 // moduleNamespace is import() of a program module: its initialized
 // namespace object.
 func (e *Emitter) moduleNamespace(sym *ast.Symbol, sf *ast.SourceFile) (expr, bool) {
@@ -138,6 +174,10 @@ func (e *Emitter) moduleNamespace(sym *ast.Symbol, sf *ast.SourceFile) (expr, bo
 	}
 	var kv []string
 	for _, exp := range sortedExports(e.c.GetExportsOfModule(sym)) {
+		if v, ok := e.boundReexportValue(exp); ok {
+			kv = append(kv, strconv.Quote(exp.Name), v)
+			continue
+		}
 		ed := e.plan.declarationOf(exp)
 		if ed == nil {
 			continue
@@ -2678,6 +2718,14 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 			return expr{c: "rt.NewWeakSet[" + el + "]()", t: "*rt.WeakSet[" + el + "]"}
 		case "AbortController":
 			return expr{c: "rt.NewAbortController()", t: "*rt.AbortController"}
+		case "EventTarget":
+			return expr{c: "rt.NewEventTargetObject()", t: Dyn}
+		case "Event", "CustomEvent", "MessageEvent", "CloseEvent", "ErrorEvent":
+			var parts []string
+			for _, a := range args {
+				parts = append(parts, e.coerce(e.expr(a), Dyn, a))
+			}
+			return expr{c: "rt.NewEvent(" + strings.Join(parts, ", ") + ")", t: Dyn}
 		case "Uint8Array", "ArrayBuffer":
 			var parts []string
 			for _, a := range args {
@@ -3391,7 +3439,7 @@ func (e *Emitter) virtualThis(member *ast.Node) string {
 
 func enclosingClass(n *ast.Node) *ast.Node {
 	for p := n.Parent; p != nil; p = p.Parent {
-		if ast.IsClassDeclaration(p) {
+		if ast.IsClassLike(p) {
 			return p
 		}
 	}

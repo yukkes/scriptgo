@@ -183,13 +183,17 @@ func YieldAll[T any](yield func(T), src any) {
 // single-token event loop, so it can freely await Promises and run finally
 // blocks on early break without data races.
 type AsyncGenerator[T any] struct {
-	body    func(yield func(T))
-	started bool
-	done    bool
-	wake    chan struct{}
-	cmd     genCmd
-	pending *Promise[*GenResult[T]]
+	body     func(yield func(T))
+	onCancel func(...Value)
+	started  bool
+	done     bool
+	wake     chan struct{}
+	cmd      genCmd
+	pending  *Promise[*GenResult[T]]
 }
+
+// SetOnCancel registers a callback invoked when Cancel is called (e.g. closing an HTTP/stream body).
+func (g *AsyncGenerator[T]) SetOnCancel(fn func(...Value)) { g.onCancel = fn }
 
 // NewAsyncGenerator constructs a lazy asynchronous generator.
 func NewAsyncGenerator[T any](body func(yield func(T))) *AsyncGenerator[T] {
@@ -236,6 +240,9 @@ func (g *AsyncGenerator[T]) start() {
 			return
 		}
 		yield := func(v T) {
+			if g.done {
+				panic(genStop{})
+			}
 			if g.pending != nil {
 				p := g.pending
 				g.pending = nil
@@ -275,6 +282,17 @@ func (g *AsyncGenerator[T]) Close() *Promise[*GenResult[T]] {
 		g.done = true
 		return PromiseResolve(&GenResult[T]{Done: true})
 	}
+	if g.pending != nil {
+		// A Next() is currently active (the generator goroutine is awaiting
+		// inside its body, not parked on g.wake). Resolve the pending read
+		// immediately and mark closed so we do not deadlock on g.wake.
+		g.done = true
+		g.cmd = genCmdClose
+		p := g.pending
+		g.pending = nil
+		p.Resolve(&GenResult[T]{Done: true})
+		return PromiseResolve(&GenResult[T]{Done: true})
+	}
 	p := NewPromise[*GenResult[T]]()
 	g.pending = p
 	g.cmd = genCmdClose
@@ -284,9 +302,10 @@ func (g *AsyncGenerator[T]) Close() *Promise[*GenResult[T]] {
 
 // Cancel closes the async generator (ReadableStream.prototype.cancel compatibility).
 func (g *AsyncGenerator[T]) Cancel(reason ...Value) *Promise[Void] {
-	return RunAsyncVoid(func() {
-		Await(g.Close())
-	})
+	if g.onCancel != nil {
+		g.onCancel(reason...)
+	}
+	return ThenVoid(g.Close(), func(*GenResult[T]) {})
 }
 
 // StreamReader adapts an AsyncGenerator to the Web Streams ReadableStreamDefaultReader API.

@@ -85,3 +85,9 @@ func Crc32(data rt.Value, value ...float64) float64 {
 	}
 	return float64(crc32.Update(init, crc32.IEEETable, toBytes(data)))
 }
+
+// ZstdDecompressSync is zlib.zstdDecompressSync(data, options?).
+func ZstdDecompressSync(_ rt.Value, _ ...rt.Value) *rt.Bytes {
+	rt.Throw(rt.NewError("zlib.zstdDecompressSync is not supported"))
+	return rt.BytesFromSlice(nil, true)
+}

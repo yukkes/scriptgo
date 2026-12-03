@@ -104,3 +104,37 @@ function makePhantomValidator<T>(coerce: boolean): PhantomValidator<T> {
 const pv: PhantomValidator<{ id: number }> = makePhantomValidator<{ id: number }>(false);
 const cpv: PhantomValidator<bigint> = makePhantomValidator<bigint>(true);
 console.log("phantom-generic", pv.check(1), pv.describe("x"), cpv.check(2), cpv instanceof CoercingPhantomValidator);
+
+function testLocalClasses() {
+	let created = 0;
+	class Counter {
+		static STEP = 10;
+		private value = 0;
+		constructor(start: number) {
+			created++;
+			this.value = start;
+		}
+		bump(): number {
+			this.value += Counter.STEP;
+			return this.value;
+		}
+	}
+	const c = new Counter(5);
+	console.log("local-cls", created, Counter.STEP, c.bump(), c.bump());
+
+	class EmitterBox extends EventTarget {
+		readonly id = ++created;
+		constructor() {
+			super();
+		}
+		fire(msg: string) {
+			this.dispatchEvent(Object.assign(new Event("ping"), { detail: msg }));
+		}
+	}
+	const seen: string[] = [];
+	const box = new EmitterBox();
+	box.addEventListener("ping", (ev: any) => seen.push(`${box.id}:${ev.type}:${ev.detail}`));
+	box.fire("hi");
+	console.log("local-et", seen.join(","));
+}
+testLocalClasses();

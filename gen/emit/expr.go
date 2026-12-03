@@ -66,6 +66,9 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		if x.t == "" {
 			return "func() rt.Value { " + x.c + "; return rt.Undefined }()"
 		}
+		if x.c == "rt.NewArray[rt.Void]()" {
+			return "rt.NewArray[rt.Value]()"
+		}
 		if isClassPointer(x.t) || isClassInterface(x.t) {
 			e.plan.markDynClass(x.t)
 		}
@@ -447,11 +450,19 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 			}
 		}
 		// In a class's own methods, this is the struct pointer the method
-		// receives, even when the class is held through its interface.
-		if cls := enclosingClass(n); cls != nil && e.plan.classes[cls] != "" && len(e.plan.classTypeParams(cls)) == 0 {
-			return expr{c: "this", t: "*" + e.plan.classes[cls]}
+		// receives, even when the class is held through its interface
+		// (or the dynamic instance variable for a function-scoped local class).
+		if cls := enclosingClass(n); cls != nil {
+			if name, ok := e.objThis[cls]; ok {
+				return expr{c: name, t: Dyn}
+			}
+			if e.plan.classes[cls] != "" && len(e.plan.classTypeParams(cls)) == 0 {
+				return expr{c: "this", t: "*" + e.plan.classes[cls]}
+			}
 		}
 		return expr{c: "this", t: e.goTypeOf(n)}
+	case ast.IsClassExpression(n):
+		return expr{c: e.localClassExpr(n, ""), t: Dyn}
 	case ast.IsIdentifier(n):
 		return e.identifier(n)
 	case ast.IsTemplateExpression(n):
@@ -475,8 +486,6 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 		return e.arrayLiteral(n)
 	case ast.IsObjectLiteralExpression(n):
 		return e.objectLiteral(n)
-	case n.Kind == ast.KindClassExpression:
-		return expr{c: "rt.NewObject()", t: Dyn}
 	case ast.IsPrefixUnaryExpression(n):
 		return e.prefixUnary(n)
 	case ast.IsPostfixUnaryExpression(n):
@@ -689,7 +698,7 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	if n.Text() == "Reflect" && e.isLib(s) {
 		return expr{c: "rt.Reflect", t: Dyn}
 	}
-	if n.Text() == "globalThis" && (e.isLib(s) || s == nil || len(s.Declarations) == 0) {
+	if (n.Text() == "globalThis" || n.Text() == "global") && (e.isLib(s) || s == nil || len(s.Declarations) == 0) {
 		return expr{c: "rt.GlobalThis", t: Dyn}
 	}
 	if n.Text() == "crypto" && e.isLib(s) {
@@ -706,11 +715,18 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	if n.Text() == "Object" && e.isLib(s) {
 		return expr{c: "rt.ObjectConstructor", t: Dyn}
 	}
+	if n.Text() == "Array" && e.isLib(s) {
+		return expr{c: "rt.ArrayConstructor", t: Dyn}
+	}
+	if n.Text() == "WebSocket" && e.isLib(s) {
+		return expr{c: `rt.GetProp(rt.GlobalThis, "WebSocket")`, t: Dyn}
+	}
 	if e.isLib(s) {
 		switch n.Text() {
-		case "String", "Number", "Boolean", "Array", "Function", "Date", "RegExp", "Map", "Set", "WeakMap", "WeakSet",
+		case "String", "Number", "Boolean", "Function", "Date", "RegExp", "Map", "Set", "WeakMap", "WeakSet",
 			"Promise", "Symbol", "BigInt", "Uint8Array", "ArrayBuffer", "Error", "TypeError", "RangeError", "SyntaxError",
 			"ReferenceError", "EvalError", "URIError", "AggregateError", "AbortSignal", "AbortController",
+			"EventTarget", "Event", "CustomEvent", "MessageEvent", "CloseEvent", "ErrorEvent",
 			"Headers", "Request", "Response", "ReadableStream", "URL", "URLSearchParams", "TextEncoder", "TextDecoder":
 			// A built-in constructor used as a value (expect.any(Number),
 			// toBeInstanceOf(Error)): an object naming it.
@@ -1967,6 +1983,9 @@ func (e *Emitter) maybeMissing(n *ast.Node) expr {
 		arg := x.AsElementAccessExpression().ArgumentExpression
 		if hasPrefix(obj.t, "*rt.Array[") {
 			return expr{c: "rt.ArrayElem(" + obj.c + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: Dyn}
+		}
+		if obj.t == "string" {
+			return expr{c: "rt.StrElem(" + obj.c + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: Dyn}
 		}
 		if hasPrefix(obj.t, "*rt.Record[") {
 			return expr{c: obj.c + ".Elem(" + e.coerce(e.expr(arg), "string", arg) + ")", t: Dyn}

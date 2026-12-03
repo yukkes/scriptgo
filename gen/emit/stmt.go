@@ -79,6 +79,8 @@ func (e *Emitter) statement(n *ast.Node) {
 		e.switchStatement(n)
 	case ast.IsFunctionDeclaration(n):
 		e.localFunction(n)
+	case ast.IsClassDeclaration(n):
+		e.localClassDeclaration(n)
 	case n.Kind == ast.KindEmptyStatement, ast.IsInterfaceDeclaration(n), ast.IsTypeAliasDeclaration(n), n.Kind == ast.KindModuleDeclaration:
 	case ast.IsImportDeclaration(n):
 		e.fail(n, "import")
@@ -112,47 +114,73 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 		}
 		e.predeclared[s] = true
 	}
-	// Index all block-local variable declarations by symbol and statement position.
-	declIdx := map[*ast.Symbol]int{}
+	// Index all block-local variable declarations by symbol and declaration order.
+	declPos := map[*ast.Symbol]int{}
 	declNode := map[*ast.Symbol]*ast.Node{}
+	stmtPos := make([]int, len(stmts))
+	declFirstPos := map[*ast.Node]int{}
+	pos := 0
 	for idx, s := range stmts {
+		stmtPos[idx] = pos
 		if !ast.IsVariableStatement(s) {
+			pos++
 			continue
 		}
 		for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+			declFirstPos[d] = pos
 			if !ast.IsIdentifier(d.Name()) {
 				// A destructuring declaration: index each bound name.
 				for _, el := range bindingElements(d.Name()) {
 					if sym := e.c.GetSymbolAtLocation(el.Name()); sym != nil && !e.topLevel[sym] {
-						declIdx[sym] = idx
+						declPos[sym] = pos
 						declNode[sym] = el
 					}
+					declFirstPos[el] = pos
+					pos++
 				}
 				continue
 			}
 			sym := e.c.GetSymbolAtLocation(d.Name())
-			if sym == nil || e.topLevel[sym] {
-				continue
+			if sym != nil && !e.topLevel[sym] {
+				declPos[sym] = pos
+				declNode[sym] = d
 			}
-			declIdx[sym] = idx
-			declNode[sym] = d
+			pos++
 		}
 	}
-	// Mark any variable referenced in a statement before its declaration (e.g., closure capturing a later let).
+	// Mark any variable referenced before its declaration (including inside its own
+	// initializer, e.g. `const { runner } = await setup(() => runner.emit())`).
 	forwardUsed := map[*ast.Node]bool{}
-	for idx, s := range stmts {
+	markFrom := func(root *ast.Node, minPos int) {
+		if root == nil {
+			return
+		}
 		var walk func(n *ast.Node) bool
 		walk = func(n *ast.Node) bool {
 			if ast.IsIdentifier(n) {
 				if sym := e.c.GetSymbolAtLocation(n); sym != nil {
-					if di, ok := declIdx[sym]; ok && di > idx {
+					if dp, ok := declPos[sym]; ok && dp >= minPos {
 						forwardUsed[declNode[sym]] = true
 					}
 				}
 			}
 			return n.ForEachChild(walk)
 		}
-		s.ForEachChild(walk)
+		walk(root)
+	}
+	for idx, s := range stmts {
+		if !ast.IsVariableStatement(s) {
+			markFrom(s, stmtPos[idx]+1)
+			continue
+		}
+		for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+			markFrom(d.Initializer(), declFirstPos[d])
+			if !ast.IsIdentifier(d.Name()) {
+				for _, el := range bindingElements(d.Name()) {
+					markFrom(el.Initializer(), declFirstPos[el])
+				}
+			}
+		}
 	}
 	for _, s := range stmts {
 		if !ast.IsVariableStatement(s) {
@@ -165,6 +193,9 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 						continue
 					}
 					name := GoName(el.Name().Text())
+					if name == "_" {
+						continue
+					}
 					e.line("var %s %s", name, e.paramType(el))
 					if e.unused(el.Name()) {
 						e.line("_ = %s", name)

@@ -1204,3 +1204,245 @@ func hasWorkspaceBaseMethod(owner *Plan, cls *ast.Node, goName string) bool {
 	}
 	return false
 }
+
+// localClassDeclaration emits a function-scoped class declaration as a
+// closure-backed *rt.DynamicClass whose instances are dynamic objects (*rt.Object
+// or *rt.EventTargetObject when extending EventTarget).
+func (e *Emitter) localClassDeclaration(n *ast.Node) {
+	if n.Name() == nil {
+		e.fail(n, "anonymous class declaration")
+	}
+	goName := GoName(n.Name().Text())
+	e.line("var %s rt.Value", goName)
+	e.line("%s = %s", goName, e.localClassExpr(n, goName))
+	if e.unused(n.Name()) {
+		e.line("_ = %s", goName)
+	}
+}
+
+func (e *Emitter) localClassExpr(n *ast.Node, classVar string) string {
+	selfVar := e.fresh("self")
+	argsVar := e.fresh("args")
+
+	// Detect base class in extends clause.
+	var baseExpr *ast.Node
+	extendsEventTarget := false
+	var heritage *ast.NodeList
+	if ast.IsClassDeclaration(n) {
+		heritage = n.AsClassDeclaration().HeritageClauses
+	} else if ast.IsClassExpression(n) {
+		heritage = n.AsClassExpression().HeritageClauses
+	}
+	if heritage != nil {
+		for _, hc := range heritage.Nodes {
+			if hc.AsHeritageClause().Token != ast.KindExtendsKeyword {
+				continue
+			}
+			for _, t := range hc.AsHeritageClause().Types.Nodes {
+				ex := t.AsExpressionWithTypeArguments().Expression
+				if id, lib := e.libIdentifier(ex); lib && id == "EventTarget" {
+					extendsEventTarget = true
+				} else {
+					baseExpr = ex
+				}
+			}
+		}
+	}
+
+	var ctor *ast.Node
+	for _, m := range n.Members() {
+		if ast.IsConstructorDeclaration(m) && m.Body() != nil {
+			ctor = m
+			break
+		}
+	}
+
+	prevThis, hadThis := e.objThis[n]
+	e.objThis[n] = selfVar
+
+	savedLines, savedIndent := e.lines, e.indent
+	e.lines, e.indent = nil, 0
+
+	// Check whether the constructor calls super(...).
+	hasSuperCall := false
+	if ctor != nil {
+		for _, s := range ctor.Body().Statements() {
+			if isSuperCall(s) {
+				hasSuperCall = true
+				break
+			}
+		}
+	}
+
+	// 1) Allocate instance object (EventTarget or plain Object or dynamic base).
+	if extendsEventTarget {
+		e.line("var %s rt.Value = rt.NewEventTargetObject()", selfVar)
+	} else if baseExpr != nil && !hasSuperCall {
+		e.line("var %s rt.Value = rt.CallDynamic(%s)", selfVar, e.coerce(e.expr(baseExpr), Dyn, baseExpr))
+	} else {
+		e.line("var %s rt.Value = rt.NewObject()", selfVar)
+	}
+
+	// 2) Attach instance methods and accessors first so field initializers and
+	// constructor can invoke them via `this.m(...)`.
+	for _, m := range n.Members() {
+		if ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) {
+			continue
+		}
+		if ast.IsMethodDeclaration(m) && m.Body() != nil && m.Name() != nil {
+			key := localMemberKey(e, m.Name())
+			if key == "" {
+				continue
+			}
+			fn := e.functionLiteral(m, nil)
+			e.line("rt.SetProp(%s, %s, %s)", selfVar, key, fn.c)
+		} else if (ast.IsGetAccessorDeclaration(m) || ast.IsSetAccessorDeclaration(m)) && m.Body() != nil && m.Name() != nil {
+			if ast.IsIdentifier(m.Name()) || ast.IsStringLiteral(m.Name()) {
+				e.line("%s.(*rt.Object)%s", selfVar, e.accessorDef(m))
+			}
+		}
+	}
+
+	// 3) Initialize instance property declarations in source order.
+	for _, m := range n.Members() {
+		if !ast.IsPropertyDeclaration(m) || ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) || m.Name() == nil {
+			continue
+		}
+		key := localMemberKey(e, m.Name())
+		if key == "" {
+			continue
+		}
+		if m.Initializer() != nil {
+			e.line("rt.SetProp(%s, %s, %s)", selfVar, key, e.coerce(e.expr(m.Initializer()), Dyn, m.Initializer()))
+		} else {
+			e.line("rt.SetProp(%s, %s, rt.Undefined)", selfVar, key)
+		}
+	}
+
+	// 4) Run constructor body (if declared), unpacking _args through rt.CallDynamic.
+	if ctor != nil {
+		sig := e.signature(ctor)
+		savedBody, savedBodyIndent := e.lines, e.indent
+		savedRet, savedTry := e.returnType, e.tryStack
+		e.lines, e.indent = nil, 1
+		e.returnType = append(e.returnType, "")
+		e.tryStack = nil
+		for _, p := range sig.prologue {
+			e.line("%s", p)
+		}
+		for _, d := range sig.defaults {
+			e.line("var %s %s", d.name, d.typ)
+			if hasPrefix(d.typ, "*rt.Array[") || hasPrefix(d.typ, "*rt.Record[") {
+				e.line("if %s_opt.Ok && %s_opt.V != nil {", d.name, d.name)
+			} else {
+				e.line("if %s_opt.Ok {", d.name)
+			}
+			e.indent++
+			if _, alreadyOpt := isOptType(d.typ); alreadyOpt {
+				e.line("%s = %s_opt", d.name, d.name)
+			} else {
+				e.line("%s = %s_opt.V", d.name, d.name)
+			}
+			e.indent--
+			e.line("} else {")
+			e.indent++
+			e.line("%s = %s", d.name, e.coerce(e.expr(d.init), d.typ, d.init))
+			e.indent--
+			e.line("}")
+		}
+		for _, p := range ctor.Parameters() {
+			if ast.IsParameterPropertyDeclaration(p, ctor) && ast.IsIdentifier(p.Name()) {
+				e.line("rt.SetProp(%s, %s, %s)", selfVar, strconv.Quote(p.Name().Text()), GoName(p.Name().Text()))
+			}
+		}
+		stmts := ctor.Body().Statements()
+		e.predeclareClosures(stmts)
+		for _, s := range stmts {
+			if isSuperCall(s) {
+				call := ast.SkipParentheses(s.Expression())
+				var sargs []*ast.Node
+				if call.Arguments() != nil {
+					sargs = call.Arguments()
+				}
+				if baseExpr != nil {
+					e.line("%s = rt.CallDynamic(%s%s)", selfVar, e.coerce(e.expr(baseExpr), Dyn, baseExpr), commaList(e.variadicArgs(sargs, Dyn, call)))
+				} else {
+					for _, sa := range sargs {
+						e.line("_ = %s", e.coerce(e.expr(sa), Dyn, sa))
+					}
+				}
+				continue
+			}
+			e.statement(s)
+		}
+		ctorLines := e.lines
+		e.lines, e.indent = savedBody, savedBodyIndent
+		e.returnType, e.tryStack = savedRet, savedTry
+		e.line("rt.CallDynamic(func(%s) {", sig.params)
+		e.lines = append(e.lines, ctorLines...)
+		e.line("}, %s...)", argsVar)
+	} else {
+		e.line("_ = %s", argsVar)
+	}
+	e.line("return %s", selfVar)
+
+	ctorBody := strings.Join(e.lines, "\n")
+	e.lines, e.indent = savedLines, savedIndent
+
+	// 5) Attach static fields and methods onto the DynamicClass object.
+	clsVar := e.fresh("cls")
+	if classVar != "" {
+		e.objThis[n] = classVar
+	} else {
+		e.objThis[n] = clsVar
+	}
+	var staticLines []string
+	savedLines, savedIndent = e.lines, e.indent
+	e.lines, e.indent = nil, 0
+	for _, m := range n.Members() {
+		if !ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) || m.Name() == nil {
+			continue
+		}
+		key := localMemberKey(e, m.Name())
+		if key == "" {
+			continue
+		}
+		switch {
+		case ast.IsPropertyDeclaration(m):
+			if m.Initializer() != nil {
+				e.line("rt.SetProp(%s, %s, %s)", clsVar, key, e.coerce(e.expr(m.Initializer()), Dyn, m.Initializer()))
+			} else {
+				e.line("rt.SetProp(%s, %s, rt.Undefined)", clsVar, key)
+			}
+		case ast.IsMethodDeclaration(m) && m.Body() != nil:
+			fn := e.functionLiteral(m, nil)
+			e.line("rt.SetProp(%s, %s, %s)", clsVar, key, fn.c)
+		}
+	}
+	staticLines = e.lines
+	e.lines, e.indent = savedLines, savedIndent
+
+	if hadThis {
+		e.objThis[n] = prevThis
+	} else {
+		delete(e.objThis, n)
+	}
+
+	if len(staticLines) == 0 {
+		return "rt.NewDynamicClass(func(" + argsVar + " ...rt.Value) rt.Value {\n" + ctorBody + "\n})"
+	}
+	return "func() rt.Value {\n" +
+		clsVar + " := rt.NewDynamicClass(func(" + argsVar + " ...rt.Value) rt.Value {\n" + ctorBody + "\n})\n" +
+		strings.Join(staticLines, "\n") + "\n" +
+		"return " + clsVar + "\n}()"
+}
+
+func localMemberKey(e *Emitter, nameNode *ast.Node) string {
+	switch {
+	case ast.IsIdentifier(nameNode), ast.IsStringLiteral(nameNode), ast.IsPrivateIdentifier(nameNode), nameNode.Kind == ast.KindNumericLiteral:
+		return strconv.Quote(nameNode.Text())
+	case ast.IsComputedPropertyName(nameNode):
+		return e.propertyKey(nameNode.AsComputedPropertyName().Expression)
+	}
+	return ""
+}

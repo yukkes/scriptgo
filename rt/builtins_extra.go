@@ -6,8 +6,10 @@ import (
 	"math"
 	"math/big"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -27,6 +29,24 @@ var ObjectPrototype = NewObject(
 	"toString", true,
 	"valueOf", true,
 	"__proto__", true,
+)
+
+// ArrayPrototype represents Array.prototype.
+var ArrayPrototype = NewObject(
+	"constructor", true,
+	"length", 0.0,
+)
+
+// ArrayConstructor represents the global Array value (with .prototype, .isArray, etc.).
+var ArrayConstructor = NewObject(
+	"name", "Array",
+	"prototype", ArrayPrototype,
+	"isArray", func(args ...Value) Value {
+		if len(args) > 0 {
+			return IsArray(args[0])
+		}
+		return false
+	},
 )
 
 // ObjectConstructor represents the global Object value (with .prototype, .keys, etc.).
@@ -86,10 +106,26 @@ func ObjectIs(a, b Value) bool {
 	return StrictEquals(a, b)
 }
 
-// ObjectDefineProperty implements a basic Object.defineProperty(target, prop, descriptor).
+// ObjectDefineProperty implements Object.defineProperty(target, prop, descriptor).
 func ObjectDefineProperty(target Value, prop Value, desc Value) Value {
-	if !IsNullish(desc) && HasProp(desc, "value") {
-		SetProp(target, ToString(prop), GetProp(desc, "value"))
+	if IsNullish(desc) {
+		return target
+	}
+	k := ToString(prop)
+	if HasProp(desc, "value") {
+		SetProp(target, k, GetProp(desc, "value"))
+		return target
+	}
+	if o, ok := target.(*Object); ok && (HasProp(desc, "get") || HasProp(desc, "set")) {
+		var getFn func() Value
+		var setFn func(Value)
+		if g := GetProp(desc, "get"); !IsNullish(g) {
+			getFn = func() Value { return CallDynamic(g) }
+		}
+		if s := GetProp(desc, "set"); !IsNullish(s) {
+			setFn = func(v Value) { CallDynamic(s, v) }
+		}
+		o.DefineAccessor(k, getFn, setFn)
 	}
 	return target
 }
@@ -540,8 +576,39 @@ func (d *DataView) SetBigUint64(offset float64, val *BigInt, littleEndian ...boo
 	}
 }
 
-// ObjectGetPrototypeOf returns Null for plain objects / non-objects.
+var typeProtos sync.Map
+
+func typeProto(t reflect.Type) *Object {
+	if p, ok := typeProtos.Load(t); ok {
+		return p.(*Object)
+	}
+	p, _ := typeProtos.LoadOrStore(t, NewObject())
+	return p.(*Object)
+}
+
+// ObjectGetPrototypeOf implements Object.getPrototypeOf(v).
 func ObjectGetPrototypeOf(v Value) Value {
+	if IsNullish(v) {
+		return Null
+	}
+	switch x := v.(type) {
+	case *Object:
+		if x == ObjectPrototype {
+			return Null
+		}
+		return ObjectPrototype
+	case *Bytes, *Date, *RegExp, *Error, *AbortSignal, *AbortController:
+		return typeProto(reflect.TypeOf(v))
+	}
+	if _, ok := v.(arrayLike); ok {
+		return ArrayPrototype
+	}
+	if _, ok := v.(Methods); ok {
+		return typeProto(reflect.TypeOf(v))
+	}
+	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Pointer && !rv.IsNil() && rv.Elem().Kind() == reflect.Struct {
+		return ObjectPrototype
+	}
 	return Null
 }
 
@@ -618,14 +685,35 @@ func ObjectDefineProperties(target Value, props Value) Value {
 // ObjectIsFrozen implements Object.isFrozen(obj).
 func ObjectIsFrozen(v Value) bool { return false }
 
-// ObjectGetOwnPropertyDescriptors implements Object.getOwnPropertyDescriptors(obj).
 // ObjectGetOwnPropertyDescriptor is Object.getOwnPropertyDescriptor(v, key):
-// a data descriptor of the property's current value, undefined when v has
-// no such property.
+// preserves accessor descriptors on *Object without invoking their getters,
+// returns a data descriptor otherwise, or undefined when v has no such property.
 func ObjectGetOwnPropertyDescriptor(v Value, key Value) Value {
 	k := ToString(key)
 	if IsNullish(v) || !HasProp(v, k) {
 		return Undefined
+	}
+	if o, ok := v.(*Object); ok {
+		if raw, exists := o.props[k]; exists {
+			if acc, isAcc := raw.(*accessorProp); isAcc && !acc.isVar {
+				var getV Value = Undefined
+				var setV Value = Undefined
+				if acc.get != nil {
+					getV = func(...Value) Value { return acc.get() }
+				}
+				if acc.set != nil {
+					setV = func(args ...Value) Value {
+						var arg Value = Undefined
+						if len(args) > 0 {
+							arg = args[0]
+						}
+						acc.set(arg)
+						return Undefined
+					}
+				}
+				return NewObject("get", getV, "set", setV, "enumerable", true, "configurable", true)
+			}
+		}
 	}
 	return NewObject("value", GetProp(v, k), "writable", true, "enumerable", true, "configurable", true)
 }
@@ -633,7 +721,7 @@ func ObjectGetOwnPropertyDescriptor(v Value, key Value) Value {
 func ObjectGetOwnPropertyDescriptors(v Value) *Object {
 	out := NewObject()
 	for _, k := range ObjectKeysAny(v) {
-		out.Put(k, NewObject("value", GetProp(v, k), "writable", true, "enumerable", true, "configurable", true))
+		out.Put(k, ObjectGetOwnPropertyDescriptor(v, k))
 	}
 	return out
 }

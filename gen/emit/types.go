@@ -512,6 +512,10 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		}
 		return "func(" + strings.Join(params, ", ") + ")" + ret
 	}
+	if s := t.Symbol(); s != nil && s.Flags&ast.SymbolFlagsClass != 0 && !m.isLib(s) {
+		// A function-scoped local class (not in plan.classes) is represented dynamically.
+		return Dyn
+	}
 	if m.plan != nil {
 		if st := m.plan.resolveStruct(t, m); st != "" {
 			return "*" + st

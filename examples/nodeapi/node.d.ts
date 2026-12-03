@@ -185,9 +185,36 @@ declare module "node:readline/promises" {
 	export function createInterface(options: { input: unknown; output?: unknown }): Interface;
 }
 
+declare module "node:module" {
+	export class Module {
+		id: string;
+		exports: any;
+		constructor(id: string);
+	}
+	export interface NodeRequire {
+		(id: string): any;
+		cache: Record<string, Module | undefined>;
+	}
+	export function createRequire(filename: string | URL): NodeRequire;
+}
+
+declare module "node:v8" {
+	export function setFlagsFromString(flags: string): void;
+	export function getHeapStatistics(): { used_heap_size: number };
+	export class GCProfiler {
+		start(): void;
+		stop(): { statistics: Array<{ beforeGC: { heapStatistics: { usedHeapSize: number } }; afterGC: { heapStatistics: { usedHeapSize: number } } }> };
+	}
+}
+
+declare module "node:vm" {
+	export function runInNewContext(code: string): any;
+}
+
 declare var process: {
 	env: Record<string, string | undefined>;
 	platform: string;
+	stdin: { on(event: string, listener: (...args: any[]) => void): any };
 	cwd(): string;
 	exit(code?: number): never;
 };

@@ -12,6 +12,9 @@ import * as crypto from "node:crypto";
 import * as zlib from "node:zlib";
 import { Buffer } from "node:buffer";
 import * as cp from "node:child_process";
+import { createRequire, Module } from "node:module";
+import { GCProfiler, getHeapStatistics, setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 
 // ---- node:path ----
 console.log("path.join:", path.join("a", "b", "../c/file.ts"));
@@ -240,3 +243,37 @@ await (async () => {
 	rl.close();
 	console.log("stream-rl", chunks.join(""), got, inp.listenerCount("data"), inp.isPaused());
 })();
+
+// node:module require.cache + Module, process.stdin.on replacement, and node:v8 + node:vm gc.
+{
+	const req = createRequire(import.meta.url);
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "modcache-"));
+	const fakePath = path.join(tmpDir, "fake.cjs");
+	fs.writeFileSync(fakePath, "module.exports = { answer: 0 };");
+	const mod = new Module(fakePath);
+	mod.exports = { answer: 42 };
+	req.cache[fakePath] = mod;
+	const loaded = req(fakePath) as { answer: number };
+	delete req.cache[fakePath];
+	fs.rmSync(tmpDir, { recursive: true, force: true });
+	console.log("module-cache", loaded.answer, req.cache[fakePath] === undefined);
+
+	const prevOn = process.stdin.on;
+	let intercepted = "";
+	process.stdin.on = ((ev: string) => {
+		intercepted = ev;
+		return process.stdin;
+	}) as typeof process.stdin.on;
+	process.stdin.on("data", () => {});
+	process.stdin.on = prevOn;
+	console.log("stdin-on", intercepted);
+
+	setFlagsFromString("--expose-gc");
+	const gc = runInNewContext("gc") as () => void;
+	gc();
+	const profiler = new GCProfiler();
+	profiler.start();
+	const used = getHeapStatistics().used_heap_size;
+	const profile = profiler.stop();
+	console.log("v8-gc", used > 0, Array.isArray(profile.statistics));
+}

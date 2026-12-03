@@ -19,6 +19,7 @@ type StreamWriter struct {
 	*nodeevents.EventEmitter
 	f              *os.File
 	write          rt.Value
+	on             rt.Value
 	Fd             float64
 	Columns        float64
 	Rows           float64
@@ -43,6 +44,15 @@ func newStreamWriter(f *os.File) *StreamWriter {
 		return s.rawWrite(args[0], args[1:]...)
 	}
 	return s
+}
+
+func (s *StreamWriter) onFunc() rt.Value {
+	if s.on == nil {
+		s.on = func(args ...rt.Value) rt.Value {
+			return s.rawOn(argStr(args, 0), argVal(args, 1))
+		}
+	}
+	return s.on
 }
 
 // rawWrite writes chunk to the file and calls a trailing callback, like
@@ -75,6 +85,8 @@ func (s *StreamWriter) GetField(name string) (rt.Value, bool) {
 	switch name {
 	case "write":
 		return s.write, true
+	case "on":
+		return s.onFunc(), true
 	case "fd":
 		return s.Fd, true
 	case "columns":
@@ -95,6 +107,8 @@ func (s *StreamWriter) SetField(name string, v rt.Value) bool {
 	switch name {
 	case "write":
 		s.write = v
+	case "on":
+		s.on = v
 	case "isTTY":
 		// Tests set it (Object.defineProperty(process.stdout, "isTTY", ...)).
 		s.IsTTY = rt.Truthy(v)
@@ -109,14 +123,16 @@ func (s *StreamWriter) SetField(name string, v rt.Value) bool {
 }
 
 func (s *StreamWriter) HasMethod(name string) bool {
-	return name == "write" || s.EventEmitter.HasMethod(name)
+	return name == "write" || name == "on" || s.EventEmitter.HasMethod(name)
 }
 
 func (s *StreamWriter) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
 	switch name {
 	case "write":
 		return rt.CallDynamic(s.write, args...), true
-	case "on", "addListener":
+	case "on":
+		return rt.CallDynamic(s.onFunc(), args...), true
+	case "addListener":
 		return s.On(argStr(args, 0), argVal(args, 1)), true
 	case "once":
 		return s.Once(argStr(args, 0), argVal(args, 1)), true
@@ -158,7 +174,9 @@ func (s *StreamReader) HasMethod(name string) bool {
 
 func (s *StreamReader) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
 	switch name {
-	case "on", "addListener":
+	case "on":
+		return rt.CallDynamic(s.onFunc(), args...), true
+	case "addListener":
 		return s.On(argStr(args, 0), argVal(args, 1)), true
 	case "once":
 		return s.Once(argStr(args, 0), argVal(args, 1)), true
@@ -192,12 +210,19 @@ func (s *StreamWriter) GetWindowSize() *rt.Array[float64] {
 }
 
 // The EventEmitter methods return the stream so calls chain.
-func (s *StreamWriter) On(event string, fn rt.Value) *StreamWriter {
+func (s *StreamWriter) rawOn(event string, fn rt.Value) *StreamWriter {
 	s.EventEmitter.On(event, fn)
 	if event == "resize" {
 		watchResize()
 	}
 	return s
+}
+func (s *StreamWriter) On(event string, fn rt.Value) *StreamWriter {
+	if s.on != nil {
+		rt.CallDynamic(s.on, event, fn)
+		return s
+	}
+	return s.rawOn(event, fn)
 }
 func (s *StreamWriter) Once(event string, fn rt.Value) *StreamWriter {
 	s.EventEmitter.Once(event, fn)
@@ -246,6 +271,7 @@ func watchResize() {
 type StreamReader struct {
 	*nodeevents.EventEmitter
 	f        *os.File
+	on       rt.Value
 	Fd       float64
 	IsTTY    bool
 	IsRaw    bool
@@ -266,6 +292,15 @@ func newStreamReader(f *os.File) *StreamReader {
 		Fd:           float64(f.Fd()),
 		IsTTY:        term.IsTerminal(int(f.Fd())),
 	}
+}
+
+func (s *StreamReader) onFunc() rt.Value {
+	if s.on == nil {
+		s.on = func(args ...rt.Value) rt.Value {
+			return s.rawOn(argStr(args, 0), argVal(args, 1))
+		}
+	}
+	return s.on
 }
 
 // SetRawMode switches the terminal in or out of raw mode.
@@ -319,12 +354,19 @@ func (s *StreamReader) Pause() *StreamReader {
 func (s *StreamReader) Ref() *StreamReader   { return s }
 func (s *StreamReader) Unref() *StreamReader { return s }
 
-func (s *StreamReader) On(event string, fn rt.Value) *StreamReader {
+func (s *StreamReader) rawOn(event string, fn rt.Value) *StreamReader {
 	s.EventEmitter.On(event, fn)
 	if event == "data" || event == "readable" {
 		s.Resume()
 	}
 	return s
+}
+func (s *StreamReader) On(event string, fn rt.Value) *StreamReader {
+	if s.on != nil {
+		rt.CallDynamic(s.on, event, fn)
+		return s
+	}
+	return s.rawOn(event, fn)
 }
 func (s *StreamReader) AddListener(event string, fn rt.Value) *StreamReader { return s.On(event, fn) }
 func (s *StreamReader) Once(event string, fn rt.Value) *StreamReader {
@@ -393,6 +435,8 @@ func (s *StreamReader) deliver(data []byte) {
 
 func (s *StreamReader) GetField(name string) (rt.Value, bool) {
 	switch name {
+	case "on":
+		return s.onFunc(), true
 	case "fd":
 		return s.Fd, true
 	case "isTTY":
@@ -402,7 +446,17 @@ func (s *StreamReader) GetField(name string) (rt.Value, bool) {
 	}
 	return nil, false
 }
-func (s *StreamReader) SetField(string, rt.Value) bool { return false }
+func (s *StreamReader) SetField(name string, v rt.Value) bool {
+	switch name {
+	case "on":
+		s.on = v
+	case "isTTY":
+		s.IsTTY = rt.Truthy(v)
+	default:
+		return false
+	}
+	return true
+}
 
 var (
 	restoreMu  sync.Mutex

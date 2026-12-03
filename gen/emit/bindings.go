@@ -237,7 +237,7 @@ func defaultNodeBindings() map[string]*BindingSpec {
 			Types:    map[string]string{"Stats": "*Stats"},
 			RetTypes: map[string]string{"readFile": "*rt.Promise[rt.Value]", "readdir": "*rt.Promise[rt.Value]", "open": "*rt.Promise[rt.Value]", "mkdir": "*rt.Promise[rt.Value]"},
 		},
-		"process": {Package: "scriptgo/rt/node/process", DynamicMembers: []string{"write"}},
+		"process": {Package: "scriptgo/rt/node/process", DynamicMembers: []string{"write", "on"}},
 		"child_process": {
 			Package: "scriptgo/rt/node/childprocess",
 			Types:   map[string]string{"ChildProcess": "*ChildProcess", "SpawnSyncResult": "*SpawnSyncResult", "SpawnSyncReturns": "*SpawnSyncResult"},
@@ -255,7 +255,7 @@ func defaultNodeBindings() map[string]*BindingSpec {
 		"http":          {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
 		"https":         {Package: "scriptgo/rt/node/http", Types: map[string]string{"Server": "*Server", "IncomingMessage": "*IncomingMessage", "ServerResponse": "*ServerResponse"}},
 		"buffer":        {Package: "scriptgo/rt/node/buffer", Types: map[string]string{"Buffer": "*rt.Bytes"}},
-		"module":        {Package: "scriptgo/rt/node/module", Types: map[string]string{"RequireFunc": "*RequireFunc"}},
+		"module":        {Package: "scriptgo/rt/node/module", Types: map[string]string{"RequireFunc": "*RequireFunc", "Module": "*Module"}},
 		"perf_hooks":    {Package: "scriptgo/rt/node/perfhooks"},
 		"assert/strict": {Package: "scriptgo/rt/node/assertstrict"},
 		"assert":        {Package: "scriptgo/rt/node/assert", Dynamic: []string{"strict"}},
@@ -268,6 +268,8 @@ func defaultNodeBindings() map[string]*BindingSpec {
 		"readline/promises": {Package: "scriptgo/rt/node/readlinepromises", Types: map[string]string{"Interface": "*Interface"}},
 		"stream/promises":   {Package: "scriptgo/rt/node/streampromises"},
 		"worker_threads":    {Package: "scriptgo/rt/node/workerthreads", Types: map[string]string{"Worker": "*Worker"}},
+		"v8":                {Package: "scriptgo/rt/node/v8", Types: map[string]string{"GCProfiler": "*GCProfiler"}, Dynamic: []string{"getHeapStatistics"}, DynamicMembers: []string{"stop"}},
+		"vm":                {Package: "scriptgo/rt/node/vm", Dynamic: []string{"runInNewContext"}},
 	}
 	out := map[string]*BindingSpec{}
 	for name, spec := range specs {

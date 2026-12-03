@@ -27,3 +27,11 @@ function pairs(list: number[][]): string {
   return out.join(" ");
 }
 console.log(pairs([[1, 2], [30, 40]]));
+
+{
+  const makeSelfRef = (cb: () => void) => ({ runner: { ping: () => "pong" }, trigger: cb });
+  const results: string[] = [];
+  const { runner, trigger } = makeSelfRef(() => { results.push(runner.ping()); });
+  trigger();
+  console.log("selfref", results.join(","));
+}

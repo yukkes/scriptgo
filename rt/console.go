@@ -66,8 +66,9 @@ func NewObject(kv ...Value) *Object {
 
 // accessorProp is an accessor property (get/set in an object literal).
 type accessorProp struct {
-	get func() Value
-	set func(Value)
+	get   func() Value
+	set   func(Value)
+	isVar bool // Go-backed data property (e.g. process.platform): exposes {value} descriptor
 }
 
 // Get reads a property; a missing one is undefined. An accessor property
@@ -115,6 +116,16 @@ func (o *Object) DefineAccessor(k string, get func() Value, set func(Value)) *Ob
 		o.keys = append(o.keys, k)
 	}
 	o.props[k] = &accessorProp{get: get, set: set}
+	return o
+}
+
+// DefineVar defines a Go-backed data property (like process.platform): reads and
+// writes go through get/set, while Object.getOwnPropertyDescriptor sees a data descriptor.
+func (o *Object) DefineVar(k string, get func() Value, set func(Value)) *Object {
+	if _, ok := o.props[k]; !ok {
+		o.keys = append(o.keys, k)
+	}
+	o.props[k] = &accessorProp{get: get, set: set, isVar: true}
 	return o
 }
 

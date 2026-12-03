@@ -451,7 +451,7 @@ func (e *Emitter) missingElementLocal(d *ast.Node) bool {
 	switch {
 	case ast.IsElementAccessExpression(init):
 		obj = init.Expression()
-		if t := e.m.goType(e.typeOf(obj)); !hasPrefix(t, "*rt.Record[") && !hasPrefix(t, "*rt.Array[") && t != Dyn {
+		if t := e.m.goType(e.typeOf(obj)); !hasPrefix(t, "*rt.Record[") && !hasPrefix(t, "*rt.Array[") && t != Dyn && t != "string" {
 			// (a dynamic object too: a regular expression's match, whose
 			// groups TypeScript types as string, may hold undefined)
 			return false

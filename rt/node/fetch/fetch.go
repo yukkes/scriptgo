@@ -476,7 +476,7 @@ func (r *Response) BodyStream() *rt.AsyncGenerator[*rt.Bytes] {
 }
 
 func (r *Response) newBodyStream() *rt.AsyncGenerator[*rt.Bytes] {
-	return rt.NewAsyncGenerator(func(yield func(*rt.Bytes)) {
+	g := rt.NewAsyncGenerator(func(yield func(*rt.Bytes)) {
 		if r.rawBody == nil {
 			return
 		}
@@ -499,6 +499,12 @@ func (r *Response) newBodyStream() *rt.AsyncGenerator[*rt.Bytes] {
 			yield(chunk)
 		}
 	})
+	g.SetOnCancel(func(_ ...rt.Value) {
+		if r.rawBody != nil {
+			_ = r.rawBody.Close()
+		}
+	})
+	return g
 }
 
 // Fetch performs an HTTP request off the JS event loop via rt.Async.
