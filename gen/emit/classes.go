@@ -464,6 +464,13 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	}
 	// Wire cross-package polymorphic dispatch (e.g. CustomEditor -> Editor.self).
 	bindBoundBaseSelf := func() {
+		if base == nil && boundBase != nil && boundBase.goType == "*rt.Error" {
+			if hier {
+				e.line("this.%s.SetOuter(this.self)", boundBaseField)
+			} else {
+				e.line("this.%s.SetOuter(this)", boundBaseField)
+			}
+		}
 		if base != nil || boundBase == nil || boundBase.spec == nil || !strings.HasPrefix(boundBase.spec.Alias, "ws_") {
 			return
 		}
@@ -1323,10 +1330,10 @@ func (e *Emitter) localClassExpr(n *ast.Node, classVar string) string {
 	if ctor != nil {
 		sig := e.signature(ctor)
 		savedBody, savedBodyIndent := e.lines, e.indent
-		savedRet, savedTry := e.returnType, e.tryStack
+		savedRet, savedTry, savedIters := e.returnType, e.tryStack, e.openIters
 		e.lines, e.indent = nil, 1
 		e.returnType = append(e.returnType, "")
-		e.tryStack = nil
+		e.tryStack, e.openIters = nil, nil
 		for _, p := range sig.prologue {
 			e.line("%s", p)
 		}
@@ -1377,7 +1384,7 @@ func (e *Emitter) localClassExpr(n *ast.Node, classVar string) string {
 		}
 		ctorLines := e.lines
 		e.lines, e.indent = savedBody, savedBodyIndent
-		e.returnType, e.tryStack = savedRet, savedTry
+		e.returnType, e.tryStack, e.openIters = savedRet, savedTry, savedIters
 		e.line("rt.CallDynamic(func(%s) {", sig.params)
 		e.lines = append(e.lines, ctorLines...)
 		e.line("}, %s...)", argsVar)

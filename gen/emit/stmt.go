@@ -427,6 +427,7 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 			el := src.t[len("*rt.AsyncGenerator[") : len(src.t)-1]
 			g, r := e.fresh("g"), e.fresh("r")
 			e.line("%s := %s", g, src.c)
+			e.line("defer rt.CloseOnThrow(&%s)", g)
 			e.line("for {")
 			e.line("\t%s := rt.Await(%s.Next())", r, g)
 			e.line("\tif %s.Done {", r)
@@ -443,10 +444,13 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 				e.indent--
 			}
 			e.enterLoop(true)
+			e.pushIter(g + ".CloseIfOpen()")
 			e.body(fo.Statement)
+			e.popIter()
 			e.leaveLoop(true)
 			e.line("}")
 			e.line("%s.CloseIfOpen()", g)
+			e.line("%s = nil", g)
 			return
 		}
 		if hasPrefix(src.t, "*rt.Array[") {
@@ -478,6 +482,7 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 		if src.t == "*node_readline.Interface" {
 			g, r := e.fresh("g"), e.fresh("r")
 			e.line("%s := %s.Lines()", g, src.c)
+			e.line("defer rt.CloseOnThrow(&%s)", g)
 			e.line("for {")
 			e.line("\t%s := rt.Await(%s.Next())", r, g)
 			e.line("\tif %s.Done {", r)
@@ -494,10 +499,13 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 				e.indent--
 			}
 			e.enterLoop(true)
+			e.pushIter(g + ".CloseIfOpen()")
 			e.body(fo.Statement)
+			e.popIter()
 			e.leaveLoop(true)
 			e.line("}")
 			e.line("%s.CloseIfOpen()", g)
+			e.line("%s = nil", g)
 			return
 		}
 		// Any other async iterable: a class with [Symbol.asyncIterator] or a
@@ -505,6 +513,7 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 		// as in JS); other values through rt.AsyncIterValues.
 		g, r, ok := e.fresh("g"), e.fresh("r"), e.fresh("ok")
 		e.line("%s := rt.AsyncIterOf(%s)", g, src.c)
+		e.line("defer rt.CloseOnThrow(&%s)", g)
 		e.line("for {")
 		e.line("\t%s, %s := rt.IterNext(%s)", r, ok, g)
 		e.line("\tif !%s {", ok)
@@ -525,16 +534,20 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 			e.indent--
 		}
 		e.enterLoop(true)
+		e.pushIter("rt.IterClose(" + g + ")")
 		e.body(fo.Statement)
+		e.popIter()
 		e.leaveLoop(true)
 		e.line("}")
 		e.line("rt.IterClose(%s)", g)
+		e.line("%s = nil", g)
 		return
 	}
 	if hasPrefix(src.t, "*rt.Generator[") {
 		el := src.t[len("*rt.Generator[") : len(src.t)-1]
 		g, r := e.fresh("g"), e.fresh("r")
 		e.line("%s := %s", g, src.c)
+		e.line("defer rt.CloseOnThrow(&%s)", g)
 		e.line("for {")
 		e.line("\t%s := %s.Next()", r, g)
 		e.line("\tif %s.Done {", r)
@@ -551,10 +564,13 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 			e.indent--
 		}
 		e.enterLoop(true)
+		e.pushIter(g + ".Close()")
 		e.body(fo.Statement)
+		e.popIter()
 		e.leaveLoop(true)
 		e.line("}")
 		e.line("%s.Close()", g)
+		e.line("%s = nil", g)
 		return
 	}
 	switch {
@@ -758,7 +774,46 @@ func (e *Emitter) returnExpr(v expr, x, n *ast.Node, ret string) string {
 	return e.coerce(adoptPromise(v, ret), ret, x)
 }
 
+// openIter is the iterator of an enclosing for-of loop: close is the Go
+// statement that closes it; tryDepth is the try nesting it was opened at.
+type openIter struct {
+	close    string
+	tryDepth int
+}
+
+func (e *Emitter) pushIter(close string) {
+	e.openIters = append(e.openIters, openIter{close, len(e.tryStack)})
+}
+
+func (e *Emitter) popIter() { e.openIters = e.openIters[:len(e.openIters)-1] }
+
+// closingIters are the statements a return here runs after evaluating its
+// value: closing the iterators of the for-of loops it leaves inside the
+// innermost try (those outside it close when the try passes the return on).
+func (e *Emitter) closingIters() []string {
+	var out []string
+	for i := len(e.openIters) - 1; i >= 0 && e.openIters[i].tryDepth == len(e.tryStack); i-- {
+		out = append(out, e.openIters[i].close)
+	}
+	return out
+}
+
 func (e *Emitter) emitReturnValue(val string) {
+	if closes := e.closingIters(); len(closes) > 0 {
+		if len(e.tryStack) == 0 && val != "" && !isGoIdent(val) {
+			tmp := e.fresh("rv")
+			e.line("%s := %s", tmp, val)
+			val = tmp
+		} else if len(e.tryStack) > 0 {
+			if ctx := e.tryStack[len(e.tryStack)-1]; val != "" && ctx.retVar != "" {
+				e.line("%s = %s", ctx.retVar, val)
+				val = ""
+			}
+		}
+		for _, c := range closes {
+			e.line("%s", c)
+		}
+	}
 	if len(e.tryStack) > 0 {
 		ctx := e.tryStack[len(e.tryStack)-1]
 		if val != "" && ctx.retVar != "" {

@@ -116,3 +116,62 @@ func GlobalObject(name string) *Object {
 	globalObjects[name] = o
 	return o
 }
+
+var globalThisSpied bool
+
+// GlobalThisSpied is globalThis in a program that replaces one of its
+// timer functions (vi.spyOn(globalThis, "setTimeout")): the functions are
+// accessors there, reading the replacement or the built-in.
+func GlobalThisSpied() *Object {
+	if globalThisSpied {
+		return GlobalThis
+	}
+	globalThisSpied = true
+	fn := func(args []Value, i int) func() {
+		if i < len(args) {
+			f := args[i]
+			rest := []Value{}
+			if len(args) > i+2 {
+				rest = args[i+2:]
+			}
+			return func() { CallDynamic(f, rest...) }
+		}
+		return func() {}
+	}
+	delay := func(args []Value) []float64 {
+		if len(args) > 1 && args[1] != Undefined {
+			return []float64{ToNumber(args[1])}
+		}
+		return nil
+	}
+	id := func(args []Value) float64 { return num(args, 0) }
+	members := map[string]func(args ...Value) Value{
+		"setTimeout":  func(args ...Value) Value { return SetTimeout(fn(args, 0), delay(args)...) },
+		"setInterval": func(args ...Value) Value { return SetInterval(fn(args, 0), delay(args)...) },
+		"setImmediate": func(args ...Value) Value {
+			if len(args) == 0 {
+				return SetImmediate(func() {})
+			}
+			f, rest := args[0], args[1:]
+			return SetImmediate(func() { CallDynamic(f, rest...) })
+		},
+		"clearTimeout":   func(args ...Value) Value { ClearTimeout(id(args)); return Undefined },
+		"clearInterval":  func(args ...Value) Value { ClearInterval(id(args)); return Undefined },
+		"clearImmediate": func(args ...Value) Value { ClearImmediate(id(args)); return Undefined },
+	}
+	names := make([]string, 0, len(members))
+	for m := range members {
+		names = append(names, m)
+	}
+	sort.Strings(names)
+	for _, m := range names {
+		key, impl := "globalThis."+m, members[m]
+		GlobalThis.DefineAccessor(m, func() Value {
+			if v := globalOverrides[key]; v != nil {
+				return v
+			}
+			return impl
+		}, func(v Value) { globalOverrides[key] = v })
+	}
+	return GlobalThis
+}

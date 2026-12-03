@@ -41,6 +41,11 @@ func As[T any](v Value) T {
 		if t, ok := any(e).(T); ok {
 			return t
 		}
+		if e.outer != nil {
+			if t, ok := e.outer.(T); ok {
+				return t
+			}
+		}
 	}
 	if f, ok := asFunc[T](v); ok {
 		return f

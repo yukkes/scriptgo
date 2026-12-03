@@ -89,6 +89,9 @@ type Emitter struct {
 	topLevel     map[*ast.Symbol]bool
 	returnType   []string
 	tryStack     []*tryCtx
+	// openIters are the iterators of the enclosing for-of loops of the
+	// function being emitted, innermost last: a return closes them.
+	openIters []openIter
 	genYieldType string
 	genAsync     bool
 	tmp          int
@@ -904,8 +907,8 @@ func (e *Emitter) paramPrologue(sig signature) {
 func (e *Emitter) functionBody(body *ast.Node, sig signature) {
 	ret := sig.ret
 	e.returnType = append(e.returnType, ret)
-	savedTry := e.tryStack
-	e.tryStack = nil
+	savedTry, savedIters := e.tryStack, e.openIters
+	e.tryStack, e.openIters = nil, nil
 	e.indent++
 	e.paramPrologue(sig)
 	e.predeclareClosures(body.Statements())
@@ -917,7 +920,7 @@ func (e *Emitter) functionBody(body *ast.Node, sig signature) {
 		e.line("return %s", zeroOf(ret))
 	}
 	e.indent--
-	e.tryStack = savedTry
+	e.tryStack, e.openIters = savedTry, savedIters
 	e.returnType = e.returnType[:len(e.returnType)-1]
 }
 

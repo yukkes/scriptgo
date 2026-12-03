@@ -73,6 +73,30 @@ const def = zlib.deflateSync(src);
 const inf = zlib.inflateSync(def);
 console.log("deflate roundtrip:", new TextDecoder().decode(inf) === src);
 console.log("buffer:", Buffer.byteLength("日本語"), Buffer.isBuffer(Buffer.from("x")));
+const zst = zlib.zstdCompressSync(src, { params: { [zlib.constants.ZSTD_c_compressionLevel]: 3 } });
+console.log("zstd roundtrip:", new TextDecoder().decode(zlib.zstdDecompressSync(zst)) === src);
+console.log("zstd empty:", zlib.zstdDecompressSync(zlib.zstdCompressSync("")).length);
+// process.getBuiltinModule finds a linked built-in, and no other.
+const builtinZlib = process.getBuiltinModule("node:zlib") as typeof zlib | undefined;
+console.log("getBuiltinModule:", typeof builtinZlib?.zstdCompressSync, builtinZlib?.constants.ZSTD_c_compressionLevel, process.getBuiltinModule("node:no-such-module"), typeof process.versions.node);
+
+// ---- ReadableStream: reader.cancel(reason) reaches the source's cancel ----
+async function testStreamCancel(): Promise<void> {
+	let cancelReason: unknown = "not cancelled";
+	const stream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(new TextEncoder().encode("first"));
+		},
+		cancel(reason) {
+			cancelReason = reason;
+		},
+	});
+	const reader = stream.getReader();
+	console.log("stream first:", new TextDecoder().decode((await reader.read()).value));
+	const pending = reader.read();
+	await reader.cancel("stop");
+	console.log("stream cancel:", cancelReason, (await pending).done);
+}
 
 // ---- node:child_process ----
 const out = cp.execFileSync("echo", ["hello", "child"], { encoding: "utf8" });
@@ -106,6 +130,7 @@ async function testFS(): Promise<void> {
 }
 
 await testFS();
+await testStreamCancel();
 
 // readline/promises over a stream: an answer, an answer just before EOF,
 // and a question cancelled through its signal.

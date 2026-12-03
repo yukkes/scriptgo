@@ -533,27 +533,27 @@ func (e *Emitter) call(n *ast.Node) expr {
 				}
 			}
 		}
-			if spec := e.plan.isBoundType(obj.t); spec != nil {
-				e.useAlias(spec.Alias, spec.Package)
-				sig := e.c.GetResolvedSignature(n)
-				rtT := retType(sig, "")
-				if strings.HasPrefix(spec.Alias, "ws_") && sig != nil && sig.Declaration() != nil && len(sig.Declaration().TypeParameters()) > 0 {
-					savedErase := e.m.eraseTypeParams
-					e.m.eraseTypeParams = true
-					if dsig := e.c.GetSignatureFromDeclaration(sig.Declaration()); dsig != nil {
-						if et := e.m.goType(e.c.GetReturnTypeOfSignature(dsig)); et != "" {
-							rtT = et
-						}
+		if spec := e.plan.isBoundType(obj.t); spec != nil {
+			e.useAlias(spec.Alias, spec.Package)
+			sig := e.c.GetResolvedSignature(n)
+			rtT := retType(sig, "")
+			if strings.HasPrefix(spec.Alias, "ws_") && sig != nil && sig.Declaration() != nil && len(sig.Declaration().TypeParameters()) > 0 {
+				savedErase := e.m.eraseTypeParams
+				e.m.eraseTypeParams = true
+				if dsig := e.c.GetSignatureFromDeclaration(sig.Declaration()); dsig != nil {
+					if et := e.m.goType(e.c.GetReturnTypeOfSignature(dsig)); et != "" {
+						rtT = et
 					}
-					e.m.eraseTypeParams = savedErase
 				}
-				if rtOverride, ok := spec.RetTypes[method]; ok {
-					rtT = rtOverride
-				} else if spec.dynSet[method] {
-					rtT = Dyn
-				}
-				return expr{c: obj.c + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}
+				e.m.eraseTypeParams = savedErase
 			}
+			if rtOverride, ok := spec.RetTypes[method]; ok {
+				rtT = rtOverride
+			} else if spec.dynSet[method] {
+				rtT = Dyn
+			}
+			return expr{c: obj.c + "." + GoExportName(method) + "(" + e.boundArguments(args, sig, n) + ")", t: rtT}
+		}
 		if hasPrefix(obj.t, "*rt.Record[") {
 			valT := obj.t[len("*rt.Record[") : len(obj.t)-1]
 			if hasPrefix(valT, "func(") {
@@ -1412,6 +1412,24 @@ func (e *Emitter) callback(arg *ast.Node, paramTypes []string, retType string) s
 
 func (e *Emitter) globalFunction(name string, args []*ast.Node, n *ast.Node) expr {
 	a := func(i int) expr { return e.expr(args[i]) }
+	if e.plan.spiedGlobal("globalThis", name) && !e.inGlobalSpy {
+		// A global function replaced on globalThis (vi.spyOn(globalThis,
+		// "setTimeout")): the replacement when there is one, else the built-in.
+		e.inGlobalSpy = true
+		impl := e.globalFunction(name, args, n)
+		e.inGlobalSpy = false
+		t := impl.t
+		call := "rt.CallDynamic(_f"
+		for _, x := range args {
+			call += ", " + e.coerce(e.expr(x), Dyn, x)
+		}
+		call += ")"
+		if t == "" {
+			return expr{c: "func() { if _f := rt.GlobalOverride(" + strconv.Quote("globalThis."+name) + "); _f != nil { " + call + "; return }; " + impl.c + " }()"}
+		}
+		return expr{c: "func() " + t + " { if _f := rt.GlobalOverride(" + strconv.Quote("globalThis."+name) + "); _f != nil { return " +
+			e.coerce(expr{c: call, t: Dyn}, t, n) + " }; return " + impl.c + " }()", t: t}
+	}
 	switch name {
 	case "String":
 		if len(args) == 0 {

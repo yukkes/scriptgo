@@ -40,9 +40,14 @@ func PrependListener(event string, fn rt.Value) rt.Value {
 	return rt.Undefined
 }
 
-// GetBuiltinModule is process.getBuiltinModule: built-in modules are
-// compiled in, so the dynamic lookup finds none.
-func GetBuiltinModule(string) rt.Value { return rt.Undefined }
+// GetBuiltinModule is process.getBuiltinModule(id): the module object of a
+// Node built-in the program links, else undefined.
+func GetBuiltinModule(id string) rt.Value {
+	if m, ok := rt.BuiltinModule(id); ok {
+		return m
+	}
+	return rt.Undefined
+}
 
 // Emit is process.emit.
 // ListenerCount is process.listenerCount(event).

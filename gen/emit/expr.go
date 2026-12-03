@@ -699,6 +699,9 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		return expr{c: "rt.Reflect", t: Dyn}
 	}
 	if (n.Text() == "globalThis" || n.Text() == "global") && (e.isLib(s) || s == nil || len(s.Declarations) == 0) {
+		if e.plan.spiedGlobalObject("globalThis") {
+			return expr{c: "rt.Value(rt.GlobalThisSpied())", t: Dyn}
+		}
 		return expr{c: "rt.GlobalThis", t: Dyn}
 	}
 	if n.Text() == "crypto" && e.isLib(s) {
@@ -1234,6 +1237,10 @@ func (e *Emitter) binary(n *ast.Node) expr {
 		e.fail(n, "in on "+obj.t)
 	case ast.KindInstanceOfKeyword:
 		v := e.expr(be.Left)
+		if v.t == "*rt.Error" {
+			// A subclass instance held as a plain Error is checked as itself.
+			v = expr{c: "rt.ErrorOuter(" + v.c + ")", t: Dyn}
+		}
 		if ast.IsPropertyAccessExpression(be.Right) && ast.IsIdentifier(be.Right.Expression()) {
 			if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(be.Right.Expression())]; ok && (ref.isNamespace || ref.isDefault) {
 				e.useAlias(ref.spec.Alias, ref.spec.Package)
@@ -1775,8 +1782,8 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 	if ast.IsBlock(body) {
 		e.emitFuncBody(n, body, sig)
 	} else {
-		savedTry := e.tryStack
-		e.tryStack = nil
+		savedTry, savedIters := e.tryStack, e.openIters
+		e.tryStack, e.openIters = nil, nil
 		if isAsync {
 			inner := Dyn
 			if hasPrefix(sig.ret, "*rt.Promise[") && strings.HasSuffix(sig.ret, "]") {
@@ -1819,7 +1826,7 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 			e.indent--
 			e.returnType = e.returnType[:len(e.returnType)-1]
 		}
-		e.tryStack = savedTry
+		e.tryStack, e.openIters = savedTry, savedIters
 	}
 	inner := e.lines
 	e.lines, e.indent = saved, indent

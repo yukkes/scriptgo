@@ -62,3 +62,19 @@ console.log(hasConfig("/definitely/not/here"));
 	console.log(AbortSignal.timeout(1000).aborted, made.length);
 }
 console.log(AbortSignal.name, new AbortController().signal instanceof AbortSignal);
+
+// A global function replaced on globalThis (vi.spyOn(globalThis,
+// "setTimeout")): calls anywhere in the program go through the replacement,
+// which here records the delay and calls the original.
+{
+	const delays: number[] = [];
+	const realSetTimeout = globalThis.setTimeout;
+	mock.method(globalThis, "setTimeout", (fn: () => void, ms?: number) => {
+		delays.push(ms ?? 0);
+		return realSetTimeout(fn, ms);
+	});
+	setTimeout(() => console.log("spied timer fired", delays.join(",")), 5);
+	setTimeout(() => {}, 1);
+	mock.restoreAll();
+	setTimeout(() => console.log("after restore", delays.join(",")), 10);
+}

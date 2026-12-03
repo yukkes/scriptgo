@@ -499,8 +499,10 @@ func (r *Response) newBodyStream() *rt.AsyncGenerator[*rt.Bytes] {
 			yield(chunk)
 		}
 	})
-	g.SetOnCancel(func(_ ...rt.Value) {
-		if r.rawBody != nil {
+	g.SetOnCancel(func(reason ...rt.Value) {
+		if rs, ok := r.rawBody.(*ReadableStream); ok {
+			rs.Cancel(reason...)
+		} else if r.rawBody != nil {
 			_ = r.rawBody.Close()
 		}
 	})

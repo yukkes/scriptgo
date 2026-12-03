@@ -382,7 +382,11 @@ func (g *AsyncGenerator[T]) nextDyn() (Value, bool) {
 	return r.Value, true
 }
 
-func (g *AsyncGenerator[T]) closeDyn() { g.CloseIfOpen() }
+func (g *AsyncGenerator[T]) closeDyn() {
+	if g != nil {
+		g.CloseIfOpen()
+	}
+}
 
 // CloseIfOpen ends a for await loop: an iterator left early (break) is
 // closed and awaited; a finished one is left alone, as in JS, where return()
@@ -416,7 +420,7 @@ func (g *Generator[T]) nextDyn() (Value, bool) {
 }
 
 func (g *Generator[T]) closeDyn() {
-	if !g.done {
+	if g != nil && !g.done {
 		g.Close()
 	}
 }
@@ -532,4 +536,22 @@ func (g *Generator[T]) CallMethod(name string, args ...Value) (Value, bool) {
 		return NewObject("value", Undefined, "done", true), true
 	}
 	return nil, false
+}
+
+// CloseOnThrow, deferred by a for-of loop over an iterator, closes the
+// iterator when the loop body throws, as JS calls its return() then; the
+// exception goes on (one the close throws is dropped, as in JS). The loop
+// sets *it to nil once it is past the loop.
+func CloseOnThrow[I DynIter](it *I) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	if any(*it) != nil {
+		func() {
+			defer func() { _ = recover() }()
+			(*it).closeDyn()
+		}()
+	}
+	panic(r)
 }

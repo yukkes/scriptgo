@@ -160,16 +160,39 @@ func (s *ReadableStream) Read(p []byte) (int, error) {
 
 // Close cancels a stream that was not read to its end (source.cancel).
 func (s *ReadableStream) Close() error {
+	s.cancel(rt.Undefined, false)
+	return nil
+}
+
+// cancel ends the stream, discarding what is queued, and calls
+// source.cancel(reason) unless the stream had already ended: right away
+// when called on the JS thread (reader.cancel()), else posted to it.
+func (s *ReadableStream) cancel(reason rt.Value, onJS bool) {
 	s.mu.Lock()
 	end := s.closed && len(s.queue) == 0 || s.err != nil || s.done
 	s.done = true
 	s.queue = nil
 	s.cond.Broadcast()
 	s.mu.Unlock()
-	if !end && s.hasCan {
-		rt.Post(func() { rt.CallMethod(s.source, "cancel", rt.Undefined) })
+	if end || !s.hasCan {
+		return
 	}
-	return nil
+	call := func() { rt.CallMethod(s.source, "cancel", reason) }
+	if onJS {
+		call()
+	} else {
+		rt.Post(call)
+	}
+}
+
+// Cancel is the JS-thread cancel of a reader of the stream
+// (reader.cancel(reason)).
+func (s *ReadableStream) Cancel(reason ...rt.Value) {
+	r := rt.Value(rt.Undefined)
+	if len(reason) > 0 {
+		r = reason[0]
+	}
+	s.cancel(r, true)
 }
 
 // chunks is the stream as an async generator of its chunks, which serves
@@ -191,6 +214,7 @@ func (s *ReadableStream) chunks() *rt.AsyncGenerator[*rt.Bytes] {
 				yield(c)
 			}
 		})
+		s.gen.SetOnCancel(s.Cancel)
 	}
 	return s.gen
 }
@@ -212,7 +236,7 @@ func (s *ReadableStream) CallMethod(name string, args ...rt.Value) (rt.Value, bo
 	case "getReader":
 		return s.chunks().GetReader(), true
 	case "cancel":
-		s.Close()
+		s.Cancel(args...)
 		return rt.RunAsyncVoid(func() {}), true
 	}
 	return nil, false

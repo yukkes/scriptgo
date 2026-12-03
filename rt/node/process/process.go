@@ -183,6 +183,7 @@ func Self() rt.Value {
 			"kill", Kill,
 			"nextTick", NextTick,
 			"on", On, "once", Once, "off", Off, "emit", Emit, "listenerCount", ListenerCount,
+			"getBuiltinModule", GetBuiltinModule, "versions", Versions,
 		).DefineVar("exitCode", func() rt.Value { return ExitCode }, func(v rt.Value) { ExitCode = v }).
 			// Code reads these variables directly; tests redefine them
 			// (Object.defineProperty(process, "platform", ...)).

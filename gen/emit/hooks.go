@@ -51,6 +51,8 @@ var spyableGlobals = map[string]bool{
 	"Math.trunc": true, "Math.round": true, "Math.sign": true, "Math.max": true, "Math.min": true, "Math.pow": true,
 	"JSON.parse": true, "JSON.stringify": true, "Date.now": true,
 	"AbortSignal.timeout": true, "AbortSignal.any": true, "AbortSignal.abort": true,
+	"globalThis.setTimeout": true, "globalThis.clearTimeout": true, "globalThis.setInterval": true,
+	"globalThis.clearInterval": true, "globalThis.setImmediate": true, "globalThis.clearImmediate": true,
 }
 
 // spiedGlobal reports whether the built-in member global.member is spied on.
@@ -184,6 +186,10 @@ func (p *Plan) scanHooks(root *ast.Node, h *hookSet) {
 				(callee.Name().Text() == "spyOn" || callee.Name().Text() == "method") {
 				if key := args[0].Text() + "." + args[1].Text(); spyableGlobals[key] && p.isLibSymbol(p.c.GetSymbolAtLocation(args[0])) {
 					h.globals[key] = true
+				} else if g := args[0].Text(); (g == "globalThis" || g == "global") && spyableGlobals["globalThis."+args[1].Text()] {
+					if s := p.c.GetSymbolAtLocation(args[0]); s == nil || len(s.Declarations) == 0 || p.isLibSymbol(s) {
+						h.globals["globalThis."+args[1].Text()] = true
+					}
 				}
 				if ref, ok := p.boundSyms[p.c.GetSymbolAtLocation(args[0])]; ok && (ref.isDefault || ref.isNamespace) {
 					h.bound[ref.spec.Package+"."+args[1].Text()] = true

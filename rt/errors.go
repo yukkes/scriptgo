@@ -25,6 +25,9 @@ func Throw(v Value) {
 	if traceThrows {
 		ErrorLog("scriptgo: throw " + Inspect(v) + "\n" + string(debug.Stack()))
 	}
+	if e, ok := v.(*Error); ok && e != nil && e.outer != nil {
+		v = e.outer
+	}
 	panic(&Thrown{Value: v})
 }
 
@@ -40,6 +43,24 @@ type Error struct {
 	Cause   Value
 	Code    Value
 	extra   map[string]Value
+	// outer is the instance of a generated Error subclass that embeds this
+	// Error, so a value seen as a plain Error (a variable typed Error) still
+	// answers instanceof Subclass, and a rethrow throws the subclass.
+	outer Value
+}
+
+// SetOuter records the subclass instance that embeds e.
+func (e *Error) SetOuter(v Value) { e.outer = v }
+
+// ErrorOuter is the subclass instance embedding e, or e itself.
+func ErrorOuter(e *Error) Value {
+	if e == nil {
+		return Undefined
+	}
+	if e.outer != nil {
+		return e.outer
+	}
+	return e
 }
 
 // NewError is new Error(message, options?).
