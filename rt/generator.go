@@ -190,6 +190,26 @@ type AsyncGenerator[T any] struct {
 	wake     chan struct{}
 	cmd      genCmd
 	pending  *Promise[*GenResult[T]]
+	// src is the object this is the async iterator of, when an object
+	// typed AsyncIterable was converted to its iterator: its other members
+	// (a stream's result()) are still the object's.
+	src Value
+}
+
+type asyncIterable[T any] interface{ AsyncIterator() *AsyncGenerator[T] }
+
+// IterOf is s's async iterator (s[Symbol.asyncIterator]()), remembering s.
+func IterOf[T any](s asyncIterable[T]) *AsyncGenerator[T] {
+	return IterFrom(s.AsyncIterator(), Value(s))
+}
+
+// IterFrom is g, the async iterator of src, remembering src for members
+// the iterator does not have.
+func IterFrom[T any](g *AsyncGenerator[T], src Value) *AsyncGenerator[T] {
+	if g != nil && g.src == nil {
+		g.src = src
+	}
+	return g
 }
 
 // SetOnCancel registers a callback invoked when Cancel is called (e.g. closing an HTTP/stream body).
@@ -457,7 +477,7 @@ func (g *AsyncGenerator[T]) HasMethod(name string) bool {
 	case "next", "return", "getReader", "cancel":
 		return true
 	}
-	return false
+	return g.src != nil && (HasProp(g.src, name) || TypeOf(GetProp(g.src, name)) == "function")
 }
 
 func (g *AsyncGenerator[T]) CallMethod(name string, args ...Value) (Value, bool) {
@@ -470,6 +490,9 @@ func (g *AsyncGenerator[T]) CallMethod(name string, args ...Value) (Value, bool)
 		return g.GetReader(), true
 	case "cancel":
 		return g.Cancel(args...), true
+	}
+	if g.src != nil && g.HasMethod(name) {
+		return CallMethod(g.src, name, args...), true
 	}
 	return nil, false
 }

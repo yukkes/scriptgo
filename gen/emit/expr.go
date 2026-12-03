@@ -120,7 +120,10 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 	case x.t == "float64" && want == "string":
 		return "rt.NumberToString(" + x.c + ")"
 	case hasPrefix(want, "*rt.AsyncGenerator[") && (isClassPointer(x.t) || isClassInterface(x.t)):
-		return x.c + ".AsyncIterator()"
+		// The object stays reachable from its iterator: an AsyncIterable
+		// parameter is still the object (its result(), its other members).
+		e.plan.markDynClass(x.t)
+		return "rt.IterOf[" + want[len("*rt.AsyncGenerator["):len(want)-1] + "](" + x.c + ")"
 	}
 	if hasPrefix(x.t, "*rt.OrderedSet[") && hasPrefix(want, "*rt.OrderedSet[") {
 		toEl := want[len("*rt.OrderedSet[") : len(want)-1]

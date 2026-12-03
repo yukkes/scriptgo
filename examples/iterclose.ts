@@ -101,3 +101,22 @@ async function main(): Promise<void> {
 }
 
 main();
+
+// An object passed as an AsyncIterable is still the object: its other
+// members are reachable from the parameter.
+class Feed {
+	private items = [1, 2, 3];
+	async *[Symbol.asyncIterator](): AsyncIterator<number> {
+		for (const i of this.items) yield i;
+	}
+	total(): number {
+		return 6;
+	}
+}
+async function drain(source: AsyncIterable<number>): Promise<string> {
+	let sum = 0;
+	for await (const n of source) sum += n;
+	const withTotal = source as { total?: () => number };
+	return `${sum} ${typeof withTotal.total === "function" ? withTotal.total() : "none"}`;
+}
+drain(new Feed()).then((r) => console.log("iterable members", r));
