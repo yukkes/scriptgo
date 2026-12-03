@@ -369,6 +369,93 @@ func (f *FormData) Delete(name string) {
 	f.EntriesList = out
 }
 
+func (f *FormData) GetAll(name string) *rt.Array[rt.Value] {
+	out := rt.NewArray[rt.Value]()
+	for _, e := range f.EntriesList {
+		if e.Name == name {
+			out.Push(e.Value)
+		}
+	}
+	return out
+}
+
+func (f *FormData) Entries() *rt.Iter[*rt.Array[rt.Value]] {
+	items := make([]*rt.Array[rt.Value], len(f.EntriesList))
+	for i, e := range f.EntriesList {
+		items[i] = rt.NewArray[rt.Value](e.Name, e.Value)
+	}
+	return rt.NewIter(items)
+}
+
+func (f *FormData) IteratorDyn() rt.DynIter {
+	return rt.NewValueIter(rt.ToValues(f.Entries().Items))
+}
+
+func (f *FormData) HasMethod(name string) bool {
+	switch name {
+	case "append", "set", "get", "getAll", "has", "delete", "entries", "keys", "values", "forEach":
+		return true
+	}
+	return false
+}
+
+func (f *FormData) CallMethod(name string, args ...rt.Value) (rt.Value, bool) {
+	switch name {
+	case "append":
+		if len(args) >= 2 {
+			f.Append(rt.ToString(args[0]), args[1], args[2:]...)
+		}
+		return rt.Undefined, true
+	case "set":
+		if len(args) >= 2 {
+			f.Set(rt.ToString(args[0]), args[1], args[2:]...)
+		}
+		return rt.Undefined, true
+	case "get":
+		if len(args) > 0 {
+			return f.Get(rt.ToString(args[0])), true
+		}
+		return rt.Null, true
+	case "getAll":
+		if len(args) > 0 {
+			return f.GetAll(rt.ToString(args[0])), true
+		}
+		return rt.NewArray[rt.Value](), true
+	case "has":
+		if len(args) > 0 {
+			return f.Has(rt.ToString(args[0])), true
+		}
+		return false, true
+	case "delete":
+		if len(args) > 0 {
+			f.Delete(rt.ToString(args[0]))
+		}
+		return rt.Undefined, true
+	case "entries":
+		return f.Entries(), true
+	case "keys":
+		ks := make([]rt.Value, len(f.EntriesList))
+		for i, e := range f.EntriesList {
+			ks[i] = e.Name
+		}
+		return rt.NewIter(ks), true
+	case "values":
+		vs := make([]rt.Value, len(f.EntriesList))
+		for i, e := range f.EntriesList {
+			vs[i] = e.Value
+		}
+		return rt.NewIter(vs), true
+	case "forEach":
+		if len(args) > 0 {
+			for _, e := range f.EntriesList {
+				rt.CallDynamic(args[0], e.Value, e.Name, f)
+			}
+		}
+		return rt.Undefined, true
+	}
+	return nil, false
+}
+
 // Response is the Fetch Response object.
 type Response struct {
 	Status     float64

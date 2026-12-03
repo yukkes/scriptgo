@@ -451,6 +451,25 @@ func CallDynamic(fn Value, args ...Value) Value {
 	return Undefined
 }
 
+// IsIterable reports whether v is a synchronous iterable (Map, Set, Array,
+// Iter, Bytes, Headers, or any type with IteratorDyn).
+func IsIterable(v Value) bool {
+	if IsNullish(v) {
+		return false
+	}
+	if _, ok := v.(iterLike); ok {
+		return true
+	}
+	if _, ok := v.(interface{ IteratorDyn() DynIter }); ok {
+		return true
+	}
+	switch v.(type) {
+	case *Segments, *Bytes:
+		return true
+	}
+	return false
+}
+
 // IterValues collects elements of any JS iterable into a []Value slice.
 func IterValues(v Value) []Value {
 	if IsNullish(v) {
