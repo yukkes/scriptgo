@@ -548,6 +548,16 @@ func (*Promise[T]) adopt(src promiseAny) Value {
 	return p
 }
 
+// promiseOf is v as a promise: v itself, or one resolved with v.
+func promiseOf(v Value) promiseAny {
+	if src, ok := v.(promiseAny); ok {
+		return src
+	}
+	p := NewPromise[Value]()
+	p.Resolve(v)
+	return p
+}
+
 // convertTo converts a dynamic value to T at a typed boundary (as generated
 // code would): Opt, numbers, strings and reshaped objects included.
 func convertTo[T any](v Value) T {

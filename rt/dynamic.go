@@ -58,11 +58,11 @@ func As[T any](v Value) T {
 			}
 		}
 	}
-	if src, ok := v.(promiseAny); ok {
-		var zero T
-		if pt, ok := any(zero).(promiseTarget); ok {
-			return pt.adopt(src).(T)
-		}
+	var zeroT T
+	if pt, ok := any(zeroT).(promiseTarget); ok {
+		// A promise of other values is followed; any other value (a function
+		// typed async returned it directly) is awaited as it is, as in JS.
+		return pt.adopt(promiseOf(v)).(T)
 	}
 	if r, ok := reshape(v, reflect.TypeFor[T]()); ok {
 		return r.Interface().(T)

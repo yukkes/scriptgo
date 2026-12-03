@@ -104,3 +104,18 @@ console.log(AbortSignal.name, new AbortController().signal instanceof AbortSigna
 	holder.cb();
 	console.log("mock in field", fn.mock.callCount(), holder.cb === fn);
 }
+
+// Each console method replaced on the console object is the one its calls
+// use (warn, info and debug included).
+const seen: string[] = [];
+const con: Record<string, unknown> = console as unknown as Record<string, unknown>;
+const saved = { warn: con.warn, info: con.info, debug: con.debug, error: con.error };
+for (const m of ["warn", "info", "debug", "error"]) {
+	con[m] = (...args: unknown[]) => seen.push(m + ":" + args.join(" "));
+}
+console.warn("w", 1);
+console.info("i");
+console.debug("d");
+console.error("e");
+Object.assign(con, saved);
+console.log(seen.join("|"));

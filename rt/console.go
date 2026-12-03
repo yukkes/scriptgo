@@ -241,6 +241,30 @@ func ErrorLog(args ...Value) {
 	logTo(os.Stderr, args)
 }
 
+// WarnLog is console.warn.
+func WarnLog(args ...Value) {
+	if consoleObj != nil && consoleHook("warn", args) {
+		return
+	}
+	logTo(os.Stderr, args)
+}
+
+// InfoLog is console.info.
+func InfoLog(args ...Value) {
+	if consoleObj != nil && consoleHook("info", args) {
+		return
+	}
+	logTo(os.Stdout, args)
+}
+
+// DebugLog is console.debug.
+func DebugLog(args ...Value) {
+	if consoleObj != nil && consoleHook("debug", args) {
+		return
+	}
+	logTo(os.Stdout, args)
+}
+
 // consoleFn is a console method as the console object first holds it.
 type consoleFn func(args ...Value)
 

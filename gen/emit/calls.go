@@ -1613,7 +1613,7 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		}
 		switch name {
 		case "console":
-			f := map[string]string{"log": "rt.Log", "info": "rt.Log", "error": "rt.ErrorLog", "warn": "rt.ErrorLog"}[method]
+			f := map[string]string{"log": "rt.Log", "info": "rt.InfoLog", "debug": "rt.DebugLog", "error": "rt.ErrorLog", "warn": "rt.WarnLog"}[method]
 			if f == "" {
 				e.fail(n, "console."+method)
 			}

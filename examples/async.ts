@@ -148,3 +148,15 @@ const arrowChained = async (): Promise<void> => laterMs(5);
 	};
 	setTimeout(() => runPrompt(paste).then(console.log, (e) => console.log("err", e.message)), 20);
 }
+
+// A function typed as returning a promise that returns a plain value (as
+// untyped code may): awaiting its result gives the value.
+async function firstDecision(handlers: Array<(n: number) => Promise<{ ok: boolean }>>): Promise<string> {
+	for (const h of handlers) {
+		const r = await h(1);
+		if (r.ok) return "decided";
+	}
+	return "undecided";
+}
+const plain: unknown = (n: number) => ({ ok: n > 0 });
+firstDecision([plain as (n: number) => Promise<{ ok: boolean }>]).then((r) => console.log("plain handler", r));

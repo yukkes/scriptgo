@@ -77,10 +77,8 @@ func toReflect(v Value, t reflect.Type) reflect.Value {
 			// A stream with an encoding delivers strings to a Buffer listener.
 			return reflect.ValueOf(BufferFrom(str))
 		}
-		if src, ok := v.(promiseAny); ok {
-			if pt, ok := reflect.Zero(t).Interface().(promiseTarget); ok {
-				return reflect.ValueOf(pt.adopt(src))
-			}
+		if pt, ok := reflect.Zero(t).Interface().(promiseTarget); ok {
+			return reflect.ValueOf(pt.adopt(promiseOf(v)))
 		}
 		if at, ok := reflect.Zero(t).Interface().(arrayTarget); ok && IsArray(v) {
 			// An array of other elements: each converted.
