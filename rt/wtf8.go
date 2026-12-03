@@ -102,7 +102,7 @@ func StrCat(a, b string) string {
 	if n := len(a); n >= 3 && len(b) >= 3 && a[n-3] == 0xED && b[0] == 0xED && a[n-2]&0xF0 == 0xA0 && b[1]&0xF0 == 0xB0 {
 		return joinSurrogates(a, b)
 	}
-	return a + b
+	return strAppend(a, b)
 }
 
 func joinSurrogates(a, b string) string {

@@ -545,12 +545,11 @@ func GetProp(v Value, name string) Value {
 			return StrCharAt(x, float64(idx))
 		}
 	case arrayLike:
-		items := x.inspectValues()
 		if name == "length" {
-			return float64(len(items))
+			return float64(x.arrayLen())
 		}
-		if idx, ok := arrayIndex(name); ok && int(idx) < len(items) {
-			return items[idx]
+		if idx, ok := arrayIndex(name); ok && int(idx) < x.arrayLen() {
+			return x.arrayAt(int(idx))
 		}
 	case Fields:
 		if f, ok := x.GetField(name); ok {
@@ -611,7 +610,7 @@ func HasProp(v Value, name string) bool {
 		if name == "length" {
 			return true
 		}
-		if idx, ok := arrayIndex(name); ok && int(idx) < len(x.inspectValues()) {
+		if idx, ok := arrayIndex(name); ok && int(idx) < x.arrayLen() {
 			return true
 		}
 	case string:

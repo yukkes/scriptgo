@@ -29,6 +29,7 @@ func NewPackagePlan(program *compiler.Program, c *checker.Checker, cfg *Config, 
 	p := newEmptyPlan(program, c)
 	p.PackageName = goPkgName
 	p.Exported = goPkgName != "main"
+	p.tests = w.Tests
 
 	stems := map[string]int{}
 	addMod := func(sf *ast.SourceFile, isJSON bool) {

@@ -654,6 +654,11 @@ func RecordFromDyn[V any](v Value, conv func(Value) V) *Record[V] {
 	for _, k := range ObjectKeysAny(v) {
 		out.Set(k, conv(GetProp(v, k)))
 	}
+	switch v.(type) {
+	case float64, string, bool:
+		out.prim = v
+		return out
+	}
 	out.fromArray = IsArray(v)
 	if id := ObjectIdentity(v); id != nil {
 		out.src = id
@@ -1208,7 +1213,7 @@ func ObjectKeysAny(v Value) []string {
 		_, ks, _ := x.InspectFields()
 		return ks
 	case arrayLike:
-		n := len(x.inspectValues())
+		n := x.arrayLen()
 		ks := make([]string, n)
 		for i := 0; i < n; i++ {
 			ks[i] = NumberToString(float64(i))

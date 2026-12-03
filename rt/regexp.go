@@ -188,6 +188,8 @@ type MatchArray struct {
 }
 
 func (m *MatchArray) inspectValues() []Value { return m.Items }
+func (m *MatchArray) arrayLen() int          { return len(m.Items) }
+func (m *MatchArray) arrayAt(i int) Value    { return m.Items[i] }
 
 func (r *RegExp) matchArray(m *regexp2.Match, s string, p *positions) *MatchArray {
 	out := &MatchArray{Index: float64(p.u16[m.Index]), Input: s, Groups: Undefined}

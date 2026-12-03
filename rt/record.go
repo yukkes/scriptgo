@@ -18,6 +18,10 @@ type Record[V any] struct {
 	// fromArray marks a record converted from an array (a value typed
 	// Record | null that is an array at run time): Array.isArray holds.
 	fromArray bool
+	// prim is the primitive (number, string, boolean) a record was
+	// converted from: a value typed as a record that is not an object at
+	// run time (`JSON.parse(text) as T`). It is seen as that value.
+	prim Value
 	// src is the object (a struct) this record was copied from: the same
 	// object in JavaScript, so === and Set/Map keys compare it.
 	src Value
@@ -41,6 +45,35 @@ func ObjectIdentity(v Value) Value {
 }
 
 func (r *Record[V]) arrayOrigin() bool { return r != nil && r.fromArray }
+
+// asArrayView is the value v stands for when v is a record converted from a
+// non-object (a value typed as a record that is an array or a primitive at
+// run time), so equality, printing and JSON see it; otherwise v.
+func asArrayView(v Value) Value {
+	r, ok := v.(interface {
+		arrayOrigin() bool
+		primOrigin() Value
+		inspectRecord() ([]string, []Value)
+	})
+	if !ok {
+		return v
+	}
+	if p := r.primOrigin(); p != nil {
+		return p
+	}
+	if !r.arrayOrigin() {
+		return v
+	}
+	_, vals := r.inspectRecord()
+	return &Array[Value]{Items: vals}
+}
+
+func (r *Record[V]) primOrigin() Value {
+	if r == nil {
+		return nil
+	}
+	return r.prim
+}
 
 // viewObject is a Record[Value] over o (nil for other element types).
 func (*Record[V]) viewObject(o *Object) Value {

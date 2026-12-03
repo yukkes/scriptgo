@@ -241,6 +241,7 @@ func writeJSON(buf *bytes.Buffer, v Value, indent string, depth int) bool {
 	if isNilPointer(v) || isFuncValue(v) {
 		return false
 	}
+	v = asArrayView(v)
 	switch x := v.(type) {
 	case nil, UndefinedType, Func, *Symbol:
 		return false

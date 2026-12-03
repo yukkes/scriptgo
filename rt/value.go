@@ -290,7 +290,19 @@ func StrictEquals(a, b Value) bool {
 	if ib == nil {
 		ib = b
 	}
-	return ia == ib
+	if ia == ib {
+		return true
+	}
+	// One data struct seen as two types of the same layout (a pointer
+	// conversion keeps the object): the same X_keys field is the same object.
+	if ka, ok := ia.(interface{ XKeys() (**Keys, *FieldOrder) }); ok && !isNilPointer(ia) && !isNilPointer(ib) {
+		if kb, ok := ib.(interface{ XKeys() (**Keys, *FieldOrder) }); ok {
+			pa, _ := ka.XKeys()
+			pb, _ := kb.XKeys()
+			return pa == pb && pa != nil
+		}
+	}
+	return false
 }
 
 // LooseEquals is == for the values this runtime holds.

@@ -32,6 +32,40 @@ type structInfo struct {
 	// them are first emitted: properties added later go after the
 	// literal's, in the order the code adds them.
 	lateOrder []string
+	// src is the owner package's struct when this is another workspace
+	// package's struct seen from here (foreignStruct): its field order.
+	src *structInfo
+}
+
+// finalFields is the field layout the struct is declared with, once all code
+// is emitted (orderedFields depends on the literals the code builds).
+func (st *structInfo) finalFields() []structField {
+	if st.src == nil {
+		return st.orderedFields()
+	}
+	var out []structField
+	for _, f := range st.src.orderedFields() {
+		out = append(out, st.fieldMap[f.tsName])
+	}
+	return out
+}
+
+// sameLayout reports whether *a converts to *b by a Go pointer conversion:
+// the same field names and types in the same order (identical underlying
+// struct types). Such a conversion keeps the object's identity, as a JS
+// object passed as another interface type of the same shape is the same
+// object.
+func sameLayout(a, b *structInfo) bool {
+	fa, fb := a.finalFields(), b.finalFields()
+	if len(fa) != len(fb) {
+		return false
+	}
+	for i := range fa {
+		if fa[i].goName != fb[i].goName || fa[i].typ != fb[i].typ {
+			return false
+		}
+	}
+	return true
 }
 
 // noteAssign records an assignment to field name of an existing object.
@@ -250,6 +284,11 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 		p.structs[name] = st
 		p.structOrder = append(p.structOrder, name)
 		p.populateStruct(st, props, m)
+		if !generic {
+			p.structTypes[name] = t
+			key := shapeKey(st.fields)
+			p.namedShapes[key] = append(p.namedShapes[key], shapeCand{name, t})
+		}
 		return name
 	}
 
@@ -262,6 +301,9 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 
 	fields := p.buildFields(props, m)
 	key := shapeKey(fields)
+	if name := p.sharedShape(key, t); name != "" {
+		return name
+	}
 	if name, ok := p.structByShape[key]; ok {
 		return name
 	}
@@ -271,9 +313,59 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 		st.fieldMap[f.tsName] = f
 	}
 	p.structByShape[key] = name
+	p.structTypes[name] = t
 	p.structs[name] = st
 	p.structOrder = append(p.structOrder, name)
 	return name
+}
+
+type shapeCand struct {
+	name string
+	t    *checker.Type
+}
+
+// sharedShape is the Go struct an anonymous object type t of shape key is: a
+// named struct of this package, or a struct of an earlier workspace package,
+// whose TypeScript type is the same as t (mutually assignable: a different
+// literal type, such as a union tag, keeps them apart even where the Go
+// fields agree). A JS object passed between such types is one object;
+// sharing the Go type keeps it one (no conversion copies it), and declares
+// the struct once.
+func (p *Plan) sharedShape(key string, t *checker.Type) string {
+	if name, ok := p.sharedByType[t]; ok {
+		return name
+	}
+	name := p.findSharedShape(key, t)
+	p.sharedByType[t] = name
+	return name
+}
+
+func (p *Plan) findSharedShape(key string, t *checker.Type) string {
+	if p.ws != nil {
+		for _, o := range p.ws.plans[:p.wsIndex] {
+			if !o.Exported || o.tests {
+				continue
+			}
+			for ; p.shapeScan[o] < len(o.structOrder); p.shapeScan[o]++ {
+				local := o.structOrder[p.shapeScan[o]]
+				ot := o.structTypes[local]
+				if ot == nil {
+					continue
+				}
+				qn := o.wsAlias + "." + local
+				if st := p.foreignStruct(qn); st != nil {
+					k := shapeKey(st.fields)
+					p.namedShapes[k] = append(p.namedShapes[k], shapeCand{qn, ot})
+				}
+			}
+		}
+	}
+	for _, c := range p.namedShapes[key] {
+		if c.t == t || p.c.IsTypeAssignableTo(t, c.t) && p.c.IsTypeAssignableTo(c.t, t) {
+			return c.name
+		}
+	}
+	return ""
 }
 
 func (p *Plan) allocStructName(sym *ast.Symbol) string {
@@ -377,6 +469,7 @@ func (p *Plan) structConv(from, to *structInfo) string {
 	}
 	fn := "conv_" + localIdent(from.name) + "_to_" + localIdent(to.name)
 	p.convNames[key] = fn
+	p.convPairs[key] = [2]*structInfo{from, to}
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("func %s(v *%s) *%s {\n", fn, from.name, to.name))
 	b.WriteString("\tif v == nil {\n\t\treturn nil\n\t}\n")
@@ -917,6 +1010,11 @@ func (p *Plan) EmitTypesFile() string {
 
 	for i := 0; i < len(p.convOrder); i++ {
 		key := p.convOrder[i]
+		if pair, ok := p.convPairs[key]; ok && sameLayout(pair[0], pair[1]) {
+			// The same object as the other type: no copy.
+			b.WriteString(fmt.Sprintf("func %s(v *%s) *%s { return (*%s)(v) }\n\n", p.convNames[key], pair[0].name, pair[1].name, pair[1].name))
+			continue
+		}
 		b.WriteString(p.convBodies[key])
 		b.WriteString("\n")
 	}

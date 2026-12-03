@@ -174,8 +174,22 @@ type Inspectable interface {
 	InspectFields() (className string, names []string, values []Value)
 }
 
-// arrayLike is satisfied by every *Array[T].
-type arrayLike interface{ inspectValues() []Value }
+// arrayLike is satisfied by every *Array[T]. arrayLen and arrayAt read
+// without copying the elements, as inspectValues does.
+type arrayLike interface {
+	inspectValues() []Value
+	arrayLen() int
+	arrayAt(i int) Value
+}
+
+func (a *Array[T]) arrayLen() int {
+	if a == nil {
+		return 0
+	}
+	return len(a.Items)
+}
+
+func (a *Array[T]) arrayAt(i int) Value { return a.Items[i] }
 
 func (a *Array[T]) inspectValues() []Value {
 	if a == nil {
@@ -261,7 +275,7 @@ var identifier = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
 func Inspect(v Value) string { return inspect(v, 0) }
 
 func inspect(v Value, depth int) string {
-	v = unwrapOpt(v)
+	v = asArrayView(unwrapOpt(v))
 	if isNilPointer(v) {
 		// A typed nil pointer: a missing object.
 		return "undefined"

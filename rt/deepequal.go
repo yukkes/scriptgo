@@ -29,7 +29,7 @@ func DeepEqualOpts(a, b Value, o DeepOpts) bool {
 
 func deepEq(a, b Value, o *DeepOpts, seen map[[2]any]bool) bool {
 	strict := o.Strict
-	a, b = unwrapOpt(a), unwrapOpt(b)
+	a, b = asArrayView(unwrapOpt(a)), asArrayView(unwrapOpt(b))
 	if o.Custom != nil {
 		if eq, ok := o.Custom(a, b); ok {
 			return eq

@@ -68,6 +68,7 @@ type Plan struct {
 	structUnions  map[string][]*unionInfo
 	convNames     map[string]string
 	convBodies    map[string]string
+	convPairs     map[string][2]*structInfo // struct->struct conversions, for sameLayout
 	convOrder     []string
 	litKeys       []string // object-literal key orders (litKeysVar)
 	classFields   map[string][]structField
@@ -93,7 +94,19 @@ type Plan struct {
 	goPackage   string
 	ownM        *typeMapper
 	qualStructs map[string]*structInfo
-	qualUnions  map[string]*unionInfo
+	// namedShapes maps the shape of each named struct of this package, and
+	// of every struct of earlier workspace packages (scanned up to
+	// shapeScan[plan]), to its Go name: an anonymous object type of that
+	// shape is that type (structs.go sharedShape).
+	namedShapes map[string][]shapeCand
+	shapeScan   map[*Plan]int
+	// structTypes is the TypeScript type each struct was made for.
+	structTypes  map[string]*checker.Type
+	sharedByType map[*checker.Type]string
+	// tests marks a package built from test files: its structs may use types
+	// only its _test.go files declare, so other packages do not share them.
+	tests            bool
+	qualUnions       map[string]*unionInfo
 	keepGeneric      map[*ast.Node]bool
 	classKeepGeneric map[*ast.Node]bool
 }
@@ -107,44 +120,49 @@ func (p *Plan) SetConfig(cfg *Config) {
 
 func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 	return &Plan{
-		PackageName:     "main",
-		program:         program,
-		c:               c,
-		byFile:          map[*ast.SourceFile]*Module{},
-		names:           map[*ast.Node]string{},
-		classes:         map[*ast.Node]string{},
-		base:            map[*ast.Node]*ast.Node{},
-		derived:         map[*ast.Node]bool{},
-		varOverrides:    map[*ast.Node]map[string]int{},
-		usedNames:       map[string]bool{},
-		implemented:     map[*ast.Symbol]bool{},
-		predShapes:      map[string]bool{},
-		predShapeNames:  map[string]bool{},
-		shapeSigs:       map[*checker.Type]string{},
-		accessorTargets: map[string]bool{},
-		structs:         map[string]*structInfo{},
-		structBySym:     map[*ast.Symbol]string{},
-		structByShape:   map[string]string{},
-		resolving:       map[*checker.Type]bool{},
-		unions:          map[string]*unionInfo{},
-		unionByKey:      map[string]string{},
-		structUnions:    map[string][]*unionInfo{},
-		convNames:       map[string]string{},
-		convBodies:      map[string]string{},
-		classFields:     map[string][]structField{},
-		classMethods:    map[string][]classMethodInfo{},
-		classGetters:    map[string][]structField{},
-		classSetters:    map[string][]structField{},
-		dynClasses:      map[string]bool{},
-		nodeDefaults:    defaultNodeBindings(),
-		boundSyms:       map[*ast.Symbol]*boundImportRef{},
-		boundTypes:      map[*ast.Symbol]*boundClassInfo{},
-		boundBases:      map[string]boundBaseRef{},
-		typesImports:    map[string]string{},
-		wsDirBindings:   map[string]*BindingSpec{},
-		wsDepInits:      map[*Module][]wsDep{},
-		qualStructs:     map[string]*structInfo{},
-		qualUnions:      map[string]*unionInfo{},
+		PackageName:      "main",
+		program:          program,
+		c:                c,
+		byFile:           map[*ast.SourceFile]*Module{},
+		names:            map[*ast.Node]string{},
+		classes:          map[*ast.Node]string{},
+		base:             map[*ast.Node]*ast.Node{},
+		derived:          map[*ast.Node]bool{},
+		varOverrides:     map[*ast.Node]map[string]int{},
+		usedNames:        map[string]bool{},
+		implemented:      map[*ast.Symbol]bool{},
+		predShapes:       map[string]bool{},
+		predShapeNames:   map[string]bool{},
+		shapeSigs:        map[*checker.Type]string{},
+		accessorTargets:  map[string]bool{},
+		structs:          map[string]*structInfo{},
+		structBySym:      map[*ast.Symbol]string{},
+		structByShape:    map[string]string{},
+		resolving:        map[*checker.Type]bool{},
+		unions:           map[string]*unionInfo{},
+		unionByKey:       map[string]string{},
+		structUnions:     map[string][]*unionInfo{},
+		convNames:        map[string]string{},
+		convBodies:       map[string]string{},
+		convPairs:        map[string][2]*structInfo{},
+		classFields:      map[string][]structField{},
+		classMethods:     map[string][]classMethodInfo{},
+		classGetters:     map[string][]structField{},
+		classSetters:     map[string][]structField{},
+		dynClasses:       map[string]bool{},
+		nodeDefaults:     defaultNodeBindings(),
+		boundSyms:        map[*ast.Symbol]*boundImportRef{},
+		boundTypes:       map[*ast.Symbol]*boundClassInfo{},
+		boundBases:       map[string]boundBaseRef{},
+		typesImports:     map[string]string{},
+		wsDirBindings:    map[string]*BindingSpec{},
+		wsDepInits:       map[*Module][]wsDep{},
+		qualStructs:      map[string]*structInfo{},
+		namedShapes:      map[string][]shapeCand{},
+		structTypes:      map[string]*checker.Type{},
+		sharedByType:     map[*checker.Type]string{},
+		shapeScan:        map[*Plan]int{},
+		qualUnions:       map[string]*unionInfo{},
 		keepGeneric:      map[*ast.Node]bool{},
 		classKeepGeneric: map[*ast.Node]bool{},
 	}

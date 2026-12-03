@@ -208,7 +208,8 @@ func (p *Plan) delegate(owner *Plan, resolve func(*Plan) string) string {
 		p.ws.laterHits = before
 		return ""
 	}
-	return owner.wsAlias + "." + name
+	// The owner's name may itself be another earlier package's type.
+	return p.qualify(owner, name)
 }
 
 var goPredeclaredTypes = map[string]bool{
@@ -285,7 +286,7 @@ func (p *Plan) foreignStruct(name string) *structInfo {
 	if src == nil {
 		return nil
 	}
-	st := &structInfo{name: name, fieldMap: map[string]structField{}}
+	st := &structInfo{name: name, fieldMap: map[string]structField{}, src: src}
 	for _, f := range src.fields {
 		f.typ = p.qualify(owner, f.typ)
 		st.fields = append(st.fields, f)
