@@ -16,4 +16,10 @@ console.log(wrap("ok"), textNs.shout("ns"), re.textNs.shout("nested"), new shape
 // members.
 const registry: Record<string, unknown> = { text, again: text };
 const ns = registry.text as Record<string, unknown>;
-console.log(registry.text === registry.again, Object.keys(ns).sort().join(","), (ns.shout as (s: string) => string)("dyn"));
+console.log(
+  registry.text === registry.again,
+  Object.keys(ns).sort().join(","),
+  (ns.shout as (s: string) => string)("dyn"),
+  (ns.identity as (x: number) => number)(7),
+  (ns.tagValue as (x: string) => { value: string })("ok").value,
+);

@@ -423,6 +423,11 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 		if ast.IsAsExpression(n) && want == Dyn && inner.t != Dyn {
 			return expr{c: "rt.Value(" + e.coerce(inner, Dyn, n.Expression()) + ")", t: Dyn}
 		}
+		if inner.t == Dyn && isClassInterface(want) && !strings.Contains(want, "[") && ast.IsAsExpression(n) && isLooseCast(n) {
+			// Another value cast to a class with subclasses: an instance
+			// of the class made from it (rt.AsClass) unless it is one.
+			return expr{c: "rt.AsClass[" + want + ", *" + strings.TrimSuffix(want, "Like") + "](" + inner.c + ")", t: want}
+		}
 		if inner.t == Dyn && want != "" && want != Dyn {
 			return expr{c: e.coerce(inner, want, n), t: want}
 		}
@@ -623,9 +628,6 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			return expr{c: ref.spec.Alias + ".Module()", t: Dyn}
 		}
 		if ref.isNamespace {
-			if obj, ok := e.spiedNamespace(n); ok {
-				return expr{c: obj, t: Dyn}
-			}
 			if strings.HasPrefix(ref.spec.Alias, "ws_") {
 				return expr{c: e.namespaceObject(n), t: Dyn}
 			}
@@ -665,12 +667,9 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		}
 		return expr{c: goId, t: t}
 	}
-	// A namespace import of a program module used as a value: module
-	// namespace objects are not materialized, so it is an empty object.
+	// A namespace import of a program module used as a value: cached module
+	// namespace object with all value exports (and spy accessors if spied).
 	if s != nil && len(s.Declarations) > 0 && ast.IsNamespaceImport(s.Declarations[0]) {
-		if obj, ok := e.spiedNamespace(n); ok {
-			return expr{c: obj, t: Dyn}
-		}
 		return expr{c: e.namespaceObject(n), t: Dyn}
 	}
 	if s != nil && len(s.Declarations) > 0 {
@@ -2541,7 +2540,12 @@ func (e *Emitter) namespaceObject(ns *ast.Node) string {
 func (e *Emitter) namespaceValue(mod *ast.Symbol) string {
 	var pairs []string
 	var accessors strings.Builder
+	h := e.plan.hooks()
 	for _, exp := range sortedExports(e.c.GetExportsOfModule(mod)) {
+		if code, ok := e.boundReexportValue(exp); ok {
+			pairs = append(pairs, strconv.Quote(exp.Name), code)
+			continue
+		}
 		target := exp
 		if target.Flags&ast.SymbolFlagsAlias != 0 {
 			target = e.c.GetAliasedSymbol(target)
@@ -2549,14 +2553,56 @@ func (e *Emitter) namespaceValue(mod *ast.Symbol) string {
 		if target == nil || target.Flags&ast.SymbolFlagsValue == 0 {
 			continue
 		}
-		decl := target.ValueDeclaration
+		if acc, ok := e.spiedExportAccessor(exp.Name, target, h); ok {
+			accessors.WriteString(acc)
+			continue
+		}
+		decl := e.implOrDecl(target.ValueDeclaration)
+		if decl == nil {
+			decl = target.ValueDeclaration
+		}
 		if decl == nil || decl.Name() == nil || !ast.IsIdentifier(decl.Name()) || ast.GetSourceFileOfNode(decl).IsDeclarationFile {
 			continue
 		}
-		if ast.IsFunctionDeclaration(decl) && len(decl.TypeParameters()) > 0 {
+		if ast.IsFunctionDeclaration(decl) {
+			if decl.Body() == nil {
+				continue
+			}
+			owner := e.plan
+			if e.plan.ws != nil {
+				if o := e.plan.ws.byFile[ast.GetSourceFileOfNode(decl)]; o != nil {
+					owner = o
+				}
+			}
+			typeArgs := ""
+			if tps := decl.TypeParameters(); len(tps) > 0 {
+				keepGeneric := false
+				if v, exists := owner.keepGeneric[decl]; exists {
+					keepGeneric = v
+				} else {
+					keepGeneric = e.keepsGoGenerics(decl)
+				}
+				if keepGeneric {
+					args := make([]string, len(tps))
+					for i := range args {
+						args[i] = "rt.Value"
+					}
+					typeArgs = "[" + strings.Join(args, ", ") + "]"
+				}
+			}
+			code, ok := e.foreignValueOf(decl, typeArgs)
+			if !ok && owner == e.plan {
+				if name := e.plan.nameOf(decl); name != "" && isGoIdent(name) {
+					code, ok = "rt.Value("+name+typeArgs+")", true
+				}
+			}
+			if !ok {
+				continue
+			}
+			pairs = append(pairs, strconv.Quote(exp.Name), code)
 			continue
 		}
-		code, ok := e.foreignValueOf(decl)
+		code, ok := e.foreignValueOf(decl, "")
 		if !ok {
 			code, ok = e.tryValueOf(decl.Name())
 		}
@@ -2601,7 +2647,7 @@ func (e *Emitter) tryValueOf(n *ast.Node) (code string, ok bool) {
 
 // foreignValueOf is the value of a declaration of another workspace package
 // (a function, a class's constructor, a variable), qualified by its package.
-func (e *Emitter) foreignValueOf(decl *ast.Node) (string, bool) {
+func (e *Emitter) foreignValueOf(decl *ast.Node, typeArgs string) (string, bool) {
 	if e.plan.ws == nil {
 		return "", false
 	}
@@ -2612,7 +2658,7 @@ func (e *Emitter) foreignValueOf(decl *ast.Node) (string, bool) {
 	var name string
 	switch {
 	case ast.IsFunctionDeclaration(decl):
-		name = owner.nameOf(decl)
+		name = owner.nameOf(decl) + typeArgs
 	case ast.IsClassDeclaration(decl):
 		cls := owner.classes[decl]
 		if cls == "" || strings.ContainsRune(cls, '[') || len(owner.classTypeParams(decl)) > 0 {
@@ -2622,7 +2668,8 @@ func (e *Emitter) foreignValueOf(decl *ast.Node) (string, bool) {
 	case ast.IsVariableDeclaration(decl):
 		name = owner.nameOf(decl)
 	}
-	if name == "" || !isGoIdent(name) || name[0] < 'A' || name[0] > 'Z' {
+	baseName := strings.TrimSuffix(name, typeArgs)
+	if baseName == "" || !isGoIdent(baseName) || baseName[0] < 'A' || baseName[0] > 'Z' {
 		return "", false
 	}
 	e.useAlias(owner.wsAlias, owner.goPackage)

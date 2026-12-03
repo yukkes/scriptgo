@@ -130,9 +130,18 @@ func (e *Emitter) dynamicImport(args []*ast.Node, n *ast.Node) expr {
 	return expr{c: "rt.ImportModule(" + pathExpr + ")", t: "*rt.Promise[rt.Value]"}
 }
 
-// boundReexportValue resolves `export { x [as y] } from "bound-pkg"` to the
-// Go value in the bound package, so dynamic import() includes bound re-exports.
+// boundReexportValue resolves `export { x [as y] } from "bound-pkg"` and
+// `import { x } from "bound-pkg"; export { x }` to the Go value in the bound
+// package, so dynamic import() and namespace objects include bound re-exports.
 func (e *Emitter) boundReexportValue(exp *ast.Symbol) (string, bool) {
+	target := exp
+	if target.Flags&ast.SymbolFlagsAlias != 0 {
+		target = e.c.GetAliasedSymbol(target)
+	}
+	if target == nil || target.Flags&ast.SymbolFlagsValue == 0 {
+		return "", false
+	}
+	isClass := target.Flags&ast.SymbolFlagsClass != 0
 	for _, decl := range exp.Declarations {
 		if !ast.IsExportSpecifier(decl) {
 			continue
@@ -145,19 +154,49 @@ func (e *Emitter) boundReexportValue(exp *ast.Symbol) (string, bool) {
 			continue
 		}
 		ed := decl.Parent.Parent.AsExportDeclaration()
-		if ed.IsTypeOnly || ed.ModuleSpecifier == nil || !ast.IsStringLiteral(ed.ModuleSpecifier) {
+		if ed.IsTypeOnly {
 			continue
 		}
-		bspec := e.plan.lookupBinding(ed.ModuleSpecifier.Text())
-		if bspec == nil || strings.HasPrefix(bspec.Alias, "ws_") {
-			continue
+		owner := e.plan
+		if e.plan.ws != nil {
+			if o := e.plan.ws.byFile[ast.GetSourceFileOfNode(decl)]; o != nil {
+				owner = o
+			}
 		}
-		origName := es.Name().Text()
-		if es.PropertyName != nil {
-			origName = es.PropertyName.Text()
+		if ed.ModuleSpecifier != nil && ast.IsStringLiteral(ed.ModuleSpecifier) {
+			bspec := owner.lookupBinding(ed.ModuleSpecifier.Text())
+			if bspec == nil || strings.HasPrefix(bspec.Alias, "ws_") {
+				continue
+			}
+			origName := es.Name().Text()
+			if es.PropertyName != nil {
+				origName = es.PropertyName.Text()
+			}
+			e.useAlias(bspec.Alias, bspec.Package)
+			goName := GoExportName(origName)
+			if isClass {
+				goName = "New" + goName
+			}
+			return "rt.Value(" + bspec.Alias + "." + goName + ")", true
 		}
-		e.useAlias(bspec.Alias, bspec.Package)
-		return "rt.Value(" + bspec.Alias + "." + GoExportName(origName) + ")", true
+		if localSym := e.c.GetExportSpecifierLocalTargetSymbol(decl); localSym != nil {
+			if ref, ok := owner.boundSyms[localSym]; ok && !strings.HasPrefix(ref.spec.Alias, "ws_") {
+				e.useAlias(ref.spec.Alias, ref.spec.Package)
+				if ref.spec.ModuleObject && (ref.isNamespace || (ref.isDefault && ref.spec.Default == "")) {
+					return ref.spec.Alias + ".Module()", true
+				}
+				if ref.isDefault && ref.spec.Default != "" {
+					return "rt.Value(" + ref.spec.Alias + "." + ref.spec.Default + ")", true
+				}
+				if !ref.isNamespace {
+					goName := GoExportName(ref.exportName)
+					if isClass {
+						goName = "New" + goName
+					}
+					return "rt.Value(" + ref.spec.Alias + "." + goName + ")", true
+				}
+			}
+		}
 	}
 	return "", false
 }

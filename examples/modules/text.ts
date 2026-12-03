@@ -7,3 +7,11 @@ export function shout(s: string): string {
 export function helper(): string {
   return "text-helper";
 }
+
+export function identity<T>(x: T): T {
+  return x;
+}
+
+export function tagValue<T, _Meta = unknown>(x: T): { value: T } {
+  return { value: x };
+}

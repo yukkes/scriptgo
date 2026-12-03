@@ -61,3 +61,21 @@ console.log(new Square(2));
 let total = 0;
 for (const s of shapes) total += s.area();
 console.log("total", total);
+
+// A plain object cast to a class that has subclasses stands in for an
+// instance: its own members are the instance's.
+class Stream {
+	result(): string {
+		return "real";
+	}
+}
+class LoudStream extends Stream {
+	override result(): string {
+		return "REAL";
+	}
+}
+function readStream(make: () => Stream): string {
+	return make().result();
+}
+const standIn = () => ({ result: () => "stand-in" }) as unknown as Stream;
+console.log(readStream(standIn), readStream(() => new LoudStream()), readStream(() => new Stream()));

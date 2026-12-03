@@ -336,19 +336,11 @@ func (p *Plan) namespaceFunc(ns *ast.Node, name string) *ast.Node {
 	return nil
 }
 
-// spiedNamespace is the namespace object of a module some of whose functions
-// are spied on: each spied function a member that reads and replaces it.
-func (e *Emitter) spiedNamespace(ns *ast.Node) (string, bool) {
-	mod := e.plan.namespaceModule(ns)
-	if mod == nil {
-		return "", false
-	}
-	h := e.plan.hooks()
-	obj := "rt.NewObject()"
-	found := false
-	for _, exp := range sortedExports(e.c.GetExportsOfModule(mod)) {
-		fd := e.plan.namespaceFunc(ns, exp.Name)
-		if fd == nil || !h.funcs[fd] {
+// spiedExportAccessor returns the .DefineAccessor(...) call for an exported
+// function that is spied on through a module namespace, or ("", false).
+func (e *Emitter) spiedExportAccessor(exportName string, target *ast.Symbol, h *hookSet) (string, bool) {
+	for _, fd := range target.Declarations {
+		if !h.funcs[fd] {
 			continue
 		}
 		owner, prefix := e.plan, ""
@@ -363,11 +355,10 @@ func (e *Emitter) spiedNamespace(ns *ast.Node) (string, bool) {
 			continue
 		}
 		v := prefix + goName + "_spy"
-		obj += fmt.Sprintf(".DefineAccessor(%q, func() rt.Value { if %s != nil { return %s }; return rt.Value(%s%s_impl) }, func(v rt.Value) { %s = v })",
-			exp.Name, v, v, prefix, goName, v)
-		found = true
+		return fmt.Sprintf(".DefineAccessor(%q, func() rt.Value { if %s != nil { return %s }; return rt.Value(%s%s_impl) }, func(v rt.Value) { %s = v })",
+			exportName, v, v, prefix, goName, v), true
 	}
-	return "rt.Value(" + obj + ")", found
+	return "", false
 }
 
 // classMethodDecl is the instance method of a program class that the

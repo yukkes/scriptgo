@@ -295,6 +295,23 @@ func reshape(v Value, t reflect.Type) (reflect.Value, bool) {
 	return out, true
 }
 
+// AsClass is v as I, the interface of a class C with subclasses: v itself
+// when it is an instance, else an instance of C made from it (a value cast
+// to the class, as a test's stand-in).
+func AsClass[I, C any](v Value) I {
+	if i, ok := v.(I); ok {
+		return i
+	}
+	var zero I
+	if IsNullish(v) {
+		return zero
+	}
+	if i, ok := any(As[C](v)).(I); ok {
+		return i
+	}
+	return zero
+}
+
 // fromDyn holds the generated dynamic-to-typed converters (as_X), so a
 // typed Go callback called with JS values gets the struct or union it
 // declares, as the generated code would convert it.
