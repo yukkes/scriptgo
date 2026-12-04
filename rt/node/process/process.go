@@ -134,27 +134,14 @@ func Kill(pid float64, sig ...rt.Value) bool {
 	if err != nil {
 		rt.Throw(rt.ErrorFromGo(err))
 	}
-	s := syscall.SIGTERM
+	var s os.Signal = syscall.SIGTERM
 	if len(sig) > 0 && !rt.IsNullish(sig[0]) {
 		switch x := sig[0].(type) {
 		case float64:
 			s = syscall.Signal(int(x))
 		case string:
-			switch x {
-			case "SIGWINCH":
-				s = syscall.SIGWINCH
-			case "SIGINT":
-				s = syscall.SIGINT
-			case "SIGKILL":
-				s = syscall.SIGKILL
-			case "SIGHUP":
-				s = syscall.SIGHUP
-			case "SIGUSR1":
-				s = syscall.SIGUSR1
-			case "SIGUSR2":
-				s = syscall.SIGUSR2
-			case "SIGTERM":
-				s = syscall.SIGTERM
+			if named, ok := signalByName(x); ok {
+				s = named
 			}
 		}
 	}

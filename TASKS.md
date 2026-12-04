@@ -124,13 +124,13 @@ Assemble the full Pi binary in `pi-scriptgo`, validate PiG-level size and perfor
   - Mechanically synced 194 files from PiG (`3fa677f2`) via `scripts/sync-pig.mjs` with `LICENSE.PiG` and SHA-256 `SOURCE`; implemented adapters for `yaml`, `minimatch`, `diff`, `semver`, `ignore`, `cross-spawn`, `hosted-git-info`, `lovely-mermaid`, `typebox`/`typebox/compile`, `partial-json`, `chalk`, and `highlight.js` (`chroma/v2`); all 10 suites in `TestCategoryBParityWithNode` match Node 24 byte-for-byte.
 - [x] **`[pi-scriptgo]` Category C custom thin HTTP/SSE LLM provider adapters**
   - Implemented `deps/llmsse`, `deps/openai`, `deps/anthropic`, and `deps/google-genai` directly over `net/http` (no official Go SDKs); verified OpenAI SSE, Anthropic SSE + `APIError`, and Gemini SSE in `TestCategoryCMockSSEAdapters`.
-- [x] **`[pi-scriptgo]` Category D runtime extension host (`jiti`) + optional `goja` build tag**
-  - Implemented default Node subprocess bridge (`deps/jiti/jiti_node.go`) and optional embedded `//go:build goja` engine (`deps/jiti/jiti_goja.go`); `TestJitiExtensionLoader` passes under both default and `-tags goja`.
-- [ ] **`[pi-scriptgo]` Milestone 2 verification: full Pi single binary, E2E suite, and size/perf gates**
-  - Acceptance criteria:
-    1. Single `pi` binary builds with **0 patches** to Pi 1.7.0 TypeScript source.
-    2. `--version`, non-interactive `-p` execution against a mock LLM SSE server, RPC mode, TUI startup, and parity tests pass.
-    3. Machine code `.text` **≤ 40 MB**, `--version` **≤ 200 ms**, idle TUI RSS **≤ 80 MB**.
-- [ ] **`[pi-scriptgo]` Automated upstream tracking CI and retro-test across Pi 1.5.0–1.7.0**
-  - Create Linux CI workflow: detect latest upstream Pi tag → `prepare-src.mjs` → hydrate model data → `scriptgo scan` & `bindgen --check` → `scriptgo build` & `go build -trimpath` → parity/E2E & `.text` ≤ 40 MB gate → release (or open an issue on blockers/API diffs).
-  - Acceptance criteria: Verify the exact same zero-patch pipeline builds and passes across Pi release tags `1.5.0`, `1.6.0`, and `1.7.0`.
+- [x] **`[pi-scriptgo]` Category D runtime extension host (`jiti`)**
+  - Replaced the initial Node subprocess bridge and esbuild dependency with an in-process embedded `goja` engine + pure-Go TS/ESM/async-generator transpiler (`deps/jiti/engine.go`, `deps/jiti/transpile.go`); passes 77/77 bundled example extensions + 7/7 command checks with no Node.js binary on `PATH`.
+- [x] **`[pi-scriptgo]` Milestone 2 verification: full Pi single binary, E2E suite, and size/perf gates**
+  - Verified via `scripts/check-gates.sh --with-scan`, `test/extensions/run.sh`, and `test/e2e/run.sh`:
+    1. Single `pi` binary builds with **0 patches** to upstream TypeScript source (`bindgen --check` ok, `scan` 0 blocked).
+    2. All 43 E2E scenarios (mock OpenAI/Anthropic/Gemini SSE, RPC, sessions, TUI PTY, extensions), 77/77 bundled extensions (no Node.js), and cross-builds (`darwin/arm64` 40 MiB, `windows/amd64` 43 MiB) pass.
+    3. Machine code `.text` **18.65 MiB** (19.56 MB ≤ 40 MB, below PiG's 25.8 MB baseline), `--version` **88.6 ms** median (≤ 200 ms), idle TUI RSS (3 s) **65.53 MiB** (≤ 80 MB).
+- [x] **`[pi-scriptgo]` Automated upstream tracking CI and retro-test across Pi 1.5.0–1.8.0**
+  - Added `.github/workflows/ci.yml` (both repos), `pi-scriptgo/.github/workflows/track-upstream.yml` (daily Linux tag check → `scripts/build-version.sh --prepare --verify` → Linux/macOS/Windows stripped release binaries, or automatic diagnostic issue on failure).
+  - Verified the exact same zero-patch pipeline (`scripts/build-version.sh <ver> --verify -trimpath`) passes all gates, 77/77 extensions, and 43/43 E2E scenarios across Pi **1.5.0** (`.text` 18.21 MiB, 75.4 ms, 63.30 MiB RSS), **1.6.0** (`.text` 18.53 MiB, 77.6 ms, 64.58 MiB RSS), **1.7.0** (`.text` 18.65 MiB, 88.6 ms, 65.53 MiB RSS), and **1.8.0** (`.text` 18.73 MiB, 84.3 ms, 65.18 MiB RSS).

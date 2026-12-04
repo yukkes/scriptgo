@@ -3439,7 +3439,16 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 			if ast.IsPrivateIdentifier(n.Name()) {
 				getName = "Get_" + privateGoName(n.Name().Text())
 			}
-			return expr{c: target + "." + getName + "()", t: e.goTypeOf(n)}
+			t := e.goTypeOf(n)
+			for _, d := range s.Declarations {
+				if ast.IsGetAccessorDeclaration(d) {
+					if gt := e.signature(d).ret; gt != "" && !e.isTypeParamName(gt) {
+						t = gt
+					}
+					break
+				}
+			}
+			return expr{c: target + "." + getName + "()", t: t}
 		}
 		if s != nil && s.Flags&ast.SymbolFlagsMethod != 0 {
 			target := obj.c

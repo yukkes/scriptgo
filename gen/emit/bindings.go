@@ -228,7 +228,7 @@ func defaultNodeBindings() map[string]*BindingSpec {
 		"util":   {Package: "scriptgo/rt/node/util"},
 		"fs": {ModuleObject: true,
 			Package:    "scriptgo/rt/node/fs",
-			Types:      map[string]string{"Stats": "*Stats"},
+			Types:      map[string]string{"Stats": "*Stats", "ReadStream": "*ReadStream", "WriteStream": "*WriteStream"},
 			Dynamic:    []string{"readFileSync", "readdirSync", "mkdirSync"},
 			Submodules: map[string]string{"promises": "fs/promises"},
 		},
@@ -495,6 +495,15 @@ type PackageSurface struct {
 	Symbols   []UsedSymbol `json:"symbols"`
 }
 
+func isWorkspaceSpec(cfg *Config, spec string) bool {
+	for _, w := range cfg.Workspace {
+		if w.Name != "" && (spec == w.Name || strings.HasPrefix(spec, w.Name+"/")) {
+			return true
+		}
+	}
+	return false
+}
+
 // ExtractBindings inspects all program source files and returns the exact
 // external package symbols used by the program, along with their Go types.
 func ExtractBindings(program *compiler.Program, c *checker.Checker, cfg *Config) []PackageSurface {
@@ -537,7 +546,7 @@ func ExtractBindings(program *compiler.Program, c *checker.Checker, cfg *Config)
 		}
 		localImp := map[*ast.Symbol]impInfo{}
 		for _, s := range m.File.Statements.Nodes {
-			if !ast.IsImportDeclaration(s) || ast.IsTypeOnlyImportOrExportDeclaration(s) {
+			if !ast.IsImportDeclaration(s) || isTypeOnlyImportOrExport(s) {
 				continue
 			}
 			id := s.AsImportDeclaration()
@@ -546,6 +555,12 @@ func ExtractBindings(program *compiler.Program, c *checker.Checker, cfg *Config)
 			}
 			spec := id.ModuleSpecifier.Text()
 			if strings.HasPrefix(spec, ".") || strings.HasPrefix(spec, "/") || plan.moduleOf(id.ModuleSpecifier) != nil {
+				continue
+			}
+			if plan.nodeDefaults != nil && plan.nodeDefaults[spec] != nil {
+				continue
+			}
+			if cfg != nil && isWorkspaceSpec(cfg, spec) {
 				continue
 			}
 			ic := id.ImportClause

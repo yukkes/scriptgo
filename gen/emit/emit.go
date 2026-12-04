@@ -252,6 +252,52 @@ func (e *Emitter) unused(name *ast.Node) bool {
 
 // ---- file -------------------------------------------------------------
 
+// isTypeOnlyImportOrExport reports whether an ImportDeclaration or
+// ExportDeclaration is erased at runtime (`import type`, `export type`, or a
+// named import/export whose specifiers are all `type`-only).
+func isTypeOnlyImportOrExport(s *ast.Node) bool {
+	if ast.IsExclusivelyTypeOnlyImportOrExport(s) {
+		return true
+	}
+	switch s.Kind {
+	case ast.KindImportDeclaration:
+		ic := s.AsImportDeclaration().ImportClause
+		if ic == nil {
+			return false
+		}
+		cn := ic.AsImportClause()
+		if cn.Name() != nil || cn.NamedBindings == nil || !ast.IsNamedImports(cn.NamedBindings) {
+			return false
+		}
+		elems := cn.NamedBindings.AsNamedImports().Elements.Nodes
+		if len(elems) == 0 {
+			return false
+		}
+		for _, el := range elems {
+			if !el.AsImportSpecifier().IsTypeOnly {
+				return false
+			}
+		}
+		return true
+	case ast.KindExportDeclaration:
+		ed := s.AsExportDeclaration()
+		if ed.ExportClause == nil || !ast.IsNamedExports(ed.ExportClause) {
+			return false
+		}
+		elems := ed.ExportClause.AsNamedExports().Elements.Nodes
+		if len(elems) == 0 {
+			return false
+		}
+		for _, el := range elems {
+			if !el.AsExportSpecifier().IsTypeOnly {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // EmitFile returns the Go source for the module. The module's top-level
 // code runs in its init function; the entry module also gets func main.
 func (e *Emitter) EmitFile(entry bool) string {
@@ -276,7 +322,9 @@ func (e *Emitter) EmitFile(entry bool) string {
 		case ast.IsInterfaceDeclaration(s) || ast.IsTypeAliasDeclaration(s):
 		case ast.IsImportDeclaration(s) || ast.IsExportDeclaration(s):
 			// Imports run first, in order, before the module's own code.
-			if ast.IsTypeOnlyImportOrExportDeclaration(s) {
+			// Type-only imports and exports are erased at runtime and must not
+			// create runtime initialization edges (which can introduce false cycles).
+			if isTypeOnlyImportOrExport(s) {
 				continue
 			}
 			var specifier *ast.Node

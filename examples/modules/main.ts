@@ -4,6 +4,8 @@ import * as text from "./text.ts";
 import counter from "./counter.ts";
 import wrap, { label, renamedLocal, textNs, Circle as ReCircle } from "./reexport.ts";
 import * as re from "./reexport.ts";
+import { acceptDerived } from "./typecycle_a.ts";
+import { DERIVED_LABELS } from "./typecycle_b.ts";
 
 console.log("main runs after its imports");
 const shapes = [new Circle(1), new Circle(2.5)];
@@ -23,3 +25,4 @@ console.log(
   (ns.identity as (x: number) => number)(7),
   (ns.tagValue as (x: string) => { value: string })("ok").value,
 );
+console.log("type-only-cycle", DERIVED_LABELS.join(","), acceptDerived({ label: "ok" }));

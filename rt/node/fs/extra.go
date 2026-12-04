@@ -13,6 +13,12 @@ import (
 
 // ---- streams ---------------------------------------------------------------
 
+// ReadStream and WriteStream match Node's fs.ReadStream / fs.WriteStream types.
+type (
+	ReadStream  = stream.Readable
+	WriteStream = stream.Writable
+)
+
 // CreateWriteStream is fs.createWriteStream(path, options?). It opens the
 // file at once and emits "open" on the next turn, as Node does.
 func CreateWriteStream(path rt.Value, opts ...rt.Value) *stream.Writable {

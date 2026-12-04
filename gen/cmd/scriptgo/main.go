@@ -233,7 +233,7 @@ func build(args []string) int {
 	return 0
 }
 
-func buildWorkspace(cfg *emit.Config, outRoot string) int {
+func collectWorkspaceFiles(cfg *emit.Config) []string {
 	var allFiles []string
 	for _, w := range cfg.Workspace {
 		dir := w.Dir
@@ -268,6 +268,11 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 			return nil
 		})
 	}
+	return allFiles
+}
+
+func buildWorkspace(cfg *emit.Config, outRoot string) int {
+	allFiles := collectWorkspaceFiles(cfg)
 	if len(allFiles) == 0 {
 		fmt.Fprintln(os.Stderr, "scriptgo: no TypeScript files found in workspace")
 		return 1
@@ -408,23 +413,53 @@ func scan(args []string) int {
 			files = append(files, args[i])
 		}
 	}
+	var cfg *emit.Config
+	var err error
 	if len(files) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: scriptgo scan [-v] [-c scriptgo.json] <file.ts>...")
-		return 1
+		if cfgPath == "" {
+			fmt.Fprintln(os.Stderr, "usage: scriptgo scan [-v] [-c scriptgo.json] [<file.ts>...]")
+			return 1
+		}
+		cfg, err = emit.LoadConfig(cfgPath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "scriptgo:", err)
+			return 1
+		}
+		files = collectWorkspaceFiles(cfg)
+		if len(files) == 0 {
+			fmt.Fprintln(os.Stderr, "scriptgo: no TypeScript files found in workspace")
+			return 1
+		}
+	} else {
+		cfg, err = loadConfig(cfgPath, files[0])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "scriptgo:", err)
+			return 1
+		}
+		files = absAll(files)
 	}
-	cfg, err := loadConfig(cfgPath, files[0])
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "scriptgo:", err)
-		return 1
+	var program *compiler.Program
+	if cfg != nil && len(cfg.Workspace) > 0 {
+		program = newProgramWithConfig(files, cfg)
+	} else {
+		program = newProgram(files)
 	}
-	files = absAll(files)
-	program := newProgram(files)
 	ctx := context.Background()
 	c, release := program.GetTypeChecker(ctx)
 	defer release()
-	plan := emit.NewPlan(program, c)
-	if cfg != nil {
-		plan.SetConfig(cfg)
+	var plans []*emit.Plan
+	if cfg != nil && len(cfg.Workspace) > 0 {
+		plans = make([]*emit.Plan, len(cfg.Workspace))
+		for i := range cfg.Workspace {
+			plans[i] = emit.NewPackagePlan(program, c, cfg, i)
+		}
+		emit.LinkWorkspace(plans, cfg)
+	} else {
+		plan := emit.NewPlan(program, c)
+		if cfg != nil {
+			plan.SetConfig(cfg)
+		}
+		plans = []*emit.Plan{plan}
 	}
 	wanted := map[string]bool{}
 	for _, f := range files {
@@ -432,21 +467,23 @@ func scan(args []string) int {
 	}
 	byKind := map[string]int{}
 	total, statements, modules, typedExprs, dynExprs := 0, 0, 0, 0, 0
-	for _, m := range plan.Modules {
-		if !wanted[m.File.FileName()] {
-			continue
-		}
-		modules++
-		statements += len(m.File.Statements.Nodes)
-		e := emit.New(plan, m)
-		e.EmitFile(false)
-		typedExprs += e.TypedExprs
-		dynExprs += e.DynExprs
-		for _, u := range e.Unsupported {
-			byKind[u.Kind]++
-			total++
-			if verbose {
-				fmt.Fprintf(os.Stderr, "%s:%d: %s: %s\n", u.File, u.Line, u.Kind, u.Text)
+	for _, plan := range plans {
+		for _, m := range plan.Modules {
+			if !wanted[m.File.FileName()] {
+				continue
+			}
+			modules++
+			statements += len(m.File.Statements.Nodes)
+			e := emit.New(plan, m)
+			e.EmitFile(false)
+			typedExprs += e.TypedExprs
+			dynExprs += e.DynExprs
+			for _, u := range e.Unsupported {
+				byKind[u.Kind]++
+				total++
+				if verbose {
+					fmt.Fprintf(os.Stderr, "%s:%d: %s: %s\n", u.File, u.Line, u.Kind, u.Text)
+				}
 			}
 		}
 	}
@@ -504,17 +541,37 @@ func bindgen(args []string) int {
 			files = append(files, args[i])
 		}
 	}
+	var cfg *emit.Config
+	var err error
 	if len(files) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: scriptgo bindgen [-c scriptgo.json] [--check] [-o dir] <file.ts>...")
-		return 1
+		if cfgPath == "" {
+			fmt.Fprintln(os.Stderr, "usage: scriptgo bindgen [-c scriptgo.json] [--check] [-o dir] [<file.ts>...]")
+			return 1
+		}
+		cfg, err = emit.LoadConfig(cfgPath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "scriptgo:", err)
+			return 1
+		}
+		files = collectWorkspaceFiles(cfg)
+		if len(files) == 0 {
+			fmt.Fprintln(os.Stderr, "scriptgo: no TypeScript files found in workspace")
+			return 1
+		}
+	} else {
+		cfg, err = loadConfig(cfgPath, files[0])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "scriptgo:", err)
+			return 1
+		}
+		files = absAll(files)
 	}
-	cfg, err := loadConfig(cfgPath, files[0])
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "scriptgo:", err)
-		return 1
+	var program *compiler.Program
+	if cfg != nil && len(cfg.Workspace) > 0 {
+		program = newProgramWithConfig(files, cfg)
+	} else {
+		program = newProgram(files)
 	}
-	files = absAll(files)
-	program := newProgram(files)
 	ctx := context.Background()
 	c, release := program.GetTypeChecker(ctx)
 	defer release()

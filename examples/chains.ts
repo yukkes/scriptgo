@@ -7,13 +7,18 @@ class Item {
   label(): string {
     return `<${this.name}>`;
   }
+
+  get padded(): string {
+    return `  ${this.name}  `;
+  }
 }
 
 function describe(item: Item | undefined): string {
   const name = item?.name ?? "none";
   const nextName = item?.next?.name ?? "-";
   const label = item?.label() ?? "no label";
-  return `${name} ${nextName} ${label}`;
+  const trimmed = item?.padded.trim() ?? "empty";
+  return `${name} ${nextName} ${label} ${trimmed}`;
 }
 
 const tail = new Item("tail", undefined);

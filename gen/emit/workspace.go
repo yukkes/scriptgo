@@ -187,7 +187,9 @@ func (p *Plan) collectWorkspaceImports() {
 			if sym := p.c.ResolveExternalModuleName(id.ModuleSpecifier); sym != nil && sym.ValueDeclaration != nil && ast.IsSourceFile(sym.ValueDeclaration) {
 				target = sym.ValueDeclaration.AsSourceFile()
 			}
-			p.wsDepInits[m] = append(p.wsDepInits[m], wsDep{spec: spec, file: target})
+			if !isTypeOnlyImportOrExport(s) {
+				p.wsDepInits[m] = append(p.wsDepInits[m], wsDep{spec: spec, file: target})
+			}
 			clause := id.ImportClause
 			if clause == nil {
 				continue

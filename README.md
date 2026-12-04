@@ -18,14 +18,14 @@ A TypeScript-to-Go compiler that generates idiomatic, readable Go code directly 
 
 - `gen/` — Compiler CLI (`scriptgo build`, `scriptgo scan`, `scriptgo bindgen`) and Go code generator (`gen/emit`).
 - `rt/` — Core JavaScript runtime (`Array`, `Map`, `Set`, `Record`, `Opt`, `RegExp`, `Bytes`, `JSON`, `Promise`, `Generator`, `Intl.Segmenter`, cooperative event loop) and split `rt/node/*` built-in modules.
-- `examples/` — 21 end-to-end TypeScript examples verified byte-for-byte against Node.js 24 (`scripts/test-examples.sh`).
+- `examples/` — 30 end-to-end TypeScript examples verified byte-for-byte against Node.js 24 (`scripts/test-examples.sh`).
 - `third_party/typescript-go/` — `typescript-go` submodule.
 - [`PLAN.md`](PLAN.md) — Architecture, design decisions, and roadmap.
 - [`TASKS.md`](TASKS.md) — Detailed implementation checklist and milestones.
 
 ## Quick Start
 
-Requires Go 1.26+ and (for parity tests) Node.js 24+.
+Requires Go 1.27+ and (for parity tests) Node.js 24+.
 
 ```bash
 # Build the compiler CLI
@@ -52,7 +52,7 @@ go run ./.work/out/workspace/app
 # Run Go runtime unit tests
 go test ./gen/... ./rt/...
 
-# Run all 21 TypeScript-to-Go parity examples against Node.js
+# Run all 30 TypeScript-to-Go parity examples against Node.js
 ./scripts/test-examples.sh
 ```
 

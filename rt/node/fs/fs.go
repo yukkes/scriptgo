@@ -130,9 +130,7 @@ func StatsFromFileInfo(info os.FileInfo) *Stats {
 		isLink:  mode&os.ModeSymlink != 0,
 	}
 	s.AtimeMs, s.CtimeMs, s.BirthtimeMs = s.MtimeMs, s.MtimeMs, s.MtimeMs
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		fillSys(s, st)
-	} else {
+	if !fillSys(s, info) {
 		s.Mode = float64(mode.Perm())
 		switch {
 		case s.isDir:
@@ -452,7 +450,7 @@ const (
 
 // Access checks mode bits like access(2).
 func Access(path string, mode int) error {
-	return syscall.Access(path, uint32(mode))
+	return sysAccess(path, mode)
 }
 
 func AccessSync(path rt.Value, mode ...float64) {
@@ -758,8 +756,8 @@ var Constants = &ConstantsT{
 	COPYFILE_EXCL: COPYFILE_EXCL, COPYFILE_FICLONE: 2, COPYFILE_FICLONE_FORCE: 4,
 	O_RDONLY: float64(os.O_RDONLY), O_WRONLY: float64(os.O_WRONLY), O_RDWR: float64(os.O_RDWR),
 	O_CREAT: float64(os.O_CREATE), O_EXCL: float64(os.O_EXCL), O_TRUNC: float64(os.O_TRUNC),
-	O_APPEND: float64(os.O_APPEND), O_NOFOLLOW: float64(syscall.O_NOFOLLOW), O_SYNC: float64(os.O_SYNC),
-	O_DIRECTORY: float64(syscall.O_DIRECTORY),
+	O_APPEND: float64(os.O_APPEND), O_NOFOLLOW: float64(oNoFollow), O_SYNC: float64(os.O_SYNC),
+	O_DIRECTORY: float64(oDirectory),
 	S_IFMT:      syscall.S_IFMT, S_IFREG: syscall.S_IFREG, S_IFDIR: syscall.S_IFDIR, S_IFLNK: syscall.S_IFLNK,
 }
 

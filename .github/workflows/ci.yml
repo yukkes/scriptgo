@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout scriptgo
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Run unit tests
+        run: go test ./gen/... ./rt/...
+
+      - name: Run Node 24 parity examples
+        run: ./scripts/test-examples.sh
+
+      - name: Verify cross-platform runtime builds
+        run: |
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./rt/...
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./rt/...
