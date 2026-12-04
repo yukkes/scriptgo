@@ -111,3 +111,46 @@ func TestIsWorkspaceSpec(t *testing.T) {
 		}
 	}
 }
+
+func TestNegateCond(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{`(x != nil)`, `(x == nil)`},
+		{`(s != "")`, `(s == "")`},
+		{`(x == nil)`, `(x != nil)`},
+		{`(flag == true)`, `(flag != true)`},
+		{`(a != nil && b != nil)`, `!((a != nil && b != nil))`},
+		{`(x != y)`, `!((x != y))`},
+		{`!(x == y)`, `(x == y)`},
+		{`!rt.Truthy(x)`, `rt.Truthy(x)`},
+		{`rt.Truthy(x)`, `!(rt.Truthy(x))`},
+	}
+	for _, tc := range cases {
+		if got := negateCond(tc.in); got != tc.want {
+			t.Errorf("negateCond(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestDynConvFunc(t *testing.T) {
+	cases := []struct {
+		body, toT, want string
+	}{
+		{"_v", Dyn, "rt.Identity"},
+		{"rt.ToString(_v)", "string", "rt.ToString"},
+		{"rt.ToNumber(_v)", "float64", "rt.ToNumber"},
+		{"rt.Truthy(_v)", "bool", "rt.Truthy"},
+		{"rt.AsStruct[*Foo](_v)", "*Foo", "rt.AsStruct[*Foo]"},
+		{"rt.As[func(string) bool](_v)", "func(string) bool", "rt.As[func(string) bool]"},
+		{"as_AgentEvent(_v)", "AgentEvent", "as_AgentEvent"},
+		{"ws_pi_ai.As_Model(_v)", "*ws_pi_ai.Model", "ws_pi_ai.As_Model"},
+		{"rt.Value(_v)", Dyn, "func(_v rt.Value) rt.Value { return rt.Value(_v) }"},
+		{"any(_v).(*Foo)", "*Foo", "func(_v rt.Value) *Foo { return any(_v).(*Foo) }"},
+	}
+	for _, tc := range cases {
+		if got := dynConvFunc(tc.body, tc.toT); got != tc.want {
+			t.Errorf("dynConvFunc(%q, %q) = %q, want %q", tc.body, tc.toT, got, tc.want)
+		}
+	}
+}

@@ -678,11 +678,11 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 		}
 		if strings.HasPrefix(toType, "*rt.Array[") {
 			el := toType[len("*rt.Array[") : len(toType)-1]
-			return "rt.AsArray[" + el + "](" + src + ", func(_v rt.Value) " + el + " { return " + p.convertFieldExpr("_v", Dyn, el) + " })"
+			return "rt.AsArray(" + src + ", " + dynConvFunc(p.convertFieldExpr("_v", Dyn, el), el) + ")"
 		}
 		if strings.HasPrefix(toType, "*rt.Record[") {
 			vt := toType[len("*rt.Record[") : len(toType)-1]
-			return "rt.RecordFromDyn[" + vt + "](" + src + ", func(_v rt.Value) " + vt + " { return " + p.convertFieldExpr("_v", Dyn, vt) + " })"
+			return "rt.RecordFromDyn(" + src + ", " + dynConvFunc(p.convertFieldExpr("_v", Dyn, vt), vt) + ")"
 		}
 		if nilable(toType) {
 			return "rt.As[" + toType + "](" + src + ")"

@@ -34,7 +34,7 @@ func (e *Emitter) destructure(pattern *ast.Node, src expr, declare bool) {
 				if hasPrefix(value.t, "*rt.Array[") {
 					part = expr{c: value.c + ".Slice(" + strconv.Itoa(i) + ".0)", t: value.t}
 				} else {
-					part = expr{c: "rt.NewArray[rt.Value](rt.IterValues(" + value.c + ")...).Slice(" + strconv.Itoa(i) + ".0)", t: "*rt.Array[rt.Value]"}
+					part = expr{c: "rt.NewArray(rt.IterValues(" + value.c + ")...).Slice(" + strconv.Itoa(i) + ".0)", t: "*rt.Array[rt.Value]"}
 				}
 			} else {
 				part = e.objectRest(value, seenKeys, el)

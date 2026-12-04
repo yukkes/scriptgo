@@ -146,7 +146,7 @@ func (e *Emitter) globalFunction(name string, args []*ast.Node, n *ast.Node) exp
 		for _, arg := range args {
 			items = append(items, e.coerce(e.expr(arg), el, arg))
 		}
-		return expr{c: "rt.NewArray[" + el + "](" + strings.Join(items, ", ") + ")", t: "*rt.Array[" + el + "]"}
+		return expr{c: e.newArrayCall(el, items), t: "*rt.Array[" + el + "]"}
 	case "require":
 		e.useAlias("node_module", "scriptgo/rt/node/module")
 		return expr{c: "node_module.CreateRequire(\"\").Call(" + e.coerce(a(0), "string", args[0]) + ")", t: Dyn}
@@ -314,19 +314,19 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 					base = expr{c: src.c + ".Slice()", t: src.t}
 				case hasPrefix(src.t, "*rt.OrderedSet["):
 					el := src.t[len("*rt.OrderedSet[") : len(src.t)-1]
-					base = expr{c: "rt.NewArray[" + el + "](" + src.c + ".Values()...)", t: "*rt.Array[" + el + "]"}
+					base = expr{c: "rt.NewArray(" + src.c + ".Values()...)", t: "*rt.Array[" + el + "]"}
 				case hasPrefix(src.t, "*rt.Generator["):
 					el := src.t[len("*rt.Generator[") : len(src.t)-1]
 					base = expr{c: src.c + ".ToArray()", t: "*rt.Array[" + el + "]"}
 				case hasPrefix(src.t, "*rt.Iter["):
 					el := src.t[len("*rt.Iter[") : len(src.t)-1]
-					base = expr{c: "rt.NewArray[" + el + "](" + src.c + ".Values()...)", t: "*rt.Array[" + el + "]"}
+					base = expr{c: "rt.NewArray(" + src.c + ".Values()...)", t: "*rt.Array[" + el + "]"}
 				case src.t == "*rt.Segments":
-					base = expr{c: "rt.NewArray[*rt.SegmentData](" + src.c + ".Items...)", t: "*rt.Array[*rt.SegmentData]"}
+					base = expr{c: "rt.NewArray(" + src.c + ".Items...)", t: "*rt.Array[*rt.SegmentData]"}
 				case src.t == "*rt.Bytes":
-					base = expr{c: "rt.NewArray[float64](rt.IterToSlice[float64](" + src.c + ", rt.ToNumber)...)", t: "*rt.Array[float64]"}
+					base = expr{c: "rt.NewArray(rt.IterToSlice(" + src.c + ", rt.ToNumber)...)", t: "*rt.Array[float64]"}
 				case hasPrefix(src.t, "*rt.OrderedMap["):
-					base = expr{c: "rt.NewArray[*rt.Array[rt.Value]](" + src.c + ".EntriesIter().Values()...)", t: "*rt.Array[*rt.Array[rt.Value]]"}
+					base = expr{c: "rt.NewArray(" + src.c + ".EntriesIter().Values()...)", t: "*rt.Array[*rt.Array[rt.Value]]"}
 				case src.t == "string":
 					base = expr{c: "rt.ArrayFromString(" + src.c + ")", t: "*rt.Array[string]"}
 				case src.t == "rt.Opt[string]":
@@ -337,9 +337,9 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 						el = res[len("*rt.Array[") : len(res)-1]
 					}
 					if el == Dyn {
-						base = expr{c: "rt.NewArray[rt.Value](rt.IterValues(" + src.c + ")...)", t: "*rt.Array[rt.Value]"}
+						base = expr{c: "rt.NewArray(rt.IterValues(" + src.c + ")...)", t: "*rt.Array[rt.Value]"}
 					} else {
-						base = expr{c: "rt.NewArray[" + el + "](rt.IterToSlice[" + el + "](" + src.c + ", func(_v rt.Value) " + el + " { return " + e.coerce(expr{c: "_v", t: Dyn}, el, args[0]) + " })...)", t: "*rt.Array[" + el + "]"}
+						base = expr{c: "rt.NewArray(rt.IterToSlice(" + src.c + ", " + dynConvFunc(e.coerce(expr{c: "_v", t: Dyn}, el, args[0]), el) + ")...)", t: "*rt.Array[" + el + "]"}
 					}
 				case e.plan.structOf(src.t) != nil:
 					st := e.plan.structOf(src.t)
@@ -350,7 +350,11 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 						}
 						lenExpr := e.coerce(expr{c: "(" + src.c + ")." + f.goName, t: f.typ}, "float64", args[0])
 						if len(args) > 1 {
-							return expr{c: "rt.ArrayFromLen[" + outEl + "](" + lenExpr + ", " + e.callback(args[1], []string{Dyn, "float64"}, outEl) + ")", t: "*rt.Array[" + outEl + "]"}, true
+							cb := e.callback(args[1], []string{Dyn, "float64"}, outEl)
+							if cb != "nil" {
+								return expr{c: "rt.ArrayFromLen(" + lenExpr + ", " + cb + ")", t: "*rt.Array[" + outEl + "]"}, true
+							}
+							return expr{c: "rt.ArrayFromLen[" + outEl + "](" + lenExpr + ", " + cb + ")", t: "*rt.Array[" + outEl + "]"}, true
 						}
 						return expr{c: "rt.ArrayFromLen[" + outEl + "](" + lenExpr + ", nil)", t: "*rt.Array[" + outEl + "]"}, true
 					}
@@ -394,7 +398,11 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 					}
 					return expr{c: "rt.PromiseResolveVoidOf(" + v.c + ")", t: "*rt.Promise[rt.Void]"}, true
 				}
-				return expr{c: "rt.PromiseResolve[" + inner + "](" + e.coerce(v, inner, args[0]) + ")", t: "*rt.Promise[" + inner + "]"}, true
+				val := e.coerce(v, inner, args[0])
+				if e.isConcreteInferredType(inner) && val != "nil" && !(inner == "float64" && isBareIntLiteral(val)) {
+					return expr{c: "rt.PromiseResolve(" + val + ")", t: "*rt.Promise[" + inner + "]"}, true
+				}
+				return expr{c: "rt.PromiseResolve[" + inner + "](" + val + ")", t: "*rt.Promise[" + inner + "]"}, true
 			case "reject":
 				inner := Dyn
 				if hasPrefix(res, "*rt.Promise[") {
@@ -921,11 +929,23 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				if inT == "rt.Void" && outT == Dyn {
 					pass = "func(rt.Void) rt.Value { return rt.Undefined }"
 				}
-				return expr{c: "rt.Then[" + inT + ", " + outT + "](" + p + ", " + pass + ", " + e.callback(args[0], []string{Dyn}, outT) + ")", t: res}, true
+				cb := e.callback(args[0], []string{Dyn}, outT)
+				if p != "nil" {
+					return expr{c: "rt.Then(" + p + ", " + pass + ", " + cb + ")", t: res}, true
+				}
+				return expr{c: "rt.Then[" + inT + ", " + outT + "](" + p + ", " + pass + ", " + cb + ")", t: res}, true
 			}
-			return expr{c: "rt.Catch[" + inT + "](" + p + ", " + e.callback(args[0], []string{Dyn}, inT) + ")", t: "*rt.Promise[" + inT + "]"}, true
+			cb := e.callback(args[0], []string{Dyn}, inT)
+			if p != "nil" {
+				return expr{c: "rt.Catch(" + p + ", " + cb + ")", t: "*rt.Promise[" + inT + "]"}, true
+			}
+			return expr{c: "rt.Catch[" + inT + "](" + p + ", " + cb + ")", t: "*rt.Promise[" + inT + "]"}, true
 		case "finally":
-			return expr{c: "rt.Finally[" + inT + "](" + p + ", " + e.callback(args[0], nil, "") + ")", t: "*rt.Promise[" + inT + "]"}, true
+			cb := e.callback(args[0], nil, "")
+			if p != "nil" {
+				return expr{c: "rt.Finally(" + p + ", " + cb + ")", t: "*rt.Promise[" + inT + "]"}, true
+			}
+			return expr{c: "rt.Finally[" + inT + "](" + p + ", " + cb + ")", t: "*rt.Promise[" + inT + "]"}, true
 		}
 		e.fail(n, "Promise method "+method)
 	}
@@ -1126,7 +1146,11 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: "rt.Map[" + elem + ", " + out + "](" + arr + ", " + cb + ")", t: result}, true
 		case "flatMap":
 			out := result[len("*rt.Array[") : len(result)-1]
-			return expr{c: "rt.FlatMap[" + elem + ", " + out + "](" + arr + ", " + arrCb(args[0], result) + ")", t: result}, true
+			cb := arrCb(args[0], result)
+			if arr != "nil" && cb != "nil" {
+				return expr{c: "rt.FlatMap(" + arr + ", " + cb + ")", t: result}, true
+			}
+			return expr{c: "rt.FlatMap[" + elem + ", " + out + "](" + arr + ", " + cb + ")", t: result}, true
 		case "filter":
 			// A type-guard filter narrows the element type.
 			f := expr{c: arr + ".Filter(" + arrCb(args[0], "bool") + ")", t: "*rt.Array[" + elem + "]"}
@@ -1151,7 +1175,12 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				e.fail(n, "reduce without an initial value")
 			}
 			acc := e.goTypeOf(n)
-			return expr{c: "rt.Reduce[" + elem + ", " + acc + "](" + arr + ", " + e.callback(args[0], []string{acc, elem, "float64"}, acc) + ", " + e.coerce(e.expr(args[1]), acc, args[1]) + ")", t: acc}, true
+			cb := e.callback(args[0], []string{acc, elem, "float64"}, acc)
+			initVal := e.coerce(e.expr(args[1]), acc, args[1])
+			if arr != "nil" && cb != "nil" {
+				return expr{c: "rt.Reduce(" + arr + ", " + cb + ", " + initVal + ")", t: acc}, true
+			}
+			return expr{c: "rt.Reduce[" + elem + ", " + acc + "](" + arr + ", " + cb + ", " + initVal + ")", t: acc}, true
 		case "at":
 			return expr{c: e.coerce(expr{c: "rt.ArrayAt(" + arr + ", " + numArg(0) + ")", t: Dyn}, result, n), t: result}, true
 		case "flat":

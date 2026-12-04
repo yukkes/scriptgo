@@ -749,7 +749,7 @@ func (e *Emitter) signature(n *ast.Node) signature {
 			s.names = append(s.names, name)
 			s.types = append(s.types, "..."+el)
 			parts = append(parts, name+"_rest ..."+el)
-			s.prologue = append(s.prologue, name+" := rt.NewArray["+el+"]("+name+"_rest...)")
+			s.prologue = append(s.prologue, name+" := rt.NewArray("+name+"_rest...)")
 			continue
 		}
 		// An optional parameter keeps its type with undefined, which is a nil

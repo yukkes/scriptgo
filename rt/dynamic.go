@@ -28,6 +28,10 @@ type ViewAs interface {
 	ViewAs(zero any) (Value, bool)
 }
 
+// Identity returns v unchanged, for use as a converter callback in AsArray,
+// RecordFromDyn, and IterToSlice when the target element type is Value.
+func Identity(v Value) Value { return v }
+
 func As[T any](v Value) T {
 	if t, ok := v.(T); ok {
 		return t

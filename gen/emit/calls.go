@@ -1271,7 +1271,7 @@ func (e *Emitter) variadicArgs(args []*ast.Node, el string, n *ast.Node) string 
 			if el == Dyn {
 				return "rt.IterValues(" + src.c + ")"
 			}
-			return "rt.IterToSlice[" + el + "](" + src.c + ", func(_v rt.Value) " + el + " { return " + e.coerce(expr{c: "_v", t: Dyn}, el, a) + " })"
+			return "rt.IterToSlice(" + src.c + ", " + dynConvFunc(e.coerce(expr{c: "_v", t: Dyn}, el, a), el) + ")"
 		}
 		e.fail(a, "spread of "+src.t+" into ..."+el)
 		return ""
@@ -1733,7 +1733,7 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 			for _, a := range args {
 				items = append(items, e.coerce(e.expr(a), el, a))
 			}
-			return expr{c: "rt.NewArray[" + el + "](" + strings.Join(items, ", ") + ")", t: "*rt.Array[" + el + "]"}
+			return expr{c: e.newArrayCall(el, items), t: "*rt.Array[" + el + "]"}
 		case "Date":
 			var parts []string
 			for _, a := range args {
@@ -1784,12 +1784,12 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 			// string array for a set of a string union widened to rt.Value
 			// converts element by element)
 			if src.t == "*rt.Iter["+el+"]" || src.t == "*rt.OrderedSet["+el+"]" {
-				return expr{c: "rt.NewSet[" + el + "](" + src.c + ".Values()...)", t: t}
+				return expr{c: "rt.NewSet(" + src.c + ".Values()...)", t: t}
 			}
 			if hasPrefix(src.t, "*rt.Array[") {
-				return expr{c: "rt.NewSet[" + el + "](" + e.coerce(src, "*rt.Array["+el+"]", args[0]) + ".ItemsOrNil()...)", t: t}
+				return expr{c: "rt.NewSet(" + e.coerce(src, "*rt.Array["+el+"]", args[0]) + ".ItemsOrNil()...)", t: t}
 			}
-			return expr{c: "rt.NewSet[" + el + "](rt.IterToSlice[" + el + "](" + src.c + ", func(_v rt.Value) " + el + " { return " + e.coerce(expr{c: "_v", t: Dyn}, el, args[0]) + " })...)", t: t}
+			return expr{c: "rt.NewSet(rt.IterToSlice(" + src.c + ", " + dynConvFunc(e.coerce(expr{c: "_v", t: Dyn}, el, args[0]), el) + ")...)", t: t}
 		case "Map":
 			t := e.goTypeOf(n)
 			if strings.Contains(t, Dyn) {

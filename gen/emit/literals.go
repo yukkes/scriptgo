@@ -53,13 +53,13 @@ func (e *Emitter) arrayLiteral(n *ast.Node) expr {
 		case src.t == "string" && el == Dyn:
 			parts = append(parts, "rt.ToValues(rt.StrChars("+src.c+"))")
 		case src.t == Dyn || hasPrefix(src.t, "*rt.Array[") || hasPrefix(src.t, "*rt.OrderedSet[") || hasPrefix(src.t, "*rt.OrderedMap[") || hasPrefix(src.t, "*rt.Iter[") || src.t == "*rt.Bytes":
-			parts = append(parts, "rt.IterToSlice["+el+"]("+src.c+", func(_v rt.Value) "+el+" { return "+e.coerce(expr{c: "_v", t: Dyn}, el, x)+" })")
+			parts = append(parts, "rt.IterToSlice("+src.c+", "+dynConvFunc(e.coerce(expr{c: "_v", t: Dyn}, el, x), el)+")")
 		default:
 			e.fail(x, "spread of "+src.t+" into "+t)
 		}
 	}
 	if !spread {
-		return expr{c: "rt.NewArray[" + el + "](" + strings.Join(items, ", ") + ")", t: t}
+		return expr{c: e.newArrayCall(el, items), t: t}
 	}
 	flush()
 	if len(parts) > 0 {
@@ -664,12 +664,12 @@ func (e *Emitter) recordLiteral(n *ast.Node, t string) expr {
 				e.fail(p, "record literal member")
 			}
 		}
-		return expr{c: "rt.NewRecord[" + v + "]([]string{" + strings.Join(keys, ", ") + "}, []" + v + "{" + strings.Join(values, ", ") + "})", t: t}
+		return expr{c: "rt.NewRecord([]string{" + strings.Join(keys, ", ") + "}, []" + v + "{" + strings.Join(values, ", ") + "})", t: t}
 	}
 	var parts, curK, curV []string
 	flush := func() {
 		if len(curK) > 0 {
-			parts = append(parts, "rt.NewRecord["+v+"]([]string{"+strings.Join(curK, ", ")+"}, []"+v+"{"+strings.Join(curV, ", ")+"})")
+			parts = append(parts, "rt.NewRecord([]string{"+strings.Join(curK, ", ")+"}, []"+v+"{"+strings.Join(curV, ", ")+"})")
 			curK, curV = nil, nil
 		}
 	}
@@ -693,6 +693,9 @@ func (e *Emitter) recordLiteral(n *ast.Node, t string) expr {
 		}
 	}
 	flush()
+	if len(parts) > 0 {
+		return expr{c: "rt.SpreadRecord(" + strings.Join(parts, ", ") + ")", t: t}
+	}
 	return expr{c: "rt.SpreadRecord[" + v + "](" + strings.Join(parts, ", ") + ")", t: t}
 }
 
