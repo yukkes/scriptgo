@@ -175,7 +175,7 @@ func formatTitle(title string, row rt.Value, args []rt.Value, index int) string 
 			}
 			if s, ok := v.(string); ok {
 				// $name shows a string quoted and truncated at 40 chars, as vitest's objDisplay does.
-				q := "'" + s + "'"
+				q := "'" + strings.ReplaceAll(s, "'", "\\'") + "'"
 				if rs := []rune(q); len(rs) > 40 {
 					return string(rs[:38]) + "…'"
 				}
@@ -220,6 +220,22 @@ func formatTitle(title string, row rt.Value, args []rt.Value, index int) string 
 func show(v rt.Value) string {
 	if s, ok := v.(string); ok {
 		return s
+	}
+	if rt.IsArray(v) {
+		n := int(rt.ToNumber(rt.GetProp(v, "length")))
+		if n > 3 {
+			parts := make([]string, 0, 4)
+			for i := 0; i < 3; i++ {
+				elem := rt.GetIndex(v, float64(i))
+				if s, ok := elem.(string); ok {
+					parts = append(parts, "'"+strings.ReplaceAll(s, "'", "\\'")+"'")
+				} else {
+					parts = append(parts, rt.Inspect(elem))
+				}
+			}
+			parts = append(parts, fmt.Sprintf("…(%d)", n-3))
+			return "[ " + strings.Join(parts, ", ") + " ]"
+		}
 	}
 	return rt.Inspect(v)
 }
