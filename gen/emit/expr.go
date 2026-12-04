@@ -132,6 +132,9 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 	if inner, ok := isOptType(want); ok {
 		switch {
 		case x.t == inner:
+			if canInferOptType(x.c, inner) {
+				return "rt.Some(" + x.c + ")"
+			}
 			return "rt.Some[" + inner + "](" + x.c + ")"
 		case x.c == "rt.Undefined" || x.c == "nil":
 			return want + "{}"
@@ -141,7 +144,7 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			if _, isOpt := isOptType(x.t); !isOpt && x.t != "" && inner != Dyn && (nilable(inner) || e.plan.structOf(inner) != nil) {
 				// A present value converted to the inner type (nil stays absent).
 				v := e.fresh("v")
-				return "func(" + v + " " + inner + ") " + want + " { if " + v + " == nil { return " + want + "{} }; return rt.Some[" + inner + "](" + v + ") }(" + e.coerce(x, inner, n) + ")"
+				return "func(" + v + " " + inner + ") " + want + " { if " + v + " == nil { return " + want + "{} }; return rt.Some(" + v + ") }(" + e.coerce(x, inner, n) + ")"
 			}
 			return "rt.OptFrom[" + inner + "](" + e.coerce(x, Dyn, n) + ")"
 		}
@@ -165,15 +168,24 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			return "rt.NewArray[" + toEl + "]()"
 		}
 		if fromEl == Dyn {
+			if x.c != "nil" {
+				return "rt.Map(" + x.c + ", func(_e rt.Value, _ float64) " + toEl + " { return " + e.coerce(expr{c: "_e", t: Dyn}, toEl, n) + " })"
+			}
 			return "rt.Map[rt.Value, " + toEl + "](" + x.c + ", func(_e rt.Value, _ float64) " + toEl + " { return " + e.coerce(expr{c: "_e", t: Dyn}, toEl, n) + " })"
 		}
 		if toEl == Dyn {
 			return "rt.ToValueArray(" + x.c + ")"
 		}
 		if fromSt, toSt := e.plan.structOf(fromEl), e.plan.structOf(toEl); fromSt != nil && toSt != nil {
+			if x.c != "nil" {
+				return "rt.Map(" + x.c + ", func(_e " + fromEl + ", _ float64) " + toEl + " { return " + e.plan.structConv(fromSt, toSt) + "(_e) })"
+			}
 			return "rt.Map[" + fromEl + ", " + toEl + "](" + x.c + ", func(_e " + fromEl + ", _ float64) " + toEl + " { return " + e.plan.structConv(fromSt, toSt) + "(_e) })"
 		}
 		if e.canCoerce(fromEl, toEl) {
+			if x.c != "nil" {
+				return "rt.Map(" + x.c + ", func(_e " + fromEl + ", _ float64) " + toEl + " { return " + e.coerce(expr{c: "_e", t: fromEl}, toEl, n) + " })"
+			}
 			return "rt.Map[" + fromEl + ", " + toEl + "](" + x.c + ", func(_e " + fromEl + ", _ float64) " + toEl + " { return " + e.coerce(expr{c: "_e", t: fromEl}, toEl, n) + " })"
 		}
 	}
@@ -189,9 +201,9 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			return "rt.RunAsyncVoid(func() { rt.Await(" + x.c + ") })"
 		}
 		if fromEl == "rt.Void" {
-			return "rt.RunAsync[" + toEl + "](func() " + toEl + " { rt.Await(" + x.c + "); return " + zeroOf(toEl) + " })"
+			return "rt.RunAsync(func() " + toEl + " { rt.Await(" + x.c + "); return " + zeroOf(toEl) + " })"
 		}
-		return "rt.RunAsync[" + toEl + "](func() " + toEl + " { return " + e.coerce(expr{c: "rt.Await(" + x.c + ")", t: fromEl}, toEl, n) + " })"
+		return "rt.RunAsync(func() " + toEl + " { return " + e.coerce(expr{c: "rt.Await(" + x.c + ")", t: fromEl}, toEl, n) + " })"
 	}
 	if strings.HasPrefix(x.t, "*") {
 		if bb, ok := e.boundBase(x.t[1:]); ok && bb.goType == want {
@@ -815,493 +827,6 @@ func (e *Emitter) contextualGoType(n *ast.Node) string {
 	return Dyn
 }
 
-func (e *Emitter) arrayLiteral(n *ast.Node) expr {
-	elements := n.AsArrayLiteralExpression().Elements.Nodes
-	t := e.goTypeOf(n)
-	if ctx := e.contextualGoType(n); hasPrefix(ctx, "*rt.Array[") && (len(elements) == 0 || ctx != "*rt.Array["+Dyn+"]" || !hasPrefix(t, "*rt.Array[")) {
-		t = ctx
-	}
-	if !hasPrefix(t, "*rt.Array[") {
-		e.fail(n, "array literal of type "+t)
-	}
-	el := t[len("*rt.Array[") : len(t)-1]
-	var items, parts []string
-	spread := false
-	flush := func() {
-		if len(items) > 0 {
-			parts = append(parts, "[]"+el+"{"+strings.Join(items, ", ")+"}")
-			items = nil
-		}
-	}
-	for _, x := range elements {
-		if !ast.IsSpreadElement(x) {
-			items = append(items, e.coerce(e.expr(x), el, x))
-			continue
-		}
-		spread = true
-		flush()
-		src := e.expr(x.Expression())
-		switch {
-		case src.t == t:
-			parts = append(parts, src.c+".Items")
-		case src.t == "*rt.OrderedSet["+el+"]":
-			parts = append(parts, src.c+".Values()")
-		case src.t == "*rt.Iter["+el+"]":
-			parts = append(parts, src.c+".Values()")
-		case src.t == "*rt.Generator["+el+"]":
-			parts = append(parts, src.c+".ToArray().Items")
-		case src.t == "*rt.Segments" && el == "*rt.SegmentData":
-			parts = append(parts, src.c+".Items")
-		case src.t == "*rt.Segments" && el == Dyn:
-			parts = append(parts, "rt.ToValues("+src.c+".Items)")
-		case src.t == "string" && el == "string":
-			parts = append(parts, "rt.StrChars("+src.c+")")
-		case src.t == "string" && el == Dyn:
-			parts = append(parts, "rt.ToValues(rt.StrChars("+src.c+"))")
-		case src.t == Dyn || hasPrefix(src.t, "*rt.Array[") || hasPrefix(src.t, "*rt.OrderedSet[") || hasPrefix(src.t, "*rt.OrderedMap[") || hasPrefix(src.t, "*rt.Iter[") || src.t == "*rt.Bytes":
-			parts = append(parts, "rt.IterToSlice["+el+"]("+src.c+", func(_v rt.Value) "+el+" { return "+e.coerce(expr{c: "_v", t: Dyn}, el, x)+" })")
-		default:
-			e.fail(x, "spread of "+src.t+" into "+t)
-		}
-	}
-	if !spread {
-		return expr{c: "rt.NewArray[" + el + "](" + strings.Join(items, ", ") + ")", t: t}
-	}
-	flush()
-	return expr{c: "rt.Concat[" + el + "](" + strings.Join(parts, ", ") + ")", t: t}
-}
-
-func isInsideSpreadAssignment(n *ast.Node) bool {
-	for cur := n.Parent; cur != nil; cur = cur.Parent {
-		switch {
-		case ast.IsSpreadAssignment(cur):
-			return true
-		case ast.IsParenthesizedExpression(cur), ast.IsConditionalExpression(cur),
-			ast.IsBinaryExpression(cur):
-			continue
-		default:
-			return false
-		}
-	}
-	return false
-}
-
-func (e *Emitter) objectLiteral(n *ast.Node) expr {
-	if isInsideSpreadAssignment(n) || hasAccessors(n) {
-		return e.dynamicObjectLiteral(n)
-	}
-	ctxType := e.c.GetContextualType(n, checker.ContextFlagsNone)
-	if ctxType != nil && ctxType.Flags()&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
-		return e.dynamicObjectLiteral(n)
-	}
-	t := e.goTypeOf(n)
-	ctx := e.contextualGoType(n)
-	if ctx == Dyn && ctxType != nil {
-		// A literal for a union of object types the plan has no union for
-		// (`let b: TextContent | ThinkingContent | null`) is built as the
-		// variant its tag names, so later conversions to a wider union
-		// keep this same object rather than copy it.
-		if st := e.taggedVariantLiteral(n, ctxType); st != nil {
-			return e.structLiteral(n, st)
-		}
-		// A literal stored in a dynamic slot (an npm-declared or erased
-		// type) stays a dynamic object: code may add properties to it later.
-		return e.dynamicObjectLiteral(n)
-	}
-	if u := e.plan.unionOf(ctx); u != nil {
-		if st := e.matchUnionVariant(n, u); st != nil {
-			return e.structLiteral(n, st)
-		}
-	}
-	if hasPrefix(ctx, "*rt.Record[") {
-		t = ctx
-	} else if e.plan.structOf(ctx) != nil {
-		t = ctx
-	}
-	if hasPrefix(t, "*rt.Record[") {
-		return e.recordLiteral(n, t)
-	}
-	if st := e.plan.structOf(t); st != nil {
-		return e.structLiteral(n, st)
-	}
-	return e.dynamicObjectLiteral(n)
-}
-
-func (e *Emitter) taggedVariantLiteral(n *ast.Node, ctxType *checker.Type) *structInfo {
-	if ctxType.Flags()&checker.TypeFlagsUnion == 0 {
-		return nil
-	}
-	// Fast path: every non-nullish branch is a struct participating in a local union.
-	allStructs := true
-	var found *structInfo
-	for _, m := range ctxType.Types() {
-		if m.Flags()&(checker.TypeFlagsNull|checker.TypeFlagsUndefined) != 0 {
-			continue
-		}
-		st := e.plan.structOf(e.m.goType(m))
-		if st == nil {
-			allStructs = false
-			break
-		}
-		for _, u := range e.plan.structUnions[st.name] {
-			if v := e.matchUnionVariant(n, u); v == st {
-				if found != nil && found != st {
-					found = nil
-					allStructs = false
-					break
-				}
-				found = st
-			}
-		}
-	}
-	if allStructs && found != nil {
-		return found
-	}
-
-	// Fallback for unions that cannot form a single local unionInfo (e.g., cross-package
-	// unions like AgentMessage): match a string-literal discriminant property directly
-	// against the TypeScript union branches, provided every literal property belongs to
-	// the uniquely matched struct.
-	props := n.AsObjectLiteralExpression().Properties.Nodes
-	var litTags [][2]string
-	var propNames []string
-	for _, p := range props {
-		switch {
-		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
-			k := p.Name().Text()
-			propNames = append(propNames, k)
-			init := p.Initializer()
-			if ast.IsStringLiteral(init) || init.Kind == ast.KindNoSubstitutionTemplateLiteral {
-				litTags = append(litTags, [2]string{k, init.Text()})
-			}
-		case ast.IsShorthandPropertyAssignment(p):
-			propNames = append(propNames, p.Name().Text())
-		default:
-			return nil
-		}
-	}
-	if len(litTags) == 0 {
-		return nil
-	}
-	for _, tag := range litTags {
-		tagProp, tagVal := tag[0], tag[1]
-		var matched *checker.Type
-		usable := true
-		for _, m := range ctxType.Types() {
-			if m.Flags()&(checker.TypeFlagsNull|checker.TypeFlagsUndefined) != 0 {
-				continue
-			}
-			prop := e.c.GetPropertyOfType(m, tagProp)
-			if prop == nil {
-				// Non-object primitives cannot match an object literal; any object
-				// branch without this discriminant makes the tag ambiguous.
-				if m.Flags()&(checker.TypeFlagsObject|checker.TypeFlagsIntersection|checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
-					usable = false
-					break
-				}
-				continue
-			}
-			pt := e.c.GetTypeOfSymbol(prop)
-			if pt == nil {
-				usable = false
-				break
-			}
-			matchesVal, isLit := matchStringLiteralType(pt, tagVal)
-			if !isLit {
-				usable = false
-				break
-			}
-			if matchesVal {
-				if matched != nil {
-					usable = false
-					break
-				}
-				matched = m
-			}
-		}
-		if !usable || matched == nil {
-			continue
-		}
-		st := e.plan.structOf(e.m.goType(matched))
-		if st == nil {
-			continue
-		}
-		foreign := strings.Contains(st.name, ".")
-		allFieldsPresent := true
-		for _, k := range propNames {
-			f, ok := st.fieldMap[k]
-			if !ok || (foreign && (len(f.goName) == 0 || f.goName[0] < 'A' || f.goName[0] > 'Z')) {
-				allFieldsPresent = false
-				break
-			}
-		}
-		if allFieldsPresent {
-			return st
-		}
-	}
-	return nil
-}
-
-// matchStringLiteralType checks whether t is a string literal (or union of string literals)
-// and reports whether one of its literal values equals want.
-func matchStringLiteralType(t *checker.Type, want string) (matches bool, allStringLiterals bool) {
-	if t.IsStringLiteral() {
-		s, ok := t.AsLiteralType().Value().(string)
-		return ok && s == want, ok
-	}
-	if t.Flags()&checker.TypeFlagsUnion != 0 {
-		for _, m := range t.Types() {
-			if !m.IsStringLiteral() {
-				return false, false
-			}
-			s, ok := m.AsLiteralType().Value().(string)
-			if !ok {
-				return false, false
-			}
-			if s == want {
-				matches = true
-			}
-		}
-		return matches, true
-	}
-	return false, false
-}
-
-func (e *Emitter) matchUnionVariant(n *ast.Node, u *unionInfo) *structInfo {
-	for _, p := range n.AsObjectLiteralExpression().Properties.Nodes {
-		if ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())) && p.Name().Text() == u.tagProp {
-			init := p.Initializer()
-			if ast.IsStringLiteral(init) || init.Kind == ast.KindNoSubstitutionTemplateLiteral {
-				return u.variants[init.Text()]
-			}
-		}
-	}
-	return nil
-}
-
-func (e *Emitter) dynamicObjectLiteral(n *ast.Node) expr {
-	props := n.AsObjectLiteralExpression().Properties.Nodes
-	hasSpread := false
-	for _, p := range props {
-		if ast.IsSpreadAssignment(p) {
-			hasSpread = true
-			break
-		}
-	}
-	if !hasSpread {
-		// Methods that use this refer to the object being built.
-		selfName := ""
-		for _, p := range props {
-			if (ast.IsMethodDeclaration(p) || ast.IsGetAccessorDeclaration(p) || ast.IsSetAccessorDeclaration(p)) && usesObjectThis(p) {
-				selfName = e.fresh("self")
-				e.objThis[n] = selfName
-				break
-			}
-		}
-		var parts, accessors []string
-		for _, p := range props {
-			switch {
-			case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
-				parts = append(parts, strconv.Quote(p.Name().Text()), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
-			case ast.IsPropertyAssignment(p) && ast.IsComputedPropertyName(p.Name()):
-				keyExpr := p.Name().AsComputedPropertyName().Expression
-				parts = append(parts, e.propertyKey(keyExpr), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
-			case ast.IsShorthandPropertyAssignment(p):
-				parts = append(parts, strconv.Quote(p.Name().Text()), e.coerce(e.identifier(p.Name()), Dyn, p))
-			case ast.IsMethodDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
-				fn := e.functionLiteral(p, nil)
-				parts = append(parts, strconv.Quote(p.Name().Text()), fn.c)
-			case ast.IsMethodDeclaration(p) && ast.IsComputedPropertyName(p.Name()):
-				keyExpr := p.Name().AsComputedPropertyName().Expression
-				fn := e.functionLiteral(p, nil)
-				parts = append(parts, e.propertyKey(keyExpr), fn.c)
-			case (ast.IsGetAccessorDeclaration(p) || ast.IsSetAccessorDeclaration(p)) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
-				accessors = append(accessors, e.accessorDef(p))
-			default:
-				e.fail(p, "object literal member")
-			}
-		}
-		obj := "rt.NewObject(" + strings.Join(parts, ", ") + ")" + strings.Join(accessors, "")
-		if selfName != "" {
-			obj = "func() rt.Value { var " + selfName + " rt.Value; " + selfName + " = " + obj + "; return " + selfName + " }()"
-		}
-		return expr{c: obj, t: Dyn}
-	}
-	var segments, curKV []string
-	flushKV := func() {
-		if len(curKV) > 0 {
-			segments = append(segments, "rt.NewObject("+strings.Join(curKV, ", ")+")")
-			curKV = nil
-		}
-	}
-	for _, p := range props {
-		switch {
-		case ast.IsSpreadAssignment(p):
-			flushKV()
-			segments = append(segments, e.coerce(e.expr(p.Expression()), Dyn, p.Expression()))
-		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
-			curKV = append(curKV, strconv.Quote(p.Name().Text()), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
-		case ast.IsPropertyAssignment(p) && ast.IsComputedPropertyName(p.Name()):
-			keyExpr := p.Name().AsComputedPropertyName().Expression
-			curKV = append(curKV, e.propertyKey(keyExpr), e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer()))
-		case ast.IsShorthandPropertyAssignment(p):
-			curKV = append(curKV, strconv.Quote(p.Name().Text()), e.coerce(e.identifier(p.Name()), Dyn, p))
-		case ast.IsMethodDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
-			fn := e.functionLiteral(p, nil)
-			curKV = append(curKV, strconv.Quote(p.Name().Text()), fn.c)
-		case ast.IsGetAccessorDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
-			fn := e.functionLiteral(p, nil)
-			curKV = append(curKV, strconv.Quote(p.Name().Text()), "("+fn.c+")()")
-		case ast.IsSetAccessorDeclaration(p):
-			continue
-		default:
-			e.fail(p, "object literal member")
-		}
-	}
-	flushKV()
-	return expr{c: "rt.SpreadObject(" + strings.Join(segments, ", ") + ")", t: Dyn}
-}
-
-func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
-	props := n.AsObjectLiteralExpression().Properties.Nodes
-	hasSpread := false
-	for _, p := range props {
-		if ast.IsPropertyAssignment(p) && ast.IsComputedPropertyName(p.Name()) {
-			dyn := e.dynamicObjectLiteral(n)
-			return expr{c: e.plan.structFromDyn(st) + "(" + dyn.c + ")", t: "*" + st.name}
-		}
-		if ast.IsSpreadAssignment(p) {
-			hasSpread = true
-		}
-	}
-	if !hasSpread {
-		var keys []string
-		for _, p := range props {
-			if nm := p.Name(); nm != nil && (ast.IsIdentifier(nm) || ast.IsStringLiteral(nm)) {
-				keys = append(keys, nm.Text())
-			}
-		}
-		st.noteLiteralOrder(keys)
-		var inits []string
-		for _, p := range props {
-			var name string
-			var val expr
-			switch {
-			case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
-				name = p.Name().Text()
-				val = e.expr(p.Initializer())
-			case ast.IsShorthandPropertyAssignment(p):
-				name = p.Name().Text()
-				val = e.identifier(p.Name())
-			case ast.IsMethodDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
-				name = p.Name().Text()
-				val = e.functionLiteral(p, nil)
-			case ast.IsGetAccessorDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
-				name = p.Name().Text()
-				fn := e.functionLiteral(p, nil)
-				retT := Dyn
-				if r, ok := funcReturnType(fn.t); ok && r != "" {
-					retT = r
-				}
-				val = expr{c: "(" + fn.c + ")()", t: retT}
-			case ast.IsSetAccessorDeclaration(p):
-				continue
-			default:
-				e.fail(p, "object literal member")
-			}
-			f, ok := st.fieldMap[name]
-			if !ok {
-				continue
-			}
-			inits = append(inits, f.goName+": "+e.coerce(val, f.typ, p))
-		}
-		lit := "&" + st.name + "{" + strings.Join(inits, ", ") + "}"
-		var fieldKeys []string
-		for _, k := range keys {
-			if _, ok := st.fieldMap[k]; ok {
-				fieldKeys = append(fieldKeys, k)
-			}
-		}
-		if len(fieldKeys) > 1 {
-			// The object's keys are in the literal's order (rt/keys.go).
-			lit = "rt.WithLit(" + lit + ", " + e.plan.litKeysVar(fieldKeys) + ")"
-		}
-		return expr{c: lit, t: "*" + st.name}
-	}
-	o := e.fresh("o")
-	kl := e.fresh("k") // the literal's key order (rt.KeyList)
-	var stmts []string
-	stmts = append(stmts, o+" := &"+st.name+"{}")
-	for _, p := range props {
-		switch {
-		case ast.IsSpreadAssignment(p):
-			src := e.expr(p.Expression())
-			sv := e.fresh("s")
-			stmts = append(stmts, sv+" := "+src.c)
-			// The spread's new properties go after those the object has
-			// (rt/keys.go); those its type does not declare go to X_rest.
-			start := ""
-			end := "; " + kl + ".AddFrom(" + sv + ")"
-			if srcSt := e.plan.structOf(src.t); srcSt != nil {
-				if srcSt == st && len(stmts) == 2 { // stmts: o := ..., s := ...
-					// The first spread of an object of the same type: a copy.
-					stmts = append(stmts, "if "+sv+" != nil { x := *"+sv+"; x.X_rest = rt.MergeRest(nil, x.X_rest); *"+o+" = x; "+kl+".AddFrom("+sv+") }")
-				} else {
-					var copies []string
-					for _, tf := range st.fields {
-						if sf, ok := srcSt.fieldMap[tf.tsName]; ok {
-							set := o + "." + tf.goName + " = " + e.plan.convertFieldExpr(sv+"."+sf.goName, sf.typ, tf.typ)
-							// An absent optional property is not copied.
-							if cond := presentCond(sv+"."+sf.goName, sf); cond != "" {
-								set = "if " + cond + " { " + set + " }"
-							}
-							copies = append(copies, set)
-						}
-					}
-					copies = append(copies, o+".X_rest = rt.MergeRest("+o+".X_rest, rt.UndeclaredProps("+sv+", "+o+"))")
-					stmts = append(stmts, "if "+sv+" != nil { "+start+strings.Join(copies, "; ")+end+" }")
-				}
-			} else {
-				var copies []string
-				for _, tf := range st.fields {
-					raw := "rt.GetProp(" + sv + ", " + strconv.Quote(tf.tsName) + ")"
-					copies = append(copies, "if rt.HasProp("+sv+", "+strconv.Quote(tf.tsName)+") { "+o+"."+tf.goName+" = "+e.plan.convertFieldExpr(raw, Dyn, tf.typ)+" }")
-				}
-				copies = append(copies, o+".X_rest = rt.MergeRest("+o+".X_rest, rt.UndeclaredProps("+sv+", "+o+"))")
-				stmts = append(stmts, "if !rt.IsNullish("+sv+") { "+start+strings.Join(copies, "; ")+end+" }")
-			}
-		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
-			if f, ok := st.fieldMap[p.Name().Text()]; ok {
-				stmts = append(stmts, kl+".Add("+strconv.Quote(f.tsName)+")", o+"."+f.goName+" = "+e.coerce(e.expr(p.Initializer()), f.typ, p.Initializer()))
-			}
-		case ast.IsShorthandPropertyAssignment(p):
-			if f, ok := st.fieldMap[p.Name().Text()]; ok {
-				stmts = append(stmts, kl+".Add("+strconv.Quote(f.tsName)+")", o+"."+f.goName+" = "+e.coerce(e.identifier(p.Name()), f.typ, p))
-			}
-		case ast.IsMethodDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
-			if f, ok := st.fieldMap[p.Name().Text()]; ok {
-				stmts = append(stmts, o+"."+f.goName+" = "+e.coerce(e.functionLiteral(p, nil), f.typ, p))
-			}
-		case ast.IsGetAccessorDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
-			if f, ok := st.fieldMap[p.Name().Text()]; ok {
-				fn := e.functionLiteral(p, nil)
-				retT := Dyn
-				if r, ok := funcReturnType(fn.t); ok && r != "" {
-					retT = r
-				}
-				stmts = append(stmts, o+"."+f.goName+" = "+e.coerce(expr{c: "(" + fn.c + ")()", t: retT}, f.typ, p))
-			}
-		case ast.IsSetAccessorDeclaration(p):
-			continue
-		default:
-			e.fail(p, "object literal member")
-		}
-	}
-	stmts = append(stmts, kl+".Apply("+o+")", "return "+o)
-	stmts = append([]string{"var " + kl + " rt.KeyList"}, stmts...)
-	return expr{c: "func() *" + st.name + " { " + strings.Join(stmts, "; ") + " }()", t: "*" + st.name}
-}
-
 func (e *Emitter) prefixUnary(n *ast.Node) expr {
 	pu := n.AsPrefixUnaryExpression()
 	if pu.Operator == ast.KindExclamationToken {
@@ -1881,125 +1406,6 @@ func (e *Emitter) canCoerce(from, want string) bool {
 	return false
 }
 
-func isEmptyArrayLiteral(n *ast.Node) bool {
-	for ast.IsParenthesizedExpression(n) {
-		n = n.Expression()
-	}
-	return ast.IsArrayLiteralExpression(n) && len(n.AsArrayLiteralExpression().Elements.Nodes) == 0
-}
-
-// functionLiteral translates an arrow function or function expression.
-// padTypes, when non-nil, pads missing parameters with the expected Go types
-// (e.g. index float64 for array callbacks or reject func(rt.Value) for Promise).
-func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...string) expr {
-	if ast.IsFunctionExpression(n) && containsThis(n.Body()) {
-		e.fail(n, "function expression using this")
-	}
-	savedErase := e.m.eraseTypeParams
-	if len(n.TypeParameters()) > 0 {
-		e.m.eraseTypeParams = true
-		defer func() { e.m.eraseTypeParams = savedErase }()
-	}
-	isAsync := ast.HasSyntacticModifier(n, ast.ModifierFlagsAsync)
-	sig := e.signature(n)
-	if len(wantRet) > 0 {
-		sig.ret = wantRet[0]
-	}
-	params, types := sig.params, append([]string(nil), sig.types...)
-	if padTypes != nil {
-		for i := len(sig.names); i < len(padTypes); i++ {
-			if params != "" {
-				params += ", "
-			}
-			params += "_ " + padTypes[i]
-			types = append(types, padTypes[i])
-		}
-	}
-	saved, indent := e.lines, e.indent
-	e.lines, e.indent = nil, 0
-	body := n.Body()
-	if ast.IsBlock(body) {
-		e.emitFuncBody(n, body, sig)
-	} else {
-		savedTry, savedIters := e.tryStack, e.openIters
-		e.tryStack, e.openIters = nil, nil
-		if isAsync {
-			inner := Dyn
-			if hasPrefix(sig.ret, "*rt.Promise[") && strings.HasSuffix(sig.ret, "]") {
-				inner = sig.ret[len("*rt.Promise[") : len(sig.ret)-1]
-			}
-			e.indent++
-			e.paramPrologue(sig)
-			ret := "return "
-			if sig.ret == "" {
-				ret = "_ = "
-			}
-			if inner == "rt.Void" {
-				e.returnType = append(e.returnType, "")
-				e.line("%srt.RunAsyncVoid(func() {", ret)
-				e.indent++
-				e.line("%s", e.asyncVoidResult(body))
-				e.indent--
-				e.line("})")
-			} else {
-				e.returnType = append(e.returnType, inner)
-				e.line("%srt.RunAsync[%s](func() %s {", ret, inner, inner)
-				e.indent++
-				e.exprReturn(body, inner)
-				e.indent--
-				e.line("})")
-			}
-			e.indent--
-			e.returnType = e.returnType[:len(e.returnType)-1]
-		} else {
-			e.returnType = append(e.returnType, sig.ret)
-			e.indent++
-			e.paramPrologue(sig)
-			if sig.ret == "bool" {
-				e.line("return %s", e.condition(body))
-			} else if sig.ret != "" {
-				e.exprReturn(body, sig.ret)
-			} else {
-				e.line("%s", e.simpleStatement(body))
-			}
-			e.indent--
-			e.returnType = e.returnType[:len(e.returnType)-1]
-		}
-		e.tryStack, e.openIters = savedTry, savedIters
-	}
-	inner := e.lines
-	e.lines, e.indent = saved, indent
-	pad := strings.Repeat("\t", indent)
-	var b strings.Builder
-	b.WriteString("func(" + params + ")" + retSuffix(sig.ret) + " {\n")
-	for _, l := range inner {
-		b.WriteString(pad + l + "\n")
-	}
-	b.WriteString(pad + "}")
-	return expr{c: b.String(), t: "func(" + strings.Join(types, ", ") + ")" + retSuffix(sig.ret)}
-}
-
-func containsThis(root *ast.Node) bool {
-	found := false
-	var visit func(n *ast.Node) bool
-	visit = func(n *ast.Node) bool {
-		if found {
-			return true
-		}
-		if n.Kind == ast.KindThisKeyword {
-			found = true
-			return true
-		}
-		if ast.IsFunctionDeclaration(n) || ast.IsFunctionExpression(n) {
-			return false
-		}
-		n.ForEachChild(visit)
-		return false
-	}
-	root.ForEachChild(visit)
-	return found
-}
-
 // optionalChain translates a chain such as a?.b.c or a?.m(): when the object
 // of the `?.` nearest the chain's end is undefined or null, the whole chain is
 // undefined. A `?.` further in is its own chain: (a?.b)?.c reads the same.
@@ -2145,67 +1551,6 @@ func (e *Emitter) maybeMissing(n *ast.Node) expr {
 	return e.expr(n)
 }
 
-// recordLiteral builds a dictionary record from an object literal.
-func (e *Emitter) recordLiteral(n *ast.Node, t string) expr {
-	v := t[len("*rt.Record[") : len(t)-1]
-	props := n.AsObjectLiteralExpression().Properties.Nodes
-	hasSpread := false
-	for _, p := range props {
-		if ast.IsSpreadAssignment(p) {
-			hasSpread = true
-			break
-		}
-	}
-	if !hasSpread {
-		var keys, values []string
-		for _, p := range props {
-			switch {
-			case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
-				keys = append(keys, strconv.Quote(p.Name().Text()))
-				values = append(values, e.coerce(e.expr(p.Initializer()), v, p.Initializer()))
-			case ast.IsPropertyAssignment(p) && ast.IsComputedPropertyName(p.Name()):
-				keyExpr := p.Name().AsComputedPropertyName().Expression
-				keys = append(keys, e.coerce(e.expr(keyExpr), "string", keyExpr))
-				values = append(values, e.coerce(e.expr(p.Initializer()), v, p.Initializer()))
-			case ast.IsShorthandPropertyAssignment(p):
-				keys = append(keys, strconv.Quote(p.Name().Text()))
-				values = append(values, e.coerce(e.identifier(p.Name()), v, p))
-			default:
-				e.fail(p, "record literal member")
-			}
-		}
-		return expr{c: "rt.NewRecord[" + v + "]([]string{" + strings.Join(keys, ", ") + "}, []" + v + "{" + strings.Join(values, ", ") + "})", t: t}
-	}
-	var parts, curK, curV []string
-	flush := func() {
-		if len(curK) > 0 {
-			parts = append(parts, "rt.NewRecord["+v+"]([]string{"+strings.Join(curK, ", ")+"}, []"+v+"{"+strings.Join(curV, ", ")+"})")
-			curK, curV = nil, nil
-		}
-	}
-	for _, p := range props {
-		switch {
-		case ast.IsSpreadAssignment(p):
-			flush()
-			parts = append(parts, e.coerce(e.expr(p.Expression()), t, p.Expression()))
-		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
-			curK = append(curK, strconv.Quote(p.Name().Text()))
-			curV = append(curV, e.coerce(e.expr(p.Initializer()), v, p.Initializer()))
-		case ast.IsPropertyAssignment(p) && ast.IsComputedPropertyName(p.Name()):
-			keyExpr := p.Name().AsComputedPropertyName().Expression
-			curK = append(curK, e.coerce(e.expr(keyExpr), "string", keyExpr))
-			curV = append(curV, e.coerce(e.expr(p.Initializer()), v, p.Initializer()))
-		case ast.IsShorthandPropertyAssignment(p):
-			curK = append(curK, strconv.Quote(p.Name().Text()))
-			curV = append(curV, e.coerce(e.identifier(p.Name()), v, p))
-		default:
-			e.fail(p, "record literal member")
-		}
-	}
-	flush()
-	return expr{c: "rt.SpreadRecord[" + v + "](" + strings.Join(parts, ", ") + ")", t: t}
-}
-
 func (e *Emitter) deleteExpr(n *ast.Node) expr {
 	target := n.Expression()
 	switch {
@@ -2232,85 +1577,6 @@ func (e *Emitter) deleteExpr(n *ast.Node) expr {
 	}
 	e.fail(n, "delete of this target")
 	return expr{}
-}
-
-// templateRaw is the raw text of a template part, as the source spells it
-// (String.raw and a tag's strings.raw): the text between ` or } and ` or
-// ${, with line endings normalized to \n.
-func (e *Emitter) templateRaw(n *ast.Node) string {
-	src := scanner.GetSourceTextOfNodeFromSourceFile(ast.GetSourceFileOfNode(n), n, false)
-	src = strings.TrimPrefix(src, "`")
-	src = strings.TrimPrefix(src, "}")
-	if strings.HasSuffix(src, "${") {
-		src = src[:len(src)-2]
-	} else {
-		src = strings.TrimSuffix(src, "`")
-	}
-	return strings.ReplaceAll(strings.ReplaceAll(src, "\r\n", "\n"), "\r", "\n")
-}
-
-func (e *Emitter) taggedTemplate(n *ast.Node) expr {
-	tt := n.AsTaggedTemplateExpression()
-	var parts, rawParts []string
-	var exprArgs []*ast.Node
-	if tt.Template.Kind == ast.KindNoSubstitutionTemplateLiteral {
-		parts = append(parts, strconv.Quote(tt.Template.Text()))
-		rawParts = append(rawParts, strconv.Quote(e.templateRaw(tt.Template)))
-	} else if ast.IsTemplateExpression(tt.Template) {
-		te := tt.Template.AsTemplateExpression()
-		parts = append(parts, strconv.Quote(te.Head.Text()))
-		rawParts = append(rawParts, strconv.Quote(e.templateRaw(te.Head)))
-		for _, span := range te.TemplateSpans.Nodes {
-			sp := span.AsTemplateSpan()
-			exprArgs = append(exprArgs, sp.Expression)
-			parts = append(parts, strconv.Quote(sp.Literal.Text()))
-			rawParts = append(rawParts, strconv.Quote(e.templateRaw(sp.Literal)))
-		}
-	} else {
-		e.fail(n, "tagged template")
-	}
-	if ast.IsPropertyAccessExpression(tt.Tag) && tt.Tag.Name().Text() == "raw" {
-		if id, lib := e.libIdentifier(tt.Tag.Expression()); lib && id == "String" {
-			var vals []string
-			for _, a := range exprArgs {
-				vals = append(vals, e.coerce(e.expr(a), Dyn, a))
-			}
-			tmpl := "rt.NewArray[string](" + strings.Join(rawParts, ", ") + ")"
-			if len(vals) > 0 {
-				return expr{c: "rt.StringRaw(" + tmpl + ", " + strings.Join(vals, ", ") + ")", t: "string"}
-			}
-			return expr{c: "rt.StringRaw(" + tmpl + ")", t: "string"}
-		}
-	}
-	tag := e.expr(tt.Tag)
-	if !hasPrefix(tag.t, "func(") {
-		e.fail(n, "tagged template with tag of type "+tag.t)
-	}
-	sig := e.c.GetResolvedSignature(n)
-	if sig == nil {
-		e.fail(n, "unresolved tagged template")
-	}
-	callArgs := []string{"rt.NewArray[string](" + strings.Join(parts, ", ") + ")"}
-	params := sig.Parameters()
-	for i := 1; i < len(params); i++ {
-		decl := params[i].ValueDeclaration
-		if decl != nil && ast.IsParameterDeclaration(decl) && decl.AsParameterDeclaration().DotDotDotToken != nil {
-			t := e.paramType(decl)
-			el := t[len("*rt.Array[") : len(t)-1]
-			for _, a := range exprArgs[min(i-1, len(exprArgs)):] {
-				callArgs = append(callArgs, e.coerce(e.expr(a), el, a))
-			}
-			break
-		}
-		if i-1 < len(exprArgs) {
-			t := e.m.goType(e.c.GetTypeOfSymbol(params[i]))
-			if t == "" {
-				t = Dyn
-			}
-			callArgs = append(callArgs, e.coerce(e.expr(exprArgs[i-1]), t, exprArgs[i-1]))
-		}
-	}
-	return expr{c: tag.c + "(" + strings.Join(callArgs, ", ") + ")", t: e.goTypeOf(n)}
 }
 
 func parseGoFuncSig(t string) (params []string, ret string, ok bool) {
@@ -2387,7 +1653,12 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 			callArgs = append(callArgs, zeroOf(fromP[i]))
 		}
 	}
-	call := fnVar + "(" + strings.Join(callArgs, ", ") + ")"
+	isLiteral := strings.HasPrefix(x.c, "func(") && strings.HasSuffix(x.c, "}")
+	callee := fnVar
+	if isLiteral {
+		callee = x.c
+	}
+	call := callee + "(" + strings.Join(callArgs, ", ") + ")"
 	var body string
 	if toR == "" {
 		body = call
@@ -2396,45 +1667,44 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 	} else {
 		body = "return " + e.coerce(expr{c: call, t: fromR}, toR, n)
 	}
+	if isLiteral {
+		return "func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " }", true
+	}
 	return "func(" + fnVar + " " + x.t + ") " + want + " { if " + fnVar + " == nil { return nil }; return func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " } }(" + x.c + ")", true
 }
 
-// objectLiteralThis returns the object literal whose method binds the this
-// keyword n, or nil when this belongs to a class or function.
-func objectLiteralThis(n *ast.Node) *ast.Node {
-	for p := n.Parent; p != nil; p = p.Parent {
-		switch {
-		case ast.IsArrowFunction(p):
-			continue
-		case ast.IsMethodDeclaration(p) || ast.IsGetAccessorDeclaration(p) || ast.IsSetAccessorDeclaration(p):
-			if p.Parent != nil && ast.IsObjectLiteralExpression(p.Parent) {
-				return p.Parent
-			}
-			return nil
-		case ast.IsFunctionLike(p) || ast.IsClassLike(p):
-			return nil
-		}
+// canInferOptType reports whether Go infers type want from rt.Some(code) without
+// needing an explicit type argument.
+func canInferOptType(code, want string) bool {
+	if code == "" || code == "nil" {
+		return false
 	}
-	return nil
+	switch want {
+	case "string", "bool":
+		return true
+	case "float64":
+		return !isBareIntLiteral(code)
+	}
+	return false
 }
 
-// usesObjectThis reports whether an object literal member uses this.
-func usesObjectThis(member *ast.Node) bool {
-	found := false
-	var visit func(x *ast.Node) bool
-	visit = func(x *ast.Node) bool {
-		if found {
-			return true
-		}
-		if x.Kind == ast.KindThisKeyword && objectLiteralThis(x) == member.Parent {
-			found = true
-			return true
-		}
-		x.ForEachChild(visit)
-		return found
+func isBareIntLiteral(code string) bool {
+	s := strings.TrimSpace(code)
+	if s == "" {
+		return false
 	}
-	member.ForEachChild(visit)
-	return found
+	if s[0] == '-' || s[0] == '+' {
+		s = s[1:]
+	}
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // exprReturn emits `return body` for an expression-bodied arrow; a void call
@@ -2466,56 +1736,6 @@ func adoptPromise(v expr, ret string) expr {
 // null: `x === undefined` on a `bigint | undefined` (a *rt.BigInt) is a nil test.
 func nilBig(c string) bool {
 	return c == "rt.BigIntFrom(rt.Undefined)" || c == "rt.BigIntFrom(rt.Null)" || c == "rt.BigIntFrom(nil)" || c == "nil"
-}
-
-// hasAccessors reports whether an object literal defines get or set accessors.
-func hasAccessors(n *ast.Node) bool {
-	for _, p := range n.AsObjectLiteralExpression().Properties.Nodes {
-		if ast.IsGetAccessorDeclaration(p) || ast.IsSetAccessorDeclaration(p) {
-			return true
-		}
-	}
-	return false
-}
-
-// accessorDef emits .DefineAccessor(name, get, set) for one accessor of an
-// object literal.
-func (e *Emitter) accessorDef(p *ast.Node) string {
-	name := strconv.Quote(p.Name().Text())
-	fn := e.functionLiteral(p, nil)
-	if ast.IsGetAccessorDeclaration(p) {
-		retT := Dyn
-		if r, ok := funcReturnType(fn.t); ok && r != "" {
-			retT = r
-		}
-		get := "func() rt.Value { return " + e.coerce(expr{c: "(" + fn.c + ")()", t: retT}, Dyn, p) + " }"
-		return ".DefineAccessor(" + name + ", " + get + ", nil)"
-	}
-	params, _, _ := parseGoFuncSig(fn.t)
-	arg := "_v"
-	if len(params) > 0 {
-		arg = e.coerce(expr{c: "_v", t: Dyn}, params[0], p)
-	}
-	set := "func(_v rt.Value) { (" + fn.c + ")(" + arg + ") }"
-	return ".DefineAccessor(" + name + ", nil, " + set + ")"
-}
-
-// presentCond is the Go condition that optional field f, read as x, holds
-// a value, or "" when the field is always present.
-func presentCond(x string, f structField) string {
-	if !f.optional {
-		return ""
-	}
-	if _, ok := isOptType(f.typ); ok {
-		return x + ".Ok"
-	}
-	if nilable(f.typ) {
-		return x + " != nil"
-	}
-	if f.typ == Dyn {
-		return "!rt.IsUndefined(" + x + ")"
-	}
-	return ""
 }
 
 // typeofCastProp handles `typeof (v as T).p` on a dynamic v (a type guard

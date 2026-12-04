@@ -1,0 +1,601 @@
+package emit
+
+import (
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/checker"
+	"github.com/microsoft/typescript-go/internal/jsnum"
+	"github.com/microsoft/typescript-go/internal/scanner"
+)
+
+// namespaceMember resolves ns.name where ns is `import * as ns` or
+// `export * as ns` of a program module: the member is that module's top-level
+// declaration.
+func (e *Emitter) namespaceMember(n *ast.Node) (expr, bool) {
+	object := n.Expression()
+	var objSym *ast.Symbol
+	switch {
+	case ast.IsIdentifier(object):
+		objSym = e.c.GetSymbolAtLocation(object)
+	case ast.IsPropertyAccessExpression(object):
+		objSym = e.c.GetSymbolAtLocation(object.Name())
+	default:
+		return expr{}, false
+	}
+	d := e.plan.declarationOf(objSym)
+	if d == nil || (!ast.IsSourceFile(d) && d.Kind != ast.KindNamespaceExport) {
+		return expr{}, false
+	}
+	if ast.IsSourceFile(d) {
+		jm := e.plan.byFile[d.AsSourceFile()]
+		if jm == nil || jm.IsJSON {
+			return expr{}, false
+		}
+	}
+	member := e.plan.declarationOf(e.c.GetSymbolAtLocation(n.Name()))
+	name := e.plan.nameOf(member)
+	if name == "" {
+		e.fail(n, "namespace member that is not a top-level declaration")
+	}
+	t := e.goTypeOf(n)
+	if member != nil && ast.IsVariableDeclaration(member) {
+		t = e.declaredType(member)
+	}
+	return expr{c: name, t: t}, true
+}
+
+func (e *Emitter) propertyAccess(n *ast.Node) expr {
+	pa := n.AsPropertyAccessExpression()
+	if pa.QuestionDotToken != nil && !e.plainRoot[n] {
+		e.fail(n, "optional chaining")
+	}
+	if x, ok := e.namespaceMember(n); ok {
+		return x
+	}
+	// globalThis.crypto / globalThis.performance are the Node globals.
+	if ast.IsIdentifier(pa.Expression) && pa.Expression.Text() == "globalThis" {
+		switch pa.Name().Text() {
+		case "crypto":
+			e.useAlias("node_crypto", "scriptgo/rt/node/crypto")
+			return expr{c: "node_crypto.WebCrypto()", t: Dyn}
+		case "performance":
+			e.useAlias("node_perf_hooks", "scriptgo/rt/node/perfhooks")
+			return expr{c: "node_perf_hooks.Performance", t: Dyn}
+		}
+	}
+	// A member of an enum declared by a package's .d.ts is its constant
+	// value, known at compile time.
+	if s := e.c.GetSymbolAtLocation(n.Name()); s != nil && len(s.Declarations) > 0 &&
+		(s.Flags&ast.SymbolFlagsEnumMember != 0 || (s.Flags&ast.SymbolFlagsProperty != 0 && ast.HasSyntacticModifier(s.Declarations[0], ast.ModifierFlagsReadonly))) {
+		// (or a readonly constant member, like `declare const Role: { readonly USER: "user" }`)
+		if f := ast.GetSourceFileOfNode(s.Declarations[0]); f != nil && f.IsDeclarationFile && !e.isLib(s) {
+			if lt := e.typeOf(n); lt != nil && lt.Flags()&(checker.TypeFlagsStringLiteral|checker.TypeFlagsNumberLiteral) != 0 {
+				switch v := lt.AsLiteralType().Value().(type) {
+				case string:
+					return expr{c: strconv.Quote(v), t: "string"}
+				case jsnum.Number:
+					return expr{c: e.numberCode(float64(v)), t: "float64"}
+				}
+			}
+		}
+	}
+	if ast.IsIdentifier(pa.Expression) {
+		// A value of another workspace package is read like any value of
+		// its Go type (see identifier), not as a binding member.
+		if ref, ok := e.plan.boundSyms[e.c.GetSymbolAtLocation(pa.Expression)]; ok && (ref.isNamespace || ref.isDefault || !strings.HasPrefix(ref.spec.Alias, "ws_")) {
+			e.useAlias(ref.spec.Alias, ref.spec.Package)
+			prop := n.Name().Text()
+			t := e.goTypeOf(n)
+			if ref.spec.dynSet[prop] || t == "" {
+				t = Dyn
+			}
+			if !ref.isNamespace && !ref.isDefault && ref.spec.dynMember[prop] {
+				// A property the binding reads dynamically (expect.not).
+				return expr{c: "rt.GetProp(" + ref.spec.Alias + "." + GoExportName(ref.exportName) + ", " + strconv.Quote(prop) + ")", t: Dyn}
+			}
+			c := ref.spec.Alias + "." + GoExportName(ref.exportName) + "." + GoExportName(prop)
+			if ref.isNamespace || ref.isDefault {
+				c = ref.spec.Alias + "." + GoExportName(prop)
+			}
+			if hasPrefix(t, "func(") && !strings.HasPrefix(ref.spec.Alias, "ws_") {
+				// An adapter function used as a value (see identifier).
+				return expr{c: "rt.Value(" + c + ")", t: Dyn}
+			}
+			return expr{c: c, t: t}
+		}
+	}
+	name := n.Name().Text()
+	object := pa.Expression
+	if object.Kind == ast.KindMetaProperty {
+		switch name {
+		case "url":
+			return expr{c: strconv.Quote("file://" + e.sf.FileName()), t: "string"}
+		case "filename":
+			return expr{c: strconv.Quote(e.sf.FileName()), t: "string"}
+		case "dirname":
+			return expr{c: strconv.Quote(filepath.Dir(e.sf.FileName())), t: "string"}
+		}
+	}
+	if id, lib := e.libIdentifier(object); lib && id == "Math" {
+		if c := map[string]string{"PI": "math.Pi", "E": "math.E"}[name]; c != "" {
+			e.use("math")
+			return expr{c: c, t: "float64"}
+		}
+		unary := map[string]string{"floor": "math.Floor", "ceil": "math.Ceil", "abs": "math.Abs", "sqrt": "math.Sqrt",
+			"trunc": "math.Trunc", "log": "math.Log", "exp": "math.Exp", "sin": "math.Sin", "cos": "math.Cos",
+			"log2": "math.Log2", "log10": "math.Log10", "cbrt": "math.Cbrt"}
+		if fn := unary[name]; fn != "" {
+			e.use("math")
+			return expr{c: fn, t: "func(float64) float64"}
+		}
+		if name == "round" {
+			return expr{c: "rt.MathRound", t: "func(float64) float64"}
+		}
+		if name == "sign" {
+			return expr{c: "rt.MathSign", t: "func(float64) float64"}
+		}
+		e.fail(n, "Math."+name)
+	}
+	if id, lib := e.libIdentifier(object); lib && id == "process" {
+		e.useAlias("node_process", "scriptgo/rt/node/process")
+		switch name {
+		case "env":
+			return expr{c: "node_process.Env", t: "*rt.Record[rt.Opt[string]]"}
+		case "argv":
+			return expr{c: "node_process.Argv", t: "*rt.Array[string]"}
+		case "pid":
+			return expr{c: "node_process.Pid", t: "float64"}
+		case "platform":
+			return expr{c: "node_process.Platform", t: "string"}
+		case "arch":
+			return expr{c: "node_process.Arch", t: "string"}
+		case "version":
+			return expr{c: "node_process.Version", t: "string"}
+		case "stdin":
+			return expr{c: "node_process.Stdin", t: "*node_process.StreamReader"}
+		case "stdout":
+			return expr{c: "node_process.Stdout", t: "*node_process.StreamWriter"}
+		case "stderr":
+			return expr{c: "node_process.Stderr", t: "*node_process.StreamWriter"}
+		}
+		t := e.goTypeOf(n)
+		if hasPrefix(t, "func(") {
+			return expr{c: "rt.GetProp(node_process.Self(), " + strconv.Quote(name) + ")", t: Dyn}
+		}
+		return expr{c: "node_process." + GoExportName(name), t: t}
+	}
+	if id, lib := e.libIdentifier(object); lib && id == "Number" {
+		switch name {
+		case "MAX_SAFE_INTEGER":
+			return expr{c: "9007199254740991.0", t: "float64"}
+		case "MIN_SAFE_INTEGER":
+			return expr{c: "-9007199254740991.0", t: "float64"}
+		case "POSITIVE_INFINITY":
+			e.use("math")
+			return expr{c: "math.Inf(1)", t: "float64"}
+		case "NEGATIVE_INFINITY":
+			e.use("math")
+			return expr{c: "math.Inf(-1)", t: "float64"}
+		case "NaN":
+			e.use("math")
+			return expr{c: "math.NaN()", t: "float64"}
+		case "EPSILON":
+			return expr{c: "2.220446049250313e-16", t: "float64"}
+		case "MAX_VALUE":
+			e.use("math")
+			return expr{c: "math.MaxFloat64", t: "float64"}
+		case "MIN_VALUE":
+			e.use("math")
+			return expr{c: "math.SmallestNonzeroFloat64", t: "float64"}
+		}
+	}
+	if id, lib := e.libIdentifier(object); lib && id == "Symbol" && name == "iterator" {
+		return expr{c: "rt.SymbolIterator", t: Dyn}
+	}
+	// (C as any).prototype: the class's prototype all the same.
+	if inner := skipCasts(object); name == "prototype" && inner != object && ast.IsIdentifier(inner) {
+		if s := e.c.GetSymbolAtLocation(inner); s != nil && !e.isLib(s) {
+			if cls := e.classRef(s); cls != "" {
+				if decl := e.plan.declarationOf(s); decl != nil && len(e.plan.protoMethods(decl)) > 0 {
+					pkg, local, _ := strings.Cut(cls, ".")
+					if local == "" {
+						pkg, local = "", cls
+					} else {
+						pkg += "."
+					}
+					return expr{c: pkg + "Proto_" + local + "()", t: Dyn}
+				}
+			}
+		}
+	}
+	if ast.IsIdentifier(object) {
+		if s := e.c.GetSymbolAtLocation(object); s != nil && !e.isLib(s) {
+			if cls := e.classRef(s); cls != "" {
+				if name == "prototype" {
+					pkg, local, _ := strings.Cut(cls, ".")
+					if local == "" {
+						pkg, local = "", cls
+					} else {
+						pkg += "."
+					}
+					if decl := e.plan.declarationOf(s); decl != nil && len(e.plan.protoMethods(decl)) > 0 {
+						return expr{c: pkg + "Proto_" + local + "()", t: Dyn}
+					}
+					return expr{c: "rt.SymbolFor(" + strconv.Quote("prototype:"+local) + ")", t: Dyn}
+				}
+				t := e.goTypeOf(n)
+				if t == "" {
+					t = Dyn
+				}
+				return expr{c: cls + "_" + e.plan.memberGoName(name), t: t}
+			}
+		}
+	}
+	objType := e.objectType(object)
+	obj := e.expr(object)
+	switch {
+	case name == "length" && (e.m.isString(objType) || obj.t == "string"):
+		return expr{c: "rt.StrLen(" + e.coerce(obj, "string", object) + ")", t: "float64"}
+	case (name == "length" || name == "byteLength") && obj.t == "*rt.Bytes":
+		return expr{c: obj.c + ".Length()", t: "float64"}
+	case name == "length" && hasPrefix(obj.t, "*rt.Array["):
+		return expr{c: obj.c + ".Length()", t: "float64"}
+	case name == "size" && (hasPrefix(obj.t, "*rt.OrderedMap[") || hasPrefix(obj.t, "*rt.OrderedSet[")):
+		return expr{c: obj.c + ".Size()", t: "float64"}
+	case obj.t == "*rt.RegExp" && (name == "lastIndex" || name == "source" || name == "flags"):
+		t := map[string]string{"lastIndex": "float64", "source": "string", "flags": "string"}[name]
+		return expr{c: obj.c + "." + map[string]string{"lastIndex": "LastIndex", "source": "Source", "flags": "Flags"}[name], t: t}
+	case hasPrefix(obj.t, "*rt.GenResult[") && (name == "value" || name == "done"):
+		if name == "done" {
+			return expr{c: obj.c + ".Done", t: "bool"}
+		}
+		return expr{c: obj.c + ".Value", t: obj.t[len("*rt.GenResult[") : len(obj.t)-1]}
+	case obj.t == "*node_fetch.Response":
+		switch name {
+		case "status":
+			return expr{c: obj.c + ".Status", t: "float64"}
+		case "statusText":
+			return expr{c: obj.c + ".StatusText", t: "string"}
+		case "ok":
+			return expr{c: obj.c + ".Ok", t: "bool"}
+		case "url":
+			return expr{c: obj.c + ".Url", t: "string"}
+		case "headers":
+			return expr{c: obj.c + ".Headers", t: "*node_fetch.Headers"}
+		case "body":
+			return expr{c: obj.c + ".BodyStream()", t: "*rt.AsyncGenerator[*rt.Bytes]"}
+		}
+	case obj.t == "*rt.AbortController" && name == "signal":
+		return expr{c: obj.c + ".Signal", t: "*rt.AbortSignal"}
+	case obj.t == "*rt.AbortSignal" && name == "aborted":
+		return expr{c: obj.c + ".Aborted", t: "bool"}
+	case obj.t == "*rt.AbortSignal" && name == "reason":
+		return expr{c: obj.c + ".Reason", t: Dyn}
+	case obj.t == "*rt.Error" && (name == "message" || name == "name" || name == "stack" || name == "cause" || name == "code"):
+		f := map[string]string{"message": "Message", "name": "Name", "stack": "Stack", "cause": "Cause", "code": "Code"}[name]
+		t := map[string]string{"message": "string", "name": "string", "stack": "string", "cause": Dyn, "code": Dyn}[name]
+		return expr{c: obj.c + "." + f, t: t}
+	case obj.t == "*rt.Bytes" && name == "buffer":
+		return expr{c: obj.c, t: "*rt.Bytes"}
+	case obj.t == "*rt.Bytes" && name == "byteOffset":
+		return expr{c: "0.0", t: "float64"}
+	case obj.t == "*rt.SharedArrayBuffer" && name == "byteLength":
+		return expr{c: obj.c + ".ByteLength()", t: "float64"}
+	case (obj.t == "*rt.Int32Array" || obj.t == "*rt.Float32Array") && name == "length":
+		return expr{c: obj.c + ".Length()", t: "float64"}
+	case obj.t == "*rt.DataView" && name == "byteLength":
+		return expr{c: "float64(" + obj.c + ".ByteLength)", t: "float64"}
+	case obj.t == "*rt.DataView" && name == "byteOffset":
+		return expr{c: "float64(" + obj.c + ".ByteOffset)", t: "float64"}
+	case obj.t == "*node_url.URLSearchParams" && name == "size":
+		return expr{c: obj.c + ".Size()", t: "float64"}
+	case obj.t == "*rt.SegmentData" && (name == "segment" || name == "index" || name == "input" || name == "isWordLike"):
+		f := map[string]string{"segment": "Segment", "index": "Index", "input": "Input", "isWordLike": "IsWordLike"}[name]
+		t := map[string]string{"segment": "string", "index": "float64", "input": "string", "isWordLike": Dyn}[name]
+		return expr{c: obj.c + "." + f, t: t}
+	case e.plan.unionOf(obj.t) != nil:
+		u := e.plan.unionOf(obj.t)
+		if name == u.tagProp {
+			return expr{c: obj.c + "." + u.tagMethod + "()", t: "string"}
+		}
+		return expr{c: "rt.GetProp(" + obj.c + ", " + strconv.Quote(name) + ")", t: Dyn}
+	case e.plan.structOf(obj.t) != nil:
+		st := e.plan.structOf(obj.t)
+		if f, ok := st.fieldMap[name]; ok {
+			return expr{c: obj.c + "." + f.goName, t: f.typ}
+		}
+		return expr{c: "rt.GetProp(" + obj.c + ", " + strconv.Quote(name) + ")", t: Dyn}
+	case e.plan.isBoundType(obj.t) != nil && !isWorkspaceType(obj.t):
+		if e.plan.isBoundType(obj.t).dynMember[name] {
+			return expr{c: "rt.GetProp(" + obj.c + ", " + strconv.Quote(name) + ")", t: Dyn}
+		}
+		t := e.goTypeOf(n)
+		if t == "" {
+			t = Dyn
+		}
+		// A getter of another workspace package's class is its Get_ method.
+		if s := e.c.GetSymbolAtLocation(n.Name()); s != nil && s.Flags&ast.SymbolFlagsGetAccessor != 0 && e.plan.declaredInWorkspace(e.plan.declarationOf(s)) {
+			return expr{c: obj.c + ".Get_" + name + "()", t: t}
+		}
+		// The adapter's Go field type is not known here: a value the program
+		// will convert anyway (primitives, its own structs and collections)
+		// is read as rt.Value and converted where it is used.
+		if e.plan.isBoundType(t) == nil {
+			return expr{c: obj.c + "." + GoExportName(name), t: Dyn}
+		}
+		return expr{c: obj.c + "." + GoExportName(name), t: t}
+	case isClassPointer(obj.t) || isClassInterface(obj.t):
+		goProp := e.memberPropGoName(n.Name())
+		s := e.c.GetSymbolAtLocation(n.Name())
+		if s != nil && s.Flags&ast.SymbolFlagsGetAccessor != 0 {
+			target := obj.c
+			if object.Kind == ast.KindThisKeyword {
+				target = e.virtualThis(n.Name())
+			}
+			getName := "Get_" + name
+			if ast.IsPrivateIdentifier(n.Name()) {
+				getName = "Get_" + privateGoName(n.Name().Text())
+			}
+			t := e.goTypeOf(n)
+			for _, d := range s.Declarations {
+				if ast.IsGetAccessorDeclaration(d) {
+					if gt := e.signature(d).ret; gt != "" && !e.isTypeParamName(gt) {
+						t = gt
+					}
+					break
+				}
+			}
+			return expr{c: target + "." + getName + "()", t: t}
+		}
+		if s != nil && s.Flags&ast.SymbolFlagsMethod != 0 {
+			target := obj.c
+			if object.Kind == ast.KindThisKeyword {
+				target = e.virtualThis(n.Name())
+			}
+			t := e.goTypeOf(n)
+			if t == "" {
+				t = Dyn
+			}
+			if cls, goCls := e.hookedMethodAt(n); cls != nil && t != Dyn {
+				// A replaceable method read as a value: the instance's
+				// replacement, else its own body (not the hooked method,
+				// which would find a later replacement: the original a
+				// replacement calls).
+				inst := target
+				if isClassInterface(obj.t) {
+					inst = target + ".As_" + goCls + "()"
+				}
+				v := e.fresh("m")
+				return expr{c: "func() " + t + " { " + v + " := " + inst + "; if _f, ok := " + v + ".OverrideGet(" + strconv.Quote(n.Name().Text()) + "); ok { return " +
+					e.coerce(expr{c: "_f", t: Dyn}, t, nil) + " }; return " + v + "." + goProp + "_impl }()", t: t}
+			}
+			return expr{c: target + "." + goProp, t: t}
+		}
+		t := e.goTypeOf(n)
+		if s != nil && s.ValueDeclaration != nil && (ast.IsPropertyDeclaration(s.ValueDeclaration) || ast.IsParameterDeclaration(s.ValueDeclaration)) {
+			t = e.m.goType(e.c.GetTypeAtLocation(s.ValueDeclaration.Name()))
+		}
+		if t == "" {
+			t = Dyn
+		}
+		if isClassInterface(obj.t) {
+			// A field is read through the declaring class's struct.
+			if decl := e.declaringClass(s); decl != nil {
+				return expr{c: obj.c + e.asMethod(decl) + "." + goProp, t: t}
+			}
+			return expr{c: "rt.GetProp(" + obj.c + ", " + strconv.Quote(name) + ")", t: Dyn}
+		}
+		return expr{c: obj.c + "." + goProp, t: t}
+	case hasPrefix(obj.t, "*rt.Record["):
+		return expr{c: obj.c + ".Get(" + strconv.Quote(name) + ")", t: obj.t[len("*rt.Record[") : len(obj.t)-1]}
+	case obj.t == Dyn || e.isTypeParamName(obj.t) || hasPrefix(obj.t, "*rt.AsyncGenerator["):
+		return expr{c: "rt.GetProp(" + obj.c + ", \"" + name + "\")", t: Dyn}
+	}
+	e.fail(n, "property "+name+" of "+obj.t)
+	return expr{}
+}
+
+func (e *Emitter) elementAccess(n *ast.Node) expr {
+	ea := n.AsElementAccessExpression()
+	if ea.QuestionDotToken != nil && !e.plainRoot[n] {
+		e.fail(n, "optional chaining")
+	}
+	obj := e.expr(ea.Expression)
+	arg := ea.ArgumentExpression
+	switch {
+	case obj.t == "*rt.Bytes" || obj.t == "*rt.Float32Array" || obj.t == "*rt.Int32Array" || obj.t == "*rt.Uint16Array":
+		return expr{c: obj.c + ".At(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: "float64"}
+	case hasPrefix(obj.t, "*rt.Array[") && e.inChain[n]:
+		// The end of an optional chain yields undefined past the array's end.
+		return expr{c: "rt.ArrayElem(" + obj.c + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: Dyn}
+	case hasPrefix(obj.t, "*rt.Array["):
+		el := obj.t[len("*rt.Array[") : len(obj.t)-1]
+		if want := e.contextualGoType(n); want == "rt.Opt["+el+"]" {
+			// Read where T | undefined is wanted: undefined past the end,
+			// not T's zero value.
+			return expr{c: obj.c + ".AtOpt(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: want}
+		}
+		return expr{c: obj.c + ".At(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: el}
+	case e.m.isString(e.objectType(ea.Expression)):
+		return expr{c: "rt.StrCharAt(" + e.coerce(obj, "string", ea.Expression) + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: "string"}
+	case hasPrefix(obj.t, "*rt.Record[") && e.inChain[n]:
+		return expr{c: obj.c + ".Elem(" + e.coerce(e.expr(arg), "string", arg) + ")", t: Dyn}
+	case hasPrefix(obj.t, "*rt.Record["):
+		return expr{c: obj.c + ".Get(" + e.coerce(e.expr(arg), "string", arg) + ")", t: obj.t[len("*rt.Record[") : len(obj.t)-1]}
+	case obj.t == Dyn && ast.IsStringLiteral(arg):
+		return expr{c: "rt.GetProp(" + obj.c + ", \"" + arg.Text() + "\")", t: Dyn}
+	case obj.t == Dyn || e.plan.structOf(obj.t) != nil || isClassPointer(obj.t) || isClassInterface(obj.t) || e.plan.unionOf(obj.t) != nil || e.isTypeParamName(obj.t):
+		return expr{c: "rt.GetIndex(" + obj.c + ", " + e.coerce(e.expr(arg), Dyn, arg) + ")", t: Dyn}
+	}
+	e.fail(n, "element access on "+obj.t)
+	return expr{}
+}
+
+// virtualThis is the receiver for a method or accessor called on this: in a
+// class hierarchy the call goes through self, the most derived object, so an
+// override in a subclass runs.
+func (e *Emitter) virtualThis(member *ast.Node) string {
+	cls := enclosingClass(member)
+	if cls == nil || !e.plan.inHierarchy(cls) {
+		return "this"
+	}
+	decl := e.declaringClass(e.c.GetSymbolAtLocation(member))
+	if decl != nil && e.plan.classes[decl] == "" {
+		// Declared by a base class outside this package (another workspace
+		// package or a bound adapter): reached through the embedded base.
+		return "this"
+	}
+	if decl == nil || e.plan.base[decl] == nil {
+		return "this.self"
+	}
+	var tpUse string
+	if e.plan.classKeepsGenerics(decl) {
+		_, tpUse = e.typeParams(decl)
+	}
+	return "this.self.(" + e.plan.nameOf(decl) + "Like" + tpUse + ")"
+}
+
+func enclosingClass(n *ast.Node) *ast.Node {
+	for p := n.Parent; p != nil; p = p.Parent {
+		if ast.IsClassLike(p) {
+			return p
+		}
+	}
+	return nil
+}
+
+// exprAs emits n converted to the Go type t (used where a builtin method is
+// chosen from n's checker type but n may be held dynamically).
+func (e *Emitter) exprAs(n *ast.Node, t string) string {
+	x := e.expr(n)
+	if x.t == t || t == "" {
+		return x.c
+	}
+	return e.coerce(x, t, n)
+}
+
+// implementationOf returns the implementation of an overloaded function or
+// method when decl is one of its body-less overload signatures, else nil.
+func (e *Emitter) implementationOf(decl *ast.Node) *ast.Node {
+	if decl == nil || decl.Body() != nil || decl.Name() == nil {
+		return nil
+	}
+	if !ast.IsFunctionDeclaration(decl) && !ast.IsMethodDeclaration(decl) {
+		return nil
+	}
+	sym := e.c.GetSymbolAtLocation(decl.Name())
+	if sym == nil {
+		return nil
+	}
+	for _, d := range sym.Declarations {
+		if d != decl && d.Kind == decl.Kind && d.Body() != nil {
+			return d
+		}
+	}
+	return nil
+}
+
+// implOrDecl is the implementation of an overloaded declaration, or decl.
+func (e *Emitter) implOrDecl(decl *ast.Node) *ast.Node {
+	if impl := e.implementationOf(decl); impl != nil {
+		return impl
+	}
+	return decl
+}
+
+// mentionsTypeParam reports whether a parameter's declared type names a type
+// parameter of its function or of the enclosing class/interface.
+func (e *Emitter) mentionsTypeParam(param *ast.Node) bool {
+	tn := param.Type()
+	if tn == nil {
+		return false
+	}
+	text := scanner.GetSourceTextOfNodeFromSourceFile(ast.GetSourceFileOfNode(tn), tn, false)
+	text = strings.ReplaceAll(text, "...", "   ") // [...T] names T
+	for p := param.Parent; p != nil; p = p.Parent {
+		if !ast.IsFunctionLike(p) && !ast.IsClassLike(p) && !ast.IsInterfaceDeclaration(p) && !ast.IsTypeAliasDeclaration(p) {
+			if ast.IsSourceFile(p) {
+				break
+			}
+			continue
+		}
+		for _, tp := range p.TypeParameters() {
+			if containsGoIdent(text, tp.Name().Text()) {
+				return true
+			}
+		}
+		if ast.IsSourceFile(p) {
+			break
+		}
+	}
+	return false
+}
+
+// hasAsyncIterMethod reports a class (or interface) value whose type
+// declares [Symbol.asyncIterator] as a method: emitted as AsyncIterator().
+func (e *Emitter) hasAsyncIterMethod(x *ast.Node) bool {
+	for _, p := range e.c.GetPropertiesOfType(e.typeOf(x)) {
+		if strings.Contains(p.Name, "@asyncIterator") {
+			for _, d := range p.Declarations {
+				if ast.IsMethodDeclaration(d) || ast.IsMethodSignatureDeclaration(d) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// sortedExports orders a module's exports by name, as a module namespace
+// object lists its keys (and so the output does not vary between runs).
+func sortedExports(exps []*ast.Symbol) []*ast.Symbol {
+	out := append([]*ast.Symbol(nil), exps...)
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// classRef is the Go name of the class s names, qualified by its package
+// when another workspace package declares it (static members are its
+// functions there: pkg.Class_method), or "".
+func (e *Emitter) classRef(s *ast.Symbol) string {
+	if cls := e.plan.className(s); cls != "" {
+		return cls
+	}
+	if e.plan.ws == nil {
+		return ""
+	}
+	d := e.plan.declarationOf(s)
+	if d == nil {
+		return ""
+	}
+	owner := e.plan.ws.byFile[ast.GetSourceFileOfNode(d)]
+	if owner == nil || owner == e.plan {
+		return ""
+	}
+	cls := owner.classes[d]
+	if cls == "" || strings.ContainsRune(cls, '[') {
+		return ""
+	}
+	e.useAlias(owner.wsAlias, owner.goPackage)
+	return owner.wsAlias + "." + cls
+}
+
+// hasProtoTable reports whether cls (an expression naming a class, maybe
+// cast) is a class whose prototype is a Proto_ value: C.prototype.m.call(x)
+// then runs C's own m on x, not x's m.
+func (e *Emitter) hasProtoTable(cls *ast.Node) bool {
+	inner := skipCasts(cls)
+	if !ast.IsIdentifier(inner) {
+		return false
+	}
+	s := e.c.GetSymbolAtLocation(inner)
+	if s == nil || e.isLib(s) {
+		return false
+	}
+	d := e.plan.declarationOf(s)
+	return d != nil && len(e.plan.protoMethods(d)) > 0
+}

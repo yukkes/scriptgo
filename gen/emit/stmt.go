@@ -273,6 +273,8 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 			e.assignLoweredTo(name, t, init, fresh)
 		} else if init != nil {
 			var v string
+			var initExpr expr
+			canShort := false
 			if t == Dyn && e.missingElementLocal(d) {
 				v = e.maybeMissing(init).c
 			} else if t == Dyn && e.typeofTestedDynRead(d) {
@@ -289,7 +291,9 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 				}
 				v = e.coerce(e.expr(x), Dyn, x)
 			} else {
-				v = e.coerce(e.expr(init), t, init)
+				initExpr = e.expr(init)
+				v = e.coerce(initExpr, t, init)
+				canShort = e.canShortVarDecl(t, initExpr, v)
 			}
 			if top || e.predeclared[d] {
 				e.line("%s = %s", name, v)
@@ -298,6 +302,8 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 				// itself, which Go only allows once it is declared.
 				e.line("var %s %s", name, t)
 				e.line("%s = %s", name, v)
+			} else if canShort {
+				e.line("%s := %s", name, v)
 			} else {
 				e.line("var %s %s = %s", name, t, v)
 			}
@@ -313,6 +319,41 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 			e.line("_ = %s", name)
 		}
 	}
+}
+
+// canShortVarDecl reports whether `name := v` has the exact same Go static type
+// as `var name t = v`.
+func (e *Emitter) canShortVarDecl(t string, initExpr expr, v string) bool {
+	if t == "" || t == Dyn || v == "" || v == "nil" || v == "rt.Undefined" {
+		return false
+	}
+	if t == "float64" && isBareIntLiteral(v) {
+		return false
+	}
+	// Never shorten interface targets unless the RHS already has that exact
+	// interface type (e.g. a concrete struct literal `&Foo{}` would infer `*Foo`
+	// instead of interface `Bar`).
+	isIface := isClassInterface(t) || e.plan.unionOf(t) != nil || strings.HasPrefix(t, "interface{") || strings.Contains(t, "Like")
+	if isIface {
+		return v == initExpr.c && initExpr.t == t && !strings.HasPrefix(v, "&") && !strings.HasPrefix(v, "rt.WithLit(&")
+	}
+	if v == initExpr.c && initExpr.t == t {
+		return true
+	}
+	// Known typed coercion wrappers whose Go return type is unambiguously t.
+	switch t {
+	case "string":
+		return strings.HasPrefix(v, "rt.ToString(") || strings.HasPrefix(v, "\"")
+	case "bool":
+		return strings.HasPrefix(v, "rt.Truthy(") || v == "true" || v == "false"
+	case "float64":
+		return strings.HasPrefix(v, "rt.ToNumber(")
+	}
+	return strings.HasPrefix(v, "rt.As["+t+"](") ||
+		strings.HasPrefix(v, "rt.AsStruct["+t+"](") ||
+		strings.HasPrefix(v, "rt.OptFrom[") ||
+		strings.HasPrefix(v, "rt.Some(") ||
+		strings.HasPrefix(v, "rt.Some[")
 }
 
 func (e *Emitter) localFunction(n *ast.Node) {
