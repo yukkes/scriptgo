@@ -98,8 +98,13 @@ func contextNameParts(n *ast.Node, depth int) []string {
 		return nil
 	}
 	switch {
+	case ast.IsUnionTypeNode(par):
+		if tag := uniqueUnionVariantTag(n, par); tag != "" {
+			return appendPart(contextNameParts(par, depth+1), tag)
+		}
+		return contextNameParts(par, depth+1)
 	// Through wrappers: (T), T[], T | null, Promise<T>, x as T, (expr).
-	case ast.IsParenthesizedTypeNode(par), ast.IsUnionTypeNode(par), ast.IsTypeReferenceNode(par),
+	case ast.IsParenthesizedTypeNode(par), ast.IsTypeReferenceNode(par),
 		ast.IsParenthesizedExpression(par), ast.IsAsExpression(par) || ast.IsSatisfiesExpression(par):
 		return contextNameParts(par, depth+1)
 	case ast.IsArrayTypeNode(par), ast.IsArrayLiteralExpression(par):
@@ -143,6 +148,59 @@ func contextNameParts(n *ast.Node, depth int) []string {
 		return appendPart(functionNameParts(par, depth+1), "Result")
 	}
 	return nil
+}
+
+// uniqueUnionVariantTag returns the string-literal discriminant value of a
+// TypeLiteralNode inside a UnionTypeNode when no sibling variant shares the
+// exact same set of property names (so the struct won't be shared across
+// differently tagged variants).
+func uniqueUnionVariantTag(n, union *ast.Node) string {
+	if !ast.IsTypeLiteralNode(n) {
+		return ""
+	}
+	tag, sig := typeLiteralTagAndSig(n)
+	if tag == "" {
+		return ""
+	}
+	for _, member := range union.AsUnionTypeNode().Types.Nodes {
+		if member == n || !ast.IsTypeLiteralNode(member) {
+			continue
+		}
+		_, otherSig := typeLiteralTagAndSig(member)
+		if otherSig == sig {
+			return ""
+		}
+	}
+	return tag
+}
+
+func typeLiteralTagAndSig(n *ast.Node) (tag string, sig string) {
+	members := n.AsTypeLiteralNode().Members.Nodes
+	names := make([]string, 0, len(members))
+	for _, m := range members {
+		if !ast.IsPropertySignatureDeclaration(m) {
+			return "", ""
+		}
+		pname := propertyNameText(m.Name())
+		if pname == "" {
+			return "", ""
+		}
+		names = append(names, pname)
+		switch pname {
+		case "type", "kind", "role", "status", "action", "event", "op", "tag", "mode":
+			if tag == "" {
+				if mt := m.Type(); mt != nil && ast.IsLiteralTypeNode(mt) {
+					if lit := mt.AsLiteralTypeNode().Literal; lit != nil && ast.IsStringLiteral(lit) {
+						val := lit.Text()
+						if len(val) > 0 && len(val) <= 32 {
+							tag = val
+						}
+					}
+				}
+			}
+		}
+	}
+	return tag, strings.Join(names, "\x00")
 }
 
 // ownerNameParts names the type or object a property belongs to.

@@ -414,7 +414,7 @@ func (e *Emitter) forStatement(n *ast.Node) {
 				d := decls[0]
 				t := e.declaredType(d)
 				val := e.coerce(e.expr(d.Initializer()), t, d.Initializer())
-				if t == "float64" || t == "string" || t == "bool" {
+				if (t == "float64" || t == "string" || t == "bool") && !canInferOptType(val, t) {
 					init = GoName(d.Name().Text()) + " := " + t + "(" + val + ")"
 				} else {
 					init = GoName(d.Name().Text()) + " := " + val
@@ -457,6 +457,95 @@ func (e *Emitter) forStatement(n *ast.Node) {
 		e.indent--
 		e.line("}")
 	}
+}
+
+// canRangeForOf reports whether a synchronous for-of loop over an *rt.Array[T]
+// can use Go's `for _, x := range arr.Items` (which snapshots the slice header)
+// instead of an index loop that observes concurrent pushes into the array.
+func (e *Emitter) canRangeForOf(exprNode, body *ast.Node) bool {
+	for ast.IsParenthesizedExpression(exprNode) {
+		exprNode = exprNode.Expression()
+	}
+	switch {
+	case ast.IsArrayLiteralExpression(exprNode):
+		return true
+	case ast.IsCallExpression(exprNode):
+		callee := exprNode.AsCallExpression().Expression
+		if ast.IsPropertyAccessExpression(callee) {
+			recv := callee.Expression()
+			m := callee.Name().Text()
+			if ast.IsIdentifier(recv) {
+				switch recv.Text() {
+				case "Object":
+					return m == "keys" || m == "values" || m == "entries"
+				case "Array":
+					return m == "from"
+				}
+			}
+			rtRecv := e.m.goType(e.typeOf(recv))
+			if rtRecv == "string" && m == "split" {
+				return true
+			}
+			if hasPrefix(rtRecv, "*rt.Array[") {
+				switch m {
+				case "slice", "filter", "map", "flatMap", "concat", "splice":
+					return true
+				}
+			}
+			if (hasPrefix(rtRecv, "*rt.OrderedMap[") || hasPrefix(rtRecv, "*rt.OrderedSet[")) && (m == "keys" || m == "values" || m == "entries") {
+				return true
+			}
+		}
+		return false
+	case ast.IsIdentifier(exprNode):
+		sym := e.c.GetSymbolAtLocation(exprNode)
+		if sym == nil || e.topLevel[sym] {
+			return false
+		}
+		// Safe when the local/parameter array is never referenced in the loop
+		// body and never captured by any nested closure in the enclosing function.
+		if e.refersTo(body, sym) {
+			return false
+		}
+		enclosing := enclosingFunction(exprNode)
+		if enclosing == nil {
+			return false
+		}
+		return !e.capturedInNestedFunc(enclosing, sym)
+	}
+	return false
+}
+
+func enclosingFunction(n *ast.Node) *ast.Node {
+	for p := n.Parent; p != nil; p = p.Parent {
+		if ast.IsFunctionLike(p) {
+			return p
+		}
+	}
+	return nil
+}
+
+func (e *Emitter) capturedInNestedFunc(fn *ast.Node, sym *ast.Symbol) bool {
+	captured := false
+	var visit func(n *ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if captured {
+			return true
+		}
+		if n != fn && ast.IsFunctionLike(n) {
+			if e.refersTo(n, sym) {
+				captured = true
+				return true
+			}
+			return false
+		}
+		n.ForEachChild(visit)
+		return false
+	}
+	if b := fn.Body(); b != nil {
+		b.ForEachChild(visit)
+	}
+	return captured
 }
 
 func (e *Emitter) forOfStatement(n *ast.Node) {
@@ -621,34 +710,57 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 	switch {
 	case hasPrefix(src.t, "*rt.Array["):
 		elem := src.t[len("*rt.Array[") : len(src.t)-1]
-		items, i := e.fresh("items"), e.fresh("i")
-		e.line("for %s, %s := %s, 0; %s < len(%s.Items); %s++ {", items, i, src.c, i, items, i)
-		if ast.IsIdentifier(target) {
-			t := e.goTypeOf(target)
-			if t != "" && t != elem {
-				e.line("\tvar %s %s = %s", GoName(target.Text()), t, e.coerce(expr{c: items + ".Items[" + i + "]", t: elem}, t, target))
+		if e.canRangeForOf(fo.Expression, fo.Statement) {
+			if ast.IsIdentifier(target) {
+				t := e.goTypeOf(target)
+				name := GoName(target.Text())
+				if e.unused(target) {
+					e.line("for range %s.Items {", src.c)
+				} else if t != "" && t != elem {
+					v := e.fresh("v")
+					e.line("for _, %s := range %s.Items {", v, src.c)
+					e.line("\tvar %s %s = %s", name, t, e.coerce(expr{c: v, t: elem}, t, target))
+				} else {
+					e.line("for _, %s := range %s.Items {", name, src.c)
+				}
 			} else {
-				e.line("\t%s := %s.Items[%s]", GoName(target.Text()), items, i)
-			}
-			if e.unused(target) {
-				e.line("\t_ = %s", GoName(target.Text()))
+				v := e.fresh("v")
+				e.line("for _, %s := range %s.Items {", v, src.c)
+				e.indent++
+				e.destructure(target, expr{c: v, t: elem}, true)
+				e.indent--
 			}
 		} else {
-			e.indent++
-			e.destructure(target, expr{c: items + ".Items[" + i + "]", t: elem}, true)
-			e.indent--
+			items, i := e.fresh("items"), e.fresh("i")
+			e.line("for %s, %s := %s, 0; %s < len(%s.Items); %s++ {", items, i, src.c, i, items, i)
+			if ast.IsIdentifier(target) {
+				t := e.goTypeOf(target)
+				if t != "" && t != elem {
+					e.line("\tvar %s %s = %s", GoName(target.Text()), t, e.coerce(expr{c: items + ".Items[" + i + "]", t: elem}, t, target))
+				} else {
+					e.line("\t%s := %s.Items[%s]", GoName(target.Text()), items, i)
+				}
+				if e.unused(target) {
+					e.line("\t_ = %s", GoName(target.Text()))
+				}
+			} else {
+				e.indent++
+				e.destructure(target, expr{c: items + ".Items[" + i + "]", t: elem}, true)
+				e.indent--
+			}
 		}
 	case src.t == "*rt.Segments":
-		items, i := e.fresh("items"), e.fresh("i")
-		e.line("for %s, %s := %s, 0; %s < len(%s.Items); %s++ {", items, i, src.c, i, items, i)
 		if ast.IsIdentifier(target) {
-			e.line("\t%s := %s.Items[%s]", GoName(target.Text()), items, i)
 			if e.unused(target) {
-				e.line("\t_ = %s", GoName(target.Text()))
+				e.line("for range %s.Items {", src.c)
+			} else {
+				e.line("for _, %s := range %s.Items {", GoName(target.Text()), src.c)
 			}
 		} else {
+			v := e.fresh("v")
+			e.line("for _, %s := range %s.Items {", v, src.c)
 			e.indent++
-			e.destructure(target, expr{c: items + ".Items[" + i + "]", t: "*rt.SegmentData"}, true)
+			e.destructure(target, expr{c: v, t: "*rt.SegmentData"}, true)
 			e.indent--
 		}
 	case src.t == "*rt.Bytes":

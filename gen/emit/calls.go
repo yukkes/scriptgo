@@ -1295,6 +1295,9 @@ func (e *Emitter) variadicArgs(args []*ast.Node, el string, n *ast.Node) string 
 		parts = append(parts, spreadSlice(a))
 	}
 	flush()
+	if len(parts) > 0 {
+		return "rt.Concat(" + strings.Join(parts, ", ") + ").Items..."
+	}
 	return "rt.Concat[" + el + "](" + strings.Join(parts, ", ") + ").Items..."
 }
 

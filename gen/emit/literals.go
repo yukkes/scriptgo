@@ -62,6 +62,9 @@ func (e *Emitter) arrayLiteral(n *ast.Node) expr {
 		return expr{c: "rt.NewArray[" + el + "](" + strings.Join(items, ", ") + ")", t: t}
 	}
 	flush()
+	if len(parts) > 0 {
+		return expr{c: "rt.Concat(" + strings.Join(parts, ", ") + ")", t: t}
+	}
 	return expr{c: "rt.Concat[" + el + "](" + strings.Join(parts, ", ") + ")", t: t}
 }
 
@@ -422,11 +425,28 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 		}
 		return expr{c: lit, t: "*" + st.name}
 	}
+	// Pure shallow clone of a same-type struct: `{ ...src }` -> `rt.CloneStruct(src, nil)`.
+	if len(props) == 1 && ast.IsSpreadAssignment(props[0]) {
+		src := e.expr(props[0].Expression())
+		if e.plan.structOf(src.t) == st && src.c != "nil" {
+			return expr{c: "rt.CloneStruct(" + src.c + ", nil)", t: "*" + st.name}
+		}
+	}
 	o := e.fresh("o")
 	kl := e.fresh("k") // the literal's key order (rt.KeyList)
 	var stmts []string
-	stmts = append(stmts, o+" := &"+st.name+"{}")
-	for _, p := range props {
+	startIdx := 0
+	if len(props) > 0 && ast.IsSpreadAssignment(props[0]) {
+		src := e.expr(props[0].Expression())
+		if e.plan.structOf(src.t) == st && src.c != "nil" {
+			stmts = append(stmts, o+" := rt.CloneStruct("+src.c+", &"+kl+")")
+			startIdx = 1
+		}
+	}
+	if startIdx == 0 {
+		stmts = append(stmts, o+" := &"+st.name+"{}")
+	}
+	for _, p := range props[startIdx:] {
 		switch {
 		case ast.IsSpreadAssignment(p):
 			src := e.expr(p.Expression())

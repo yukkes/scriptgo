@@ -1100,7 +1100,7 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 					parts = append(parts, "[]"+elem+"{"+e.coerce(ax, elem, a)+"}")
 				}
 			}
-			return expr{c: "rt.Concat[" + elem + "](" + strings.Join(parts, ", ") + ")", t: result}, true
+			return expr{c: "rt.Concat(" + strings.Join(parts, ", ") + ")", t: result}, true
 		case "fill":
 			extra := []string{e.coerce(e.expr(args[0]), elem, args[0])}
 			extra = append(extra, numArgs(1)...)

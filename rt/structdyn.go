@@ -22,6 +22,32 @@ func fieldVal(sv reflect.Value, i int) reflect.Value {
 
 var voidType = reflect.TypeFor[Void]()
 
+// CloneStruct returns a shallow copy of src (with cloned X_rest) or a fresh
+// zero struct of type T when src is nil. When kl is non-nil, src's keys are
+// recorded into kl for subsequent property overrides.
+func CloneStruct[T any, PT interface {
+	*T
+	Ordered
+}](src PT, kl *KeyList) PT {
+	out := new(T)
+	if src == nil {
+		return out
+	}
+	*out = *src
+	_, decl := src.XKeys()
+	decl.init()
+	n := len(decl.names)
+	sv := reflect.ValueOf(out).Elem()
+	restField := sv.Field(n)
+	if rest, _ := restField.Interface().(*Object); rest != nil {
+		restField.Set(reflect.ValueOf(MergeRest(nil, rest)))
+	}
+	if kl != nil {
+		kl.AddFrom(src)
+	}
+	return out
+}
+
 //go:noinline
 func structInspect(s Ordered) (string, []string, []Value) {
 	rv := reflect.ValueOf(s)
