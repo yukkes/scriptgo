@@ -1248,7 +1248,16 @@ func (e *Emitter) tryStatement(n *ast.Node) {
 func (e *Emitter) switchStatement(n *ast.Node) {
 	ss := n.AsSwitchStatement()
 	subject := e.expr(ss.Expression)
-	e.line("switch %s {", subject.c)
+	// Go cannot switch on a function (or type parameter) value: compare by
+	// identity (===) in a tagless switch.
+	tagless := hasPrefix(subject.t, "func(") || e.m.inScopeTP[subject.t]
+	sv := ""
+	if tagless {
+		sv = e.fresh("sw")
+		e.line("switch %s := %s; {", sv, subject.c)
+	} else {
+		e.line("switch %s {", subject.c)
+	}
 	e.enterLoop(false)
 	var pending []string
 	clauses := ss.CaseBlock.AsCaseBlock().Clauses.Nodes
@@ -1256,7 +1265,11 @@ func (e *Emitter) switchStatement(n *ast.Node) {
 		isDefault := clause.Kind == ast.KindDefaultClause
 		cl := clause.AsCaseOrDefaultClause()
 		if !isDefault {
-			pending = append(pending, e.coerce(e.expr(cl.Expression), subject.t, cl.Expression))
+			c := e.coerce(e.expr(cl.Expression), subject.t, cl.Expression)
+			if tagless {
+				c = "rt.StrictEquals(" + sv + ", " + c + ")"
+			}
+			pending = append(pending, c)
 		}
 		stmts := cl.Statements.Nodes
 		if len(stmts) == 0 {

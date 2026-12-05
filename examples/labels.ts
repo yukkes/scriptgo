@@ -45,3 +45,16 @@ function kind(x: number): string {
 	}
 }
 console.log(kind(1), kind(2), kind(9));
+
+// switch on function values: cases compare by identity.
+{
+	const enter = () => 1, leave = () => 2, other = () => 3;
+	const states: (() => number)[] = [leave, other, enter];
+	for (const st of states) {
+		switch (st) {
+			case enter: console.log("fn-switch enter", st()); break;
+			case leave: console.log("fn-switch leave", st()); break;
+			default: console.log("fn-switch other", st());
+		}
+	}
+}

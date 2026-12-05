@@ -287,6 +287,12 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			return Dyn
 		}
 		defer m.leave(t)
+		if m.selfReferencingFunc(el) {
+			// An array of a function type that takes such arrays itself
+			// (type F = (stack: F[]) => number): dynamic everywhere, so F
+			// and F[] map the same however deep the mapping starts.
+			return "*rt.Array[" + Dyn + "]"
+		}
 		et := m.goType(el)
 		if et == "" {
 			et = "rt.Void"
@@ -604,4 +610,61 @@ func declaresThis(c *checker.Checker, sig *checker.Signature) bool {
 	}
 	t := c.GetTypeOfSymbol(tp)
 	return t != nil && t.Flags()&checker.TypeFlagsVoid == 0
+}
+
+// selfReferencingFunc reports whether t is a function type whose parameter
+// or return types (through arrays, unions and other function types) contain
+// t itself.
+func (m *typeMapper) selfReferencingFunc(t *checker.Type) bool {
+	sigs := m.c.GetSignaturesOfType(t, checker.SignatureKindCall)
+	if len(sigs) == 0 || t.Flags()&checker.TypeFlagsObject == 0 {
+		return false
+	}
+	seen := map[*checker.Type]bool{}
+	var reaches func(x *checker.Type, depth int) bool
+	reaches = func(x *checker.Type, depth int) bool {
+		if x == nil || depth > 6 {
+			return false
+		}
+		if x == t {
+			return true
+		}
+		if seen[x] {
+			return false
+		}
+		seen[x] = true
+		if x.Flags()&checker.TypeFlagsUnion != 0 {
+			for _, u := range x.Types() {
+				if reaches(u, depth+1) {
+					return true
+				}
+			}
+			return false
+		}
+		if el := m.arrayElement(x); el != nil {
+			return reaches(el, depth+1)
+		}
+		if x.Flags()&checker.TypeFlagsObject == 0 {
+			return false
+		}
+		for _, sig := range m.c.GetSignaturesOfType(x, checker.SignatureKindCall) {
+			for _, p := range sig.Parameters() {
+				if reaches(m.c.GetTypeOfSymbol(p), depth+1) {
+					return true
+				}
+			}
+			if reaches(m.c.GetReturnTypeOfSignature(sig), depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, sig := range sigs {
+		for _, p := range sig.Parameters() {
+			if reaches(m.c.GetTypeOfSymbol(p), 0) {
+				return true
+			}
+		}
+	}
+	return false
 }
