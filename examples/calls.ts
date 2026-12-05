@@ -200,3 +200,16 @@ const isBig = (n: number) => n > 10;
 const defaultsBox = { lo: 1, hi: 9 };
 function clampTo(n: number, { lo, hi }: { lo: number; hi: number } = defaultsBox) { return Math.min(hi, Math.max(lo, n)); }
 console.log("combinator", [3, 5, 12, 7].find(anyOfPreds(isEven, isBig)), [1, 3].some(anyOfPreds(isEven, isBig)), clampTo(20), clampTo(20, { lo: 0, hi: 30 }));
+
+// A generic function whose callback returns T | undefined (erased in Go).
+function changed<K, V>(names: readonly K[], fresh: readonly V[], old: (name: K) => V | undefined, same: (a: V, b: V) => boolean): boolean {
+	for (let i = 0; i < names.length; i++) {
+		const prev = old(names[i]);
+		if (prev === undefined || !same(prev, fresh[i])) return true;
+	}
+	return false;
+}
+{
+	const cache = new Map<string, { v: number }>([["a", { v: 1 }]]);
+	console.log("generic-erased-cb", changed(["a"], [{ v: 1 }], n => cache.get(n), (x, y) => x.v === y.v), changed(["b"], [{ v: 1 }], n => cache.get(n), (x, y) => x.v === y.v));
+}

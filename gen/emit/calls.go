@@ -1244,6 +1244,10 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 		t := e.m.goType(e.c.GetTypeOfSymbol(param))
 		if it, ok := inst[i]; ok {
 			t = it
+		} else if gt, ok := e.goGenericParamFixed(decl); ok && pd.DotDotDotToken == nil {
+			// A Go generic callee's parameter whose Go type does not use its
+			// type parameters (erased: conditional types of them): that type.
+			t = gt
 		}
 		if t != "" && e.plan.structOf(t) != nil && decl.Parent != nil && len(decl.Parent.TypeParameters()) > 0 {
 			// A generic function's object parameter mentioning a type
@@ -2079,7 +2083,7 @@ func (e *Emitter) overloadInstantiation(resolved, impl *checker.Signature) map[i
 // overloadBinding is overloadInstantiation with the type parameters' Go
 // types it unified (bind), nil if inconsistent.
 func (e *Emitter) overloadBinding(resolved, impl *checker.Signature) (map[int]string, map[string]string) {
-	if resolved == impl || impl.Declaration() == nil || !e.keepsGoGenerics(impl.Declaration()) {
+	if impl.Declaration() == nil || !e.keepsGoGenerics(impl.Declaration()) {
 		return nil, nil
 	}
 	tps := map[string]bool{}
@@ -2087,8 +2091,14 @@ func (e *Emitter) overloadBinding(resolved, impl *checker.Signature) (map[int]st
 		tps[GoName(tp.Name().Text())] = true
 	}
 	bind := map[string]string{}
-	out := map[int]string{}
+	generics := map[int]string{}
+	insts := map[int]string{}
 	rps := resolved.Parameters()
+	// The call's parameter types, as the caller sees them.
+	callTypes := map[int]string{}
+	for i, rp := range rps {
+		callTypes[i] = e.m.goType(e.c.GetTypeOfSymbol(rp))
+	}
 	// The implementation's parameter types as its Go function declares them.
 	savedErase := e.m.eraseTypeParams
 	e.m.eraseTypeParams = false
@@ -2108,13 +2118,22 @@ func (e *Emitter) overloadBinding(resolved, impl *checker.Signature) (map[int]st
 		if !mentionsAny(generic, tps) {
 			continue
 		}
-		e.m.eraseTypeParams = savedErase
-		it := e.m.goType(e.c.GetTypeOfSymbol(rps[i]))
-		e.m.eraseTypeParams = false
+		it := callTypes[i]
 		if it == "" || !unifyGoTypes(generic, it, tps, bind) {
+			// Not consistently instantiable: the caller's types as before.
 			return nil, nil
 		}
-		out[i] = it
+		generics[i], insts[i] = generic, it
+	}
+	// Each parameter as Go instantiates it: the generic type with the
+	// bindings (rt.Value where the Go type erases what the call's type has).
+	out := map[int]string{}
+	for i, g := range generics {
+		if st, ok := substGoTypeParams(g, impl.Declaration(), bind); ok {
+			out[i] = st
+		} else {
+			out[i] = insts[i]
+		}
 	}
 	return out, bind
 }
@@ -2176,4 +2195,27 @@ func (e *Emitter) genericParamInst(decl *ast.Node, rp *ast.Symbol) (string, bool
 		return "", false
 	}
 	return it, true
+}
+
+// goGenericParamFixed is the Go type of parameter decl of a Go generic
+// function when it names none of the function's type parameters.
+func (e *Emitter) goGenericParamFixed(decl *ast.Node) (string, bool) {
+	fn := decl.Parent
+	if fn == nil || !ast.IsFunctionDeclaration(fn) || len(fn.TypeParameters()) == 0 || !e.keepsGoGenerics(fn) {
+		return "", false
+	}
+	tps := map[string]bool{}
+	for _, tp := range fn.TypeParameters() {
+		tps[GoName(tp.Name().Text())] = true
+	}
+	savedErase := e.m.eraseTypeParams
+	e.m.eraseTypeParams = false
+	pop := e.pushTypeParams(fn)
+	generic := e.paramType(decl)
+	pop()
+	e.m.eraseTypeParams = savedErase
+	if generic == "" || mentionsAny(generic, tps) {
+		return "", false
+	}
+	return generic, true
 }

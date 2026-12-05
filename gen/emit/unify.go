@@ -115,6 +115,15 @@ func unifyGoTypes(generic, inst string, tps map[string]bool, bind map[string]str
 			i, j = i+1, k
 			continue
 		}
+		if g[i] == "rt.Value" && j < len(t) && t[j] != "rt.Value" {
+			// An erased slot (rt.Value) takes any Go type.
+			k := skipGoType(t, j)
+			if k < 0 {
+				return false
+			}
+			i, j = i+1, k
+			continue
+		}
 		if j >= len(t) || g[i] != t[j] {
 			return false
 		}
