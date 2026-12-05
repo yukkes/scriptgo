@@ -34,6 +34,8 @@ type WorkspacePkg struct {
 	Exclude   []string `json:"exclude,omitempty"`  // Relative paths/prefixes under Dir to skip
 	Tests     bool     `json:"tests,omitempty"`    // Include *.test.ts files (a test suite package)
 	Subpaths  []string `json:"subpaths,omitempty"` // Extra subdir patterns for wildcard imports (e.g. "providers", "components")
+	Shards    int      `json:"shards,omitempty"`   // Optional DAG shard count (>1 splits into synthetic Go packages)
+	files     map[*ast.SourceFile]bool
 }
 
 // BindingSpec maps one npm package name to a Go adapter package.
@@ -137,10 +139,16 @@ func workspaceAlias(cfg *Config, i int) string {
 		}
 		return name
 	}
-	name := cfg.Workspace[i].Name
+	nameOf := func(w WorkspacePkg) string {
+		if w.Name != "" {
+			return w.Name
+		}
+		return filepath.Base(w.OutDir)
+	}
+	name := nameOf(cfg.Workspace[i])
 	short := unscoped(name)
 	for j, other := range cfg.Workspace {
-		if j != i && unscoped(other.Name) == short {
+		if j != i && unscoped(nameOf(other)) == short {
 			return "ws_" + sanitizeIdent(name)
 		}
 	}

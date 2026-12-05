@@ -63,7 +63,11 @@ func NewPackagePlan(program *compiler.Program, c *checker.Checker, cfg *Config, 
 		if sf.IsDeclarationFile || program.IsSourceFileDefaultLibrary(sf.Path()) || strings.Contains(sf.FileName(), "/node_modules/") {
 			continue
 		}
-		if !strings.HasPrefix(filepath.Clean(sf.FileName()), pkgDir) {
+		if w.files != nil {
+			if !w.files[sf] {
+				continue
+			}
+		} else if !strings.HasPrefix(filepath.Clean(sf.FileName()), pkgDir) {
 			continue
 		}
 		addMod(sf, strings.HasSuffix(sf.FileName(), ".json"))
@@ -73,8 +77,15 @@ func NewPackagePlan(program *compiler.Program, c *checker.Checker, cfg *Config, 
 	// (../package.json) and sources (a test importing ../examples/x.ts or
 	// ../scripts/y.ts), and what those import in turn.
 	var otherDirs []string
+	otherFiles := map[*ast.SourceFile]bool{}
 	for j, other := range cfg.Workspace {
 		if j == idx {
+			continue
+		}
+		if other.files != nil {
+			for sf := range other.files {
+				otherFiles[sf] = true
+			}
 			continue
 		}
 		d := other.Dir
@@ -83,8 +94,11 @@ func NewPackagePlan(program *compiler.Program, c *checker.Checker, cfg *Config, 
 		}
 		otherDirs = append(otherDirs, filepath.Clean(d)+string(filepath.Separator))
 	}
-	inOther := func(name string) bool {
-		name = filepath.Clean(name)
+	inOther := func(sf *ast.SourceFile) bool {
+		if otherFiles[sf] {
+			return true
+		}
+		name := filepath.Clean(sf.FileName())
 		for _, d := range otherDirs {
 			if strings.HasPrefix(name, d) {
 				return true
@@ -117,7 +131,7 @@ func NewPackagePlan(program *compiler.Program, c *checker.Checker, cfg *Config, 
 			switch {
 			case strings.HasSuffix(name, ".json"):
 				addMod(target, true)
-			case target.IsDeclarationFile || strings.Contains(name, "/node_modules/") || strings.HasPrefix(filepath.Clean(name), pkgDir) || inOther(name):
+			case target.IsDeclarationFile || strings.Contains(name, "/node_modules/") || (w.files == nil && strings.HasPrefix(filepath.Clean(name), pkgDir)) || (w.files != nil && w.files[target]) || inOther(target):
 			default:
 				addMod(target, false)
 			}
@@ -147,10 +161,18 @@ func NewPackagePlan(program *compiler.Program, c *checker.Checker, cfg *Config, 
 			Alias:   workspaceAlias(cfg, j),
 			dynSet:  map[string]bool{},
 		}
-		if other.Name != "" {
-			merged.Bindings[other.Name] = spec
+		bindKey := other.Name
+		if bindKey == "" {
+			bindKey = spec.Package
 		}
-		p.wsDirBindings[otherDir] = spec
+		merged.Bindings[bindKey] = spec
+		if other.files != nil {
+			for sf := range other.files {
+				p.wsFileBindings[sf] = spec
+			}
+		} else {
+			p.wsDirBindings[otherDir] = spec
+		}
 	}
 	merged.normalize()
 
@@ -167,11 +189,24 @@ func NewPackagePlan(program *compiler.Program, c *checker.Checker, cfg *Config, 
 // collectWorkspaceImports binds relative imports that cross into another
 // workspace package (in addition to bare npm-name imports handled by bindings).
 func (p *Plan) collectWorkspaceImports() {
-	if len(p.wsDirBindings) == 0 {
+	if len(p.wsDirBindings) == 0 && len(p.wsFileBindings) == 0 {
 		return
 	}
 	for _, m := range p.Modules {
 		for _, s := range m.File.Statements.Nodes {
+			if ast.IsExportDeclaration(s) && !ast.IsTypeOnlyImportOrExportDeclaration(s) {
+				ed := s.AsExportDeclaration()
+				if ed.ModuleSpecifier != nil && ast.IsStringLiteral(ed.ModuleSpecifier) {
+					if spec := p.workspaceSpecForSpecifier(ed.ModuleSpecifier); spec != nil && !isTypeOnlyImportOrExport(s) {
+						var target *ast.SourceFile
+						if sym := p.c.ResolveExternalModuleName(ed.ModuleSpecifier); sym != nil && sym.ValueDeclaration != nil && ast.IsSourceFile(sym.ValueDeclaration) {
+							target = sym.ValueDeclaration.AsSourceFile()
+						}
+						p.wsDepInits[m] = append(p.wsDepInits[m], wsDep{spec: spec, file: target})
+					}
+				}
+				continue
+			}
 			if !ast.IsImportDeclaration(s) || ast.IsTypeOnlyImportOrExportDeclaration(s) {
 				continue
 			}
@@ -246,6 +281,9 @@ func (p *Plan) workspaceSpecForSpecifier(specifier *ast.Node) *BindingSpec {
 	sf := sym.ValueDeclaration.AsSourceFile()
 	if p.byFile[sf] != nil {
 		return nil
+	}
+	if spec := p.wsFileBindings[sf]; spec != nil {
+		return spec
 	}
 	cleaned := filepath.Clean(sf.FileName())
 	for dir, spec := range p.wsDirBindings {

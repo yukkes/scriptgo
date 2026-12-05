@@ -83,8 +83,9 @@ type Plan struct {
 	boundTypes    map[*ast.Symbol]*boundClassInfo
 	boundBases    map[string]boundBaseRef // className -> embedded bound base
 	typesImports  map[string]string       // alias -> goPkgPath used in scriptgo_types.go
-	wsDirBindings map[string]*BindingSpec
-	wsDepInits    map[*Module][]wsDep
+	wsDirBindings  map[string]*BindingSpec
+	wsFileBindings map[*ast.SourceFile]*BindingSpec
+	wsDepInits     map[*Module][]wsDep
 	// ws links the plans of one workspace build: a type declared in another
 	// workspace package is represented the way its owning package represents
 	// it, so every package agrees on one Go type per TypeScript type.
@@ -156,6 +157,7 @@ func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		boundBases:       map[string]boundBaseRef{},
 		typesImports:     map[string]string{},
 		wsDirBindings:    map[string]*BindingSpec{},
+		wsFileBindings:   map[*ast.SourceFile]*BindingSpec{},
 		wsDepInits:       map[*Module][]wsDep{},
 		qualStructs:      map[string]*structInfo{},
 		namedShapes:      map[string][]shapeCand{},

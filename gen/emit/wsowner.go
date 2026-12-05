@@ -92,8 +92,26 @@ func (p *Plan) resolveWorkspaceImports() {
 		}
 		f := ast.GetSourceFileOfNode(d)
 		if owner := p.ws.byFile[f]; owner != nil {
+			if owner == p {
+				delete(p.boundSyms, sym)
+				continue
+			}
+			if owner.wsAlias != ref.spec.Alias {
+				ownerSpec := p.wsFileBindings[f]
+				if ownerSpec == nil {
+					ownerSpec = &BindingSpec{
+						Package: owner.goPackage,
+						Alias:   owner.wsAlias,
+						dynSet:  map[string]bool{},
+					}
+				}
+				ref.spec = ownerSpec
+			}
 			if name := owner.nameOf(d); name != "" {
 				ref.exportName = name
+			}
+			if target.Flags&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface|ast.SymbolFlagsTypeAlias) != 0 {
+				p.registerBoundType(target, ref.spec, ref.exportName)
 			}
 			continue
 		}
@@ -104,6 +122,74 @@ func (p *Plan) resolveWorkspaceImports() {
 				ref.exportName = target.Name
 				if target.Flags&ast.SymbolFlagsClass != 0 {
 					p.registerBoundType(target, spec, target.Name)
+				}
+			}
+		}
+	}
+
+	// Also bind symbols imported through a same-package barrel (e.g.
+	// `import { f } from "./index"` where `./index` re-exports `f` from an
+	// earlier workspace package or shard).
+	ownerSpecOf := func(owner *Plan, f *ast.SourceFile) *BindingSpec {
+		if spec := p.wsFileBindings[f]; spec != nil {
+			return spec
+		}
+		if p.config != nil {
+			for _, b := range p.config.Bindings {
+				if b.Alias == owner.wsAlias {
+					return b
+				}
+			}
+		}
+		return &BindingSpec{Package: owner.goPackage, Alias: owner.wsAlias, dynSet: map[string]bool{}}
+	}
+	for _, m := range p.Modules {
+		for _, s := range m.File.Statements.Nodes {
+			if !ast.IsImportDeclaration(s) || ast.IsTypeOnlyImportOrExportDeclaration(s) {
+				continue
+			}
+			id := s.AsImportDeclaration()
+			if id.ImportClause == nil {
+				continue
+			}
+			ic := id.ImportClause.AsImportClause()
+			bindSym := func(sym *ast.Symbol) {
+				if sym == nil || p.boundSyms[sym] != nil {
+					return
+				}
+				target := p.c.GetAliasedSymbol(sym)
+				if target == nil {
+					return
+				}
+				d := p.declarationOf(target)
+				if d == nil {
+					return
+				}
+				f := ast.GetSourceFileOfNode(d)
+				owner := p.ws.byFile[f]
+				if owner == nil || owner == p {
+					return
+				}
+				spec := ownerSpecOf(owner, f)
+				name := owner.nameOf(d)
+				if name == "" {
+					name = target.Name
+				}
+				p.boundSyms[sym] = &boundImportRef{spec: spec, pkgName: spec.Package, exportName: name}
+				if target.Flags&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface|ast.SymbolFlagsTypeAlias) != 0 {
+					p.registerBoundType(target, spec, name)
+				}
+			}
+			if ic.Name() != nil {
+				bindSym(p.c.GetSymbolAtLocation(ic.Name()))
+			}
+			if ic.NamedBindings != nil && ast.IsNamedImports(ic.NamedBindings) {
+				for _, el := range ic.NamedBindings.AsNamedImports().Elements.Nodes {
+					is := el.AsImportSpecifier()
+					if is.IsTypeOnly {
+						continue
+					}
+					bindSym(p.c.GetSymbolAtLocation(is.Name()))
 				}
 			}
 		}

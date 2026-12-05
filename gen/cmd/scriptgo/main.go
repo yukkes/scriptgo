@@ -285,6 +285,8 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 	defer release()
 	phase("checker")
 
+	cfg = emit.ExpandShards(program, c, cfg)
+
 	// Every package's plan exists before any is emitted: a package takes the
 	// Go type of each type another package declares from that package's plan,
 	// and may add types to it, so types files are written last.
