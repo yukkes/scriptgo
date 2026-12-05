@@ -61,6 +61,52 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			return "rt.Void{}"
 		}
 		return "func() rt.Void { _ = " + x.c + "; return rt.Void{} }()"
+	case hasPrefix(want, "func(") && e.genericFuncRef(x, n) != nil:
+		// A Go generic function passed as a function value: instantiate it
+		// with what the wanted type binds (rt.Value for the rest), then adapt.
+		fn := e.genericFuncRef(x, n)
+		tps := map[string]bool{}
+		for _, tp := range fn.TypeParameters() {
+			tps[GoName(tp.Name().Text())] = true
+		}
+		savedErase := e.m.eraseTypeParams
+		e.m.eraseTypeParams = false
+		pop := e.pushTypeParams(fn)
+		gsig := e.signature(fn)
+		pop()
+		e.m.eraseTypeParams = savedErase
+		goT := "func(" + strings.Join(gsig.types, ", ") + ")" + retSuffix(gsig.ret)
+		bind := map[string]string{}
+		if wp, _, ok := parseGoFuncSig(want); ok {
+			for i, gp := range gsig.types {
+				if i < len(wp) && mentionsAny(gp, tps) {
+					trial := map[string]string{}
+					for k, v := range bind {
+						trial[k] = v
+					}
+					if unifyGoTypes(gp, wp[i], tps, trial) {
+						bind = trial
+					}
+				}
+			}
+		}
+		var args []string
+		for _, tp := range fn.TypeParameters() {
+			name := GoName(tp.Name().Text())
+			if _, ok := bind[name]; !ok {
+				bind[name] = Dyn
+			}
+			args = append(args, bind[name])
+		}
+		t, ok := substGoTypeParams(goT, fn, bind)
+		if !ok {
+			return x.c
+		}
+		inst := expr{c: x.c + "[" + strings.Join(args, ", ") + "]", t: t}
+		if t == want {
+			return inst.c
+		}
+		return e.coerce(inst, want, nil)
 	case want == Dyn && e.genericFuncRef(x, n) != nil:
 		// A Go generic function held as a value: Go cannot infer its type
 		// arguments from an rt.Value slot; instantiate it erased.

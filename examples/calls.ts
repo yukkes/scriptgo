@@ -229,3 +229,11 @@ function pollAll<T extends { name: string }>(queue: (T | undefined)[], onEach?: 
 	q.push("a");
 	console.log("explicit-targs", q.size(), pollAll([{ name: "x" }, undefined]), pollAll([{ name: "y" }], (it, i) => console.log("each", it.name, i)));
 }
+
+// A generic function with a defaulted callback passed where a narrower
+// function type is expected.
+function sameArrays<T>(a: readonly T[], b: readonly T[], eq: (x: T, y: T, i: number) => boolean = (x, y) => x === y): boolean {
+	return a.length === b.length && a.every((x, i) => eq(x, b[i], i));
+}
+function compareWith(cmp: (a: string[], b: string[]) => boolean) { return cmp(["a"], ["a"]) && !cmp(["a"], ["b"]); }
+console.log("generic-fn-value", compareWith(sameArrays));
