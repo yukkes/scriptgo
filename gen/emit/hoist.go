@@ -62,6 +62,9 @@ func (e *Emitter) hoistIn(roots []*ast.Node, rootsAreStatement bool, emit func()
 		}
 		n = ast.SkipParentheses(n)
 		switch {
+		case !root && e.lowersToIf(n) && e.armsDifferInFuncType(n):
+			// Left in place: the wanted type converts each arm (coerce).
+			pure = false
 		case !root && e.lowersToIf(n):
 			cands = append(cands, cand{n, hint})
 		case ast.IsIdentifier(n), n.Kind == ast.KindThisKeyword, ast.IsStringLiteral(n), ast.IsNumericLiteral(n),
@@ -291,4 +294,16 @@ func valueHint(x *ast.Node) string {
 		}
 	}
 	return ""
+}
+
+// armsDifferInFuncType reports a conditional expression whose arms are
+// functions of different Go types: its own type is one arm's, so it is not
+// stored in a temporary of that type (coerce converts each arm instead).
+func (e *Emitter) armsDifferInFuncType(n *ast.Node) bool {
+	if !ast.IsConditionalExpression(n) {
+		return false
+	}
+	c := n.AsConditionalExpression()
+	a, b := e.m.goType(e.typeOf(c.WhenTrue)), e.m.goType(e.typeOf(c.WhenFalse))
+	return a != b && hasPrefix(a, "func(") && hasPrefix(b, "func(")
 }

@@ -296,3 +296,13 @@ function enter() { lexEnv = { previous: lexEnv, depth: (lexEnv?.depth ?? 0) + 1 
 function leave() { lexEnv = lexEnv?.previous; }
 enter(); enter(); leave();
 console.log("self-opt-chain", lexEnv?.depth, lexEnv?.previous === undefined);
+
+// A union of function types (cond ? f : g) stored where one member's type is
+// expected: the other member still gets its own argument types.
+interface Ident { text: string }
+interface Factory { access(obj: string, name: string | Ident): string }
+function accessImpl(obj: string, name: string | Ident): string { return obj + "." + (typeof name === "string" ? name : name.text); }
+function makeFactory(indent: boolean): Factory {
+	return { access: indent ? (obj: string, name: string) => "  " + accessImpl(obj, name) : accessImpl };
+}
+console.log("func-union", makeFactory(false).access("o", { text: "b" }), makeFactory(true).access("o", "c"));

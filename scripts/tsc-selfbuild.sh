@@ -31,9 +31,10 @@ for (const lib of libs.libs) {
 # The reference: the same sources bundled for Node (scripts/tsc-compare.py).
 esbuild=${ESBUILD:-$root/../pi-scriptgo/.work/pi-1.8.0/node_modules/.bin/esbuild}
 if [ -x "$esbuild" ]; then
-	mkdir -p "$work/nodetsc"
+	# Next to sys.ts, as tscgo is (dirname(__filename)): both find the same
+	# lib files and walk up the same directories.
 	"$esbuild" "$work/src/tsc/tsc.ts" --bundle --platform=node --target=es2020 --format=cjs \
-		--packages=external --log-level=warning --outfile="$work/nodetsc/tsc.js" && cp "$work"/src/compiler/lib.*.d.ts "$work/nodetsc/"
+		--packages=external --log-level=warning --outfile="$work/src/compiler/_nodetsc.js"
 fi
 ln -sfn "$types_node" "$work/types/node"
 mkdir -p "$work/types/source-map-support"

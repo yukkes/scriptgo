@@ -6,7 +6,7 @@
 Runs TypeScript conformance cases (tests/cases/conformance) through both
 compilers with the same flags and compares exit code, stdout (diagnostics)
 and every emitted file. Any difference is a scriptgo bug, since both run the
-same compiler source. The Node reference is .work/tsc/nodetsc/tsc.js, bundled
+same compiler source. The Node reference is .work/tsc/src/compiler/_nodetsc.js, bundled
 from .work/tsc/src with esbuild (scripts/tsc-selfbuild.sh makes both).
 
 Cases: `// @filename: x` splits a case into files; other `// @name: value`
@@ -21,7 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TS = os.path.join(ROOT, "third_party/typescript-go/_submodules/TypeScript")
 WORK = os.path.join(ROOT, ".work/tsc")
 TSCGO = os.path.join(WORK, "tscgo")
-NODETSC = os.path.join(WORK, "nodetsc/tsc.js")
+NODETSC = os.path.join(WORK, "src/compiler/_nodetsc.js")
 OUT = os.path.join(WORK, "compare")
 
 # Harness-only directives (not compiler options).

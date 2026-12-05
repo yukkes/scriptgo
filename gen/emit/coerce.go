@@ -42,6 +42,18 @@ func (e *Emitter) isTypeParamName(t string) bool {
 
 // coerce converts x to the Go type want.
 func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
+	if want != x.t && (hasPrefix(want, "func(") || want == Dyn) && hasPrefix(x.t, "func(") && n != nil && e.hoist == nil {
+		if ce := ast.SkipParentheses(n); ast.IsConditionalExpression(ce) && (want != Dyn || e.armsDifferInFuncType(ce)) {
+			// cond ? f : g where a function type is wanted: each arm becomes
+			// that type itself. Through the conditional's own type (one
+			// arm's, after TypeScript's subtype reduction) the other arm
+			// would lose arguments its parameters accept (a string-only
+			// parameter type turning an object into "[object Object]").
+			c := ce.AsConditionalExpression()
+			return "func() " + want + " { if " + e.condition(c.Condition) + " { return " + e.coerce(e.expr(c.WhenTrue), want, c.WhenTrue) +
+				" }; return " + e.coerce(e.expr(c.WhenFalse), want, c.WhenFalse) + " }()"
+		}
+	}
 	switch {
 	case want == "" || x.t == want:
 		return x.c
