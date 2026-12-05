@@ -80,6 +80,9 @@ func toReflect(v Value, t reflect.Type) reflect.Value {
 		if r, ok := adoptPromiseReflect(v, t); ok {
 			return r
 		}
+		if r, ok := viewCollection(v, t); ok {
+			return r
+		}
 		if r, ok := adoptArrayReflect(v, t); ok {
 			// An array of other elements: each converted.
 			return r
@@ -243,6 +246,9 @@ func asSlow(v Value, target reflect.Type) (any, bool) {
 		}
 	}
 	if r, ok := adoptPromiseReflect(v, target); ok {
+		return r.Interface(), true
+	}
+	if r, ok := viewCollection(v, target); ok {
 		return r.Interface(), true
 	}
 	if r, ok := reshape(v, target); ok {

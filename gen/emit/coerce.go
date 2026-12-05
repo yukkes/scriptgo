@@ -573,7 +573,18 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 			callArgs = append(callArgs, zeroOf(fromP[i]))
 		}
 	}
-	isLiteral := strings.HasPrefix(x.c, "func(") && strings.HasSuffix(x.c, "}")
+	// Narrowing drops parameters the function declares; widening adds ones
+	// it does not. JS still passes a caller's extra arguments on, so a
+	// narrowed adapter remembers the function, and a widened one calls that
+	// function with every argument when there is one (TS lets a callback
+	// typed with fewer parameters be called with more, as reduce-style
+	// helpers do).
+	narrows := !fromVariadic && len(fromP) > len(toP)
+	widens := !fromVariadic && len(toP) > len(fromP)
+	isLiteral := strings.HasPrefix(x.c, "func(") && strings.HasSuffix(x.c, "}") && !narrows
+	if isLiteral {
+		widens = false // a func literal was not narrowed from anything
+	}
 	callee := fnVar
 	if isLiteral {
 		callee = x.c
@@ -587,10 +598,28 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 	} else {
 		body = "return " + e.coerce(expr{c: call, t: fromR}, toR, n)
 	}
+	if widens {
+		var all []string
+		for i := range toP {
+			all = append(all, "_p"+strconv.Itoa(i))
+		}
+		dyn := "rt.CallDynamic(_o" + commaList(strings.Join(all, ", ")) + ")"
+		var viaOrigin string
+		if toR == "" {
+			viaOrigin = dyn + "; return"
+		} else {
+			viaOrigin = "return " + e.coerce(expr{c: dyn, t: Dyn}, toR, n)
+		}
+		body = "if _o, ok := rt.NarrowedOrigin(" + callee + "); ok { " + viaOrigin + " }; " + body
+	}
 	if isLiteral {
 		return "func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " }", true
 	}
-	return "func(" + fnVar + " " + x.t + ") " + want + " { if " + fnVar + " == nil { return nil }; return func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " } }(" + x.c + ")", true
+	adapter := "func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " }"
+	if narrows {
+		adapter = "rt.NoteNarrowed(" + adapter + ", rt.Value(" + fnVar + "))"
+	}
+	return "func(" + fnVar + " " + x.t + ") " + want + " { if " + fnVar + " == nil { return nil }; return " + adapter + " }(" + x.c + ")", true
 }
 
 // canInferOptType reports whether Go infers type want from rt.Some(code) without

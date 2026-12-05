@@ -227,9 +227,22 @@ func StrCharCodeAt(s string, i float64) float64 {
 
 // StrCodePointAt is String.prototype.codePointAt.
 func StrCodePointAt(s string, i float64) Value {
+	if isASCII(s) {
+		n := 0
+		if i == i { // NaN reads index 0
+			n = int(i)
+		}
+		if i < 0 || n >= len(s) {
+			return Undefined
+		}
+		return float64(s[n])
+	}
 	u := units(s)
-	n := int(i)
-	if n < 0 || n >= len(u) {
+	n := 0
+	if i == i { // NaN reads index 0
+		n = int(i)
+	}
+	if i < 0 || n >= len(u) {
 		return Undefined
 	}
 	first := u[n]

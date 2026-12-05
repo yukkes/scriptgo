@@ -60,6 +60,7 @@ type Plan struct {
 	structByShape   map[string]string
 	resolving       map[*checker.Type]bool
 	familyRoots     map[*ast.Symbol]*ast.Symbol
+	familyJoin      map[*ast.Symbol]*ast.Symbol // chain root -> the family's shared root (nil until built)
 	argcFns         map[*ast.Node]bool
 	localRenames    map[*ast.Node]string
 	topRefs         map[*ast.Node]map[string]bool

@@ -82,7 +82,9 @@ func (e *Emitter) statement(n *ast.Node) {
 	case ast.IsSwitchStatement(n):
 		e.switchStatement(n)
 	case ast.IsFunctionDeclaration(n):
-		e.localFunction(n)
+		if !e.hoistedFuncs[n] {
+			e.localFunction(n)
+		}
 	case ast.IsClassDeclaration(n):
 		e.localClassDeclaration(n)
 	case n.Kind == ast.KindEmptyStatement, n.Kind == ast.KindDebuggerStatement, ast.IsInterfaceDeclaration(n), ast.IsTypeAliasDeclaration(n):
@@ -124,6 +126,7 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 		}
 		e.predeclared[s] = true
 	}
+	early := e.earlyLocalFunctions(stmts)
 	// Index all block-local variable declarations by symbol and declaration order.
 	declPos := map[*ast.Symbol]int{}
 	declNode := map[*ast.Symbol]*ast.Node{}
@@ -168,7 +171,7 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 		var walk func(n *ast.Node) bool
 		walk = func(n *ast.Node) bool {
 			if ast.IsIdentifier(n) {
-				if sym := e.c.GetSymbolAtLocation(n); sym != nil {
+				if sym := e.valueSymbolAt(n); sym != nil {
 					if dp, ok := declPos[sym]; ok && dp >= minPos {
 						forwardUsed[declNode[sym]] = true
 					}
@@ -179,6 +182,12 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 		walk(root)
 	}
 	for idx, s := range stmts {
+		if early[s] {
+			// Written at the top of the block: every block variable it
+			// reads is declared before it.
+			markFrom(s, 0)
+			continue
+		}
 		if !ast.IsVariableStatement(s) {
 			markFrom(s, stmtPos[idx]+1)
 			continue
@@ -236,6 +245,103 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 			e.predeclared[d] = true
 		}
 	}
+	for _, s := range stmts {
+		if early[s] {
+			e.localFunction(s)
+			e.hoistedFuncs[s] = true
+		}
+	}
+}
+
+// valueSymbolAt is the symbol of the value an identifier reads: for a
+// shorthand property ({ x }), the variable x rather than the property.
+func (e *Emitter) valueSymbolAt(n *ast.Node) *ast.Symbol {
+	if p := n.Parent; p != nil && ast.IsShorthandPropertyAssignment(p) && p.Name() == n {
+		if vs := e.c.GetShorthandAssignmentValueSymbol(p); vs != nil {
+			return vs
+		}
+	}
+	return e.c.GetSymbolAtLocation(n)
+}
+
+// earlyLocalFunctions are the block's local function declarations that code
+// before them may call (a reference in an earlier statement, or in another
+// such function): JS hoists a function declaration whole, so these are
+// assigned at the top of the block rather than where they are written.
+func (e *Emitter) earlyLocalFunctions(stmts []*ast.Node) map[*ast.Node]bool {
+	fnAt := map[*ast.Symbol]int{}
+	for i, s := range stmts {
+		if !ast.IsFunctionDeclaration(s) || s.Body() == nil || s.Name() == nil {
+			continue
+		}
+		if sym := e.c.GetSymbolAtLocation(s.Name()); sym != nil && !e.topLevel[sym] {
+			fnAt[sym] = i
+		}
+	}
+	if len(fnAt) == 0 {
+		return nil
+	}
+	// direct[f] are the local functions f's body refers to.
+	direct := map[*ast.Node][]*ast.Node{}
+	refsOf := func(root *ast.Node) []*ast.Node {
+		var out []*ast.Node
+		var walk func(n *ast.Node) bool
+		walk = func(n *ast.Node) bool {
+			if ast.IsIdentifier(n) {
+				if sym := e.valueSymbolAt(n); sym != nil {
+					if j, ok := fnAt[sym]; ok {
+						out = append(out, stmts[j])
+					}
+				}
+			}
+			return n.ForEachChild(walk)
+		}
+		walk(root)
+		return out
+	}
+	index := map[*ast.Node]int{}
+	for _, j := range fnAt {
+		direct[stmts[j]] = refsOf(stmts[j].Body())
+		index[stmts[j]] = j
+	}
+	early := map[*ast.Node]bool{}
+	for i, s := range stmts {
+		if ast.IsFunctionDeclaration(s) {
+			continue
+		}
+		// Statement i may call any function it reaches; one written
+		// after i (or reached through an early one) must be assigned first.
+		seen := map[*ast.Node]bool{}
+		queue := refsOf(s)
+		for len(queue) > 0 {
+			f := queue[0]
+			queue = queue[1:]
+			if seen[f] {
+				continue
+			}
+			seen[f] = true
+			if index[f] > i {
+				early[f] = true
+			}
+			queue = append(queue, direct[f]...)
+		}
+	}
+	// Functions reached from an early one run before their place too.
+	var queue []*ast.Node
+	for f := range early {
+		queue = append(queue, f)
+	}
+	for len(queue) > 0 {
+		f := queue[0]
+		queue = queue[1:]
+		for _, g := range direct[f] {
+			if !early[g] {
+				early[g] = true
+				queue = append(queue, g)
+			}
+		}
+	}
+	return early
 }
 
 func (e *Emitter) block(n *ast.Node) {

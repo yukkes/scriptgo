@@ -1580,6 +1580,113 @@ func (p *Plan) familyRoot(s *ast.Symbol) *ast.Symbol {
 			}
 		}
 	}
+	root = p.joinedFamilyRoot(root)
 	p.familyRoots[s] = root
+	return root
+}
+
+// interfaceBases are the program interfaces program interface s extends
+// (over all its declarations).
+func (p *Plan) interfaceBases(s *ast.Symbol) []*ast.Symbol {
+	var out []*ast.Symbol
+	for _, d := range s.Declarations {
+		if !ast.IsInterfaceDeclaration(d) || p.byFile[ast.GetSourceFileOfNode(d)] == nil {
+			continue
+		}
+		hc := d.AsInterfaceDeclaration().HeritageClauses
+		if hc == nil {
+			continue
+		}
+		for _, clause := range hc.Nodes {
+			for _, ht := range clause.AsHeritageClause().Types.Nodes {
+				base := p.c.GetSymbolAtLocation(ht.Expression())
+				if base != nil && base.Flags&ast.SymbolFlagsAlias != 0 {
+					base = p.c.GetAliasedSymbol(base)
+				}
+				bd := p.declarationOf(base)
+				if bd == nil || !ast.IsInterfaceDeclaration(bd) || p.byFile[ast.GetSourceFileOfNode(bd)] == nil {
+					continue
+				}
+				out = append(out, base)
+			}
+		}
+	}
+	return out
+}
+
+// joinedFamilyRoot maps the root of a first-base chain to the root of its
+// whole family: an interface extending two program interfaces with
+// different roots (SourceFile extends Declaration and PragmaContext) joins
+// their families, so a value of one can be cast to the other and stay the
+// same object. The family's struct is its earliest-declared root's.
+func (p *Plan) joinedFamilyRoot(root *ast.Symbol) *ast.Symbol {
+	if p.familyJoin == nil {
+		p.familyJoin = map[*ast.Symbol]*ast.Symbol{}
+		parent := map[*ast.Symbol]*ast.Symbol{}
+		var find func(x *ast.Symbol) *ast.Symbol
+		find = func(x *ast.Symbol) *ast.Symbol {
+			for parent[x] != nil && parent[x] != x {
+				x = parent[x]
+			}
+			return x
+		}
+		earlier := func(a, b *ast.Symbol) bool {
+			da, db := p.declarationOf(a), p.declarationOf(b)
+			fa, fb := ast.GetSourceFileOfNode(da).FileName(), ast.GetSourceFileOfNode(db).FileName()
+			if fa != fb {
+				return fa < fb
+			}
+			return da.Pos() < db.Pos()
+		}
+		union := func(a, b *ast.Symbol) {
+			ra, rb := find(a), find(b)
+			if ra == rb {
+				return
+			}
+			if earlier(rb, ra) {
+				ra, rb = rb, ra
+			}
+			parent[rb] = ra
+		}
+		chainRoot := func(s *ast.Symbol) *ast.Symbol {
+			// The first-base chain, as familyRoot follows it.
+			seen := map[*ast.Symbol]bool{}
+			for !seen[s] {
+				seen[s] = true
+				bases := p.interfaceBases(s)
+				if len(bases) == 0 {
+					break
+				}
+				s = bases[0]
+			}
+			return s
+		}
+		var visit func(n *ast.Node)
+		visit = func(n *ast.Node) {
+			if ast.IsInterfaceDeclaration(n) {
+				if sym := p.c.GetSymbolAtLocation(n.Name()); sym != nil {
+					if bases := p.interfaceBases(sym); len(bases) > 1 {
+						r0 := chainRoot(bases[0])
+						for _, b := range bases[1:] {
+							union(r0, chainRoot(b))
+						}
+					}
+				}
+				return
+			}
+			if ast.IsModuleDeclaration(n) || ast.IsModuleBlock(n) || ast.IsSourceFile(n) {
+				n.ForEachChild(func(c *ast.Node) bool { visit(c); return false })
+			}
+		}
+		for _, m := range p.Modules {
+			visit(m.File.AsNode())
+		}
+		for x := range parent {
+			p.familyJoin[x] = find(x)
+		}
+	}
+	if r, ok := p.familyJoin[root]; ok {
+		return r
+	}
 	return root
 }

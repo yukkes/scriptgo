@@ -1,5 +1,10 @@
 package rt
 
+import (
+	"reflect"
+	"unsafe"
+)
+
 // Dynamic access and shared non-generic storage for Map and Set values.
 // Putting the core storage and dynamic methods on non-generic types avoids
 // monomorphizing them for every (K, V) instantiation.
@@ -233,4 +238,26 @@ func setCallMethod(outer Value, s *orderedSetCore, name string, args []Value) (V
 		return Undefined, true
 	}
 	return nil, false
+}
+
+// viewCollection sees a Map or Set as another instantiation of its Go type
+// (a Map<string, string> where a Map<string, number | string> is wanted):
+// the instantiations share one storage layout, so the view is the same
+// object, not a copy. Typed reads convert each value (OrderedMap.Get).
+func viewCollection(v Value, target reflect.Type) (reflect.Value, bool) {
+	if target.Kind() != reflect.Pointer {
+		return reflect.Value{}, false
+	}
+	switch zero := reflect.Zero(target).Interface().(type) {
+	case mapCoreProvider:
+		_ = zero
+		if mp, ok := v.(mapCoreProvider); ok && !isNilPointer(v) {
+			return reflect.NewAt(target.Elem(), unsafe.Pointer(mp.mapCore())), true
+		}
+	case setCoreProvider:
+		if sp, ok := v.(setCoreProvider); ok && !isNilPointer(v) {
+			return reflect.NewAt(target.Elem(), unsafe.Pointer(sp.setCore())), true
+		}
+	}
+	return reflect.Value{}, false
 }

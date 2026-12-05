@@ -318,6 +318,17 @@ func StrictEquals(a, b Value) bool {
 	if a == b {
 		return true
 	}
+	// Views of one Map or Set as other instantiations (viewCollection).
+	if ma, ok := a.(mapCoreProvider); ok {
+		if mb, ok := b.(mapCoreProvider); ok {
+			return !isNilPointer(a) && !isNilPointer(b) && ma.mapCore() == mb.mapCore()
+		}
+	}
+	if sa, ok := a.(setCoreProvider); ok {
+		if sb, ok := b.(setCoreProvider); ok {
+			return !isNilPointer(a) && !isNilPointer(b) && sa.setCore() == sb.setCore()
+		}
+	}
 	// A record viewing or copied from an object is that object.
 	ia, ib := ObjectIdentity(a), ObjectIdentity(b)
 	if ia == nil {

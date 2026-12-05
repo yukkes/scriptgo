@@ -166,6 +166,7 @@ func adoptArrayReflect(v Value, target reflect.Type) (reflect.Value, bool) {
 		sl.Index(i).Set(asValueReflect(x, elemType))
 	}
 	sliceField.Set(sl)
+	expandoShare(v, out.Interface())
 	return out, true
 }
 

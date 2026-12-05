@@ -58,3 +58,35 @@ func addCleanup(v Value, k uintptr) {
 	ptr := rv.UnsafePointer()
 	runtime.AddCleanup((*byte)(ptr), func(k uintptr) { expandos.Delete(k) }, k)
 }
+
+// expandoShare gives to the added properties of from (the same property
+// bag, so a write through either is seen by both): to is a converted copy
+// of from, as an array viewed with another element type.
+func expandoShare(from, to Value) {
+	fk, ok := expandoKey(from)
+	if !ok {
+		return
+	}
+	o, ok := expandos.Load(fk)
+	if !ok {
+		return
+	}
+	if tk, ok := expandoKey(to); ok {
+		if _, loaded := expandos.LoadOrStore(tk, o); !loaded {
+			addCleanup(to, tk)
+		}
+	}
+}
+
+// expandoKeys are the names of the properties added to v, in order.
+func expandoKeys(v Value) []string {
+	k, ok := expandoKey(v)
+	if !ok {
+		return nil
+	}
+	o, ok := expandos.Load(k)
+	if !ok {
+		return nil
+	}
+	return o.(*Object).Keys().Items
+}

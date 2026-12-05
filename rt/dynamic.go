@@ -211,7 +211,10 @@ func AsArray[T any](v Value, conv func(Value) T) *Array[T] {
 		for i, x := range vals {
 			out[i] = conv(x)
 		}
-		return &Array[T]{Items: out}
+		a := &Array[T]{Items: out}
+		// Properties added to the array (a NodeArray's pos) stay visible.
+		expandoShare(v, a)
+		return a
 	}
 	// A single non-array value (a flatMap callback may return either).
 	return &Array[T]{Items: []T{conv(v)}}
@@ -978,7 +981,7 @@ func ObjectKeys(v Value) *Array[string] {
 		_, ks, _ := structInspect(x)
 		return NewArray(ks...)
 	}
-	return NewArray[string]()
+	return NewArray(ObjectKeysAny(v)...)
 }
 
 // ObjectValues is Object.values for dynamic values.

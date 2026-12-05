@@ -84,6 +84,7 @@ type Emitter struct {
 	indent        int
 	imports       map[string]bool
 	importAliases map[string]string // alias -> goPkgPath
+	links         map[string]bool   // packages linked for their init (blank import) unless aliased
 	// storeT is the Go type of the current value store passes to its
 	// callback when it is not the target's own type.
 	storeT string
@@ -106,6 +107,9 @@ type Emitter struct {
 	plainRoot   map[*ast.Node]bool
 	inChain     map[*ast.Node]bool
 	predeclared map[*ast.Node]bool
+	// hoistedFuncs are local function declarations already written at the
+	// top of their block (they are used before where they are written).
+	hoistedFuncs map[*ast.Node]bool
 	// nsObjs names the cached namespace object of each module used as a
 	// value in this file (one object per module, as in JS).
 	nsObjs map[*ast.Symbol]string
@@ -121,6 +125,7 @@ func New(plan *Plan, m *Module) *Emitter {
 		sf:            m.File,
 		imports:       map[string]bool{"scriptgo/rt": true},
 		importAliases: map[string]string{},
+		links:         map[string]bool{},
 		objThis:       map[*ast.Node]string{},
 		refs:          map[*ast.Symbol]int{},
 		topLevel:      map[*ast.Symbol]bool{},
@@ -128,6 +133,7 @@ func New(plan *Plan, m *Module) *Emitter {
 		plainRoot:     map[*ast.Node]bool{},
 		inChain:       map[*ast.Node]bool{},
 		predeclared:   map[*ast.Node]bool{},
+		hoistedFuncs:  map[*ast.Node]bool{},
 	}
 	e.m = &typeMapper{
 		c:         plan.c,
@@ -224,6 +230,10 @@ func (e *Emitter) use(pkg string) { e.imports[pkg] = true }
 func (e *Emitter) useAlias(alias, pkg string) {
 	e.importAliases[alias] = pkg
 }
+
+// link links pkg into the program for its init side effects (a Node
+// built-in registering itself for require/import of a specifier).
+func (e *Emitter) link(pkg string) { e.links[pkg] = true }
 
 func (e *Emitter) countReferences(root *ast.Node) {
 	var visit func(n *ast.Node) bool
@@ -460,6 +470,15 @@ func (e *Emitter) EmitFile(entry bool) string {
 		if usesQualifier(bodyText, alias) {
 			imports = append(imports, "\t"+alias+" \""+pkg+"\"")
 			haveAlias[alias] = true
+		}
+	}
+	for pkg := range e.links {
+		linked := false
+		for alias, p := range e.importAliases {
+			linked = linked || (p == pkg && haveAlias[alias])
+		}
+		if !linked {
+			imports = append(imports, "\t_ \""+pkg+"\"")
 		}
 	}
 	// Types taken from another package's plan can name packages this file
@@ -1123,8 +1142,64 @@ func (e *Emitter) keepsGoGenerics(n *ast.Node) bool {
 			break
 		}
 	}
+	if keep && e.passesTypeParamArrayDynamically(n) {
+		keep = false
+	}
 	e.plan.keepGeneric[n] = keep
 	return keep
+}
+
+// passesTypeParamArrayDynamically reports whether generic function n passes
+// an array of one of its type parameters (T[]) to a function value called
+// dynamically (stack[i](items), fn(items)): the callee sees the array as
+// []Value, which Go can give it only as a copy, losing its writes. Erasing
+// n's type parameters keeps such arrays []Value from the start.
+func (e *Emitter) passesTypeParamArrayDynamically(n *ast.Node) bool {
+	if n.Body() == nil {
+		return false
+	}
+	own := map[*ast.Symbol]bool{}
+	for _, tp := range n.TypeParameters() {
+		if sym := e.c.GetSymbolAtLocation(tp.Name()); sym != nil {
+			own[sym] = true
+		}
+	}
+	isOwnParamArray := func(arg *ast.Node) bool {
+		el := e.m.arrayElement(e.typeOf(arg))
+		return el != nil && el.Flags()&checker.TypeFlagsTypeParameter != 0 && own[el.Symbol()]
+	}
+	dynamicCallee := func(callee *ast.Node) bool {
+		callee = ast.SkipParentheses(callee)
+		if ast.IsElementAccessExpression(callee) {
+			return true
+		}
+		if !ast.IsIdentifier(callee) {
+			return false
+		}
+		sym := e.c.GetSymbolAtLocation(callee)
+		if sym == nil || sym.Flags&ast.SymbolFlagsFunction != 0 {
+			return false
+		}
+		return sym.Flags&(ast.SymbolFlagsVariable|ast.SymbolFlagsProperty) != 0
+	}
+	found := false
+	var walk func(x *ast.Node) bool
+	walk = func(x *ast.Node) bool {
+		if found {
+			return true
+		}
+		if ast.IsCallExpression(x) && dynamicCallee(x.Expression()) && x.Arguments() != nil {
+			for _, a := range x.Arguments() {
+				if isOwnParamArray(a) {
+					found = true
+					return true
+				}
+			}
+		}
+		return x.ForEachChild(walk)
+	}
+	walk(n.Body())
+	return found
 }
 
 // erasedSignature is the Go signature of a function declaration whose type

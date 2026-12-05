@@ -18,6 +18,16 @@ if [ ! -f "$work/src/compiler/diagnosticInformationMap.generated.ts" ]; then
 	rm -rf "$work/src" && cp -r "$ts/src" "$work/src"
 	node "$ts/scripts/processDiagnosticMessages.mjs" "$work/src/compiler/diagnosticMessages.json" >/dev/null
 fi
+# The lib.*.d.ts files, named as TypeScript's build names them (libs.json),
+# next to sys.ts: the converted tsc looks for them in dirname(__filename).
+node -e '
+const fs = require("fs"), path = require("path");
+const [src, dst] = process.argv.slice(1);
+const libs = JSON.parse(fs.readFileSync(path.join(src, "libs.json"), "utf8").replace(/^\s*\/\/.*$/mg, ""));
+for (const lib of libs.libs) {
+  const out = libs.paths[lib] || "lib." + lib + ".d.ts";
+  fs.copyFileSync(path.join(src, lib + ".d.ts"), path.join(dst, out));
+}' "$ts/src/lib" "$work/src/compiler" || exit 1
 ln -sfn "$types_node" "$work/types/node"
 mkdir -p "$work/types/source-map-support"
 echo 'export function install(options?: any): void;' >"$work/types/source-map-support/index.d.ts"

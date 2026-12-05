@@ -149,6 +149,12 @@ func (e *Emitter) globalFunction(name string, args []*ast.Node, n *ast.Node) exp
 		return expr{c: e.newArrayCall(el, items), t: "*rt.Array[" + el + "]"}
 	case "require":
 		e.useAlias("node_module", "scriptgo/rt/node/module")
+		if len(args) == 1 && ast.IsStringLiteral(args[0]) {
+			// require("fs"): link the built-in's package so require finds it.
+			if spec := e.plan.lookupBinding(args[0].Text()); spec != nil {
+				e.link(spec.Package)
+			}
+		}
 		return expr{c: "node_module.CreateRequire(\"\").Call(" + e.coerce(a(0), "string", args[0]) + ")", t: Dyn}
 	case "Object":
 		if len(args) == 0 {

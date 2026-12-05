@@ -119,7 +119,7 @@ func (e *Emitter) dynamicImport(args []*ast.Node, n *ast.Node) expr {
 			}
 		}
 		if spec := e.plan.lookupBinding(specStr); spec != nil {
-			e.useAlias(spec.Alias, spec.Package)
+			e.link(spec.Package)
 			return expr{c: "rt.ImportModule(" + strconv.Quote(specStr) + ")", t: "*rt.Promise[rt.Value]"}
 		}
 		return expr{c: "rt.ImportModule(" + strconv.Quote(specStr) + ")", t: "*rt.Promise[rt.Value]"}

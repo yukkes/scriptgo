@@ -60,3 +60,37 @@ func FuncOrigin(v Value) Value {
 	}
 	return v
 }
+
+// NoteNarrowed records that w, an adapter calling full with fewer
+// parameters than full declares, stands for full: JavaScript passes a caller's
+// extra arguments on to full, which a later widening adapter does through
+// NarrowedOrigin.
+func NoteNarrowed[F any](w F, full Value) F {
+	a := any(w)
+	// The record holds a weak pointer to w's closure, which must be on the
+	// heap: storing it makes w escape.
+	narrowSink.Store(&a)
+	noteFuncOrigin(a, full)
+	return w
+}
+
+var narrowSink atomic.Pointer[any]
+
+// NarrowedOrigin is the function the Go func fn was narrowed from
+// (NoteNarrowed or a converted callable object), if any.
+func NarrowedOrigin(fn Value) (Value, bool) {
+	if !haveFuncOrigins.Load() {
+		return nil, false
+	}
+	p := funcIdentity(fn)
+	if p == 0 {
+		return nil, false
+	}
+	funcOrigins.Lock()
+	e, ok := funcOrigins.m[p]
+	funcOrigins.Unlock()
+	if ok && uintptr(unsafe.Pointer(e.fn.Value())) == p {
+		return e.origin, true
+	}
+	return nil, false
+}

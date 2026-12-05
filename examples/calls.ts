@@ -237,3 +237,34 @@ function sameArrays<T>(a: readonly T[], b: readonly T[], eq: (x: T, y: T, i: num
 }
 function compareWith(cmp: (a: string[], b: string[]) => boolean) { return cmp(["a"], ["a"]) && !cmp(["a"], ["b"]); }
 console.log("generic-fn-value", compareWith(sameArrays));
+
+// Local function declarations are hoisted whole: callable before the line
+// they are written on, also through another local function.
+function makeSystem(name: string) {
+	const suffix = "!";
+	const sensitive = isCaseSensitive();
+	const greeting = greet();
+	function helperLate(): string { return name.toUpperCase() + suffix; }
+	function greet(): string { return "hi " + helperLate(); }
+	function isCaseSensitive(): boolean { return probe(swap(name)) !== name; }
+	function swap(s: string): string { return s.replace(/\w/g, ch => ch === ch.toUpperCase() ? ch.toLowerCase() : ch.toUpperCase()); }
+	function probe(s: string): string { return s; }
+	return { sensitive, greeting, later: greet() };
+}
+console.log("hoisted-funcs", JSON.stringify(makeSystem("Ab")));
+
+// A callback with an extra optional parameter, passed where the callback type
+// declares fewer: callers that pass more arguments still reach it.
+function reduceRanges<T, U>(items: number[], cb: (n: number, state: T) => U, state: T, initial: U): U {
+	return iterate(items, cb, state, initial);
+}
+function iterate<T, U>(items: number[], cb: (n: number, state: T, memo: U) => U, state: T, initial: U): U {
+	let memo = initial;
+	for (const n of items) memo = cb(n, state, memo);
+	return memo;
+}
+function appendRange(n: number, _state: unknown, list: number[] = []): number[] {
+	list.push(n);
+	return list;
+}
+console.log("extra-args", JSON.stringify(reduceRanges([1, 2, 3], appendRange, undefined, undefined as unknown as number[])));

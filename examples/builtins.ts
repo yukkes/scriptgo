@@ -242,3 +242,36 @@ const hasOwn = Object.prototype.hasOwnProperty;
 const joinAll = Array.prototype.join;
 function hasKey(map: object, key: string): boolean { return hasOwn.call(map, key); }
 console.log("proto-method-value", hasKey({ a: 1 }, "a"), hasKey({ a: 1 }, "b"), joinAll.call([1, 2], "-"));
+
+// Arrays with added properties (a NodeArray-like list): keys, hasOwnProperty
+// and a typed view of the array keep them.
+interface NaNode { kind: number; pos: number }
+interface NaMapLike<T> { [index: string]: T }
+const hasOwnP = Object.prototype.hasOwnProperty;
+function naHasProperty(map: NaMapLike<any>, key: string): boolean { return hasOwnP.call(map, key); }
+interface NaNodeArray<T extends NaNode> extends ReadonlyArray<T> { pos: number; end: number }
+function naIsNodeArray<T extends NaNode>(array: readonly T[]): array is NaNodeArray<T> { return naHasProperty(array, "pos") && naHasProperty(array, "end"); }
+function naCast<T, U extends T>(value: T | undefined, test: (value: T) => value is U): U {
+	if (value !== undefined && test(value)) return value;
+	throw new Error("Invalid naCast");
+}
+function naCreateNodeArray<T extends NaNode>(elements: readonly T[]): NaNodeArray<T> {
+	const array = elements.slice() as unknown as NaNodeArray<T> & { pos: number; end: number };
+	(array as any).pos = -1;
+	(array as any).end = -1;
+	return array;
+}
+const naRules = { commaList: (nodes: readonly NaNode[]) => naCast(nodes, naIsNodeArray) };
+function naCallExpr(args: readonly NaNode[]) { return naRules.commaList(naCreateNodeArray(args)); }
+const naR = naCallExpr([{ kind: 1, pos: 0 }, { kind: 2, pos: 3 }]);
+const naA: any = [5, 6]; naA.pos = 1;
+console.log("array-expando", Object.keys(naA), Object.keys([7, 8]), hasOwnP.call(naA, "pos"), naHasProperty(naA, "pos"));
+
+// A Map typed with narrower values, seen through a wider Map type: the
+// same object.
+const narrowMap = new Map<string, string>([["es5", "lib.es5.d.ts"]]);
+interface OptionOfMap { type: Map<string, number | string> }
+const optOfMap: OptionOfMap = { type: narrowMap };
+function lookupOpt(o: { type: unknown }, k: string) { return (o as OptionOfMap).type.get(k); }
+optOfMap.type.set("es6", 6);
+console.log("map-view", lookupOpt(optOfMap, "es5"), narrowMap.get("es6" as string), (optOfMap.type as unknown) === narrowMap, narrowMap.size);

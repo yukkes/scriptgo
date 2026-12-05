@@ -4,6 +4,7 @@ import (
 	"math"
 	"reflect"
 	"sort"
+	"unsafe"
 )
 
 // Array is a JavaScript array of T. Arrays are reference values, so generated
@@ -669,12 +670,10 @@ func ConvertMap[K1 any, V1 any, K2 any, V2 any](m *OrderedMap[K1, V1], kc func(K
 	if m == nil {
 		return nil
 	}
-	out := NewMap[K2, V2]()
-	keys := m.KeysArray().Items
-	for _, k := range keys {
-		out.Set(kc(k), vc(m.Get(k)))
-	}
-	return out
+	// One storage, seen with other key and value types (as JavaScript
+	// has one Map): typed reads convert each value (Get).
+	_, _ = kc, vc
+	return (*OrderedMap[K2, V2])(unsafe.Pointer(&m.orderedMapCore))
 }
 
 // ItemsOrNil is a.Items, or nil for an undefined (nil) array: new Set(x) and
@@ -692,7 +691,9 @@ func ToValueArray[T any](a *Array[T]) *Array[Value] {
 	if a == nil {
 		return nil
 	}
-	return NewArray[Value](ToValues(a.Items)...)
+	out := NewArray[Value](ToValues(a.Items)...)
+	expandoShare(a, out)
+	return out
 }
 
 // valueIter is a DynIter over a fixed list (a non-generic Iter, for

@@ -1230,7 +1230,8 @@ func ObjectKeysAny(v Value) []string {
 		for i := 0; i < n; i++ {
 			ks[i] = NumberToString(float64(i))
 		}
-		return ks
+		// Then the properties added to the array (arr.pos = 1).
+		return append(ks, expandoKeys(x)...)
 	case *Bytes:
 		n := len(x.Data)
 		ks := make([]string, n)
