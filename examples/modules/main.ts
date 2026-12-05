@@ -34,3 +34,4 @@ function loud(s: string) {
 	return shout(s);
 }
 console.log("local-shadow", loud("hey"));
+console.log("ns-erased-generic", text.firstHit([1, 2, 3], n => (n < 2 ? "skip" : n > 2 ? "big" + n : undefined)));

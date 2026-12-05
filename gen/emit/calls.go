@@ -465,6 +465,10 @@ func (e *Emitter) call(n *ast.Node) expr {
 		}
 		if fn, ok := e.namespaceMember(callee); ok {
 			sig := e.c.GetResolvedSignature(n)
+			if d := e.implOrDecl(sig.Declaration()); d != nil && ast.IsFunctionDeclaration(d) && len(d.TypeParameters()) > 0 && d.Body() != nil && !e.keepsGoGenerics(d) {
+				// An erased generic function, as when called by its name.
+				return expr{c: fn.c + "(" + e.typedArguments(args, e.erasedSignature(d).types, sig, n) + ")", t: retType(sig, fn.t)}
+			}
 			return expr{c: fn.c + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, fn.t)}
 		}
 		if x, ok := e.boundCall(callee, args, n, retType); ok {
@@ -822,7 +826,11 @@ func (e *Emitter) call(n *ast.Node) expr {
 		}
 		sig := e.c.GetResolvedSignature(n)
 		isFnDecl := false
-		if sym := e.c.GetSymbolAtLocation(callee); sym != nil {
+		symNode := callee
+		if ast.IsPropertyAccessExpression(callee) {
+			symNode = callee.Name()
+		}
+		if sym := e.c.GetSymbolAtLocation(symNode); sym != nil {
 			if d := e.plan.declarationOf(sym); d != nil && ast.IsFunctionDeclaration(d) {
 				isFnDecl = true
 			}
@@ -863,7 +871,11 @@ func (e *Emitter) call(n *ast.Node) expr {
 		}
 		sig := e.c.GetResolvedSignature(n)
 		isFnDecl := false
-		if sym := e.c.GetSymbolAtLocation(callee); sym != nil {
+		symNode := callee
+		if ast.IsPropertyAccessExpression(callee) {
+			symNode = callee.Name()
+		}
+		if sym := e.c.GetSymbolAtLocation(symNode); sym != nil {
 			if d := e.plan.declarationOf(sym); d != nil && ast.IsFunctionDeclaration(d) {
 				isFnDecl = true
 			}
@@ -882,6 +894,10 @@ func (e *Emitter) call(n *ast.Node) expr {
 			if fParams, fRet, ok := parseGoFuncSig(target.t); ok {
 				return expr{c: target.c + "(" + e.typedArguments(args, fParams, sig, n) + ")", t: fRet}
 			}
+		}
+		if d := e.implOrDecl(sig.Declaration()); isFnDecl && d != nil && len(d.TypeParameters()) > 0 && !e.keepsGoGenerics(d) {
+			// (ns.f(...): an erased generic function, as when called by name)
+			return expr{c: target.c + "(" + e.typedArguments(args, e.erasedSignature(d).types, sig, n) + ")", t: retType(sig, target.t)}
 		}
 		return expr{c: target.c + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, target.t)}
 	}
