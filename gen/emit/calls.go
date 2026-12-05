@@ -1275,7 +1275,10 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 		if i < len(args) && ast.IsSpreadElement(args[i]) {
 			e.fail(args[i], "spread argument")
 		}
-		if pd.Initializer != nil && !e.callerSafe(pd.Initializer) {
+		// A destructured parameter with a default arrives whole (its default
+		// applied by the callee when it is undefined), not as rt.Opt.
+		calleeOpt := pd.Initializer != nil && !e.callerSafe(pd.Initializer) && !ast.IsBindingPattern(decl.Name())
+		if calleeOpt {
 			// The callee takes rt.Opt of its declared parameter type (unless
 			// already rt.Opt); a Go generic callee's, as the call instantiates it.
 			var rp *ast.Symbol
@@ -1289,7 +1292,7 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 			}
 		}
 		if i < len(args) && !(pd.Initializer != nil && isUndefinedLiteral(args[i])) {
-			if pd.Initializer != nil && !e.callerSafe(pd.Initializer) {
+			if calleeOpt {
 				optT := "rt.Opt[" + t + "]"
 				if _, alreadyOpt := isOptType(t); alreadyOpt {
 					optT = t
@@ -1301,6 +1304,8 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 			continue
 		}
 		switch {
+		case pd.Initializer != nil && ast.IsBindingPattern(decl.Name()) && !e.callerSafe(pd.Initializer):
+			out = append(out, zeroOf(t))
 		case pd.Initializer != nil:
 			if !e.callerSafe(pd.Initializer) {
 				if fn := decl.Parent; fn != nil && len(fn.TypeParameters()) > 0 && e.keepsGoGenerics(fn) {
@@ -1592,6 +1597,14 @@ func (e *Emitter) callback(arg *ast.Node, paramTypes []string, retType string) s
 			p := e.fresh("p")
 			decls = append(decls, p+" "+pt)
 			ft := e.m.goType(e.c.GetTypeOfSymbol(fnParams[i]))
+			if gps, _, ok := parseGoFuncSig(fn.t); ok {
+				// The Go function's own parameter types, when known.
+				if i < len(gps) && !strings.HasPrefix(gps[i], "...") {
+					ft = gps[i]
+				} else if len(gps) > 0 && strings.HasPrefix(gps[len(gps)-1], "...") && i >= len(gps)-1 {
+					ft = strings.TrimPrefix(gps[len(gps)-1], "...")
+				}
+			}
 			if ft == "" {
 				ft = Dyn
 			}
@@ -1609,6 +1622,9 @@ func (e *Emitter) callback(arg *ast.Node, paramTypes []string, retType string) s
 		}
 	}
 	fnRet := e.m.goType(e.c.GetReturnTypeOfSignature(sig))
+	if _, gr, ok := parseGoFuncSig(fn.t); ok {
+		fnRet = gr
+	}
 	call := fn.c + "(" + strings.Join(callArgs, ", ") + ")"
 	if retType == "" {
 		return "func(" + strings.Join(decls, ", ") + ") { " + call + " }"

@@ -182,3 +182,21 @@ walk(visitEach);
 // Parameters named _ and __, and an unused defaulted parameter.
 function pick(_: number, __: number, ___: number, keep: string, _unused = keep.length): string { return keep; }
 console.log("underscores", pick(1, 2, 3, "k"), [10, 20].map((_, i) => i).join(","));
+
+// A combinator's result (an erased generic function) as an array callback;
+// a destructured parameter with a default.
+function anyOfPreds<T extends unknown[], U>(...fs: ((...args: T) => U)[]): (...args: T) => U {
+	return (...args) => {
+		let last!: U;
+		for (const f of fs) {
+			last = f(...args);
+			if (last) return last;
+		}
+		return last;
+	};
+}
+const isEven = (n: number) => n % 2 === 0;
+const isBig = (n: number) => n > 10;
+const defaultsBox = { lo: 1, hi: 9 };
+function clampTo(n: number, { lo, hi }: { lo: number; hi: number } = defaultsBox) { return Math.min(hi, Math.max(lo, n)); }
+console.log("combinator", [3, 5, 12, 7].find(anyOfPreds(isEven, isBig)), [1, 3].some(anyOfPreds(isEven, isBig)), clampTo(20), clampTo(20, { lo: 0, hi: 30 }));
