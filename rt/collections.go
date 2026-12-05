@@ -1,6 +1,7 @@
 package rt
 
 import (
+	"math"
 	"reflect"
 	"sort"
 )
@@ -725,4 +726,30 @@ func (s *OrderedSet[T]) ForEach(f func(T, T, *OrderedSet[T])) {
 	for v := range s.All() {
 		f(v, v, s)
 	}
+}
+
+func (m *orderedMapCore) jsToStringTag() string { return "Map" }
+func (s *OrderedSet[T]) jsToStringTag() string  { return "Set" }
+
+// CopyWithin is Array.prototype.copyWithin(target, start, end?).
+func (a *Array[T]) CopyWithin(target, start float64, end ...float64) *Array[T] {
+	n := float64(len(a.Items))
+	rel := func(x float64) int {
+		if x != x {
+			x = 0
+		}
+		x = math.Trunc(x)
+		if x < 0 {
+			x = math.Max(n+x, 0)
+		}
+		return int(math.Min(x, n))
+	}
+	to, from, fin := rel(target), rel(start), len(a.Items)
+	if len(end) > 0 {
+		fin = rel(end[0])
+	}
+	if fin > from {
+		copy(a.Items[to:], a.Items[from:fin])
+	}
+	return a
 }

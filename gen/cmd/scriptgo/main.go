@@ -138,6 +138,16 @@ func overlayOptions(to, from *core.CompilerOptions) {
 	}
 }
 
+// goFileName is the Go file a module is written to. go build ignores files
+// whose names start with "_" or "." (_namespaces/ts.ts), and treats _test
+// and _<GOOS>/_<GOARCH> suffixes specially; such stems get a prefix.
+func goFileName(stem string) string {
+	if strings.HasPrefix(stem, "_") || strings.HasPrefix(stem, ".") {
+		stem = "m" + stem
+	}
+	return stem + ".go"
+}
+
 func absAll(files []string) []string {
 	out := make([]string, len(files))
 	for i, f := range files {
@@ -239,7 +249,7 @@ func build(args []string) int {
 		} else {
 			fmt.Fprintln(os.Stderr, "scriptgo: generated code does not parse:", m.Stem, err)
 		}
-		if err := os.WriteFile(filepath.Join(out, m.Stem+".go"), src, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(out, goFileName(m.Stem)), src, 0o644); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
@@ -397,7 +407,7 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 		for _, m := range plan.Modules {
 			e := emit.New(plan, m)
 			isEntry := entryAbs != "" && filepath.Clean(m.File.FileName()) == entryAbs
-			writeGo(filepath.Join(pkgOut, m.Stem+".go"), []byte(e.EmitFile(isEntry)), m.Stem)
+			writeGo(filepath.Join(pkgOut, goFileName(m.Stem)), []byte(e.EmitFile(isEntry)), m.Stem)
 			for _, u := range e.Unsupported {
 				fmt.Fprintf(os.Stderr, "%s:%d: unsupported %s: %s\n", u.File, u.Line, u.Kind, u.Text)
 			}

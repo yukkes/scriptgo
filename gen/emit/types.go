@@ -135,6 +135,23 @@ func (m *typeMapper) arrayElement(t *checker.Type) *checker.Type {
 	return nil
 }
 
+// arrayLikeMethod reports method as a member of t that comes from the
+// built-in Array or ReadonlyArray (t extends or unions arrays).
+func (m *typeMapper) arrayLikeMethod(t *checker.Type, method string) bool {
+	p := m.c.GetPropertyOfType(t, method)
+	if p == nil {
+		return false
+	}
+	for _, d := range p.Declarations {
+		if par := d.Parent; par != nil && ast.IsInterfaceDeclaration(par) {
+			if n := par.Name().Text(); (n == "Array" || n == "ReadonlyArray") && ast.GetSourceFileOfNode(par).IsDeclarationFile {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (m *typeMapper) mapTypes(t *checker.Type) (*checker.Type, *checker.Type) {
 	s := t.Symbol()
 	if s == nil || s.Name != "Map" || !m.isLib(s) {
@@ -320,10 +337,11 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		return "*rt.Generator[" + inner + "]"
 	}
 	if el := m.setElement(t); el != nil {
-		return "*rt.OrderedSet[" + m.goType(el) + "]"
+		return "*rt.OrderedSet[" + orDyn(m.goType(el)) + "]"
 	}
 	if k, v := m.mapTypes(t); k != nil {
-		return "*rt.OrderedMap[" + m.goType(k) + ", " + m.goType(v) + "]"
+		// Map<never, never> (an always-empty map) holds dynamic values.
+		return "*rt.OrderedMap[" + orDyn(m.goType(k)) + ", " + orDyn(m.goType(v)) + "]"
 	}
 	if cls := m.className(t); cls != "" {
 		base := m.classType(t.Symbol())

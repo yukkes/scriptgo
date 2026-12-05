@@ -215,3 +215,11 @@ console.log({ k: "\r" }, new Map([["\n", "\x00"]]), ["both ' \""]);
 	console.log("substr", str.substr(1, 3), str.substr(-5), str.substr(4), JSON.stringify(str.substr(20, 2)), str.substr(-100, 2));
 	console.log("math-consts", Math.LN2.toFixed(6), Math.LOG10E.toFixed(6), Math.SQRT1_2.toFixed(6));
 }
+
+// Built-in methods read as values (feature tests like `if (s.repeat)`).
+{
+	const s = "ab";
+	const a = [3, 1, 2];
+	const rep = (s as any).repeat as (n: number) => string;
+	console.log("method-values", !!s.repeat, typeof s.repeat, !!a.fill, typeof a.fill, typeof rep);
+}

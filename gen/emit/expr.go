@@ -367,6 +367,11 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		}
 		return expr{c: strconv.Quote(e.sf.FileName()), t: "string"}
 	}
+	if n.Text() == "require" && s != nil && len(s.Declarations) > 0 && (e.isLib(s) || e.plan.external(s.Declarations[0])) {
+		// Node's require used as a value (typeof require): a function.
+		e.useAlias("node_module", "scriptgo/rt/node/module")
+		return expr{c: "rt.Value(func(id rt.Value) rt.Value { return node_module.CreateRequire(\"\").Call(id) })", t: Dyn}
+	}
 	if n.Text() == "Reflect" && e.isLib(s) {
 		return expr{c: "rt.Reflect", t: Dyn}
 	}
@@ -527,6 +532,15 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 		root = root.Expression()
 	}
 	object := root.Expression()
+	if root == n && ast.IsCallExpression(n) && e.builtinMethodExists(object) {
+		// m.get?.(k) on a Map (or another built-in whose method is always
+		// there): a plain call.
+		e.plainRoot[n] = true
+		e.inChain[n] = true
+		defer delete(e.plainRoot, n)
+		defer delete(e.inChain, n)
+		return e.expr(n)
+	}
 	var obj expr
 	var innerParts *logicalParts
 	if ast.IsOptionalChain(object) {
@@ -1140,4 +1154,23 @@ func (e *Emitter) foreignValueOf(decl *ast.Node, typeArgs string) (string, bool)
 	}
 	e.useAlias(owner.wsAlias, owner.goPackage)
 	return "rt.Value(" + owner.wsAlias + "." + name + ")", true
+}
+
+// builtinMethodExists reports x.m naming a method of a built-in Map, Set,
+// array or string, which is never undefined.
+func (e *Emitter) builtinMethodExists(callee *ast.Node) bool {
+	callee = ast.SkipParentheses(callee)
+	if !ast.IsPropertyAccessExpression(callee) || ast.IsOptionalChain(callee.Expression()) {
+		return false
+	}
+	s := e.c.GetSymbolAtLocation(callee.Name())
+	if s == nil || s.Flags&ast.SymbolFlagsMethod == 0 || !e.isLib(s) {
+		return false
+	}
+	t := e.objectType(callee.Expression())
+	if t == nil {
+		return false
+	}
+	g := e.m.goType(t)
+	return e.m.isString(t) || hasPrefix(g, "*rt.Array[") || hasPrefix(g, "*rt.OrderedMap[") || hasPrefix(g, "*rt.OrderedSet[")
 }

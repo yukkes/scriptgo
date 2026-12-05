@@ -34,3 +34,15 @@ console.log(tag`x=${10} and y=${"ok"}!`);
 
 const dyn: any = { a: 1, b: 2 };
 console.log("a" in dyn, "c" in dyn, delete dyn.a, "a" in dyn, dyn);
+
+// Spread arguments over fixed parameters (tuples and arrays), then a rest parameter.
+{
+	function msg(code: number, text?: string, ...rest: string[]): string {
+		return code + ":" + (text ?? "-") + ":" + rest.join("|");
+	}
+	const full: [number, string, ...string[]] = [1, "a", "x", "y"];
+	const short: [number] = [2];
+	const nums = [3, 4];
+	function add(a: number, b: number) { return a + b; }
+	console.log("spread-fixed", msg(...full), msg(...short), add(...(nums as [number, number])), msg(0, ...["t", "u"] as [string, string]));
+}

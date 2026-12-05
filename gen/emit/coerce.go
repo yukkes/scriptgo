@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/checker"
 )
 
 func hasPrefix(s, p string) bool { return strings.HasPrefix(s, p) }
@@ -52,6 +53,9 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		return "node_process.Stream(" + strconv.Quote(strings.ToLower(strings.TrimPrefix(x.c, "node_process."))) + ")"
 	case want == "rt.Void" && x.t == "":
 		return "func() rt.Void { " + x.c + "; return rt.Void{} }()"
+	case x.t == "" && n != nil && e.typeOf(n) != nil && e.typeOf(n).Flags()&checker.TypeFlagsNever != 0:
+		// A call that never returns (Debug.fail()) where a value is expected.
+		return "func() " + want + " { " + x.c + "; panic(\"unreachable\") }()"
 	case want == "rt.Void":
 		if x.c == "rt.Undefined" || x.c == "rt.Null" {
 			return "rt.Void{}"

@@ -35,11 +35,27 @@ func flatNamespace(n *ast.Node) bool {
 	return false
 }
 
-// namespaceMerged reports whether the namespace's symbol also names a
-// function, class or enum (whose value the namespace extends).
+// namespaceMerged reports whether the namespace's symbol also names a class
+// or enum, whose value the namespace extends. (A namespace merged with a
+// function is flattened: f(...) calls the function, f.member the namespace's
+// declaration.)
 func namespaceMerged(n *ast.Node) bool {
 	s := n.Symbol()
-	return s != nil && s.Flags&(ast.SymbolFlagsFunction|ast.SymbolFlagsClass|ast.SymbolFlagsEnum) != 0
+	return s != nil && s.Flags&(ast.SymbolFlagsClass|ast.SymbolFlagsEnum) != 0
+}
+
+// flatNamespaceOf is the flattened namespace declaration among s's
+// declarations (s may also name a function), or nil.
+func flatNamespaceOf(s *ast.Symbol) *ast.Node {
+	if s == nil || s.Flags&ast.SymbolFlagsValueModule == 0 {
+		return nil
+	}
+	for _, d := range s.Declarations {
+		if isFlatNamespaceDecl(d) && !namespaceMerged(d) {
+			return d
+		}
+	}
+	return nil
 }
 
 // namespaceBody returns the statements of a (possibly dotted: namespace

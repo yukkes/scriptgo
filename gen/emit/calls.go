@@ -782,7 +782,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 			return e.globalFunction(name, args, n)
 		}
 		target := e.expr(callee)
-		if target.t == Dyn {
+		if target.t == Dyn && !e.calleeIsFunctionDecl(callee, target) {
 			return expr{c: "rt.CallDynamic(" + target.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 		}
 		if target.t == "func(rt.Value)" && len(args) == 0 {
@@ -1152,8 +1152,52 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 	}
 	var out []string
 	params := sig.Parameters()
+	// f(a, ...xs) where xs covers fixed parameters: each takes its element
+	// of xs (undefined past the end), a rest parameter the elements left.
+	spreadAt := -1
+	var spreadSrc string
+	if len(args) == 1 && ast.IsSpreadElement(args[0]) && !isPureReference(args[0].Expression()) && len(params) >= 1 && len(params) <= 4 {
+		// f(...g()) onto fixed parameters: g() once, its elements as the
+		// multiple results of rt.SpreadN, which Go passes as the arguments.
+		var convs []string
+		ok := true
+		for _, p := range params {
+			d := p.ValueDeclaration
+			if d == nil || !ast.IsParameterDeclaration(d) || d.AsParameterDeclaration().DotDotDotToken != nil {
+				ok = false
+				break
+			}
+			t := e.paramType(d)
+			convs = append(convs, dynConvFunc(e.coerce(expr{c: "_v", t: Dyn}, t, args[0]), t))
+		}
+		if ok {
+			src := e.coerce(e.expr(args[0].Expression()), Dyn, args[0].Expression())
+			return "rt.Spread" + strconv.Itoa(len(params)) + "(" + src + ", " + strings.Join(convs, ", ") + ")"
+		}
+	}
+	if k := len(args) - 1; k >= 0 && k < len(params) && ast.IsSpreadElement(args[k]) && isPureReference(args[k].Expression()) {
+		if d := params[k].ValueDeclaration; d != nil && ast.IsParameterDeclaration(d) && d.AsParameterDeclaration().DotDotDotToken == nil {
+			spreadAt = k
+			spreadSrc = e.coerce(e.expr(args[k].Expression()), Dyn, args[k].Expression())
+		}
+	}
 	for i, param := range params {
 		decl := param.ValueDeclaration
+		if spreadAt >= 0 && i >= spreadAt && decl != nil && ast.IsParameterDeclaration(decl) {
+			at := strconv.Itoa(i - spreadAt)
+			t := e.paramType(decl)
+			if decl.AsParameterDeclaration().DotDotDotToken != nil {
+				el := Dyn
+				if hasPrefix(t, "*rt.Array[") {
+					el = t[len("*rt.Array[") : len(t)-1]
+				}
+				conv := dynConvFunc(e.coerce(expr{c: "_v", t: Dyn}, el, args[spreadAt]), el)
+				out = append(out, "rt.SpreadRest("+spreadSrc+", "+at+", "+conv+")...")
+				break
+			}
+			out = append(out, e.coerce(expr{c: "rt.SpreadArg(" + spreadSrc + ", " + at + ")", t: Dyn}, t, args[spreadAt]))
+			continue
+		}
 		if decl == nil || !ast.IsParameterDeclaration(decl) {
 			// A function value's type has no declarations to read defaults from.
 			for _, a := range args {
@@ -1299,6 +1343,30 @@ func (e *Emitter) variadicArgs(args []*ast.Node, el string, n *ast.Node) string 
 		return "rt.Concat(" + strings.Join(parts, ", ") + ").Items..."
 	}
 	return "rt.Concat[" + el + "](" + strings.Join(parts, ", ") + ").Items..."
+}
+
+// isPureReference reports an expression that reads a variable or a chain of
+// properties, so evaluating it more than once is harmless.
+func isPureReference(n *ast.Node) bool {
+	for ast.IsParenthesizedExpression(n) || ast.IsAsExpression(n) || ast.IsNonNullExpression(n) || ast.IsSatisfiesExpression(n) {
+		n = n.Expression()
+	}
+	switch {
+	case ast.IsIdentifier(n), n.Kind == ast.KindThisKeyword, ast.IsStringLiteralLike(n), ast.IsNumericLiteral(n):
+		return true
+	case ast.IsPropertyAccessExpression(n):
+		return isPureReference(n.Expression())
+	case ast.IsElementAccessExpression(n):
+		return isPureReference(n.Expression()) && isPureReference(n.AsElementAccessExpression().ArgumentExpression)
+	case ast.IsArrayLiteralExpression(n):
+		for _, el := range n.Elements() {
+			if !isPureReference(el) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func isUndefinedLiteral(n *ast.Node) bool {
@@ -1906,4 +1974,16 @@ func (e *Emitter) varOverrideArguments(args []*ast.Node, sig *checker.Signature,
 		out = append(out, e.coerce(e.expr(args[i]), Dyn, args[i]))
 	}
 	return strings.Join(out, ", ")
+}
+
+// calleeIsFunctionDecl reports a call of a program function declaration
+// (an overloaded one's type is not one Go func type, so the identifier reads
+// as dynamic): it is called directly, through its implementation.
+func (e *Emitter) calleeIsFunctionDecl(callee *ast.Node, target expr) bool {
+	sym := e.c.GetSymbolAtLocation(callee)
+	if sym == nil {
+		return false
+	}
+	d := e.plan.declarationOf(sym)
+	return d != nil && ast.IsFunctionDeclaration(d) && d.Body() != nil && e.plan.nameOf(d) == target.c
 }

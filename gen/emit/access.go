@@ -27,6 +27,14 @@ func (e *Emitter) namespaceMember(n *ast.Node) (expr, bool) {
 		return expr{}, false
 	}
 	d := e.plan.declarationOf(objSym)
+	if objSym != nil && objSym.Flags&ast.SymbolFlagsAlias != 0 {
+		if t := e.c.GetAliasedSymbol(objSym); t != nil {
+			objSym = t
+		}
+	}
+	if ns := flatNamespaceOf(objSym); ns != nil {
+		d = ns
+	}
 	if d == nil || (!ast.IsSourceFile(d) && d.Kind != ast.KindNamespaceExport && !isFlatNamespaceDecl(d)) {
 		return expr{}, false
 	}
@@ -210,6 +218,8 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 			return expr{c: "rt.SymbolDispose", t: Dyn}
 		case "asyncDispose":
 			return expr{c: "rt.SymbolAsyncDispose", t: Dyn}
+		case "toStringTag":
+			return expr{c: "rt.SymbolToStringTag", t: Dyn}
 		}
 	}
 	// (C as any).prototype: the class's prototype all the same.
@@ -262,6 +272,11 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		return expr{c: "rt.StrLen(" + e.coerce(obj, "string", object) + ")", t: "float64"}
 	case (name == "length" || name == "byteLength") && obj.t == "*rt.Bytes":
 		return expr{c: obj.c + ".Length()", t: "float64"}
+	case name == "length" && (obj.t == "*rt.Uint16Array" || obj.t == "*rt.Int32Array" || obj.t == "*rt.Float32Array"):
+		return expr{c: obj.c + ".Length()", t: "float64"}
+	case name == "length" && hasPrefix(obj.t, "func("):
+		// A function's length: its declared parameter count.
+		return expr{c: "rt.FuncLength(" + obj.c + ")", t: "float64"}
 	case name == "length" && hasPrefix(obj.t, "*rt.Array["):
 		return expr{c: obj.c + ".Length()", t: "float64"}
 	case name == "size" && (hasPrefix(obj.t, "*rt.OrderedMap[") || hasPrefix(obj.t, "*rt.OrderedSet[")):
@@ -415,6 +430,11 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	case obj.t == Dyn || e.isTypeParamName(obj.t) || hasPrefix(obj.t, "*rt.AsyncGenerator["):
 		return expr{c: "rt.GetProp(" + obj.c + ", \"" + name + "\")", t: Dyn}
 	}
+	if hasPrefix(obj.t, "*rt.Array[") || hasPrefix(obj.t, "*rt.OrderedMap[") || hasPrefix(obj.t, "*rt.OrderedSet[") || obj.t == "string" {
+		// A member an interface adds to an array (NodeArray.pos), or a
+		// built-in method read as a value (array.fill): dynamic.
+		return expr{c: "rt.GetProp(" + obj.c + ", " + strconv.Quote(name) + ")", t: Dyn}
+	}
 	e.fail(n, "property "+name+" of "+obj.t)
 	return expr{}
 }
@@ -457,6 +477,9 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 	case obj.t == Dyn && ast.IsStringLiteral(arg):
 		return expr{c: "rt.GetProp(" + obj.c + ", \"" + arg.Text() + "\")", t: Dyn}
 	case obj.t == Dyn || e.plan.structOf(obj.t) != nil || isClassPointer(obj.t) || isClassInterface(obj.t) || e.plan.unionOf(obj.t) != nil || e.isTypeParamName(obj.t):
+		return expr{c: "rt.GetIndex(" + obj.c + ", " + e.coerce(e.expr(arg), Dyn, arg) + ")", t: Dyn}
+	case hasPrefix(obj.t, "*rt.OrderedMap[") || hasPrefix(obj.t, "*rt.OrderedSet[") || hasPrefix(obj.t, "*rt.Iter["):
+		// m[Symbol.toStringTag], m[Symbol.iterator], ...: read dynamically.
 		return expr{c: "rt.GetIndex(" + obj.c + ", " + e.coerce(e.expr(arg), Dyn, arg) + ")", t: Dyn}
 	}
 	e.fail(n, "element access on "+obj.t)

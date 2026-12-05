@@ -585,7 +585,9 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 		}()
 	}
 	params, types := sig.params, append([]string(nil), sig.types...)
-	if padTypes != nil {
+	// A rest parameter takes the extra arguments itself (adaptFunc maps a
+	// fixed-arity function type onto it); nothing may follow it.
+	if padTypes != nil && !(len(types) > 0 && strings.HasPrefix(types[len(types)-1], "...")) {
 		for i := len(sig.names); i < len(padTypes); i++ {
 			if params != "" {
 				params += ", "

@@ -5,6 +5,7 @@ import (
 	"iter"
 	"math"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -23,6 +24,9 @@ var SymbolIterator = SymbolFor("Symbol.iterator")
 // Management symbols (Symbol.dispose and Symbol.asyncDispose).
 var SymbolDispose = SymbolFor("Symbol.dispose")
 var SymbolAsyncDispose = SymbolFor("Symbol.asyncDispose")
+
+// SymbolToStringTag is the well-known Symbol.toStringTag.
+var SymbolToStringTag = SymbolFor("Symbol.toStringTag")
 
 func callWithThis(v, fn Value) Value {
 	if tf, ok := fn.(ThisFunc); ok {
@@ -266,7 +270,21 @@ func hasDynMethod(v Value, name string) bool {
 	if _, ok := v.(setCoreProvider); ok {
 		return setMethods[name]
 	}
+	if _, ok := v.(string); ok {
+		return stringMethods[name]
+	}
 	return false
+}
+
+// stringMethods are String.prototype's methods, read as values (s.repeat).
+var stringMethods = map[string]bool{
+	"at": true, "charAt": true, "charCodeAt": true, "codePointAt": true, "concat": true, "endsWith": true,
+	"includes": true, "indexOf": true, "lastIndexOf": true, "localeCompare": true, "match": true, "matchAll": true,
+	"normalize": true, "padEnd": true, "padStart": true, "repeat": true, "replace": true, "replaceAll": true,
+	"search": true, "slice": true, "split": true, "startsWith": true, "substring": true, "substr": true,
+	"toLowerCase": true, "toUpperCase": true, "toLocaleLowerCase": true, "toLocaleUpperCase": true,
+	"toString": true, "trim": true, "trimEnd": true, "trimStart": true, "valueOf": true, "isWellFormed": true,
+	"toWellFormed": true,
 }
 
 func callDynMethod(v Value, name string, args []Value) (Value, bool) {
@@ -305,6 +323,9 @@ func GetIndex(v Value, k Value) Value {
 		if o, ok := v.(*Object); ok {
 			r, _ := o.SymGet(sym)
 			return r
+		}
+		if t, ok := v.(interface{ jsToStringTag() string }); ok && sym == SymbolToStringTag {
+			return t.jsToStringTag()
 		}
 	}
 	if _, ok := v.(goArray); ok {
@@ -752,6 +773,9 @@ func GetProp(v Value, name string) Value {
 		}
 	}
 	if hasDynMethod(v, name) {
+		if _, isStr := v.(string); isStr {
+			return func(args ...Value) Value { return CallMethod(v, name, args...) }
+		}
 		return func(args ...Value) Value {
 			res, _ := callDynMethod(v, name, args)
 			return res
@@ -1238,4 +1262,99 @@ func EnumSet(e Value, key string, val Value) {
 	if f, ok := val.(float64); ok {
 		SetIndex(e, f, key)
 	}
+}
+
+// SpreadArg is element k of a spread argument f(...xs) (undefined past its end).
+func SpreadArg(xs Value, k int) Value {
+	items := IterValues(xs)
+	if k < len(items) {
+		return items[k]
+	}
+	return Undefined
+}
+
+// SpreadRest is the elements of a spread argument from k on, for a rest parameter.
+func SpreadRest[T any](xs Value, k int, conv func(Value) T) []T {
+	items := IterValues(xs)
+	if k >= len(items) {
+		return nil
+	}
+	out := make([]T, 0, len(items)-k)
+	for _, v := range items[k:] {
+		out = append(out, conv(v))
+	}
+	return out
+}
+
+// ObjectGetOwnPropertyNames is Object.getOwnPropertyNames: the own string
+// keys, non-enumerable ones included.
+func ObjectGetOwnPropertyNames(v Value) *Array[string] {
+	if IsNullish(v) {
+		Throw(NewTypeError("Cannot convert undefined or null to object"))
+	}
+	if o, ok := v.(*Object); ok {
+		out := append([]string(nil), o.keys...)
+		seen := make(map[string]bool, len(out))
+		for _, k := range out {
+			seen[k] = true
+		}
+		var hidden []string
+		for k := range o.props {
+			if !seen[k] {
+				hidden = append(hidden, k)
+			}
+		}
+		sort.Strings(hidden)
+		return NewArray(append(out, hidden...)...)
+	}
+	keys := ObjectKeys(v)
+	if _, ok := v.(goArray); ok {
+		keys.Push("length")
+	}
+	return keys
+}
+
+// ObjectWithPrototype is Object.create(proto) or Object.setPrototypeOf(o,
+// proto) for a prototype other than null or Object.prototype, which the
+// runtime does not model: it throws rather than ignore the prototype.
+func ObjectWithPrototype(proto Value) Value {
+	Throw(NewTypeError("scriptgo: objects with a custom prototype are not supported"))
+	return Undefined
+}
+
+// FuncLength is a function's length: the number of its Go parameters, not
+// counting a variadic (rest) one.
+func FuncLength(f Value) float64 {
+	t := reflect.TypeOf(f)
+	if t == nil || t.Kind() != reflect.Func {
+		return 0
+	}
+	n := t.NumIn()
+	if t.IsVariadic() {
+		n--
+	}
+	return float64(n)
+}
+
+// Spread1..Spread4 are f(...xs) onto f's 1..4 fixed parameters, with xs
+// evaluated once: element i converted by conv i (undefined past the end).
+func Spread1[A any](xs Value, a func(Value) A) A { return a(SpreadArg(xs, 0)) }
+func Spread2[A, B any](xs Value, a func(Value) A, b func(Value) B) (A, B) {
+	items := IterValues(xs)
+	return a(spreadAt(items, 0)), b(spreadAt(items, 1))
+}
+func Spread3[A, B, C any](xs Value, a func(Value) A, b func(Value) B, c func(Value) C) (A, B, C) {
+	items := IterValues(xs)
+	return a(spreadAt(items, 0)), b(spreadAt(items, 1)), c(spreadAt(items, 2))
+}
+func Spread4[A, B, C, D any](xs Value, a func(Value) A, b func(Value) B, c func(Value) C, d func(Value) D) (A, B, C, D) {
+	items := IterValues(xs)
+	return a(spreadAt(items, 0)), b(spreadAt(items, 1)), c(spreadAt(items, 2)), d(spreadAt(items, 3))
+}
+
+func spreadAt(items []Value, i int) Value {
+	if i < len(items) {
+		return items[i]
+	}
+	return Undefined
 }

@@ -763,6 +763,15 @@ func (e *Emitter) signature(n *ast.Node) signature {
 		name := GoName(p.Name().Text())
 		t := e.paramType(p)
 		if pd.DotDotDotToken != nil {
+			if t == Dyn {
+				// ...args: a union of tuples (Parameters<A | B>): the
+				// arguments as a dynamic array.
+				s.names = append(s.names, name)
+				s.types = append(s.types, "..."+Dyn)
+				parts = append(parts, name+"_rest ..."+Dyn)
+				s.prologue = append(s.prologue, "var "+name+" rt.Value = rt.NewArray("+name+"_rest...)")
+				continue
+			}
 			if !hasPrefix(t, "*rt.Array[") {
 				e.fail(p, "rest parameter of type "+t)
 			}

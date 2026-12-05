@@ -85,7 +85,7 @@ func (e *Emitter) statement(n *ast.Node) {
 		e.localFunction(n)
 	case ast.IsClassDeclaration(n):
 		e.localClassDeclaration(n)
-	case n.Kind == ast.KindEmptyStatement, ast.IsInterfaceDeclaration(n), ast.IsTypeAliasDeclaration(n):
+	case n.Kind == ast.KindEmptyStatement, n.Kind == ast.KindDebuggerStatement, ast.IsInterfaceDeclaration(n), ast.IsTypeAliasDeclaration(n):
 	case ast.IsEnumDeclaration(n):
 		e.enumDeclaration(n)
 	case n.Kind == ast.KindModuleDeclaration:
@@ -1661,7 +1661,7 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 				}, ")", e.withStoreT(Dyn, value))
 			}
 		}
-		if obj.t == Dyn || e.plan.unionOf(obj.t) != nil || e.isTypeParamName(obj.t) {
+		if obj.t == Dyn || e.plan.unionOf(obj.t) != nil || e.isTypeParamName(obj.t) || hasPrefix(obj.t, "*rt.Array[") {
 			return e.storePropOnce(obj.c, func(o string) (string, string) {
 				return "rt.SetProp(" + o + ", " + strconv.Quote(prop) + ", ", "rt.GetProp(" + o + ", " + strconv.Quote(prop) + ")"
 			}, ")", e.withStoreT(Dyn, value))
@@ -1690,7 +1690,7 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 				return o + ".Set(" + k + ", ", o + ".At(" + k + ")"
 			}, ")", value)
 		}
-		if obj.t == Dyn || e.plan.structOf(obj.t) != nil || isClassPointer(obj.t) || isClassInterface(obj.t) {
+		if obj.t == Dyn || e.plan.structOf(obj.t) != nil || isClassPointer(obj.t) || isClassInterface(obj.t) || e.isTypeParamName(obj.t) || e.plan.unionOf(obj.t) != nil {
 			arg := target.AsElementAccessExpression().ArgumentExpression
 			key := e.coerce(e.expr(arg), Dyn, arg)
 			return e.storeElemOnce(obj.c, key, func(o, k string) (string, string) {

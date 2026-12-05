@@ -515,6 +515,26 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return e.bufferStaticCall(method, args, n)
 		case "Object":
 			switch method {
+			case "create":
+				// Object.create(null) and Object.create(Object.prototype) are
+				// plain objects; another prototype throws when it runs.
+				if len(args) == 1 {
+					if isNullLiteral(args[0]) || isLibMember(e, args[0], "Object", "prototype") {
+						return expr{c: "rt.Value(rt.NewObject())", t: Dyn}, true
+					}
+					return expr{c: "rt.ObjectWithPrototype(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: Dyn}, true
+				}
+			case "setPrototypeOf":
+				if len(args) == 2 {
+					if isNullLiteral(args[1]) || isLibMember(e, args[1], "Object", "prototype") {
+						return expr{c: e.coerce(e.expr(args[0]), Dyn, args[0]), t: Dyn}, true
+					}
+					return expr{c: "rt.ObjectWithPrototype(" + e.coerce(e.expr(args[1]), Dyn, args[1]) + ")", t: Dyn}, true
+				}
+			case "getOwnPropertyNames":
+				if len(args) == 1 {
+					return expr{c: "rt.ObjectGetOwnPropertyNames(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "*rt.Array[string]"}, true
+				}
 			case "getOwnPropertySymbols":
 				if len(args) == 1 {
 					return expr{c: "rt.ObjectGetOwnPropertySymbols(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "*rt.Array[rt.Value]"}, true
@@ -1017,7 +1037,21 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: num, t: "float64"}, true
 		}
 	}
-	if arrGoT := e.m.goType(objType); hasPrefix(arrGoT, "*rt.Array[") {
+	arrGoT := e.m.goType(objType)
+	if !hasPrefix(arrGoT, "*rt.Array[") && e.m.arrayLikeMethod(objType, method) {
+		// An interface extending Array (NodeArray<T>), or a union of
+		// array types, held as an array: its Go type is the variable's.
+		if t := e.goTypeOf(object); hasPrefix(t, "*rt.Array[") {
+			arrGoT = t
+		} else if isPureReference(object) {
+			// A narrowed variable (readonly T[] & NodeArray<T>) keeps its
+			// declared Go type.
+			if t := e.expr(object).t; hasPrefix(t, "*rt.Array[") {
+				arrGoT = t
+			}
+		}
+	}
+	if hasPrefix(arrGoT, "*rt.Array[") {
 		arrObj := e.expr(object)
 		if arrObj.t != arrGoT {
 			switch method {
@@ -1123,6 +1157,8 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				}
 			}
 			return expr{c: "rt.Concat(" + strings.Join(parts, ", ") + ")", t: result}, true
+		case "copyWithin":
+			return expr{c: arr + ".CopyWithin(" + strings.Join(numArgs(0), ", ") + ")", t: e.goTypeOf(n)}, true
 		case "fill":
 			extra := []string{e.coerce(e.expr(args[0]), elem, args[0])}
 			extra = append(extra, numArgs(1)...)
@@ -1335,4 +1371,18 @@ func (e *Emitter) replacer(cb *ast.Node) string {
 		call = "rt.ToString(" + call + ")"
 	}
 	return "func(groups []rt.Value, offset float64, input string) string { return " + call + " }"
+}
+
+func isNullLiteral(n *ast.Node) bool {
+	return ast.SkipParentheses(n).Kind == ast.KindNullKeyword
+}
+
+// isLibMember reports n as obj.name of the built-in obj (Object.prototype).
+func isLibMember(e *Emitter, n *ast.Node, obj, name string) bool {
+	n = ast.SkipParentheses(n)
+	if !ast.IsPropertyAccessExpression(n) || n.Name().Text() != name {
+		return false
+	}
+	id, lib := e.libIdentifier(n.Expression())
+	return lib && id == obj
 }

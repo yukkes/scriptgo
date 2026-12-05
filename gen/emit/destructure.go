@@ -44,7 +44,10 @@ func (e *Emitter) destructure(pattern *ast.Node, src expr, declare bool) {
 			if be.PropertyName != nil {
 				key = be.PropertyName
 			}
-			if !ast.IsIdentifier(key) && !ast.IsStringLiteral(key) {
+			if ast.IsComputedPropertyName(key) && ast.IsStringLiteralLike(key.Expression()) {
+				key = key.Expression() // { ["resolution-mode"]: x }
+			}
+			if !ast.IsIdentifier(key) && !ast.IsStringLiteralLike(key) {
 				e.fail(el, "computed key in a destructuring pattern")
 			}
 			seenKeys = append(seenKeys, key.Text())
