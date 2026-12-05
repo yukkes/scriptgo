@@ -40,6 +40,46 @@ func (o Opt[T]) Or(fallback T) T {
 	return fallback
 }
 
+// OrOpt returns o if present, otherwise fallback.
+func (o Opt[T]) OrOpt(fallback Opt[T]) Opt[T] {
+	if o.Ok {
+		return o
+	}
+	return fallback
+}
+
+// If selects a when cond is true, otherwise b (used only when both branches are pure).
+func If[T any](cond bool, a, b T) T {
+	if cond {
+		return a
+	}
+	return b
+}
+
+// PtrOr returns p when non-nil, otherwise fallback.
+func PtrOr[T any](p, fallback *T) *T {
+	if p != nil {
+		return p
+	}
+	return fallback
+}
+
+// NullishOr returns v when non-nullish, otherwise fallback.
+func NullishOr(v, fallback Value) Value {
+	if !IsNullish(v) {
+		return v
+	}
+	return fallback
+}
+
+// StrOr returns s when non-empty, otherwise fallback.
+func StrOr(s, fallback string) string {
+	if s != "" {
+		return s
+	}
+	return fallback
+}
+
 // OptValue converts an Opt to a dynamic Value (V or Undefined).
 func (o Opt[T]) OptValue() Value {
 	if !o.Ok {

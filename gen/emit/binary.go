@@ -62,7 +62,7 @@ func (e *Emitter) binary(n *ast.Node) expr {
 						target = ref.spec.Alias + "." + custom
 					}
 				}
-				return expr{c: "func() bool { _, ok := any(" + v.c + ").(" + target + "); return ok }()", t: "bool"}
+				return expr{c: "rt.Is[" + target + "](" + v.c + ")", t: "bool"}
 			}
 		}
 		s := e.c.GetSymbolAtLocation(be.Right)
@@ -87,13 +87,13 @@ func (e *Emitter) binary(n *ast.Node) expr {
 					target = ref.spec.Alias + "." + custom
 				}
 			}
-			return expr{c: "func() bool { _, ok := any(" + v.c + ").(" + target + "); return ok }()", t: "bool"}
+			return expr{c: "rt.Is[" + target + "](" + v.c + ")", t: "bool"}
 		}
 		if bi := e.plan.lookupBoundType(s); bi != nil {
 			if bi.spec != nil {
 				e.useAlias(bi.spec.Alias, bi.spec.Package)
 			}
-			return expr{c: "func() bool { _, ok := any(" + v.c + ").(" + bi.goType + "); return ok }()", t: "bool"}
+			return expr{c: "rt.Is[" + bi.goType + "](" + v.c + ")", t: "bool"}
 		}
 		if s.Flags&ast.SymbolFlagsAlias != 0 {
 			if aliased := e.c.GetAliasedSymbol(s); aliased != nil && aliased != s {
@@ -101,7 +101,7 @@ func (e *Emitter) binary(n *ast.Node) expr {
 					if bi.spec != nil {
 						e.useAlias(bi.spec.Alias, bi.spec.Package)
 					}
-					return expr{c: "func() bool { _, ok := any(" + v.c + ").(" + bi.goType + "); return ok }()", t: "bool"}
+					return expr{c: "rt.Is[" + bi.goType + "](" + v.c + ")", t: "bool"}
 				}
 			}
 		}
@@ -145,9 +145,9 @@ func (e *Emitter) binary(n *ast.Node) expr {
 			case "Array":
 				return expr{c: "rt.IsArray(" + v.c + ")", t: "bool"}
 			case "Map":
-				return expr{c: "func() bool { _, ok := any(" + v.c + ").(interface{ KeysIter() }); return ok }()", t: "bool"}
+				return expr{c: "rt.IsMap(" + v.c + ")", t: "bool"}
 			case "Set":
-				return expr{c: "func() bool { _, ok := any(" + v.c + ").(interface{ Clear(); Size() float64 }); return ok }()", t: "bool"}
+				return expr{c: "rt.IsSet(" + v.c + ")", t: "bool"}
 			default:
 				e.fail(be.Right, "instanceof target")
 			}
@@ -163,7 +163,7 @@ func (e *Emitter) binary(n *ast.Node) expr {
 			}
 			e.fail(be.Right, "instanceof target")
 		}
-		return expr{c: "func() bool { _, ok := any(" + v.c + ").(" + target + "); return ok }()", t: "bool"}
+		return expr{c: "rt.Is[" + target + "](" + v.c + ")", t: "bool"}
 	}
 	isNullishLit := func(x *ast.Node) bool {
 		return x.Kind == ast.KindNullKeyword || (ast.IsIdentifier(x) && x.Text() == "undefined")
@@ -541,6 +541,45 @@ func (e *Emitter) logical(n *ast.Node) expr {
 		}
 	}
 	right := e.coerce(rightExpr, t, be.Right)
+	if isPureSimpleGo(right) {
+		switch kind {
+		case ast.KindQuestionQuestionToken:
+			if inner, ok := isOptType(left.t); ok {
+				if t == inner {
+					return expr{c: left.c + ".Or(" + right + ")", t: t}
+				}
+				if t == left.t {
+					if right == t+"{}" {
+						return expr{c: left.c, t: t}
+					}
+					return expr{c: left.c + ".OrOpt(" + right + ")", t: t}
+				}
+			}
+			if left.t == Dyn {
+				if t == Dyn {
+					return expr{c: "rt.NullishOr(" + left.c + ", " + right + ")", t: Dyn}
+				}
+				if t == "string" || t == "float64" || t == "bool" {
+					return expr{c: "rt.OptFrom[" + t + "](" + left.c + ").Or(" + right + ")", t: t}
+				}
+			}
+			if hasPrefix(t, "*") && left.t == t {
+				if right == "nil" {
+					return expr{c: left.c, t: t}
+				}
+				if left.c == "nil" {
+					return expr{c: right, t: t}
+				}
+				if rightExpr.t == t {
+					return expr{c: "rt.PtrOr(" + left.c + ", " + right + ")", t: t}
+				}
+			}
+		case ast.KindBarBarToken:
+			if left.t == "string" && t == "string" {
+				return expr{c: "rt.StrOr(" + left.c + ", " + right + ")", t: "string"}
+			}
+		}
+	}
 	// A statement writing this to a variable or returning it uses the parts
 	// as an if statement (assignLowered, emitReturn).
 	e.lastLogical = &logicalParts{node: n, heads: []string{bind + test}, keep: keep, right: right, t: t}

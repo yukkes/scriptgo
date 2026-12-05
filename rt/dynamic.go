@@ -32,6 +32,35 @@ type ViewAs interface {
 // RecordFromDyn, and IterToSlice when the target element type is Value.
 func Identity(v Value) Value { return v }
 
+// Is reports whether v holds a value assignable to T (used for instanceof).
+func Is[T any](v Value) bool {
+	_, ok := v.(T)
+	return ok
+}
+
+// IsMap reports whether v is a scriptgo Map (OrderedMap).
+func IsMap(v Value) bool {
+	_, ok := v.(interface{ KeysIter() })
+	return ok
+}
+
+// IsSet reports whether v is a scriptgo Set (OrderedSet).
+func IsSet(v Value) bool {
+	_, ok := v.(interface {
+		Clear()
+		Size() float64
+	})
+	return ok
+}
+
+// OptGetProp returns v.key when v is non-nullish, or Undefined otherwise.
+func OptGetProp(v Value, key string) Value {
+	if IsNullish(v) {
+		return Undefined
+	}
+	return GetProp(v, key)
+}
+
 func As[T any](v Value) T {
 	if t, ok := v.(T); ok {
 		return t

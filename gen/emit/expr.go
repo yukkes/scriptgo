@@ -173,8 +173,16 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 			t = Dyn
 		}
 		cond := e.condition(ce.Condition)
-		a := e.coerce(e.expr(ce.WhenTrue), t, ce.WhenTrue)
-		b := e.coerce(e.expr(ce.WhenFalse), t, ce.WhenFalse)
+		ae := e.expr(ce.WhenTrue)
+		be := e.expr(ce.WhenFalse)
+		a := e.coerce(ae, t, ce.WhenTrue)
+		b := e.coerce(be, t, ce.WhenFalse)
+		if isPureSimpleGo(a) && isPureSimpleGo(b) {
+			if canInferIfType(a, b, ae.t, be.t, t) {
+				return expr{c: "rt.If(" + cond + ", " + a + ", " + b + ")", t: t}
+			}
+			return expr{c: "rt.If[" + t + "](" + cond + ", " + a + ", " + b + ")", t: t}
+		}
 		return expr{c: "func() " + t + " { if " + cond + " { return " + a + " }; return " + b + " }()", t: t}
 	case ast.IsCallExpression(n):
 		return e.call(n)
@@ -566,6 +574,12 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 	delete(e.inChain, n)
 	if test == "" {
 		// The object cannot be undefined: the chain reads as a plain access.
+		if bind == "" {
+			if inner.t == "" {
+				return inner
+			}
+			return expr{c: inner.c, t: orDyn(inner.t)}
+		}
 		if inner.t == "" {
 			return expr{c: "func() { " + bind + inner.c + " }()", t: ""}
 		}
@@ -603,6 +617,13 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 		// a?.b?.c: the inner chain's conditions, then this one on its value.
 		heads = append(append([]string(nil), innerParts.heads...), v+" := "+innerParts.keep+"; "+present)
 	}
+	if innerParts == nil && obj.t == Dyn && t == Dyn && ast.IsPropertyAccessExpression(n) && n.Expression() == object {
+		prefix := "return rt.GetProp(" + v + ", "
+		if strings.HasPrefix(body, prefix) && strings.HasSuffix(body, ")") {
+			key := body[len(prefix) : len(body)-1]
+			return expr{c: "rt.OptGetProp(" + obj.c + ", " + key + ")", t: Dyn}
+		}
+	}
 	e.lastLogical = &logicalParts{node: n, heads: heads, keep: keep, right: strings.TrimSpace(zero), t: t, zeroRight: true}
 	return expr{c: "func()" + ret + " { " + bind + "if " + test + " { return" + zero + " }; " + body + " }()", t: t}
 }
@@ -612,6 +633,62 @@ func orDyn(t string) string {
 		return Dyn
 	}
 	return t
+}
+
+// isPureSimpleGo reports whether a generated Go expression is guaranteed pure,
+// non-panicking, and O(1) to evaluate eagerly (literals, plain identifiers,
+// nil/rt.Undefined/rt.Null, zero rt.Opt[T]{}, and rt.Some of a pure value).
+func isPureSimpleGo(s string) bool {
+	if s == "" {
+		return false
+	}
+	switch s {
+	case "nil", "true", "false", "rt.Undefined", "rt.Null", "rt.Void{}":
+		return true
+	}
+	if isGoIdent(s) {
+		return true
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		if _, err := strconv.Unquote(s); err == nil {
+			return true
+		}
+	}
+	if (s[0] >= '0' && s[0] <= '9') || ((s[0] == '-' || s[0] == '+') && len(s) > 1 && s[1] >= '0' && s[1] <= '9') {
+		if _, err := strconv.ParseFloat(s, 64); err == nil {
+			return true
+		}
+	}
+	if strings.HasPrefix(s, "rt.Opt[") && strings.HasSuffix(s, "]{}") {
+		return true
+	}
+	if strings.HasPrefix(s, "rt.Some(") && strings.HasSuffix(s, ")") {
+		return isPureSimpleGo(s[len("rt.Some(") : len(s)-1])
+	}
+	if strings.HasPrefix(s, "rt.Some[") && strings.HasSuffix(s, ")") {
+		if idx := strings.Index(s, "]("); idx > 0 {
+			return isPureSimpleGo(s[idx+2 : len(s)-1])
+		}
+	}
+	return false
+}
+
+// canInferIfType reports whether Go can infer T in rt.If(cond, a, b) without
+// an explicit type argument [t].
+func canInferIfType(a, b, at, bt, t string) bool {
+	if t == Dyn || a == "nil" || b == "nil" || isBareIntLiteral(a) || isBareIntLiteral(b) {
+		return false
+	}
+	if t == "string" || t == "bool" || t == "float64" {
+		return true
+	}
+	if _, ok := isOptType(t); ok {
+		optExpr := func(code, exprT string) bool {
+			return exprT == t || strings.HasPrefix(code, "rt.Some(") || strings.HasPrefix(code, "rt.Some[") || code == t+"{}"
+		}
+		return optExpr(a, at) && optExpr(b, bt)
+	}
+	return at == t && bt == t
 }
 
 // maybeMissing translates an operand whose undefined-ness the program tests.
@@ -759,7 +836,7 @@ func (e *Emitter) rawDynRead(n *ast.Node) string {
 		arg := n.AsElementAccessExpression().ArgumentExpression
 		read = "rt.GetIndex(" + o + ", " + e.coerce(e.expr(arg), Dyn, arg) + ")"
 	} else {
-		read = "rt.GetProp(" + o + ", " + strconv.Quote(n.Name().Text()) + ")"
+		return "rt.OptGetProp(" + obj + ", " + strconv.Quote(n.Name().Text()) + ")"
 	}
 	return "func() rt.Value { " + o + " := " + obj + "; if rt.IsNullish(" + o + ") { return rt.Undefined }; return " + read + " }()"
 }

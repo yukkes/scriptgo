@@ -154,3 +154,34 @@ func TestDynConvFunc(t *testing.T) {
 		}
 	}
 }
+
+func TestIsPureSimpleGo(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{`"hello"`, true},
+		{`"a" + "b"`, false},
+		{`0.0`, true},
+		{`-1.5`, true},
+		{`42`, true},
+		{`true`, true},
+		{`nil`, true},
+		{`rt.Undefined`, true},
+		{`rt.Null`, true},
+		{`rt.Opt[string]{}`, true},
+		{`rt.Some("ok")`, true},
+		{`rt.Some[float64](0)`, true},
+		{`fallback`, true},
+		{`x.Field`, false},
+		{`fn()`, false},
+		{`rt.Some(fn())`, false},
+		{`rt.ToString(x)`, false},
+		{``, false},
+	}
+	for _, tc := range cases {
+		if got := isPureSimpleGo(tc.in); got != tc.want {
+			t.Errorf("isPureSimpleGo(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
