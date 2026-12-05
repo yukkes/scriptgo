@@ -148,3 +148,23 @@ function ident<T>(x: T): T { return x; }
 	const rules: any = { first: ident, second: (x: number) => x * 2 };
 	console.log("generic-value", rules.first(41), rules.second(2), typeof rules.first);
 }
+
+// `this` narrowed by an assertion function to a type the class does not declare.
+function assertIs<T>(_value: unknown): asserts _value is T {}
+type Mapper = { kind: 0; source: string } | { kind: 1; sources: string[] };
+class DebugMapper {
+	declare kind: number;
+	describe(): string {
+		assertIs<Mapper>(this);
+		switch (this.kind) {
+			case 0: return "simple " + this.source;
+			case 1: return "array " + this.sources.join("+");
+		}
+	}
+}
+{
+	const plain = new DebugMapper();
+	(plain as any).kind = 0;
+	(plain as any).source = "s";
+	console.log("narrowed-this", plain.describe());
+}

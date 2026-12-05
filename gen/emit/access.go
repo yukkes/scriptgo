@@ -429,6 +429,11 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 			}
 			return expr{c: "rt.GetProp(" + obj.c + ", " + strconv.Quote(name) + ")", t: Dyn}
 		}
+		if s != nil && !e.isLib(s) && len(s.Declarations) > 0 && !e.plan.external(s.Declarations[0]) && !e.isClassMember(s) {
+			// Not a member of a class (a property of the type the object is
+			// narrowed to, e.g. this after an assertion): dynamic.
+			return expr{c: "rt.GetProp(" + obj.c + ", " + strconv.Quote(name) + ")", t: Dyn}
+		}
 		return expr{c: obj.c + "." + goProp, t: t}
 	case hasPrefix(obj.t, "*rt.Record["):
 		return expr{c: obj.c + ".Get(" + strconv.Quote(name) + ")", t: obj.t[len("*rt.Record[") : len(obj.t)-1]}
@@ -765,4 +770,17 @@ func (p *Plan) readsArgc(fn *ast.Node) bool {
 	v := readsArgumentsLength(fn)
 	p.argcFns[fn] = v
 	return v
+}
+
+// isClassMember reports whether s is declared in a class (or class
+// expression), or by a constructor parameter property.
+func (e *Emitter) isClassMember(s *ast.Symbol) bool {
+	d := e.plan.declarationOf(s)
+	for d != nil && !ast.IsClassLike(d) {
+		if ast.IsSourceFile(d) || ast.IsInterfaceDeclaration(d) || ast.IsTypeLiteralNode(d) {
+			return false
+		}
+		d = d.Parent
+	}
+	return d != nil
 }
