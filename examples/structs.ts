@@ -86,3 +86,14 @@ class Ver {
 	}
 }
 console.log("static-init-order", Ver.zero.major, Ver.zero.minor, Ver.count);
+
+// A type alias naming a generic interface's instantiation is that interface:
+// a value passed between the two names stays one object.
+interface PrivEnv<TData, TEntry> { data: TData; identifiers?: Map<string, TEntry> }
+interface PrivInfo { kind: string }
+type ClassPrivEnv = PrivEnv<{ className: string }, PrivInfo>;
+let currentEnv: PrivEnv<{ className: string }, PrivInfo> | undefined;
+function getEnv(): ClassPrivEnv { currentEnv ??= { data: { className: "C" } }; return currentEnv; }
+function setPriv<D, E>(env: PrivEnv<D, E>, name: string, entry: E) { env.identifiers ??= new Map(); env.identifiers.set(name, entry); }
+setPriv(getEnv(), "#x", { kind: "field" });
+console.log("alias-of-interface", currentEnv?.identifiers?.get("#x")?.kind, getEnv() === currentEnv);

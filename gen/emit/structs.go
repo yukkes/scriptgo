@@ -248,7 +248,20 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 	// instantiation: one type, one set of methods, whatever the type arguments.
 	var namedSym *ast.Symbol
 	generic := false
-	if al := t.Alias(); al != nil && al.Symbol() != nil && !m.isLib(al.Symbol()) {
+	// A type alias that only names an instantiation of a program interface
+	// (type Env = Environment<A, B>) is that interface: one struct, so a
+	// value converted between the two names stays one object.
+	aliasOfInterface := false
+	if al := t.Alias(); al != nil && al.Symbol() != nil {
+		if d := p.declarationOf(al.Symbol()); d != nil && ast.IsTypeAliasDeclaration(d) && d.Type() != nil && ast.IsTypeReferenceNode(d.Type()) {
+			if s := t.Symbol(); s != nil && !m.isLib(s) {
+				if id := p.declarationOf(s); id != nil && ast.IsInterfaceDeclaration(id) && p.byFile[ast.GetSourceFileOfNode(id)] != nil {
+					aliasOfInterface = true
+				}
+			}
+		}
+	}
+	if al := t.Alias(); !aliasOfInterface && al != nil && al.Symbol() != nil && !m.isLib(al.Symbol()) {
 		if d := p.declarationOf(al.Symbol()); d != nil && ast.IsTypeAliasDeclaration(d) && p.byFile[ast.GetSourceFileOfNode(d)] != nil {
 			namedSym = al.Symbol()
 			generic = len(d.TypeParameters()) > 0
