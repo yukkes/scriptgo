@@ -1121,7 +1121,7 @@ func (e *Emitter) typedArguments(args []*ast.Node, paramTypes []string, sig *che
 					continue
 				}
 			}
-			out = append(out, e.coerce(e.expr(args[i]), pt, args[i]))
+			out = append(out, e.argExpr(args[i], pt))
 			continue
 		}
 		if inner, ok := isOptType(pt); ok {
@@ -1168,7 +1168,7 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 			if t == "" {
 				t = Dyn
 			}
-			out = append(out, e.coerce(e.expr(args[i]), t, args[i]))
+			out = append(out, e.argExpr(args[i], t))
 			continue
 		}
 		pd := decl.AsParameterDeclaration()
@@ -1215,7 +1215,7 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 				}
 				out = append(out, e.coerce(e.expr(args[i]), optT, args[i]))
 			} else {
-				out = append(out, e.coerce(e.expr(args[i]), t, args[i]))
+				out = append(out, e.argExpr(args[i], t))
 			}
 			continue
 		}
@@ -1378,6 +1378,27 @@ func (p *Plan) callerSafeDefault(n *ast.Node) bool {
 	}
 	visit(n)
 	return safe
+}
+
+// argExpr emits call argument arg coerced to want. When arg is a function
+// literal targeting a non-variadic Go function type, it emits the literal
+// directly with the target signature instead of wrapping it in adaptFunc.
+func (e *Emitter) argExpr(arg *ast.Node, want string) string {
+	inner := arg
+	for ast.IsParenthesizedExpression(inner) {
+		inner = inner.Expression()
+	}
+	if ast.IsArrowFunction(inner) || ast.IsFunctionExpression(inner) {
+		if toP, toR, ok := parseGoFuncSig(want); ok {
+			variadic := len(toP) > 0 && strings.HasPrefix(toP[len(toP)-1], "...")
+			isAsync := ast.HasSyntacticModifier(inner, ast.ModifierFlagsAsync)
+			retCompatible := !isGeneratorNode(inner) && (!isAsync || toR == "" || toR == Dyn || strings.HasPrefix(toR, "*rt.Promise["))
+			if !variadic && retCompatible {
+				return e.callback(inner, toP, toR)
+			}
+		}
+	}
+	return e.coerce(e.expr(arg), want, arg)
 }
 
 func (e *Emitter) callback(arg *ast.Node, paramTypes []string, retType string) string {

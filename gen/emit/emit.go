@@ -84,7 +84,8 @@ type Emitter struct {
 	// callback when it is not the target's own type.
 	storeT string
 	// objThis names the variable holding an object literal whose methods use this.
-	objThis      map[*ast.Node]string
+	objThis           map[*ast.Node]string
+	paramTypeOverride map[*ast.Node]string
 	refs         map[*ast.Symbol]int
 	topLevel     map[*ast.Symbol]bool
 	returnType   []string
@@ -933,6 +934,12 @@ func (e *Emitter) emitFuncBody(n, body *ast.Node, sig signature) {
 	inner := Dyn
 	if strings.HasPrefix(sig.ret, "*rt.Promise[") && strings.HasSuffix(sig.ret, "]") {
 		inner = sig.ret[len("*rt.Promise[") : len(sig.ret)-1]
+	} else if sig.ret == Dyn {
+		if tsSig := e.c.GetSignatureFromDeclaration(n); tsSig != nil {
+			if origRet := e.m.goType(e.c.GetReturnTypeOfSignature(tsSig)); origRet == "*rt.Promise[rt.Void]" {
+				inner = "rt.Void"
+			}
+		}
 	}
 	e.indent++
 	// Called where a void callback is expected, the promise is dropped.

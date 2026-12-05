@@ -537,8 +537,49 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 	}
 	isAsync := ast.HasSyntacticModifier(n, ast.ModifierFlagsAsync)
 	sig := e.signature(n)
+	origRet := sig.ret
 	if len(wantRet) > 0 {
 		sig.ret = wantRet[0]
+	}
+	var overriddenParams []*ast.Node
+	if padTypes != nil {
+		nParams := n.Parameters()
+		rebuilt := false
+		for i := 0; i < len(nParams) && i < len(padTypes) && i < len(sig.types); i++ {
+			if padTypes[i] != "func(...rt.Value)" || sig.types[i] == "func(...rt.Value)" || !hasPrefix(sig.types[i], "func(") {
+				continue
+			}
+			p := nParams[i]
+			pd := p.AsParameterDeclaration()
+			if ast.IsBindingPattern(p.Name()) || pd.DotDotDotToken != nil || pd.Initializer != nil {
+				continue
+			}
+			sig.types[i] = "func(...rt.Value)"
+			if e.paramTypeOverride == nil {
+				e.paramTypeOverride = map[*ast.Node]string{}
+			}
+			e.paramTypeOverride[p] = "func(...rt.Value)"
+			overriddenParams = append(overriddenParams, p)
+			rebuilt = true
+		}
+		if rebuilt {
+			parts := make([]string, len(sig.names))
+			for i := range sig.names {
+				if strings.HasPrefix(sig.types[i], "...") {
+					parts[i] = sig.names[i] + "_rest " + sig.types[i]
+				} else {
+					parts[i] = sig.names[i] + " " + sig.types[i]
+				}
+			}
+			sig.params = strings.Join(parts, ", ")
+		}
+	}
+	if len(overriddenParams) > 0 {
+		defer func() {
+			for _, p := range overriddenParams {
+				delete(e.paramTypeOverride, p)
+			}
+		}()
 	}
 	params, types := sig.params, append([]string(nil), sig.types...)
 	if padTypes != nil {
@@ -562,6 +603,8 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 			inner := Dyn
 			if hasPrefix(sig.ret, "*rt.Promise[") && strings.HasSuffix(sig.ret, "]") {
 				inner = sig.ret[len("*rt.Promise[") : len(sig.ret)-1]
+			} else if sig.ret == Dyn && origRet == "*rt.Promise[rt.Void]" {
+				inner = "rt.Void"
 			}
 			e.indent++
 			e.paramPrologue(sig)

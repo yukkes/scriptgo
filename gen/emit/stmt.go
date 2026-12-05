@@ -394,6 +394,17 @@ func (e *Emitter) ifStatementCond(n *ast.Node, prefix, cond string) {
 	switch other := is.ElseStatement; {
 	case other == nil:
 		e.line("}")
+	case prefix == "" && stmtAlwaysExits(is.ThenStatement) && canFlattenElse(other):
+		e.line("}")
+		if ast.IsIfStatement(other) {
+			e.ifStatement(other, "")
+		} else if ast.IsBlock(other) {
+			for _, s := range other.AsBlock().Statements.Nodes {
+				e.statement(s)
+			}
+		} else {
+			e.statement(other)
+		}
 	case ast.IsIfStatement(other):
 		e.ifStatement(other, "} else ")
 	default:
@@ -401,6 +412,52 @@ func (e *Emitter) ifStatementCond(n *ast.Node, prefix, cond string) {
 		e.body(other)
 		e.line("}")
 	}
+}
+
+func stmtAlwaysExits(n *ast.Node) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Kind {
+	case ast.KindReturnStatement, ast.KindThrowStatement, ast.KindBreakStatement, ast.KindContinueStatement:
+		return true
+	case ast.KindBlock:
+		stmts := n.AsBlock().Statements.Nodes
+		for i := len(stmts) - 1; i >= 0; i-- {
+			if stmts[i].Kind == ast.KindEmptyStatement {
+				continue
+			}
+			return stmtAlwaysExits(stmts[i])
+		}
+		return false
+	case ast.KindIfStatement:
+		is := n.AsIfStatement()
+		return is.ElseStatement != nil && stmtAlwaysExits(is.ThenStatement) && stmtAlwaysExits(is.ElseStatement)
+	}
+	return false
+}
+
+func canFlattenElse(n *ast.Node) bool {
+	if n == nil {
+		return false
+	}
+	if ast.IsIfStatement(n) {
+		return true
+	}
+	if ast.IsBlock(n) {
+		for _, s := range n.AsBlock().Statements.Nodes {
+			switch s.Kind {
+			case ast.KindVariableStatement, ast.KindFunctionDeclaration, ast.KindClassDeclaration:
+				return false
+			}
+		}
+		return true
+	}
+	switch n.Kind {
+	case ast.KindVariableStatement, ast.KindFunctionDeclaration, ast.KindClassDeclaration:
+		return false
+	}
+	return true
 }
 
 func (e *Emitter) forStatement(n *ast.Node) {
@@ -483,7 +540,7 @@ func (e *Emitter) canRangeForOf(exprNode, body *ast.Node) bool {
 				}
 			}
 			rtRecv := e.m.goType(e.typeOf(recv))
-			if rtRecv == "string" && m == "split" {
+			if rtRecv == "string" && (m == "split" || m == "matchAll") {
 				return true
 			}
 			if hasPrefix(rtRecv, "*rt.Array[") {
@@ -1224,7 +1281,7 @@ func (e *Emitter) simpleStatement(x *ast.Node) string {
 			if op == ast.KindMinusMinusToken {
 				delta = "-"
 			}
-			return e.store(operand, func(cur string) string {
+			stmt := e.store(operand, func(cur string) string {
 				t := e.lvalueType(operand)
 				if e.storeT != "" {
 					t = e.storeT
@@ -1240,6 +1297,13 @@ func (e *Emitter) simpleStatement(x *ast.Node) string {
 				res := "rt.ToNumber(" + e.coerce(expr{c: cur, t: t}, Dyn, operand) + ") " + delta + " 1"
 				return e.coerce(expr{c: res, t: "float64"}, t, operand)
 			})
+			if lhs, rhs, ok := strings.Cut(stmt, " = "); ok && !strings.ContainsAny(lhs, " ;()") && rhs == lhs+" "+delta+" 1" {
+				if delta == "+" {
+					return lhs + "++"
+				}
+				return lhs + "--"
+			}
+			return stmt
 		}
 	}
 	if x.Kind == ast.KindDeleteExpression {

@@ -203,6 +203,21 @@ func IterOf[T any](s asyncIterable[T]) *AsyncGenerator[T] {
 	return IterFrom(s.AsyncIterator(), Value(s))
 }
 
+// AsAsyncGenerator unboxes a dynamic Value into *AsyncGenerator[T], adapting
+// any asyncIterable[T] via IterOf so the original object stays reachable.
+func AsAsyncGenerator[T any](v Value) *AsyncGenerator[T] {
+	if v == nil || v == Undefined || v == Null {
+		return nil
+	}
+	if g, ok := v.(*AsyncGenerator[T]); ok {
+		return g
+	}
+	if it, ok := v.(asyncIterable[T]); ok {
+		return IterOf[T](it)
+	}
+	return As[*AsyncGenerator[T]](v)
+}
+
 // IterFrom is g, the async iterator of src, remembering src for members
 // the iterator does not have.
 func IterFrom[T any](g *AsyncGenerator[T], src Value) *AsyncGenerator[T] {

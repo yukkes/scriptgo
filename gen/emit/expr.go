@@ -405,6 +405,9 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		if (ast.IsVariableDeclaration(d) || ast.IsParameterDeclaration(d) || ast.IsBindingElement(d)) && ast.IsIdentifier(d.Name()) {
 			// The Go variable keeps its declared type; narrowing does not change it.
 			declT := e.m.goType(e.c.GetTypeAtLocation(d.Name()))
+			if ov, ok := e.paramTypeOverride[d]; ok {
+				declT = ov
+			}
 			if isProxyVariable(d) || e.castWriteLocal(d) {
 				declT = Dyn
 			}

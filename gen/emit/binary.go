@@ -235,7 +235,13 @@ func (e *Emitter) binary(n *ast.Node) expr {
 			}
 		}
 	}
-	return expr{c: e.binaryCode(op, left, right, be.Left, be.Right, n), t: binaryResultType(op, left, right)}
+	resT := binaryResultType(op, left, right)
+	if op == "+" && resT == Dyn && e.m.isNumber(e.typeOf(be.Left)) && e.m.isNumber(e.typeOf(be.Right)) {
+		resT = "float64"
+	} else if op == "+" && resT == Dyn && (e.m.isString(e.typeOf(be.Left)) || e.m.isString(e.typeOf(be.Right))) {
+		resT = "string"
+	}
+	return expr{c: e.binaryCode(op, left, right, be.Left, be.Right, n), t: resT}
 }
 
 // concatCode is the Go for concatenating string code parts. Where two parts
@@ -371,6 +377,35 @@ func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) s
 		}
 		if other != nil && loose {
 			return bang + "rt.IsNullish(" + other.c + ")"
+		}
+		isActualDyn := func(x expr, node *ast.Node) bool {
+			if x.t != Dyn {
+				return false
+			}
+			node = ast.SkipParentheses(node)
+			if ast.IsPropertyAccessExpression(node) {
+				recvT := e.m.goType(e.typeOf(node.Expression()))
+				if e.plan.isBoundType(recvT) != nil && !isWorkspaceType(recvT) {
+					return false
+				}
+			}
+			return true
+		}
+		if other != nil && !loose {
+			if isUndefinedLiteral(ln) || isUndefinedLiteral(rn) {
+				return bang + "rt.IsUndefined(" + other.c + ")"
+			}
+			otherNode := ln
+			if isNullishLit(ln) {
+				otherNode = rn
+			}
+			if isActualDyn(*other, otherNode) {
+				return other.c + " " + eq + " rt.Null"
+			}
+		}
+		if !loose && ((isActualDyn(left, ln) && (right.t == "string" || right.t == "bool")) ||
+			(isActualDyn(right, rn) && (left.t == "string" || left.t == "bool"))) {
+			return left.c + " " + eq + " " + right.c
 		}
 		if left.t == right.t && left.t != Dyn && left.t != "" && !hasPrefix(left.t, "func(") && !hasPrefix(left.t, "*rt.Record[") {
 			// (records compare through rt.StrictEquals: two records made

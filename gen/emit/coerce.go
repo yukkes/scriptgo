@@ -280,6 +280,10 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			valT := want[len("*rt.Record[") : len(want)-1]
 			return "rt.RecordFromDyn(" + x.c + ", " + dynConvFunc(e.coerce(expr{c: "_v", t: Dyn}, valT, n), valT) + ")"
 		}
+		if hasPrefix(want, "*rt.AsyncGenerator[") {
+			el := want[len("*rt.AsyncGenerator[") : len(want)-1]
+			return "rt.AsAsyncGenerator[" + el + "](" + x.c + ")"
+		}
 		if nilable(want) || e.isTypeParamName(want) {
 			// (a type parameter: the value converted to its type argument,
 			// a struct from a plain object)
