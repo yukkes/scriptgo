@@ -213,3 +213,19 @@ function changed<K, V>(names: readonly K[], fresh: readonly V[], old: (name: K) 
 	const cache = new Map<string, { v: number }>([["a", { v: 1 }]]);
 	console.log("generic-erased-cb", changed(["a"], [{ v: 1 }], n => cache.get(n), (x, y) => x.v === y.v), changed(["b"], [{ v: 1 }], n => cache.get(n), (x, y) => x.v === y.v));
 }
+
+// Type arguments Go cannot infer: none given, or only in an omitted argument.
+function makeQueue<T>(items?: readonly T[]): { push(x: T): void; size(): number } {
+	const q: T[] = items ? [...items] : [];
+	return { push: x => { q.push(x); }, size: () => q.length };
+}
+function pollAll<T extends { name: string }>(queue: (T | undefined)[], onEach?: (item: T, i: number) => void): number {
+	let n = 0;
+	queue.forEach((it, i) => { if (it) { n++; onEach?.(it, i); } });
+	return n;
+}
+{
+	const q = makeQueue<string>();
+	q.push("a");
+	console.log("explicit-targs", q.size(), pollAll([{ name: "x" }, undefined]), pollAll([{ name: "y" }], (it, i) => console.log("each", it.name, i)));
+}

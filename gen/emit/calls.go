@@ -469,7 +469,11 @@ func (e *Emitter) call(n *ast.Node) expr {
 				// An erased generic function, as when called by its name.
 				return expr{c: fn.c + "(" + e.typedArguments(args, e.erasedSignature(d).types, sig, n) + ")", t: retType(sig, fn.t)}
 			}
-			return expr{c: fn.c + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, fn.t)}
+			fc := fn.c
+			if isGoIdent(fc) {
+				fc += e.explicitTypeArgs(sig, args, n)
+			}
+			return expr{c: fc + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, fn.t)}
 		}
 		if x, ok := e.boundCall(callee, args, n, retType); ok {
 			return x
@@ -853,7 +857,11 @@ func (e *Emitter) call(n *ast.Node) expr {
 		if d := e.implOrDecl(sig.Declaration()); isFnDecl && d != nil && len(d.TypeParameters()) > 0 && !e.keepsGoGenerics(d) {
 			return expr{c: target.c + "(" + e.typedArguments(args, e.erasedSignature(d).types, sig, n) + ")", t: retType(sig, target.t)}
 		}
-		return expr{c: target.c + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, target.t)}
+		callee := target.c
+		if isGoIdent(callee) {
+			callee += e.explicitTypeArgs(sig, args, n)
+		}
+		return expr{c: callee + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, target.t)}
 	}
 	target := e.expr(callee)
 	if hasPrefix(target.t, "func(") {
@@ -2234,4 +2242,100 @@ func (e *Emitter) goGenericParamFixed(decl *ast.Node) (string, bool) {
 		return "", false
 	}
 	return generic, true
+}
+
+// explicitTypeArgs is "[A, B]" for a call of a Go generic function when Go
+// could not infer every type parameter from the arguments given (one is only
+// in an omitted or undefined argument, or there are none): those the given
+// arguments bind, the call's explicit type arguments, else rt.Value. "" when
+// Go infers them.
+func (e *Emitter) explicitTypeArgs(resolved *checker.Signature, args []*ast.Node, n *ast.Node) string {
+	if resolved == nil || resolved.Declaration() == nil {
+		return ""
+	}
+	fn := e.implOrDecl(resolved.Declaration())
+	if fn == nil || !ast.IsFunctionDeclaration(fn) || fn.Body() == nil || !e.keepsGoGenerics(fn) {
+		return ""
+	}
+	impl := e.c.GetSignatureFromDeclaration(fn)
+	if impl == nil {
+		return ""
+	}
+	tpNodes := fn.TypeParameters()
+	tps := map[string]bool{}
+	for _, tp := range tpNodes {
+		tps[GoName(tp.Name().Text())] = true
+	}
+	rps := resolved.Parameters()
+	callTypes := map[int]string{}
+	for i, rp := range rps {
+		callTypes[i] = e.m.goType(e.c.GetTypeOfSymbol(rp))
+	}
+	savedErase := e.m.eraseTypeParams
+	e.m.eraseTypeParams = false
+	pop := e.pushTypeParams(fn)
+	bind := map[string]string{}
+	for i, param := range impl.Parameters() {
+		decl := param.ValueDeclaration
+		if i >= len(args) || i >= len(rps) || decl == nil || !ast.IsParameterDeclaration(decl) {
+			break
+		}
+		if ast.IsSpreadElement(args[i]) || decl.AsParameterDeclaration().DotDotDotToken != nil {
+			// (a rest parameter's arguments bind what they bind)
+			pop()
+			e.m.eraseTypeParams = savedErase
+			return ""
+		}
+		if isUndefinedLiteral(args[i]) || args[i].Kind == ast.KindNullKeyword {
+			continue
+		}
+		generic := e.paramType(decl)
+		if !mentionsAny(generic, tps) {
+			continue
+		}
+		trial := map[string]string{}
+		for k, v := range bind {
+			trial[k] = v
+		}
+		if it := callTypes[i]; it != "" && unifyGoTypes(generic, it, tps, trial) {
+			bind = trial
+		} else {
+			// Go infers from this argument as it can.
+			for tp := range tps {
+				if containsGoIdent(generic, tp) {
+					if _, ok := bind[tp]; !ok {
+						bind[tp] = ""
+					}
+				}
+			}
+		}
+	}
+	pop()
+	e.m.eraseTypeParams = savedErase
+	missing := false
+	for tp := range tps {
+		if _, ok := bind[tp]; !ok {
+			missing = true
+		}
+	}
+	if !missing {
+		return ""
+	}
+	var explicit []*ast.Node
+	if n != nil && ast.IsCallExpression(n) && n.AsCallExpression().TypeArguments != nil {
+		explicit = n.AsCallExpression().TypeArguments.Nodes
+	}
+	var out []string
+	for i, tp := range tpNodes {
+		name := GoName(tp.Name().Text())
+		v := bind[name]
+		if v == "" && i < len(explicit) {
+			v = e.m.goType(e.c.GetTypeFromTypeNode(explicit[i]))
+		}
+		if v == "" {
+			v = Dyn
+		}
+		out = append(out, v)
+	}
+	return "[" + strings.Join(out, ", ") + "]"
 }
