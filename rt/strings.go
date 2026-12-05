@@ -62,7 +62,15 @@ func strInfoOf(s string) *strInfo {
 
 // StrLen is the length property of a string.
 func StrLen(s string) float64 {
-	if isASCII(s) {
+	if len(s) >= strCacheMin {
+		// A long string's units are cached: no rescan per read.
+		if c := strInfoOf(s); c.ascii {
+			return float64(len(s))
+		} else {
+			return float64(len(c.u))
+		}
+	}
+	if scanASCII(s) {
 		return float64(len(s))
 	}
 	n := 0
