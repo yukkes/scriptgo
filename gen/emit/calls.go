@@ -443,7 +443,26 @@ func (e *Emitter) call(n *ast.Node) expr {
 						// the type arguments the call's overload binds.
 						if isig := e.c.GetSignatureFromDeclaration(d); isig != nil {
 							if _, bind := e.overloadBinding(sig, isig); bind != nil {
+								// (a type parameter the overload does not have
+								// is rt.Value, as Go instantiates it)
+								for _, tp := range d.TypeParameters() {
+									if _, ok := bind[GoName(tp.Name().Text())]; !ok {
+										bind[GoName(tp.Name().Text())] = Dyn
+									}
+								}
 								if r, ok := substGoTypeParams(declRet, d, bind); ok {
+									return r
+								}
+							} else {
+								// The overload does not instantiate the
+								// implementation consistently: the arguments
+								// are passed erased, and Go instantiates every
+								// type parameter as rt.Value.
+								all := map[string]string{}
+								for _, tp := range d.TypeParameters() {
+									all[GoName(tp.Name().Text())] = Dyn
+								}
+								if r, ok := substGoTypeParams(declRet, d, all); ok {
 									return r
 								}
 							}
@@ -815,6 +834,10 @@ func (e *Emitter) call(n *ast.Node) expr {
 		target := e.expr(callee)
 		if target.t == Dyn && !e.calleeIsFunctionDecl(callee, target) {
 			return expr{c: "rt.CallDynamic(" + target.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+		}
+		if e.isTypeParamName(target.t) {
+			// A value of a type parameter constrained to functions.
+			return expr{c: "rt.CallDynamic(rt.Value(" + target.c + ")" + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 		}
 		if target.t == "func(rt.Value)" && len(args) == 0 {
 			return expr{c: target.c + "(rt.Undefined)", t: ""}
