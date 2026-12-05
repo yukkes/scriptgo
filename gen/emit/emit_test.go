@@ -185,3 +185,41 @@ func TestIsPureSimpleGo(t *testing.T) {
 		}
 	}
 }
+
+func TestContainsIdent(t *testing.T) {
+	cases := []struct {
+		code, ident string
+		want        bool
+	}{
+		{`rt.OptFrom[string](rt.OptGetProp(x, "o"))`, "o", false},
+		{`o1.N + 5.0`, "o1", true},
+		{`o10.N + 5.0`, "o1", false},
+		{`rt.GetProp(o, "k")`, "o", true},
+		{`rt.GetProp(x, "o")`, "o", false},
+		{`arr.At(i1)*2`, "i1", true},
+	}
+	for _, tc := range cases {
+		if got := containsIdent(tc.code, tc.ident); got != tc.want {
+			t.Errorf("containsIdent(%q, %q) = %v, want %v", tc.code, tc.ident, got, tc.want)
+		}
+	}
+}
+
+func TestIsSimpleSelector(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"arr", true},
+		{"this.Field", true},
+		{"a.b.c", true},
+		{"getO()", false},
+		{"arr.At(0)", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := isSimpleSelector(tc.in); got != tc.want {
+			t.Errorf("isSimpleSelector(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}

@@ -403,9 +403,19 @@ func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) s
 				return other.c + " " + eq + " rt.Null"
 			}
 		}
-		if !loose && ((isActualDyn(left, ln) && (right.t == "string" || right.t == "bool")) ||
-			(isActualDyn(right, rn) && (left.t == "string" || left.t == "bool"))) {
-			return left.c + " " + eq + " " + right.c
+		if !loose {
+			if isActualDyn(left, ln) && right.t == "string" {
+				return bang + "rt.StrEq(" + left.c + ", " + right.c + ")"
+			}
+			if isActualDyn(right, rn) && left.t == "string" {
+				return bang + "rt.StrEq(" + right.c + ", " + left.c + ")"
+			}
+			if isActualDyn(left, ln) && right.t == "bool" {
+				return bang + "rt.BoolEq(" + left.c + ", " + right.c + ")"
+			}
+			if isActualDyn(right, rn) && left.t == "bool" {
+				return bang + "rt.BoolEq(" + right.c + ", " + left.c + ")"
+			}
 		}
 		if left.t == right.t && left.t != Dyn && left.t != "" && !hasPrefix(left.t, "func(") && !hasPrefix(left.t, "*rt.Record[") {
 			// (records compare through rt.StrictEquals: two records made

@@ -100,6 +100,10 @@ func privateGoName(text string) string {
 func (e *Emitter) staticFields(n *ast.Node) []field {
 	var out []field
 	for _, member := range n.Members() {
+		if member.Kind == ast.KindClassStaticBlockDeclaration {
+			e.fail(member, "class static block")
+			continue
+		}
 		if !ast.IsPropertyDeclaration(member) || !ast.HasSyntacticModifier(member, ast.ModifierFlagsStatic) {
 			continue
 		}

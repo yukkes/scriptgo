@@ -81,7 +81,11 @@ func (e *Emitter) statement(n *ast.Node) {
 		e.localFunction(n)
 	case ast.IsClassDeclaration(n):
 		e.localClassDeclaration(n)
-	case n.Kind == ast.KindEmptyStatement, ast.IsInterfaceDeclaration(n), ast.IsTypeAliasDeclaration(n), n.Kind == ast.KindModuleDeclaration:
+	case n.Kind == ast.KindEmptyStatement, ast.IsInterfaceDeclaration(n), ast.IsTypeAliasDeclaration(n):
+	case n.Kind == ast.KindModuleDeclaration:
+		if isInstantiatedModule(n) {
+			e.fail(n, "namespace with runtime values")
+		}
 	case ast.IsImportDeclaration(n):
 		e.fail(n, "import")
 	case ast.IsExportDeclaration(n) || ast.IsExportAssignment(n):
@@ -1508,25 +1512,35 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 		// struct copy the assertion would make.
 		if inner := skipAssertions(target.Expression()); inner != target.Expression() {
 			if in := e.expr(inner); in.t == Dyn {
-				return "rt.SetProp(" + in.c + ", " + strconv.Quote(prop) + ", " + e.withStoreT(Dyn, value)("rt.GetProp("+in.c+", "+strconv.Quote(prop)+")") + ")"
+				return e.storePropOnce(in.c, func(o string) (string, string) {
+					return "rt.SetProp(" + o + ", " + strconv.Quote(prop) + ", ", "rt.GetProp(" + o + ", " + strconv.Quote(prop) + ")"
+				}, ")", e.withStoreT(Dyn, value))
 			}
 		}
 		if st := e.plan.structOf(obj.t); st != nil {
 			if f, ok := st.fieldMap[prop]; ok {
-				fieldRef := obj.c + "." + f.goName
-				return fieldRef + " = " + e.withStoreT(f.typ, value)(fieldRef)
+				return e.storePropOnce(obj.c, func(o string) (string, string) {
+					ref := o + "." + f.goName
+					return ref + " = ", ref
+				}, "", e.withStoreT(f.typ, value))
 			}
 		}
 		if obj.t == "*node_url.URL" {
 			// A URL property setter updates href and the other parts.
-			return obj.c + ".Set(" + strconv.Quote(prop) + ", " + e.withStoreT("string", value)(obj.c+"."+GoExportName(prop)) + ")"
+			return e.storePropOnce(obj.c, func(o string) (string, string) {
+				return o + ".Set(" + strconv.Quote(prop) + ", ", o + "." + GoExportName(prop)
+			}, ")", e.withStoreT("string", value))
 		}
 		if spec := e.plan.isBoundType(obj.t); spec != nil && spec.dynMember[prop] {
-			return "rt.SetProp(" + obj.c + ", " + strconv.Quote(prop) + ", " + e.withStoreT(Dyn, value)("rt.GetProp("+obj.c+", "+strconv.Quote(prop)+")") + ")"
+			return e.storePropOnce(obj.c, func(o string) (string, string) {
+				return "rt.SetProp(" + o + ", " + strconv.Quote(prop) + ", ", "rt.GetProp(" + o + ", " + strconv.Quote(prop) + ")"
+			}, ")", e.withStoreT(Dyn, value))
 		}
 		if e.plan.isBoundType(obj.t) != nil && !isWorkspaceType(obj.t) {
-			fieldRef := obj.c + "." + GoExportName(prop)
-			return fieldRef + " = " + value(fieldRef)
+			return e.storePropOnce(obj.c, func(o string) (string, string) {
+				ref := o + "." + GoExportName(prop)
+				return ref + " = ", ref
+			}, "", value)
 		}
 		if isClassPointer(obj.t) || isClassInterface(obj.t) {
 			goProp := e.memberPropGoName(target.Name())
@@ -1541,49 +1555,65 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 					priv := privateGoName(target.Name().Text())
 					setName, getName = "Set_"+priv, "Get_"+priv
 				}
-				return recv + "." + setName + "(" + value(recv+"."+getName+"()") + ")"
+				return e.storePropOnce(recv, func(o string) (string, string) {
+					return o + "." + setName + "(", o + "." + getName + "()"
+				}, ")", value)
 			}
-			f := obj.c + "." + goProp
+			asSuffix := ""
 			if isClassInterface(obj.t) {
-				f = obj.c + e.asMethod(e.declaringClass(s)) + "." + goProp
+				asSuffix = e.asMethod(e.declaringClass(s))
 			}
 			fieldT := ""
 			if s != nil && s.ValueDeclaration != nil && (ast.IsPropertyDeclaration(s.ValueDeclaration) || ast.IsParameterDeclaration(s.ValueDeclaration)) {
 				fieldT = e.m.goType(e.c.GetTypeAtLocation(s.ValueDeclaration.Name()))
 			}
+			valFn := value
 			if fieldT != "" {
-				return f + " = " + e.withStoreT(fieldT, value)(f)
+				valFn = e.withStoreT(fieldT, value)
 			}
-			return f + " = " + value(f)
+			return e.storePropOnce(obj.c, func(o string) (string, string) {
+				ref := o + asSuffix + "." + goProp
+				return ref + " = ", ref
+			}, "", valFn)
 		}
 		if strings.HasPrefix(obj.t, "*rt.Record[") {
 			key := strconv.Quote(prop)
-			return obj.c + ".Set(" + key + ", " + value(obj.c+".Get("+key+")") + ")"
+			return e.storePropOnce(obj.c, func(o string) (string, string) {
+				return o + ".Set(" + key + ", ", o + ".Get(" + key + ")"
+			}, ")", value)
 		}
 		if strings.HasPrefix(obj.t, "*rt.Array[") && prop == "length" {
-			return obj.c + ".SetLength(" + value(obj.c+".Length()") + ")"
+			return e.storePropOnce(obj.c, func(o string) (string, string) {
+				return o + ".SetLength(", o + ".Length()"
+			}, ")", value)
 		}
 		if obj.t == "*rt.RegExp" && prop == "lastIndex" {
-			return obj.c + ".LastIndex = " + value(obj.c+".LastIndex")
+			return e.storePropOnce(obj.c, func(o string) (string, string) {
+				return o + ".LastIndex = ", o + ".LastIndex"
+			}, "", value)
 		}
 		if obj.t == "*rt.Error" {
 			switch prop {
 			case "name":
-				return obj.c + ".Name = " + value(obj.c+".Name")
+				return e.storePropOnce(obj.c, func(o string) (string, string) { return o + ".Name = ", o + ".Name" }, "", value)
 			case "message":
-				return obj.c + ".Message = " + value(obj.c+".Message")
+				return e.storePropOnce(obj.c, func(o string) (string, string) { return o + ".Message = ", o + ".Message" }, "", value)
 			case "stack":
-				return obj.c + ".Stack = " + value(obj.c+".Stack")
+				return e.storePropOnce(obj.c, func(o string) (string, string) { return o + ".Stack = ", o + ".Stack" }, "", value)
 			case "cause":
-				return obj.c + ".Cause = " + value(obj.c+".Cause")
+				return e.storePropOnce(obj.c, func(o string) (string, string) { return o + ".Cause = ", o + ".Cause" }, "", value)
 			case "code":
-				return obj.c + ".Code = " + value(obj.c+".Code")
+				return e.storePropOnce(obj.c, func(o string) (string, string) { return o + ".Code = ", o + ".Code" }, "", value)
 			default:
-				return "rt.SetProp(" + obj.c + ", " + strconv.Quote(prop) + ", " + e.withStoreT(Dyn, value)("rt.GetProp("+obj.c+", "+strconv.Quote(prop)+")") + ")"
+				return e.storePropOnce(obj.c, func(o string) (string, string) {
+					return "rt.SetProp(" + o + ", " + strconv.Quote(prop) + ", ", "rt.GetProp(" + o + ", " + strconv.Quote(prop) + ")"
+				}, ")", e.withStoreT(Dyn, value))
 			}
 		}
 		if obj.t == Dyn || e.plan.unionOf(obj.t) != nil || e.isTypeParamName(obj.t) {
-			return "rt.SetProp(" + obj.c + ", \"" + prop + "\", " + e.withStoreT(Dyn, value)("rt.GetProp("+obj.c+", \""+prop+"\")") + ")"
+			return e.storePropOnce(obj.c, func(o string) (string, string) {
+				return "rt.SetProp(" + o + ", " + strconv.Quote(prop) + ", ", "rt.GetProp(" + o + ", " + strconv.Quote(prop) + ")"
+			}, ")", e.withStoreT(Dyn, value))
 		}
 		e.fail(target, "property assignment on "+obj.t)
 	case ast.IsElementAccessExpression(target):
@@ -1591,27 +1621,134 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 		if strings.HasPrefix(obj.t, "*rt.Record[") {
 			arg := target.AsElementAccessExpression().ArgumentExpression
 			key := e.coerce(e.expr(arg), "string", arg)
-			return obj.c + ".Set(" + key + ", " + value(obj.c+".Get("+key+")") + ")"
+			return e.storeElemOnce(obj.c, key, func(o, k string) (string, string) {
+				return o + ".Set(" + k + ", ", o + ".Get(" + k + ")"
+			}, ")", value)
 		}
 		if obj.t == "*rt.Bytes" || obj.t == "*rt.Float32Array" || obj.t == "*rt.Int32Array" || obj.t == "*rt.Uint16Array" {
 			arg := target.AsElementAccessExpression().ArgumentExpression
 			index := e.coerce(e.expr(arg), "float64", arg)
-			return obj.c + ".Set(" + index + ", " + value(obj.c+".At("+index+")") + ")"
+			return e.storeElemOnce(obj.c, index, func(o, k string) (string, string) {
+				return o + ".Set(" + k + ", ", o + ".At(" + k + ")"
+			}, ")", value)
 		}
 		if strings.HasPrefix(obj.t, "*rt.Array[") {
 			arg := target.AsElementAccessExpression().ArgumentExpression
 			index := e.coerce(e.expr(arg), "float64", arg)
-			return obj.c + ".Set(" + index + ", " + value(obj.c+".At("+index+")") + ")"
+			return e.storeElemOnce(obj.c, index, func(o, k string) (string, string) {
+				return o + ".Set(" + k + ", ", o + ".At(" + k + ")"
+			}, ")", value)
 		}
 		if obj.t == Dyn || e.plan.structOf(obj.t) != nil || isClassPointer(obj.t) || isClassInterface(obj.t) {
 			arg := target.AsElementAccessExpression().ArgumentExpression
 			key := e.coerce(e.expr(arg), Dyn, arg)
-			return "rt.SetIndex(" + obj.c + ", " + key + ", " + e.withStoreT(Dyn, value)("rt.GetIndex("+obj.c+", "+key+")") + ")"
+			return e.storeElemOnce(obj.c, key, func(o, k string) (string, string) {
+				return "rt.SetIndex(" + o + ", " + k + ", ", "rt.GetIndex(" + o + ", " + k + ")"
+			}, ")", e.withStoreT(Dyn, value))
 		}
 		e.fail(target, "element assignment on "+obj.t)
 	}
 	e.fail(target, "assignment target")
 	return ""
+}
+
+func isInstantiatedModule(n *ast.Node) bool {
+	if n == nil || ast.HasSyntacticModifier(n, ast.ModifierFlagsAmbient) {
+		return false
+	}
+	body := n.AsModuleDeclaration().Body
+	if body == nil {
+		return false
+	}
+	if body.Kind == ast.KindModuleDeclaration {
+		return isInstantiatedModule(body)
+	}
+	if body.Kind != ast.KindModuleBlock {
+		return false
+	}
+	for _, s := range body.AsModuleBlock().Statements.Nodes {
+		switch {
+		case s.Kind == ast.KindEmptyStatement, ast.IsInterfaceDeclaration(s), ast.IsTypeAliasDeclaration(s):
+			continue
+		case ast.HasSyntacticModifier(s, ast.ModifierFlagsAmbient):
+			continue
+		case s.Kind == ast.KindModuleDeclaration:
+			if isInstantiatedModule(s) {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+func isSimpleSelector(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, part := range strings.Split(s, ".") {
+		if !isGoIdent(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Emitter) storePropOnce(objCode string, parts func(o string) (lhsPrefix, cur string), suffix string, value func(string) string) string {
+	if isPureSimpleGo(objCode) || isSimpleSelector(objCode) {
+		lhs, cur := parts(objCode)
+		return lhs + value(cur) + suffix
+	}
+	o := e.fresh("o")
+	lhs, cur := parts(o)
+	rhs := value(cur)
+	if !containsIdent(rhs, o) {
+		lhs0, _ := parts(objCode)
+		return lhs0 + rhs + suffix
+	}
+	return "func() { " + o + " := " + objCode + "; " + lhs + rhs + suffix + " }()"
+}
+
+func (e *Emitter) storeElemOnce(objCode, keyCode string, parts func(o, k string) (lhsPrefix, cur string), suffix string, value func(string) string) string {
+	simpleO := isPureSimpleGo(objCode) || isSimpleSelector(objCode)
+	simpleK := isPureSimpleGo(keyCode) || isSimpleSelector(keyCode)
+	if simpleO && simpleK {
+		lhs, cur := parts(objCode, keyCode)
+		return lhs + value(cur) + suffix
+	}
+	oRef, kRef := objCode, keyCode
+	oTmp, kTmp := "", ""
+	if !simpleO {
+		oTmp = e.fresh("o")
+		oRef = oTmp
+	}
+	if !simpleK {
+		kTmp = e.fresh("i")
+		kRef = kTmp
+	}
+	_, cur := parts(oRef, kRef)
+	rhs := value(cur)
+	needO := oTmp != "" && containsIdent(rhs, oTmp)
+	needK := kTmp != "" && containsIdent(rhs, kTmp)
+	if !needO {
+		oRef = objCode
+	}
+	if !needK {
+		kRef = keyCode
+	}
+	lhs, _ := parts(oRef, kRef)
+	if !needO && !needK {
+		return lhs + rhs + suffix
+	}
+	var binds strings.Builder
+	if needO {
+		binds.WriteString(oTmp + " := " + objCode + "; ")
+	}
+	if needK {
+		binds.WriteString(kTmp + " := " + keyCode + "; ")
+	}
+	return "func() { " + binds.String() + lhs + rhs + suffix + " }()"
 }
 
 func isClassPointer(t string) bool {

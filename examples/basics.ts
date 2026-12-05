@@ -95,3 +95,30 @@ console.log((7 & 3) | (1 << 4), -7 >> 1, -7 >>> 28, ~5);
 	b <<= 1 + 2;
 	console.log(w, d, m, s, b);
 }
+
+// Dynamic strict equality unwraps optional elements, and compound assignments
+// evaluate receiver and index subexpressions exactly once.
+{
+	const aa: any = ["q", undefined] as (string | undefined)[];
+	const am: any = new Map<string, boolean | undefined>([["k", true]]).get("k");
+	const an: any = new Map<string, boolean | undefined>([["k", undefined]]).get("k");
+	console.log("opt-eq:", aa[0] === "q", aa[1] === "", am === true, an === false);
+
+	const arr = [10, 20, 30];
+	let k = 0;
+	arr[k++] += 1;
+	let idxCalls = 0;
+	const idx = () => {
+		idxCalls++;
+		return 1;
+	};
+	arr[idx()] *= 2;
+	const box = { n: 5 };
+	let objCalls = 0;
+	const getO = () => {
+		objCalls++;
+		return box;
+	};
+	getO().n += 7;
+	console.log("eval-once:", arr.join(","), k, idxCalls, box.n, objCalls);
+}

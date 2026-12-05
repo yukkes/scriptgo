@@ -554,6 +554,9 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 			if ast.IsBindingPattern(p.Name()) || pd.DotDotDotToken != nil || pd.Initializer != nil {
 				continue
 			}
+			if ast.IsIdentifier(p.Name()) && paramHasSpreadCall(n.Body(), p.Name().Text()) {
+				continue
+			}
 			sig.types[i] = "func(...rt.Value)"
 			if e.paramTypeOverride == nil {
 				e.paramTypeOverride = map[*ast.Node]string{}
@@ -655,6 +658,34 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 	}
 	b.WriteString(pad + "}")
 	return expr{c: b.String(), t: "func(" + strings.Join(types, ", ") + ")" + retSuffix(sig.ret)}
+}
+
+func paramHasSpreadCall(root *ast.Node, name string) bool {
+	if root == nil {
+		return false
+	}
+	found := false
+	var walk func(n *ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if found {
+			return false
+		}
+		if ast.IsCallExpression(n) {
+			ce := n.AsCallExpression()
+			if ast.IsIdentifier(ce.Expression) && ce.Expression.Text() == name && ce.Arguments != nil {
+				for _, arg := range ce.Arguments.Nodes {
+					if ast.IsSpreadElement(arg) {
+						found = true
+						return false
+					}
+				}
+			}
+		}
+		n.ForEachChild(walk)
+		return false
+	}
+	walk(root)
+	return found
 }
 
 func containsThis(root *ast.Node) bool {

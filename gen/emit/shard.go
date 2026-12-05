@@ -163,6 +163,10 @@ func fileImportTargets(c *checker.Checker, sf *ast.SourceFile) []*ast.SourceFile
 			if ce.Expression.Kind == ast.KindImportKeyword && ce.Arguments != nil && len(ce.Arguments.Nodes) > 0 {
 				addSpec(ce.Arguments.Nodes[0])
 			}
+		} else if ast.IsImportTypeNode(n) {
+			if arg := n.AsImportTypeNode().Argument; arg != nil && ast.IsLiteralTypeNode(arg) {
+				addSpec(arg.AsLiteralTypeNode().Literal)
+			}
 		}
 		n.ForEachChild(walk)
 		return false

@@ -630,7 +630,7 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 				strings.HasPrefix(keep, "rt.OptFrom[") ||
 				strings.HasPrefix(keep, "rt.AsArray(") ||
 				strings.HasPrefix(keep, "rt.RecordFromDyn(") {
-				if replaced := strings.Replace(keep, inner.c, optProp, 1); replaced != keep && !strings.Contains(replaced, v) {
+				if replaced := strings.Replace(keep, inner.c, optProp, 1); replaced != keep && (bind == "" || !containsIdent(replaced, v)) {
 					return expr{c: replaced, t: t}
 				}
 			}
@@ -645,6 +645,43 @@ func orDyn(t string) string {
 		return Dyn
 	}
 	return t
+}
+
+// containsIdent reports whether ident appears as a standalone Go identifier
+// token in code (outside quoted string literals).
+func containsIdent(code, ident string) bool {
+	if ident == "" || len(code) < len(ident) {
+		return false
+	}
+	isID := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+	}
+	var quote byte
+	for i := 0; i < len(code); i++ {
+		ch := code[i]
+		if quote != 0 {
+			if quote != '`' && ch == '\\' {
+				i++
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '"' || ch == '\'' || ch == '`' {
+			quote = ch
+			continue
+		}
+		if i+len(ident) <= len(code) && code[i:i+len(ident)] == ident {
+			beforeOK := i == 0 || !isID(code[i-1])
+			afterOK := i+len(ident) == len(code) || !isID(code[i+len(ident)])
+			if beforeOK && afterOK {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isPureSimpleGo reports whether a generated Go expression is guaranteed pure,

@@ -40,6 +40,14 @@ func unwrapOpt(v Value) Value {
 // IsNullish reports whether v is undefined or null. A nil interface or nil
 // pointer counts as undefined.
 func IsNullish(v Value) bool {
+	switch x := v.(type) {
+	case nil, UndefinedType, NullType:
+		return true
+	case string, float64, bool:
+		return false
+	case *Object:
+		return x == nil
+	}
 	v = unwrapOpt(v)
 	switch v.(type) {
 	case nil, UndefinedType, NullType:
@@ -262,6 +270,24 @@ func ToString(v Value) string {
 		return x.JSString()
 	}
 	return "[object Object]"
+}
+
+// StrEq reports whether dynamic value v strictly equals s (===),
+// unwrapping boxed rt.Opt[string] values on the slow path.
+func StrEq(v Value, s string) bool {
+	if x, ok := v.(string); ok {
+		return x == s
+	}
+	return StrictEquals(v, s)
+}
+
+// BoolEq reports whether dynamic value v strictly equals b (===),
+// unwrapping boxed rt.Opt[bool] values on the slow path.
+func BoolEq(v Value, b bool) bool {
+	if x, ok := v.(bool); ok {
+		return x == b
+	}
+	return StrictEquals(v, b)
 }
 
 // StrictEquals is ===.
