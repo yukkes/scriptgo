@@ -1405,7 +1405,7 @@ func (p *Plan) collectAccessorTargets() {
 		}
 		var accNames []string
 		for _, m := range lit.AsObjectLiteralExpression().Properties.Nodes {
-			if (ast.IsGetAccessorDeclaration(m) || ast.IsSetAccessorDeclaration(m)) && m.Name() != nil {
+			if (ast.IsGetAccessorDeclaration(m) || ast.IsSetAccessorDeclaration(m)) && m.Name() != nil && !ast.IsComputedPropertyName(m.Name()) {
 				accNames = append(accNames, m.Name().Text())
 			}
 		}

@@ -65,7 +65,7 @@ func newProgramWithConfig(files []string, cfg *emit.Config) *compiler.Program {
 		Target:                     core.ScriptTargetES2024,
 		Module:                     core.ModuleKindESNext,
 		ModuleResolution:           core.ModuleResolutionKindBundler,
-		Lib:                        []string{"lib.es2024.d.ts", "lib.dom.d.ts"},
+		Lib:                        []string{"lib.es2024.d.ts", "lib.esnext.disposable.d.ts", "lib.dom.d.ts"},
 		AllowImportingTsExtensions: core.TSTrue,
 		ResolveJsonModule:          core.TSTrue,
 		NoEmit:                     core.TSTrue,

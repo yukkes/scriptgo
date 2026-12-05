@@ -46,6 +46,35 @@ type typeMapper struct {
 	onFetchUse      func()
 	eraseTypeParams bool
 	inScopeTP       map[string]bool
+	visiting        map[*checker.Type]bool
+}
+
+// enter marks t as being mapped by an anonymous-type branch (array, tuple,
+// function signature) and reports false when t is already on the stack:
+// such types can recurse without passing a named struct (type F = (x: F[]) =>
+// void), and resolveStruct, which breaks struct cycles, never sees them.
+func (m *typeMapper) enter(t *checker.Type) bool {
+	if m.visiting[t] {
+		return false
+	}
+	if m.visiting == nil {
+		m.visiting = make(map[*checker.Type]bool)
+	}
+	m.visiting[t] = true
+	return true
+}
+
+func (m *typeMapper) leave(t *checker.Type) { delete(m.visiting, t) }
+
+// named runs a resolver that produces a named Go type (struct, union). Those
+// break their own cycles, so a member may map an array or function type that
+// is already on the anonymous-type stack (Node { children: Node[] }): the
+// stack starts afresh inside.
+func (m *typeMapper) named(resolve func() string) string {
+	saved := m.visiting
+	m.visiting = nil
+	defer func() { m.visiting = saved }()
+	return resolve()
 }
 
 // isOptType reports whether t is "rt.Opt[T]" and returns T.
@@ -230,12 +259,16 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			return "float64"
 		}
 		if m.plan != nil {
-			if u := m.plan.resolveDiscriminatedUnion(t, m); u != "" {
+			if u := m.named(func() string { return m.plan.resolveDiscriminatedUnion(t, m) }); u != "" {
 				return u
 			}
 		}
 	}
 	if el := m.arrayElement(t); el != nil {
+		if !m.enter(t) {
+			return Dyn
+		}
+		defer m.leave(t)
 		et := m.goType(el)
 		if et == "" {
 			et = "rt.Void"
@@ -243,6 +276,10 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		return "*rt.Array[" + et + "]"
 	}
 	if checker.IsTupleType(t) {
+		if !m.enter(t) {
+			return Dyn
+		}
+		defer m.leave(t)
 		// A tuple is an array: of its elements' Go type when they share one.
 		el := ""
 		for i, a := range m.c.GetTypeArguments(t) {
@@ -479,6 +516,10 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		return Dyn
 	}
 	if len(sigs) == 1 && len(m.c.GetPropertiesOfType(t)) == 0 {
+		if !m.enter(t) {
+			return Dyn
+		}
+		defer m.leave(t)
 		sig := sigs[0]
 		savedErase := m.eraseTypeParams
 		if len(sig.TypeParameters()) > 0 {
@@ -523,7 +564,7 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		return Dyn
 	}
 	if m.plan != nil {
-		if st := m.plan.resolveStruct(t, m); st != "" {
+		if st := m.named(func() string { return m.plan.resolveStruct(t, m) }); st != "" {
 			return "*" + st
 		}
 	}

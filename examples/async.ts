@@ -174,3 +174,28 @@ firstDecision([plain as (n: number) => Promise<{ ok: boolean }>]).then((r) => co
 	const msg = await all.then(() => "ok", (e: Error) => e.message);
 	console.log("hetero-all-rej", msg);
 })();
+
+// TS 5.2 explicit resource management: `using` and `await using` dispose in LIFO order.
+class SyncRes {
+	constructor(private label: string, private out: string[]) {}
+	[Symbol.dispose]() { this.out.push("cls:" + this.label); }
+}
+setTimeout(() => {
+	(async () => {
+		const out: string[] = [];
+		async function run(fail: boolean) {
+			using a = new SyncRes("a", out);
+			await using b = {
+				async [Symbol.asyncDispose]() {
+					await Promise.resolve();
+					out.push("obj:b");
+				},
+			};
+			out.push("body:" + String(fail) + ":" + String(a !== null) + ":" + String(b !== null));
+			if (fail) throw new Error("stop");
+		}
+		await run(false);
+		try { await run(true); } catch (e: any) { out.push("caught:" + e.message); }
+		console.log("using-lifo", out.join(","));
+	})();
+}, 40);

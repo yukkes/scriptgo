@@ -39,3 +39,56 @@ func TestIsNullishFastPath(t *testing.T) {
 		t.Fatal("IsNullish expected false for non-nullish values")
 	}
 }
+
+type fakeSyncDisposable struct{ calls *[]string }
+
+func (f *fakeSyncDisposable) SymbolDispose() { *f.calls = append(*f.calls, "class-sync") }
+
+type fakeAsyncDisposable struct{ calls *[]string }
+
+func (f *fakeAsyncDisposable) SymbolAsyncDispose() *Promise[Void] {
+	return RunAsyncVoid(func() {
+		Await(PromiseResolveVoid())
+		*f.calls = append(*f.calls, "class-async")
+	})
+}
+
+func TestDisposeAndAsyncDispose(t *testing.T) {
+	var calls []string
+	Dispose(nil)
+	Dispose(Undefined)
+	Dispose(Null)
+
+	obj := NewObject(SymbolDispose, func(args ...Value) Value {
+		calls = append(calls, "obj-sync")
+		return Undefined
+	})
+	Dispose(obj)
+	Dispose(&fakeSyncDisposable{calls: &calls})
+
+	p := RunAsyncVoid(func() {
+		aobj := NewObject(SymbolAsyncDispose, func(args ...Value) Value {
+			return RunAsyncVoid(func() {
+				Await(PromiseResolveVoid())
+				calls = append(calls, "obj-async")
+			})
+		})
+		AsyncDispose(aobj)
+		AsyncDispose(&fakeAsyncDisposable{calls: &calls})
+		// Fallback from asyncDispose to sync dispose.
+		AsyncDispose(obj)
+	})
+	loop.drain(nil)
+	if p.state != promiseFulfilled {
+		t.Fatalf("expected fulfilled promise, got state=%d reason=%v", p.state, p.reason)
+	}
+	want := []string{"obj-sync", "class-sync", "obj-async", "class-async", "obj-sync"}
+	if len(calls) != len(want) {
+		t.Fatalf("calls = %v, want %v", calls, want)
+	}
+	for i := range want {
+		if calls[i] != want[i] {
+			t.Fatalf("calls[%d] = %q, want %q (all: %v)", i, calls[i], want[i], calls)
+		}
+	}
+}

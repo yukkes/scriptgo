@@ -193,8 +193,15 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 			return expr{c: "math.SmallestNonzeroFloat64", t: "float64"}
 		}
 	}
-	if id, lib := e.libIdentifier(object); lib && id == "Symbol" && name == "iterator" {
-		return expr{c: "rt.SymbolIterator", t: Dyn}
+	if id, lib := e.libIdentifier(object); lib && id == "Symbol" {
+		switch name {
+		case "iterator":
+			return expr{c: "rt.SymbolIterator", t: Dyn}
+		case "dispose":
+			return expr{c: "rt.SymbolDispose", t: Dyn}
+		case "asyncDispose":
+			return expr{c: "rt.SymbolAsyncDispose", t: Dyn}
+		}
 	}
 	// (C as any).prototype: the class's prototype all the same.
 	if inner := skipCasts(object); name == "prototype" && inner != object && ast.IsIdentifier(inner) {
@@ -231,7 +238,11 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 				if t == "" {
 					t = Dyn
 				}
-				return expr{c: cls + "_" + e.plan.memberGoName(name), t: t}
+				memberName := e.plan.memberGoName(name)
+				if ast.IsPrivateIdentifier(n.Name()) {
+					memberName = privateGoName(name)
+				}
+				return expr{c: cls + "_" + memberName, t: t}
 			}
 		}
 	}

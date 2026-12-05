@@ -47,6 +47,10 @@ func (e *Emitter) computedMemberKey(nameNode *ast.Node) (goIdent, keyExpr string
 				return "AsyncIterator", "rt.SymbolIterator", true
 			case "iterator":
 				return "Iterator", "rt.SymbolIterator", true
+			case "dispose":
+				return "SymbolDispose", "rt.SymbolDispose", true
+			case "asyncDispose":
+				return "SymbolAsyncDispose", "rt.SymbolAsyncDispose", true
 			}
 		}
 	}
@@ -248,10 +252,37 @@ func (e *Emitter) constructorOf(n *ast.Node) *ast.Node {
 	return nil
 }
 
+// checkUnsupportedClassFeatures fails explicitly on class features that the
+// emitter does not yet translate instead of silently dropping them.
+func (e *Emitter) checkUnsupportedClassFeatures(n *ast.Node) {
+	if ast.HasDecorators(n) {
+		e.fail(n, "decorator")
+	}
+	for _, member := range n.Members() {
+		if member.Kind == ast.KindClassStaticBlockDeclaration {
+			e.fail(member, "class static block")
+		}
+		if ast.HasDecorators(member) {
+			e.fail(member, "decorator")
+		}
+		if ast.IsPropertyDeclaration(member) && ast.HasSyntacticModifier(member, ast.ModifierFlagsAccessor) {
+			e.fail(member, "auto-accessor property")
+		}
+		if ast.IsMethodDeclaration(member) || ast.IsConstructorDeclaration(member) || ast.IsSetAccessorDeclaration(member) {
+			for _, p := range member.Parameters() {
+				if ast.HasDecorators(p) {
+					e.fail(p, "decorator")
+				}
+			}
+		}
+	}
+}
+
 func (e *Emitter) classDeclaration(n *ast.Node) {
 	if e.plan.nameOf(n) == "" {
 		e.fail(n, "anonymous class")
 	}
+	e.checkUnsupportedClassFeatures(n)
 	e.leadingComments(n)
 	boundBase, boundBaseField := e.boundBaseClass(n)
 	if e.plan.extendsExpression(n) != nil && e.plan.base[n] == nil && boundBase == nil {
@@ -1363,6 +1394,7 @@ func (e *Emitter) localClassDeclaration(n *ast.Node) {
 }
 
 func (e *Emitter) localClassExpr(n *ast.Node, classVar string) string {
+	e.checkUnsupportedClassFeatures(n)
 	selfVar := e.fresh("self")
 	argsVar := e.fresh("args")
 

@@ -391,7 +391,15 @@ func (p *Plan) varOverrideArity(decl *ast.Node, methodName string) (int, bool) {
 
 // extendsExpression is the expression after `extends`, or nil.
 func (p *Plan) extendsExpression(decl *ast.Node) *ast.Node {
-	clauses := decl.AsClassDeclaration().HeritageClauses
+	var clauses *ast.NodeList
+	switch decl.Kind {
+	case ast.KindClassDeclaration:
+		clauses = decl.AsClassDeclaration().HeritageClauses
+	case ast.KindClassExpression:
+		clauses = decl.AsClassExpression().HeritageClauses
+	default:
+		return nil
+	}
 	if clauses == nil {
 		return nil
 	}

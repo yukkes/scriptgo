@@ -19,6 +19,121 @@ func (m *OrderedMap[K, V]) All() iter.Seq2[K, V] {
 // SymbolIterator is the well-known Symbol.iterator value.
 var SymbolIterator = SymbolFor("Symbol.iterator")
 
+// SymbolDispose and SymbolAsyncDispose are the well-known Explicit Resource
+// Management symbols (Symbol.dispose and Symbol.asyncDispose).
+var SymbolDispose = SymbolFor("Symbol.dispose")
+var SymbolAsyncDispose = SymbolFor("Symbol.asyncDispose")
+
+func callWithThis(v, fn Value) Value {
+	if tf, ok := fn.(ThisFunc); ok {
+		return tf(v)
+	}
+	return CallDynamic(fn)
+}
+
+// Dispose invokes v[Symbol.dispose]() for a TypeScript `using` declaration.
+// It must be called directly by defer: it recovers a pending exception so a
+// throwing disposer wraps it in a SuppressedError, as the language specifies.
+func Dispose(v Value) {
+	finishDispose(recover(), func() { disposeSync(v) })
+}
+
+// AsyncDispose invokes v[Symbol.asyncDispose]() (awaiting the result) or falls
+// back to v[Symbol.dispose]() for a TypeScript `await using` declaration.
+// Like Dispose it must be called directly by defer.
+func AsyncDispose(v Value) {
+	finishDispose(recover(), func() { disposeAsync(v) })
+}
+
+// finishDispose runs one disposer at scope exit with r, the exception (if
+// any) the scope is exiting with, and rethrows the resulting completion:
+// a disposer error replaces normal completion and, when the scope was already
+// throwing, becomes SuppressedError{error: disposer error, suppressed: r}.
+func finishDispose(r any, call func()) {
+	var pending *Thrown
+	if r != nil {
+		t, ok := AsThrown(r)
+		if !ok {
+			// A non-JS unwind (generator stop): dispose, then keep unwinding.
+			call()
+			panic(r)
+		}
+		pending = t
+	}
+	var failed *Thrown
+	func() {
+		defer func() {
+			if r2 := recover(); r2 != nil {
+				t, ok := AsThrown(r2)
+				if !ok {
+					panic(r2)
+				}
+				failed = t
+			}
+		}()
+		call()
+	}()
+	switch {
+	case failed != nil && pending != nil:
+		Throw(NewSuppressedError(failed.Value, pending.Value, "An error was suppressed during disposal."))
+	case failed != nil:
+		panic(failed)
+	case pending != nil:
+		panic(pending)
+	}
+}
+
+// NewSuppressedError is new SuppressedError(error, suppressed, message?).
+func NewSuppressedError(err, suppressed Value, message ...string) *Error {
+	msg := ""
+	if len(message) > 0 {
+		msg = message[0]
+	}
+	e := &Error{Name: "SuppressedError", Message: msg, Cause: Undefined, Code: Undefined}
+	e.SetField("error", err)
+	e.SetField("suppressed", suppressed)
+	return e
+}
+
+func disposeSync(v Value) {
+	if IsNullish(v) {
+		return
+	}
+	switch d := v.(type) {
+	case interface{ SymbolDispose() }:
+		d.SymbolDispose()
+		return
+	case interface{ SymbolDispose() Value }:
+		d.SymbolDispose()
+		return
+	}
+	if fn := GetIndex(v, SymbolDispose); !IsNullish(fn) {
+		callWithThis(v, fn)
+	}
+}
+
+func disposeAsync(v Value) {
+	if IsNullish(v) {
+		return
+	}
+	switch d := v.(type) {
+	case interface{ SymbolAsyncDispose() *Promise[Void] }:
+		Await(d.SymbolAsyncDispose())
+		return
+	case interface{ SymbolAsyncDispose() *Promise[Value] }:
+		Await(d.SymbolAsyncDispose())
+		return
+	case interface{ SymbolAsyncDispose() Value }:
+		AwaitValue(d.SymbolAsyncDispose())
+		return
+	}
+	if fn := GetIndex(v, SymbolAsyncDispose); !IsNullish(fn) {
+		AwaitValue(callWithThis(v, fn))
+		return
+	}
+	disposeSync(v)
+}
+
 // As unboxes a dynamic Value to a nilable Go type T, returning the zero value
 // (nil) when v is nil, Undefined, or Null.
 // ViewAs is implemented by a runtime object that can stand in as another

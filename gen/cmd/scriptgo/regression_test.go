@@ -1,0 +1,236 @@
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/microsoft/typescript-go/shim/scriptgo/emit"
+)
+
+func emitSnippet(t *testing.T, src string) (string, string, []emit.Unsupported) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "case.ts")
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prog := newProgram([]string{path})
+	c, release := prog.GetTypeChecker(context.Background())
+	defer release()
+	plan := emit.NewPlan(prog, c)
+	if len(plan.Modules) == 0 {
+		t.Fatal("expected at least one module")
+	}
+	e := emit.New(plan, plan.Modules[0])
+	code := e.EmitFile(false)
+	typesCode := plan.EmitTypesFile()
+	return code, typesCode, e.Unsupported
+}
+
+func TestRecursiveTypesNoStackOverflow(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "recursive-func-array",
+			src:  `type F = (...args: F[]) => void; export const f: F = (..._args) => {};`,
+		},
+		{
+			name: "recursive-tuple",
+			src:  `type T = [string, T]; export function head(x: T): string { return x[0]; }`,
+		},
+		{
+			name: "self-returning-method",
+			src:  `export class C { f(): () => any { return () => this.f; } }`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, _, unsup := emitSnippet(t, tc.src)
+			if len(unsup) > 0 {
+				t.Fatalf("unexpected unsupported: %+v", unsup)
+			}
+			if code == "" {
+				t.Fatal("expected generated Go code")
+			}
+		})
+	}
+}
+
+func TestRecursiveStructPreservesStaticType(t *testing.T) {
+	src := `
+interface TreeNode {
+	label: string;
+	parent?: TreeNode;
+	children: TreeNode[];
+}
+export function make(label: string): TreeNode {
+	return { label, children: [] };
+}
+`
+	_, typesCode, unsup := emitSnippet(t, src)
+	if len(unsup) > 0 {
+		t.Fatalf("unexpected unsupported: %+v", unsup)
+	}
+	if !strings.Contains(typesCode, "parent *TreeNode") {
+		t.Errorf("expected recursive field parent *TreeNode, got:\n%s", typesCode)
+	}
+	if !strings.Contains(typesCode, "children *rt.Array[*TreeNode]") {
+		t.Errorf("expected recursive field children *rt.Array[*TreeNode], got:\n%s", typesCode)
+	}
+}
+
+func TestComputedAccessorNoPanic(t *testing.T) {
+	src := `
+const k = "x";
+export const o = { get [k]() { return 1; } };
+`
+	// Should not panic in NewPlan / collectAccessorTargets.
+	_, _, _ = emitSnippet(t, src)
+}
+
+func TestClassExpressionExtendsNoPanic(t *testing.T) {
+	src := `
+class Base {
+	x = 1;
+}
+export const Sub = class extends Base {
+	y = 2;
+};
+`
+	code, _, _ := emitSnippet(t, src)
+	if code == "" {
+		t.Fatal("expected generated Go code")
+	}
+}
+
+func TestStaticPrivateFieldSanitized(t *testing.T) {
+	src := `
+export class Counter {
+	static #count = 0;
+	static inc(): number {
+		Counter.#count += 1;
+		return Counter.#count;
+	}
+}
+`
+	code, _, unsup := emitSnippet(t, src)
+	if len(unsup) > 0 {
+		t.Fatalf("unexpected unsupported: %+v", unsup)
+	}
+	if strings.Contains(code, "#count") {
+		t.Errorf("generated Go code still contains raw #count:\n%s", code)
+	}
+	if !strings.Contains(code, "Counter_priv_count") {
+		t.Errorf("expected Counter_priv_count in generated code:\n%s", code)
+	}
+}
+
+func TestUnsupportedTS5FeaturesFailExplicitly(t *testing.T) {
+	cases := []struct {
+		name     string
+		src      string
+		wantKind string
+	}{
+		{
+			name:     "class-decorator",
+			src:      `declare const dec: any; @dec class C {}`,
+			wantKind: "decorator",
+		},
+		{
+			name:     "method-decorator",
+			src:      `declare const dec: any; class C { @dec m() {} }`,
+			wantKind: "decorator",
+		},
+		{
+			name:     "param-decorator",
+			src:      `declare const dec: any; class C { constructor(@dec x: number) {} }`,
+			wantKind: "decorator",
+		},
+		{
+			name:     "auto-accessor",
+			src:      `class C { accessor x = 1; }`,
+			wantKind: "auto-accessor property",
+		},
+		{
+			name:     "class-expr-static-block",
+			src:      `export const C = class { static { const x = 1; } };`,
+			wantKind: "class static block",
+		},
+		{
+			name:     "nested-block-using",
+			src:      `function f() { { using x = { [Symbol.dispose]() {} }; void x; } }`,
+			wantKind: "using declaration outside function body",
+		},
+		{
+			name:     "for-of-using",
+			src:      `function f(xs: Disposable[]) { for (using x of xs) { void x; } }`,
+			wantKind: "using declaration",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, unsup := emitSnippet(t, tc.src)
+			found := false
+			for _, u := range unsup {
+				if u.Kind == tc.wantKind {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("expected unsupported kind %q, got %+v", tc.wantKind, unsup)
+			}
+		})
+	}
+}
+
+func TestUsingAndAwaitUsingEmitDefer(t *testing.T) {
+	src := `
+export function syncCase() {
+	using r = { [Symbol.dispose]() {} };
+	return r;
+}
+export async function asyncCase() {
+	await using r = { async [Symbol.asyncDispose]() {} };
+	return r;
+}
+`
+	code, _, unsup := emitSnippet(t, src)
+	if len(unsup) > 0 {
+		t.Fatalf("unexpected unsupported: %+v", unsup)
+	}
+	if !strings.Contains(code, "defer rt.Dispose(r)") {
+		t.Errorf("expected defer rt.Dispose(r) in:\n%s", code)
+	}
+	if !strings.Contains(code, "defer rt.AsyncDispose(r)") {
+		t.Errorf("expected defer rt.AsyncDispose(r) in:\n%s", code)
+	}
+}
+
+// An array of a union of object types that recurses through the union
+// (resolveDiscriminatedUnion, not resolveStruct) keeps its element type.
+func TestRecursiveUnionArrayPreservesStaticType(t *testing.T) {
+	src := `
+type Item =
+	| { title: string; path: string; items?: Item[] }
+	| { title: string; items: Item[] };
+export function walk(items: Item[]): number {
+	let n = 0;
+	for (const it of items) n += 1 + (it.items ? walk(it.items) : 0);
+	return n;
+}
+`
+	_, typesCode, unsup := emitSnippet(t, src)
+	if len(unsup) > 0 {
+		t.Fatalf("unexpected unsupported: %+v", unsup)
+	}
+	if regexp.MustCompile(`(?i)\bitems\s+rt\.Value`).MatchString(typesCode) {
+		t.Errorf("recursive union array field degraded to rt.Value:\n%s", typesCode)
+	}
+}

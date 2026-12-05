@@ -252,8 +252,30 @@ func (e *Emitter) body(n *ast.Node) {
 	e.indent--
 }
 
+func isDirectFuncBodyStmt(n *ast.Node) bool {
+	if n == nil || n.Parent == nil || !ast.IsBlock(n.Parent) {
+		return false
+	}
+	gp := n.Parent.Parent
+	if gp == nil {
+		return false
+	}
+	switch gp.Kind {
+	case ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindArrowFunction,
+		ast.KindMethodDeclaration, ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor:
+		return true
+	}
+	return false
+}
+
 func (e *Emitter) variableStatement(n *ast.Node) {
-	for _, d := range n.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+	declList := n.AsVariableStatement().DeclarationList
+	isUsing := declList.Flags&ast.NodeFlagsUsing != 0
+	isAwaitUsing := declList.Flags&ast.NodeFlagsBlockScoped == ast.NodeFlagsAwaitUsing
+	if isUsing && !isDirectFuncBodyStmt(n) {
+		e.fail(n, "using declaration outside function body")
+	}
+	for _, d := range declList.AsVariableDeclarationList().Declarations.Nodes {
 		if ast.IsBindingPattern(d.Name()) {
 			if d.Initializer() == nil {
 				e.fail(d, "destructuring declaration without an initializer")
@@ -319,7 +341,13 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 		} else if e.predeclared[d] && t == Dyn {
 			e.line("%s = rt.Undefined", name)
 		}
-		if !top && e.unused(d.Name()) {
+		if isUsing {
+			if isAwaitUsing {
+				e.line("defer rt.AsyncDispose(%s)", name)
+			} else {
+				e.line("defer rt.Dispose(%s)", name)
+			}
+		} else if !top && e.unused(d.Name()) {
 			e.line("_ = %s", name)
 		}
 	}
@@ -482,6 +510,9 @@ func (e *Emitter) forStatement(n *ast.Node) {
 	wrapped := false
 	if fs.Initializer != nil {
 		if ast.IsVariableDeclarationList(fs.Initializer) {
+			if fs.Initializer.Flags&ast.NodeFlagsUsing != 0 {
+				e.fail(fs.Initializer, "using declaration")
+			}
 			decls := fs.Initializer.AsVariableDeclarationList().Declarations.Nodes
 			if len(decls) == 1 && ast.IsIdentifier(decls[0].Name()) && decls[0].Initializer() != nil {
 				d := decls[0]
@@ -625,6 +656,9 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 	fo := n.AsForInOrOfStatement()
 	if !ast.IsVariableDeclarationList(fo.Initializer) || len(fo.Initializer.AsVariableDeclarationList().Declarations.Nodes) != 1 {
 		e.fail(n, "for-of target")
+	}
+	if fo.Initializer.Flags&ast.NodeFlagsUsing != 0 {
+		e.fail(fo.Initializer, "using declaration")
 	}
 	target := fo.Initializer.AsVariableDeclarationList().Declarations.Nodes[0].Name()
 	iterable := e.typeOf(fo.Expression)
@@ -1501,7 +1535,11 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 		if ast.IsIdentifier(target.Expression()) {
 			if s := e.c.GetSymbolAtLocation(target.Expression()); s != nil && s.Flags&ast.SymbolFlagsClass != 0 && !e.isLib(s) {
 				if cls := e.plan.className(s); cls != "" {
-					f := cls + "_" + e.plan.memberGoName(target.Name().Text())
+					memberName := e.plan.memberGoName(target.Name().Text())
+					if ast.IsPrivateIdentifier(target.Name()) {
+						memberName = privateGoName(target.Name().Text())
+					}
+					f := cls + "_" + memberName
 					return f + " = " + value(f)
 				}
 			}

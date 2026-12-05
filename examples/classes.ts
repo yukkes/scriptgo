@@ -138,3 +138,12 @@ function testLocalClasses() {
 	console.log("local-et", seen.join(","));
 }
 testLocalClasses();
+
+class PrivateStaticCounter {
+	static #count = 10;
+	static bump(delta: number): number {
+		PrivateStaticCounter.#count += delta;
+		return PrivateStaticCounter.#count;
+	}
+}
+console.log("priv-static", PrivateStaticCounter.bump(5), PrivateStaticCounter.bump(2));
