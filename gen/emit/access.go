@@ -190,6 +190,13 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		}
 		return expr{c: "node_process." + GoExportName(name), t: t}
 	}
+	if x, ok := e.libProtoMethod(n); ok {
+		return x
+	}
+	if id, lib := e.libIdentifier(object); lib && id == "Date" && name == "now" {
+		// Date.now as a value (a call is handled by builtinCall).
+		return expr{c: "rt.DateNow", t: "func() float64"}
+	}
 	if id, lib := e.libIdentifier(object); lib && id == "Number" {
 		switch name {
 		case "MAX_SAFE_INTEGER":
@@ -783,4 +790,42 @@ func (e *Emitter) isClassMember(s *ast.Symbol) bool {
 		d = d.Parent
 	}
 	return d != nil
+}
+
+// libProtoMethod is a built-in prototype's method read as a value
+// (Object.prototype.hasOwnProperty): a function of its this, so that
+// m.call(obj, ...) runs it on obj.
+func (e *Emitter) libProtoMethod(n *ast.Node) (expr, bool) {
+	if !ast.IsPropertyAccessExpression(n) {
+		return expr{}, false
+	}
+	proto := skipCasts(n.Expression())
+	if !ast.IsPropertyAccessExpression(proto) || proto.Name().Text() != "prototype" {
+		return expr{}, false
+	}
+	id, lib := e.libIdentifier(proto.Expression())
+	if !lib {
+		return expr{}, false
+	}
+	switch id {
+	case "Object", "Array", "String", "Number", "Boolean", "Function", "Map", "Set", "RegExp", "Date":
+	default:
+		return expr{}, false
+	}
+	body := "rt.CallMethod(this, " + strconv.Quote(n.Name().Text()) + ", args...)"
+	if id == "Object" && n.Name().Text() == "hasOwnProperty" {
+		body = "rt.ObjectHasOwn(this, rt.ArgAt(args, 0))"
+	}
+	return expr{c: "rt.Value(rt.ThisFunc(func(this rt.Value, args ...rt.Value) rt.Value { return " + body + " }))", t: Dyn}, true
+}
+
+// isLibProtoMethodInit reports a variable initialized with a built-in
+// prototype's method (const has = Object.prototype.hasOwnProperty): it holds
+// the dynamic function libProtoMethod makes.
+func (e *Emitter) isLibProtoMethodInit(d *ast.Node) bool {
+	if !ast.IsVariableDeclaration(d) || d.Initializer() == nil {
+		return false
+	}
+	_, ok := e.libProtoMethod(skipCasts(d.Initializer()))
+	return ok
 }

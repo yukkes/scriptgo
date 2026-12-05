@@ -512,7 +512,7 @@ func (e *Emitter) guard(n *ast.Node, f func()) {
 }
 
 func (e *Emitter) declaredType(d *ast.Node) string {
-	if isProxyVariable(d) || e.castWriteLocal(d) {
+	if isProxyVariable(d) || e.castWriteLocal(d) || e.isLibProtoMethodInit(d) {
 		return Dyn
 	}
 	if e.missingElementLocal(d) || e.typeofTestedDynRead(d) {

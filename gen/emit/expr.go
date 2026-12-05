@@ -451,7 +451,7 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			if ov, ok := e.paramTypeOverride[d]; ok {
 				declT = ov
 			}
-			if isProxyVariable(d) || e.castWriteLocal(d) {
+			if isProxyVariable(d) || e.castWriteLocal(d) || e.isLibProtoMethodInit(d) {
 				declT = Dyn
 			}
 			if e.typeofTestedDynRead(d) {

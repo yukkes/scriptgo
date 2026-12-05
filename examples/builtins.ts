@@ -230,3 +230,15 @@ console.log({ k: "\r" }, new Map([["\n", "\x00"]]), ["both ' \""]);
 	const items = ["file10", "file2", "File1", "apple", "Banana", "éclair", "eclair"];
 	console.log("collator", [...items].sort(cmp).join(" "), cmp("a", "a"), cmp("a", "B") < 0);
 }
+
+// Date.now held as a function value.
+{
+	const now: () => number = Math.random() > 2 ? () => 0 : Date.now;
+	console.log("date-now-value", typeof now, now() > 1e12);
+}
+
+// A built-in prototype method held in a variable, called on an object.
+const hasOwn = Object.prototype.hasOwnProperty;
+const joinAll = Array.prototype.join;
+function hasKey(map: object, key: string): boolean { return hasOwn.call(map, key); }
+console.log("proto-method-value", hasKey({ a: 1 }, "a"), hasKey({ a: 1 }, "b"), joinAll.call([1, 2], "-"));
