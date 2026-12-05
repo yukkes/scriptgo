@@ -61,6 +61,8 @@ type Plan struct {
 	resolving       map[*checker.Type]bool
 	familyRoots     map[*ast.Symbol]*ast.Symbol
 	argcFns         map[*ast.Node]bool
+	localRenames    map[*ast.Node]string
+	topRefs         map[*ast.Node]map[string]bool
 	anonSeq         int
 	// typeNames are the names of the program's named types (anonname.go).
 	typeNames      map[string]bool

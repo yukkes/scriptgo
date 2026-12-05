@@ -26,3 +26,11 @@ console.log(
   (ns.tagValue as (x: string) => { value: string })("ok").value,
 );
 console.log("type-only-cycle", DERIVED_LABELS.join(","), acceptDerived({ label: "ok" }));
+
+// A local function named like an imported one it calls through an alias.
+import { shout as outerShout } from "./text.ts";
+function loud(s: string) {
+	function shout(x: string) { return "<" + outerShout(x) + ">"; }
+	return shout(s);
+}
+console.log("local-shadow", loud("hey"));

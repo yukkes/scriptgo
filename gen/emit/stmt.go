@@ -118,9 +118,9 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 		}
 		sig := e.signature(s)
 		e.m.eraseTypeParams = savedErase
-		e.line("var %s func(%s)%s", GoName(s.Name().Text()), strings.Join(sig.types, ", "), retSuffix(sig.ret))
+		e.line("var %s func(%s)%s", e.localFuncName(s), strings.Join(sig.types, ", "), retSuffix(sig.ret))
 		if e.unused(s.Name()) {
-			e.line("_ = %s", GoName(s.Name().Text()))
+			e.line("_ = %s", e.localFuncName(s))
 		}
 		e.predeclared[s] = true
 	}
@@ -419,7 +419,7 @@ func (e *Emitter) localFunction(n *ast.Node) {
 		defer func() { e.m.eraseTypeParams = savedErase }()
 	}
 	sig := e.signature(n)
-	name := GoName(n.Name().Text())
+	name := e.localFuncName(n)
 	if !e.predeclared[n] {
 		e.line("var %s func(%s)%s", name, strings.Join(sig.types, ", "), retSuffix(sig.ret))
 	}
@@ -2246,4 +2246,56 @@ func (e *Emitter) ifHeads(heads []string, body func()) {
 		e.indent--
 		e.line("}")
 	}
+}
+
+// localFuncName is the Go name of a function declared in a function body:
+// its own name, unless that is the Go name of a top-level declaration the
+// enclosing function refers to (through another name, e.g. an import
+// alias), which the local would shadow; then it is suffixed.
+func (e *Emitter) localFuncName(fn *ast.Node) string {
+	name := GoName(fn.Name().Text())
+	if v, ok := e.plan.localRenames[fn]; ok {
+		return v
+	}
+	if e.plan.localRenames == nil {
+		e.plan.localRenames = map[*ast.Node]string{}
+	}
+	result := name
+	container := fn.Parent
+	for container != nil && !ast.IsFunctionLike(container) && !ast.IsSourceFile(container) {
+		container = container.Parent
+	}
+	if container != nil && !ast.IsSourceFile(container) && e.topNamesReferenced(container)[name] {
+		result = name + "_local"
+	}
+	e.plan.localRenames[fn] = result
+	return result
+}
+
+// topNamesReferenced is the set of Go names of top-level declarations that
+// identifiers in function container refer to (cached per container).
+func (e *Emitter) topNamesReferenced(container *ast.Node) map[string]bool {
+	if m, ok := e.plan.topRefs[container]; ok {
+		return m
+	}
+	if e.plan.topRefs == nil {
+		e.plan.topRefs = map[*ast.Node]map[string]bool{}
+	}
+	m := map[string]bool{}
+	var walk func(n *ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if ast.IsIdentifier(n) {
+			if s := e.c.GetSymbolAtLocation(n); s != nil {
+				if d := e.plan.declarationOf(s); d != nil {
+					if top := e.plan.nameOf(d); top != "" {
+						m[top] = true
+					}
+				}
+			}
+		}
+		return n.ForEachChild(walk)
+	}
+	container.ForEachChild(walk)
+	e.plan.topRefs[container] = m
+	return m
 }

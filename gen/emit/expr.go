@@ -426,6 +426,8 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	if d := e.plan.declarationOf(s); d != nil {
 		if top := e.plan.nameOf(d); top != "" {
 			name = top
+		} else if ast.IsFunctionDeclaration(d) {
+			name = e.localFuncName(d)
 		} else if e.plan.external(d) {
 			e.fail(n, "value from a package or Node module")
 		}

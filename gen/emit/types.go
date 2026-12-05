@@ -362,7 +362,12 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			}
 			args := make([]string, len(tps))
 			for i, tp := range tps {
+				// The class's own type parameter, inside the class; elsewhere
+				// (typeof C) it is unbound: dynamic.
 				args[i] = GoName(tp.Name().Text())
+				if !m.inScopeTP[args[i]] {
+					args[i] = Dyn
+				}
 			}
 			return base + "[" + strings.Join(args, ", ") + "]"
 		}

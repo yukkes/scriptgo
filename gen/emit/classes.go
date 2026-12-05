@@ -614,7 +614,8 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 				e.emitHookBody(fnName+"_spy, "+fnName+"_spy != nil", fnName+"_impl", member.Name().Text(), msig, false, false)
 				e.line("func %s_impl(%s)%s {", fnName, msig.params, retSuffix(msig.ret))
 			} else {
-				e.line("func %s_%s%s(%s)%s {", name, method, tp, msig.params, retSuffix(msig.ret))
+				// (a static member cannot use the class's type parameters)
+				e.line("func %s_%s(%s)%s {", name, method, msig.params, retSuffix(msig.ret))
 			}
 		} else if hooked, fake := e.memberHook(n, member); hooked {
 			e.emitHookedMember(name, tpUse, method, member, msig, isGet, fake)
