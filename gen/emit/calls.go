@@ -438,6 +438,17 @@ func (e *Emitter) call(n *ast.Node) expr {
 					if !mentionsTP {
 						return declRet
 					}
+					if d != sig.Declaration() {
+						// An overload: the implementation's return type with
+						// the type arguments the call's overload binds.
+						if isig := e.c.GetSignatureFromDeclaration(d); isig != nil {
+							if _, bind := e.overloadBinding(sig, isig); bind != nil {
+								if r, ok := substGoTypeParams(declRet, d, bind); ok {
+									return r
+								}
+							}
+						}
+					}
 				}
 			}
 			if dsig := e.c.GetSignatureFromDeclaration(d); dsig != nil {
@@ -1265,8 +1276,17 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 			e.fail(args[i], "spread argument")
 		}
 		if pd.Initializer != nil && !e.callerSafe(pd.Initializer) {
-			// The callee takes rt.Opt of its declared parameter type (unless already rt.Opt).
-			t = e.paramType(decl)
+			// The callee takes rt.Opt of its declared parameter type (unless
+			// already rt.Opt); a Go generic callee's, as the call instantiates it.
+			var rp *ast.Symbol
+			if i < len(resolved.Parameters()) {
+				rp = resolved.Parameters()[i]
+			}
+			if it, ok := e.genericParamInst(decl, rp); ok {
+				t = it
+			} else {
+				t = e.paramType(decl)
+			}
 		}
 		if i < len(args) && !(pd.Initializer != nil && isUndefinedLiteral(args[i])) {
 			if pd.Initializer != nil && !e.callerSafe(pd.Initializer) {
@@ -2025,8 +2045,15 @@ func (e *Emitter) calleeIsFunctionDecl(callee *ast.Node, target expr) bool {
 // arguments; nil if the overload's parameter types do not instantiate the
 // implementation's consistently (then the erased types are used).
 func (e *Emitter) overloadInstantiation(resolved, impl *checker.Signature) map[int]string {
+	out, _ := e.overloadBinding(resolved, impl)
+	return out
+}
+
+// overloadBinding is overloadInstantiation with the type parameters' Go
+// types it unified (bind), nil if inconsistent.
+func (e *Emitter) overloadBinding(resolved, impl *checker.Signature) (map[int]string, map[string]string) {
 	if resolved == impl || impl.Declaration() == nil || !e.keepsGoGenerics(impl.Declaration()) {
-		return nil
+		return nil, nil
 	}
 	tps := map[string]bool{}
 	for _, tp := range impl.Declaration().TypeParameters() {
@@ -2058,11 +2085,11 @@ func (e *Emitter) overloadInstantiation(resolved, impl *checker.Signature) map[i
 		it := e.m.goType(e.c.GetTypeOfSymbol(rps[i]))
 		e.m.eraseTypeParams = false
 		if it == "" || !unifyGoTypes(generic, it, tps, bind) {
-			return nil
+			return nil, nil
 		}
 		out[i] = it
 	}
-	return out
+	return out, bind
 }
 
 // mentionsAny reports whether Go type t names one of the type parameters.
@@ -2073,4 +2100,53 @@ func mentionsAny(t string, tps map[string]bool) bool {
 		}
 	}
 	return false
+}
+
+// substGoTypeParams replaces fn's type parameters in Go type t by their
+// bindings; ok is false if one it mentions is unbound.
+func substGoTypeParams(t string, fn *ast.Node, bind map[string]string) (string, bool) {
+	tps := map[string]bool{}
+	for _, tp := range fn.TypeParameters() {
+		tps[GoName(tp.Name().Text())] = true
+	}
+	var b strings.Builder
+	for _, tok := range goTypeTokens(t) {
+		if tps[tok] {
+			v, ok := bind[tok]
+			if !ok {
+				return "", false
+			}
+			tok = v
+		}
+		b.WriteString(tok)
+	}
+	return b.String(), true
+}
+
+// genericParamInst is the Go type of parameter decl of a Go generic function
+// as the call's signature parameter rp instantiates it, if that unifies with
+// the parameter's generic Go type.
+func (e *Emitter) genericParamInst(decl *ast.Node, rp *ast.Symbol) (string, bool) {
+	fn := decl.Parent
+	if rp == nil || fn == nil || !e.keepsGoGenerics(fn) {
+		return "", false
+	}
+	tps := map[string]bool{}
+	for _, tp := range fn.TypeParameters() {
+		tps[GoName(tp.Name().Text())] = true
+	}
+	savedErase := e.m.eraseTypeParams
+	e.m.eraseTypeParams = false
+	pop := e.pushTypeParams(fn)
+	generic := e.paramType(decl)
+	pop()
+	e.m.eraseTypeParams = savedErase
+	if !mentionsAny(generic, tps) {
+		return "", false
+	}
+	it := e.m.goType(e.c.RemoveMissingOrUndefinedType(e.c.GetTypeOfSymbol(rp)))
+	if it == "" || !unifyGoTypes(generic, it, tps, map[string]string{}) {
+		return "", false
+	}
+	return it, true
 }

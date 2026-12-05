@@ -123,3 +123,21 @@ function reduceL<T>(array: readonly T[], f: (memo: T, value: T) => T, initial?: 
 }
 console.log("arguments-length", reduceL([1, 2, 3], (a, b) => a + b), reduceL([1, 2], (a, b) => a * 10 + b, 5),
 	String(reduceL<any>([1], (a, b) => [a, b].join("+"), undefined)));
+
+// A generic function's defaulted callback parameter, given and omitted.
+function sameValue<T>(a: T, b: T) { return a === b; }
+function includes<T>(array: readonly T[], value: T, eq: (a: T, b: T) => boolean = sameValue): boolean {
+	for (const v of array) if (eq(v, value)) return true;
+	return false;
+}
+function filterTo<T, U extends T>(array: readonly T[], f: (x: T) => x is U): U[];
+function filterTo<T>(array: readonly T[], f: (x: T) => boolean): T[];
+function filterTo<T>(array: readonly T[], f: (x: T) => boolean): T[] {
+	return array.filter(f);
+}
+{
+	const words = ["a", "bb", "ccc"];
+	const mixed: (string | number)[] = [1, "x", 2];
+	const strs: string[] = filterTo(mixed, (x): x is string => typeof x === "string");
+	console.log("generic-default", includes(words, "bb"), includes(words, "BB", (a, b) => a.toLowerCase() === b.toLowerCase()), strs.join(","));
+}
