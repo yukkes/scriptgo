@@ -333,6 +333,9 @@ func (e *Emitter) EmitFile(entry bool) string {
 				e.guard(s, func() { e.functionDeclaration(s) })
 			case ast.IsClassDeclaration(s):
 				e.guard(s, func() { e.classDeclaration(s) })
+				if e.hasLateStatics(s) {
+					body = append(body, s)
+				}
 			case ast.IsInterfaceDeclaration(s) || ast.IsTypeAliasDeclaration(s):
 			case ast.IsEnumDeclaration(s):
 				if name := e.plan.nameOf(s); name != "" {
@@ -423,6 +426,10 @@ func (e *Emitter) EmitFile(entry bool) string {
 			if ast.IsExportAssignment(s) {
 				x := s.Expression()
 				e.line("%s = %s", e.plan.nameOf(s), e.coerce(e.expr(x), e.valueType(x), x))
+				return
+			}
+			if ast.IsClassDeclaration(s) {
+				e.staticInits(s)
 				return
 			}
 			e.statement(s)

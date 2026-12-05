@@ -73,3 +73,16 @@ while (cur !== undefined) {
   cur = cur.next;
 }
 console.log("list", vals.join("->"));
+
+// A static field initialized from module state defined before the class.
+const versionPattern = /^(\d+)\.(\d+)$/;
+class Ver {
+	static readonly zero = Ver.parse("0.0");
+	static count = 0;
+	constructor(readonly major: number, readonly minor: number) { Ver.count++; }
+	static parse(s: string): Ver {
+		const m = versionPattern.exec(s)!;
+		return new Ver(+m[1], +m[2]);
+	}
+}
+console.log("static-init-order", Ver.zero.major, Ver.zero.minor, Ver.count);

@@ -310,8 +310,13 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	sfields := e.staticFields(n)
 	baseTA := e.baseTypeArgs(n)
 
+	late := e.hasLateStatics(n)
 	for _, sf := range sfields {
-		if sf.init != nil {
+		if sf.init != nil && late {
+			// Initialized where the class is in the module's code
+			// (staticInits), which may read what runs before it.
+			e.line("var %s_%s %s", name, sf.name, sf.typ)
+		} else if sf.init != nil {
 			e.line("var %s_%s %s = %s", name, sf.name, sf.typ, e.coerce(e.expr(sf.init), sf.typ, sf.init))
 		} else {
 			e.line("var %s_%s %s", name, sf.name, sf.typ)
@@ -1620,4 +1625,32 @@ func localMemberKey(e *Emitter, nameNode *ast.Node) string {
 		return e.propertyKey(nameNode.AsComputedPropertyName().Expression)
 	}
 	return ""
+}
+
+// hasLateStatics reports whether class n has static fields initialized in
+// the module's code (staticInits).
+func (e *Emitter) hasLateStatics(n *ast.Node) bool {
+	for _, m := range n.Members() {
+		if ast.IsPropertyDeclaration(m) && ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) && m.Initializer() != nil && !e.callerSafe(m.Initializer()) {
+			return true
+		}
+	}
+	return false
+}
+
+// staticInits assigns the static fields of top-level class n whose
+// initializers run in module order, in declaration order.
+func (e *Emitter) staticInits(n *ast.Node) {
+	name := e.plan.nameOf(n)
+	if len(n.TypeParameters()) > 0 {
+		savedErase := e.m.eraseTypeParams
+		e.m.eraseTypeParams = true
+		defer func() { e.m.eraseTypeParams = savedErase }()
+	}
+	// (all of them, so they initialize in declaration order)
+	for _, sf := range e.staticFields(n) {
+		if sf.init != nil {
+			e.line("%s_%s = %s", name, sf.name, e.coerce(e.expr(sf.init), sf.typ, sf.init))
+		}
+	}
 }
