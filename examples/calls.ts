@@ -306,3 +306,18 @@ function makeFactory(indent: boolean): Factory {
 	return { access: indent ? (obj: string, name: string) => "  " + accessImpl(obj, name) : accessImpl };
 }
 console.log("func-union", makeFactory(false).access("o", { text: "b" }), makeFactory(true).access("o", "c"));
+
+// A generic helper writing into an array of arrays: the caller's array is
+// passed as itself even when the scalar argument is wider.
+interface IdNode { text: string }
+type ExportName = IdNode | { literal: string };
+function addSparse<V>(map: V[][], key: number, value: V): V[] {
+	let values = map[key];
+	if (values) values.push(value); else map[key] = values = [value];
+	return values;
+}
+const bindings: IdNode[][] = [];
+const exportName: ExportName = { text: "C" };
+addSparse(bindings, 3, exportName as IdNode);
+addSparse<ExportName>(bindings, 3, { text: "D" });
+console.log("array-arg-binding", bindings.length, bindings[3]?.map(b => b.text).join(","));

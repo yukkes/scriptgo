@@ -1224,6 +1224,15 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 	var out []string
 	params := sig.Parameters()
 	inst := e.overloadInstantiation(resolved, sig)
+	if ab := e.arrayArgBinding(sig, args, n); ab != nil {
+		// The array arguments' binding wins (see arrayArgBinding).
+		if inst == nil {
+			inst = map[int]string{}
+		}
+		for i, t := range ab {
+			inst[i] = t
+		}
+	}
 	// f(a, ...xs) where xs covers fixed parameters: each takes its element
 	// of xs (undefined past the end), a rest parameter the elements left.
 	spreadAt := -1
@@ -2365,4 +2374,82 @@ func (e *Emitter) explicitTypeArgs(resolved *checker.Signature, args []*ast.Node
 		out = append(out, v)
 	}
 	return "[" + strings.Join(out, ", ") + "]"
+}
+
+// arrayArgBinding instantiates a Go generic callee from its array arguments
+// first: f<V>(map: V[][], value: V) called with an Identifier[][] and a
+// wider value has V = ModuleExportName in TypeScript, but passing the array
+// as [][]Value would copy it, losing f's writes. So V follows the array's
+// element type, and the other arguments are converted to it. Nil when no
+// array argument binds a type parameter.
+//
+// Only where the call's other Go types do not depend on the instantiation:
+// every parameter given (an omitted one is typed with TypeScript's), and a
+// result that names no type parameter or is unused.
+func (e *Emitter) arrayArgBinding(sig *checker.Signature, args []*ast.Node, call *ast.Node) map[int]string {
+	fn := sig.Declaration()
+	if fn == nil || !ast.IsFunctionDeclaration(fn) || len(fn.TypeParameters()) == 0 || !e.keepsGoGenerics(fn) {
+		return nil
+	}
+	if len(args) < len(sig.Parameters()) {
+		return nil
+	}
+	tps := map[string]bool{}
+	for _, tp := range fn.TypeParameters() {
+		tps[GoName(tp.Name().Text())] = true
+	}
+	params := sig.Parameters()
+	generic := make([]string, len(params))
+	savedErase := e.m.eraseTypeParams
+	e.m.eraseTypeParams = false
+	pop := e.pushTypeParams(fn)
+	ret := e.m.goType(e.c.GetReturnTypeOfSignature(e.c.GetSignatureFromDeclaration(fn)))
+	resultUsed := call == nil || call.Parent == nil || !ast.IsExpressionStatement(call.Parent)
+	if resultUsed && mentionsAny(ret, tps) {
+		pop()
+		e.m.eraseTypeParams = savedErase
+		return nil
+	}
+	for i, p := range params {
+		if d := p.ValueDeclaration; d != nil && ast.IsParameterDeclaration(d) && d.AsParameterDeclaration().DotDotDotToken == nil {
+			generic[i] = e.paramType(d)
+		}
+	}
+	pop()
+	e.m.eraseTypeParams = savedErase
+	bind := map[string]string{}
+	for i := range params {
+		if i >= len(args) || ast.IsSpreadElement(args[i]) || !hasPrefix(generic[i], "*rt.Array[") || !mentionsAny(generic[i], tps) {
+			continue
+		}
+		if a := ast.SkipParentheses(args[i]); !ast.IsIdentifier(a) && !ast.IsPropertyAccessExpression(a) && !ast.IsElementAccessExpression(a) {
+			continue // a new array (a literal, a call's result): nothing shares it
+		}
+		at := e.m.goType(e.typeOf(args[i]))
+		if !hasPrefix(at, "*rt.Array[") {
+			continue
+		}
+		b := map[string]string{}
+		for k, v := range bind {
+			b[k] = v
+		}
+		if unifyGoTypes(generic[i], at, tps, b) {
+			bind = b
+		}
+	}
+	if len(bind) == 0 {
+		return nil
+	}
+	out := map[int]string{}
+	for i, g := range generic {
+		if g == "" || !mentionsAny(g, tps) {
+			continue
+		}
+		t, ok := substGoTypeParams(g, fn, bind)
+		if !ok {
+			return nil // a type parameter the arrays do not bind
+		}
+		out[i] = t
+	}
+	return out
 }

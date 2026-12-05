@@ -500,6 +500,14 @@ func CallMethod(v Value, name string, args ...Value) Value {
 		}
 	}
 	if name == "toString" {
+		// An object's own toString (a member it was given) runs; otherwise
+		// the default conversion.
+		switch v.(type) {
+		case *Object, Ordered, Fields:
+			if fn := GetProp(v, name); !IsNullish(fn) && isFuncValue(fn) {
+				return callThis(fn, v, args)
+			}
+		}
 		return ToString(v)
 	}
 	if str, ok := v.(string); ok {
