@@ -453,6 +453,8 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			}
 			if isProxyVariable(d) || e.castWriteLocal(d) || e.isLibProtoMethodInit(d) {
 				declT = Dyn
+			} else if vt := e.initStructView(d); vt != "" {
+				declT = vt
 			}
 			if e.typeofTestedDynRead(d) {
 				// Whatever the data holds, wherever it is read.

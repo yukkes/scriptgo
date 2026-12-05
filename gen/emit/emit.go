@@ -537,10 +537,48 @@ func (e *Emitter) declaredType(d *ast.Node) string {
 	if e.missingElementLocal(d) || e.typeofTestedDynRead(d) {
 		return Dyn
 	}
+	if t := e.initStructView(d); t != "" {
+		return t
+	}
 	if t := e.m.goType(e.c.GetTypeAtLocation(d.Name())); t != "" {
 		return t
 	}
 	return Dyn
+}
+
+// initStructView is the Go type of a variable annotated with an object type
+// literal (`const out: { errors?: E[] } = container || {}`) whose
+// initializer is a named struct having every annotated property: that
+// struct's type, so the variable is the initializer's object, not a copy of
+// it with fewer fields (writes through it reach the original).
+func (e *Emitter) initStructView(d *ast.Node) string {
+	if !ast.IsVariableDeclaration(d) || d.Type() == nil || !ast.IsTypeLiteralNode(d.Type()) || d.Initializer() == nil {
+		return ""
+	}
+	declT := e.m.goType(e.c.GetTypeAtLocation(d.Name()))
+	ds := e.plan.structOf(declT)
+	if ds == nil {
+		return ""
+	}
+	src := ast.SkipParentheses(d.Initializer())
+	if ast.IsBinaryExpression(src) {
+		switch src.AsBinaryExpression().OperatorToken.Kind {
+		case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+			src = ast.SkipParentheses(src.AsBinaryExpression().Left)
+		}
+	}
+	srcT := e.m.goType(e.c.GetNonNullableType(e.typeOf(src)))
+	ss := e.plan.structOf(srcT)
+	if ss == nil || ss == ds {
+		return ""
+	}
+	for name, f := range ds.fieldMap {
+		sf, ok := ss.fieldMap[name]
+		if !ok || sf.typ != f.typ {
+			return ""
+		}
+	}
+	return srcT
 }
 
 // missingElementLocal reports an unannotated variable initialized with an

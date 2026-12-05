@@ -97,3 +97,16 @@ function getEnv(): ClassPrivEnv { currentEnv ??= { data: { className: "C" } }; r
 function setPriv<D, E>(env: PrivEnv<D, E>, name: string, entry: E) { env.identifiers ??= new Map(); env.identifiers.set(name, entry); }
 setPriv(getEnv(), "#x", { kind: "field" });
 console.log("alias-of-interface", currentEnv?.identifiers?.get("#x")?.kind, getEnv() === currentEnv);
+
+// A variable typed with an object type literal, initialized from a named
+// object with more fields: the same object, so writes reach the caller.
+interface ErrorBox { errors?: string[]; skipLogging?: boolean }
+function check(ok: boolean, box?: ErrorBox): boolean {
+	const out: { errors?: string[] } = box || {};
+	if (!ok) (out.errors ||= []).push("not ok");
+	return ok;
+}
+const errBox: ErrorBox = { skipLogging: true };
+check(false, errBox);
+check(true);
+console.log("literal-typed-view", JSON.stringify(errBox));
