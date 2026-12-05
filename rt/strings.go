@@ -263,7 +263,6 @@ func StrCodePointAt(s string, i float64) Value {
 	return float64(first)
 }
 
-
 // StrFromCharCode is String.fromCharCode.
 func StrFromCharCode(codes ...float64) string {
 	u := make([]uint16, len(codes))
@@ -446,4 +445,116 @@ func StrSubstr(s string, start float64, length ...float64) string {
 		return ""
 	}
 	return StrSlice(s, start, start+l)
+}
+
+// strMethod is String.prototype's method name called on s, for dynamic
+// calls (CallMethod and string method values); false for a name it lacks.
+func strMethod(s, name string, args []Value) (Value, bool) {
+	num := func(i int) float64 { return ToNumber(argOr(args, i)) }
+	str := func(i int) string { return ToString(argOr(args, i)) }
+	// optNums are the numeric arguments from i on, up to the first
+	// undefined one (an undefined trailing argument is an absent one).
+	optNums := func(i int) []float64 {
+		var out []float64
+		for ; i < len(args) && !IsUndefined(args[i]); i++ {
+			out = append(out, ToNumber(args[i]))
+		}
+		return out
+	}
+	optStrs := func(i int) []string {
+		if i < len(args) && !IsUndefined(args[i]) {
+			return []string{ToString(args[i])}
+		}
+		return nil
+	}
+	switch name {
+	case "charCodeAt":
+		return StrCharCodeAt(s, num(0)), true
+	case "codePointAt":
+		return StrCodePointAt(s, num(0)), true
+	case "charAt":
+		return StrCharAt(s, num(0)), true
+	case "at":
+		n := StrLen(s)
+		i := num(0)
+		if i != i {
+			i = 0
+		}
+		i = math.Trunc(i)
+		if i < 0 {
+			i += n
+		}
+		if i < 0 || i >= n {
+			return Undefined, true
+		}
+		return StrCharAt(s, i), true
+	case "indexOf":
+		return StrIndexOf(s, str(0), optNums(1)...), true
+	case "lastIndexOf":
+		return StrLastIndexOf(s, str(0), optNums(1)...), true
+	case "substring":
+		return StrSubstring(s, num(0), optNums(1)...), true
+	case "substr":
+		return StrSubstr(s, num(0), optNums(1)...), true
+	case "slice":
+		return StrSlice(s, optNums(0)...), true
+	case "repeat":
+		return StrRepeat(s, num(0)), true
+	case "padStart":
+		return StrPadStart(s, num(0), optStrs(1)...), true
+	case "padEnd":
+		return StrPadEnd(s, num(0), optStrs(1)...), true
+	case "localeCompare":
+		return StrLocaleCompare(s, str(0)), true
+	case "normalize":
+		return StrNormalize(s, optStrs(0)...), true
+	case "concat":
+		var b strings.Builder
+		b.WriteString(s)
+		for i := range args {
+			b.WriteString(ToString(args[i]))
+		}
+		return b.String(), true
+	case "includes":
+		return StrIndexOf(s, str(0), optNums(1)...) >= 0, true
+	case "startsWith":
+		if p := optNums(1); len(p) > 0 {
+			return strings.HasPrefix(StrSlice(s, p[0]), str(0)), true
+		}
+		return strings.HasPrefix(s, str(0)), true
+	case "endsWith":
+		if p := optNums(1); len(p) > 0 {
+			return strings.HasSuffix(StrSlice(s, 0, p[0]), str(0)), true
+		}
+		return strings.HasSuffix(s, str(0)), true
+	case "toLowerCase", "toLocaleLowerCase":
+		return strings.ToLower(s), true
+	case "toUpperCase", "toLocaleUpperCase":
+		return strings.ToUpper(s), true
+	case "trim":
+		return StrTrim(s), true
+	case "trimStart":
+		return StrTrimStart(s), true
+	case "trimEnd":
+		return StrTrimEnd(s), true
+	case "isWellFormed":
+		return StrIsWellFormed(s), true
+	case "toWellFormed":
+		return StrToWellFormed(s), true
+	case "toString", "valueOf":
+		return s, true
+	case "match", "search", "matchAll":
+		re, ok := argOr(args, 0).(*RegExp)
+		if !ok {
+			return nil, false
+		}
+		switch name {
+		case "match":
+			return StrMatch(s, re), true
+		case "search":
+			return StrSearch(s, re), true
+		}
+		return StrMatchAll(s, re), true
+	}
+	return nil, false
 }

@@ -110,3 +110,17 @@ const errBox: ErrorBox = { skipLogging: true };
 check(false, errBox);
 check(true);
 console.log("literal-typed-view", JSON.stringify(errBox));
+
+// { ...ctx, member: v } copies ctx with its added properties.
+interface BuildCtx { depth: number; scope?: string }
+let buildCtx: BuildCtx = { depth: 1 };
+(buildCtx as any).remapped = new Map<number, string>([[1, "a"]]);
+function inScope(scope: string) {
+	const old = buildCtx;
+	const sub = { ...buildCtx, scope };
+	buildCtx = sub;
+	const seen = ((buildCtx as any).remapped as Map<number, string>).get(1);
+	buildCtx = old;
+	return [seen, sub.scope, sub.depth];
+}
+console.log("spread-copy", JSON.stringify(inScope("ns")), buildCtx.scope);

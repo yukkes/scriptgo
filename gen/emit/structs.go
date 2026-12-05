@@ -317,6 +317,9 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 	p.resolving[t] = true
 	defer delete(p.resolving, t)
 
+	if name := p.spreadCopyStruct(t, m); name != "" {
+		return name
+	}
 	fields := p.buildFields(props, m)
 	key := shapeKey(fields)
 	if name := p.sharedShape(key, t); name != "" {
@@ -1702,4 +1705,36 @@ func (p *Plan) joinedFamilyRoot(root *ast.Symbol) *ast.Symbol {
 		return r
 	}
 	return root
+}
+
+// spreadCopyStruct is the struct of the object literal { ...x, k: v } that
+// copies a value x of a named struct, overriding only members x's type
+// declares: x's struct, so the copy keeps every property x has (also
+// undeclared ones, in X_rest) and converts back to x's type as itself.
+func (p *Plan) spreadCopyStruct(t *checker.Type, m *typeMapper) string {
+	sym := t.Symbol()
+	if sym == nil || len(sym.Declarations) != 1 || !ast.IsObjectLiteralExpression(sym.Declarations[0]) {
+		return ""
+	}
+	propsList := sym.Declarations[0].AsObjectLiteralExpression().Properties.Nodes
+	if len(propsList) == 0 || !ast.IsSpreadAssignment(propsList[0]) {
+		return ""
+	}
+	srcT := p.c.GetNonNullableType(p.c.GetTypeAtLocation(propsList[0].Expression()))
+	src := m.goType(srcT)
+	if !strings.HasPrefix(src, "*") || p.structOf(src) == nil {
+		return ""
+	}
+	for _, q := range propsList[1:] {
+		if !(ast.IsPropertyAssignment(q) || ast.IsShorthandPropertyAssignment(q)) || q.Name() == nil || ast.IsComputedPropertyName(q.Name()) {
+			return ""
+		}
+		if p.c.GetPropertyOfType(srcT, propertyNameText(q.Name())) == nil {
+			return ""
+		}
+	}
+	if !p.c.IsTypeAssignableTo(t, srcT) {
+		return ""
+	}
+	return src[1:]
 }

@@ -6,6 +6,7 @@ import (
 	"math"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -436,36 +437,6 @@ func CallMethod(v Value, name string, args ...Value) Value {
 		}
 	case string:
 		switch name {
-		case "toLowerCase":
-			return strings.ToLower(x)
-		case "toUpperCase":
-			return strings.ToUpper(x)
-		case "trim":
-			return StrTrim(x)
-		case "trimStart":
-			return StrTrimStart(x)
-		case "trimEnd":
-			return StrTrimEnd(x)
-		case "includes":
-			if len(args) > 0 {
-				return strings.Contains(x, ToString(args[0]))
-			}
-		case "startsWith":
-			if len(args) > 0 {
-				return strings.HasPrefix(x, ToString(args[0]))
-			}
-		case "endsWith":
-			if len(args) > 0 {
-				return strings.HasSuffix(x, ToString(args[0]))
-			}
-		case "slice":
-			if len(args) >= 2 {
-				return StrSlice(x, ToNumber(args[0]), ToNumber(args[1]))
-			}
-			if len(args) == 1 {
-				return StrSlice(x, ToNumber(args[0]))
-			}
-			return x
 		case "replace":
 			if len(args) >= 2 {
 				if re, ok := args[0].(*RegExp); ok {
@@ -530,6 +501,14 @@ func CallMethod(v Value, name string, args ...Value) Value {
 	}
 	if name == "toString" {
 		return ToString(v)
+	}
+	if str, ok := v.(string); ok {
+		// String.prototype's methods: GetProp's method value for a
+		// string calls back here, so it is not looked up again.
+		if r, ok := strMethod(str, name, args); ok {
+			return r
+		}
+		Throw(NewTypeError(strconv.Quote(str) + "." + name + " is not a function"))
 	}
 	if fn := GetProp(v, name); !IsNullish(fn) {
 		return callThis(fn, v, args)

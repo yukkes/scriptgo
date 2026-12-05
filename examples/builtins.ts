@@ -280,3 +280,15 @@ console.log("map-view", lookupOpt(optOfMap, "es5"), narrowMap.get("es6" as strin
 function pathFrom(parts: readonly string[], length?: number) { return parts[0] + parts.slice(1, length).join("/"); }
 function cut(s: string, end?: number) { return [s.slice(1, end), s.substring(1, end), s.substr(1, end), s.lastIndexOf("a", end)]; }
 console.log("opt-tail", pathFrom(["/", "a", "b", "c"]), pathFrom(["/", "a", "b", "c"], 2), JSON.stringify(cut("banana")), JSON.stringify(cut("banana", 3)));
+
+// Built-in static methods as values (apply/call, passed as callbacks).
+const charCodes = [72, 105];
+const fromCodes = String.fromCharCode;
+const maxOf = Math.max;
+console.log("lib-static-values", String.fromCharCode.apply(undefined, charCodes), Math.max.apply(null, [1, 5, 3]), maxOf(4, 2),
+	JSON.stringify([-3, 9, -1].map(Math.abs)), fromCodes(65, 66), Math.min.call(null, 7, 2));
+
+// String methods called on a dynamically typed value.
+const dynStr: any = "Hello, world";
+console.log("dyn-string-methods", dynStr.charCodeAt(1), dynStr.codePointAt(0), dynStr.at(-1), dynStr.padStart(14, "*"), dynStr.substring(7),
+	dynStr.lastIndexOf("o"), dynStr.startsWith("world", 7), dynStr.concat("!", 1), dynStr.repeat(2).length, dynStr.search(/w/));

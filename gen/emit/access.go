@@ -160,6 +160,9 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		if name == "sign" {
 			return expr{c: "rt.MathSign", t: "func(float64) float64"}
 		}
+		if fn := map[string]string{"max": "rt.MathMax", "min": "rt.MathMin", "hypot": "rt.MathHypot"}[name]; fn != "" {
+			return expr{c: fn, t: "func(...float64) float64"}
+		}
 		e.fail(n, "Math."+name)
 	}
 	if id, lib := e.libIdentifier(object); lib && id == "process" {
@@ -196,6 +199,11 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	if id, lib := e.libIdentifier(object); lib && id == "Date" && name == "now" {
 		// Date.now as a value (a call is handled by builtinCall).
 		return expr{c: "rt.DateNow", t: "func() float64"}
+	}
+	if id, lib := e.libIdentifier(object); lib {
+		if x, ok := e.libStaticValue(id, name); ok {
+			return x
+		}
 	}
 	if id, lib := e.libIdentifier(object); lib && id == "Number" {
 		switch name {
@@ -828,4 +836,20 @@ func (e *Emitter) isLibProtoMethodInit(d *ast.Node) bool {
 	}
 	_, ok := e.libProtoMethod(skipCasts(d.Initializer()))
 	return ok
+}
+
+// libStaticValue is a built-in static method read as a value
+// (String.fromCharCode.apply(undefined, codes), xs.map(Math.abs)): the Go
+// function builtinCall calls, as a typed func value.
+func (e *Emitter) libStaticValue(obj, name string) (expr, bool) {
+	switch obj {
+	case "String":
+		switch name {
+		case "fromCharCode":
+			return expr{c: "rt.StrFromCharCode", t: "func(...float64) string"}, true
+		case "fromCodePoint":
+			return expr{c: "rt.StrFromCodePoint", t: "func(...float64) string"}, true
+		}
+	}
+	return expr{}, false
 }
