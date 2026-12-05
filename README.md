@@ -1,6 +1,12 @@
 # scriptgo
 
+[![CI](https://github.com/yukkes/scriptgo/actions/workflows/ci.yml/badge.svg)](https://github.com/yukkes/scriptgo/actions/workflows/ci.yml)
+[![Docs EN/JA](https://img.shields.io/badge/docs-EN%20%2F%20JA-2563eb?logo=githubpages&logoColor=white)](https://yukkes.github.io/pi-scriptgo/)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/yukkes/scriptgo)](go.mod)
+
 A TypeScript-to-Go compiler that generates idiomatic, readable Go code directly from the TypeScript AST and type checker (`typescript-go`).
+
+📖 **Technical Deep Dive (GitHub Pages · EN / JA)**: [https://yukkes.github.io/pi-scriptgo/](https://yukkes.github.io/pi-scriptgo/) — architecture, cooperative async scheduler, DAG package sharding, and real-world Pi 1.8.0 benchmarks.
 
 ## Overview
 
