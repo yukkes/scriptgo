@@ -27,7 +27,7 @@ func (e *Emitter) namespaceMember(n *ast.Node) (expr, bool) {
 		return expr{}, false
 	}
 	d := e.plan.declarationOf(objSym)
-	if d == nil || (!ast.IsSourceFile(d) && d.Kind != ast.KindNamespaceExport) {
+	if d == nil || (!ast.IsSourceFile(d) && d.Kind != ast.KindNamespaceExport && !isFlatNamespaceDecl(d)) {
 		return expr{}, false
 	}
 	if ast.IsSourceFile(d) {

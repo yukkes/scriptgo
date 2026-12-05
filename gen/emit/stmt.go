@@ -1541,6 +1541,10 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 		// The variable keeps its declared Go type whatever narrowing says.
 		return name + " = " + e.withStoreT(e.expr(target).t, value)(name)
 	case ast.IsPropertyAccessExpression(target):
+		// NS.x = v on a flattened namespace's variable.
+		if x, ok := e.namespaceMember(target); ok {
+			return x.c + " = " + e.withStoreT(x.t, value)(x.c)
+		}
 		if ast.IsIdentifier(target.Expression()) {
 			if s := e.c.GetSymbolAtLocation(target.Expression()); s != nil && s.Flags&ast.SymbolFlagsClass != 0 && !e.isLib(s) {
 				if cls := e.plan.className(s); cls != "" {

@@ -476,39 +476,46 @@ func (p *Plan) assignNames() {
 		}
 		count[gn]++
 	}
-	for _, m := range p.Modules {
-		for _, s := range m.File.Statements.Nodes {
-			exp := ast.HasSyntacticModifier(s, ast.ModifierFlagsExport)
+	var addStmts func(m *Module, stmts []*ast.Node, prefix string, outerExp bool)
+	addStmts = func(m *Module, stmts []*ast.Node, prefix string, outerExp bool) {
+		for _, s := range stmts {
+			exp := outerExp && ast.HasSyntacticModifier(s, ast.ModifierFlagsExport)
 			switch {
+			case flatNamespace(s) && !namespaceMerged(s):
+				inner, pre := namespaceBody(s, prefix)
+				addStmts(m, inner, pre, exp)
 			case ast.IsFunctionDeclaration(s):
 				if s.Body() == nil {
 					continue
 				}
 				if s.Name() != nil {
-					add(s, s.Name().Text(), m, exp)
+					add(s, prefix+s.Name().Text(), m, exp)
 				} else if ast.HasSyntacticModifier(s, ast.ModifierFlagsDefault) {
-					add(s, "default", m, exp)
+					add(s, prefix+"default", m, exp)
 				}
 			case ast.IsClassDeclaration(s):
 				if s.Name() != nil {
-					add(s, s.Name().Text(), m, exp)
+					add(s, prefix+s.Name().Text(), m, exp)
 				} else if ast.HasSyntacticModifier(s, ast.ModifierFlagsDefault) {
-					add(s, "default", m, exp)
+					add(s, prefix+"default", m, exp)
 				}
 			case ast.IsVariableStatement(s):
 				for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
 					if ast.IsIdentifier(d.Name()) {
-						add(d, d.Name().Text(), m, exp)
+						add(d, prefix+d.Name().Text(), m, exp)
 						continue
 					}
-					forEachBinding(d.Name(), func(el *ast.Node) { add(el, el.Name().Text(), m, exp) })
+					forEachBinding(d.Name(), func(el *ast.Node) { add(el, prefix+el.Name().Text(), m, exp) })
 				}
 			case ast.IsExportAssignment(s) && !s.AsExportAssignment().IsExportEquals:
 				add(s, "default", m, true)
 			case emitsEnumObject(s) && p.firstEnumDeclaration(s) == s:
-				add(s, s.Name().Text(), m, exp)
+				add(s, prefix+s.Name().Text(), m, exp)
 			}
 		}
+	}
+	for _, m := range p.Modules {
+		addStmts(m, m.File.Statements.Nodes, "", true)
 	}
 	for _, d := range decls {
 		name := GoName(d.name)

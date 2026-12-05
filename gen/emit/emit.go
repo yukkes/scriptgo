@@ -90,13 +90,13 @@ type Emitter struct {
 	// objThis names the variable holding an object literal whose methods use this.
 	objThis           map[*ast.Node]string
 	paramTypeOverride map[*ast.Node]string
-	refs         map[*ast.Symbol]int
-	topLevel     map[*ast.Symbol]bool
-	returnType   []string
-	tryStack     []*tryCtx
+	refs              map[*ast.Symbol]int
+	topLevel          map[*ast.Symbol]bool
+	returnType        []string
+	tryStack          []*tryCtx
 	// openIters are the iterators of the enclosing for-of loops of the
 	// function being emitted, innermost last: a return closes them.
-	openIters []openIter
+	openIters    []openIter
 	genYieldType string
 	genAsync     bool
 	tmp          int
@@ -322,66 +322,73 @@ func (e *Emitter) EmitFile(entry bool) string {
 	}
 	var body []*ast.Node
 	var inits []string
-	for _, s := range e.sf.Statements.Nodes {
-		switch {
-		case ast.IsFunctionDeclaration(s):
-			e.guard(s, func() { e.functionDeclaration(s) })
-		case ast.IsClassDeclaration(s):
-			e.guard(s, func() { e.classDeclaration(s) })
-		case ast.IsInterfaceDeclaration(s) || ast.IsTypeAliasDeclaration(s):
-		case ast.IsEnumDeclaration(s):
-			if name := e.plan.nameOf(s); name != "" {
-				e.pkgLines = append(e.pkgLines, "var "+name+" rt.Value")
-			}
-			body = append(body, s)
-		case ast.IsImportDeclaration(s) || ast.IsExportDeclaration(s):
-			// Imports run first, in order, before the module's own code.
-			// Type-only imports and exports are erased at runtime and must not
-			// create runtime initialization edges (which can introduce false cycles).
-			if isTypeOnlyImportOrExport(s) {
-				continue
-			}
-			var specifier *ast.Node
-			if ast.IsImportDeclaration(s) {
-				specifier = s.AsImportDeclaration().ModuleSpecifier
-			} else {
-				specifier = s.AsExportDeclaration().ModuleSpecifier
-			}
-			if specifier == nil {
-				continue
-			}
-			if m := e.plan.moduleOf(specifier); m != nil {
-				inits = append(inits, m.InitFunc+"()")
-			}
-		case ast.IsExportAssignment(s):
-			if s.AsExportAssignment().IsExportEquals {
-				e.guard(s, func() { e.fail(s, "export =") })
-				continue
-			}
-			e.pkgLines = append(e.pkgLines, fmt.Sprintf("var %s %s", e.plan.nameOf(s), e.valueType(s.Expression())))
-			body = append(body, s)
-		case ast.IsVariableStatement(s):
-			for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
-				if !ast.IsIdentifier(d.Name()) {
-					forEachBinding(d.Name(), func(el *ast.Node) {
-						t := e.paramType(el)
-						if e.missingElementLocal(el) {
-							t = Dyn
-						}
-						e.pkgLines = append(e.pkgLines, fmt.Sprintf("var %s %s", e.plan.nameOf(el), t))
-					})
+	var topStmts func(stmts []*ast.Node)
+	topStmts = func(stmts []*ast.Node) {
+		for _, s := range stmts {
+			switch {
+			case flatNamespace(s) && !namespaceMerged(s):
+				inner, _ := namespaceBody(s, "")
+				topStmts(inner)
+			case ast.IsFunctionDeclaration(s):
+				e.guard(s, func() { e.functionDeclaration(s) })
+			case ast.IsClassDeclaration(s):
+				e.guard(s, func() { e.classDeclaration(s) })
+			case ast.IsInterfaceDeclaration(s) || ast.IsTypeAliasDeclaration(s):
+			case ast.IsEnumDeclaration(s):
+				if name := e.plan.nameOf(s); name != "" {
+					e.pkgLines = append(e.pkgLines, "var "+name+" rt.Value")
+				}
+				body = append(body, s)
+			case ast.IsImportDeclaration(s) || ast.IsExportDeclaration(s):
+				// Imports run first, in order, before the module's own code.
+				// Type-only imports and exports are erased at runtime and must not
+				// create runtime initialization edges (which can introduce false cycles).
+				if isTypeOnlyImportOrExport(s) {
 					continue
 				}
-				if sym := e.c.GetSymbolAtLocation(d.Name()); sym != nil {
-					e.topLevel[sym] = true
+				var specifier *ast.Node
+				if ast.IsImportDeclaration(s) {
+					specifier = s.AsImportDeclaration().ModuleSpecifier
+				} else {
+					specifier = s.AsExportDeclaration().ModuleSpecifier
 				}
-				e.pkgLines = append(e.pkgLines, fmt.Sprintf("var %s %s", e.plan.nameOf(d), e.declaredType(d)))
+				if specifier == nil {
+					continue
+				}
+				if m := e.plan.moduleOf(specifier); m != nil {
+					inits = append(inits, m.InitFunc+"()")
+				}
+			case ast.IsExportAssignment(s):
+				if s.AsExportAssignment().IsExportEquals {
+					e.guard(s, func() { e.fail(s, "export =") })
+					continue
+				}
+				e.pkgLines = append(e.pkgLines, fmt.Sprintf("var %s %s", e.plan.nameOf(s), e.valueType(s.Expression())))
+				body = append(body, s)
+			case ast.IsVariableStatement(s):
+				for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+					if !ast.IsIdentifier(d.Name()) {
+						forEachBinding(d.Name(), func(el *ast.Node) {
+							t := e.paramType(el)
+							if e.missingElementLocal(el) {
+								t = Dyn
+							}
+							e.pkgLines = append(e.pkgLines, fmt.Sprintf("var %s %s", e.plan.nameOf(el), t))
+						})
+						continue
+					}
+					if sym := e.c.GetSymbolAtLocation(d.Name()); sym != nil {
+						e.topLevel[sym] = true
+					}
+					e.pkgLines = append(e.pkgLines, fmt.Sprintf("var %s %s", e.plan.nameOf(d), e.declaredType(d)))
+				}
+				body = append(body, s)
+			default:
+				body = append(body, s)
 			}
-			body = append(body, s)
-		default:
-			body = append(body, s)
 		}
 	}
+	topStmts(e.sf.Statements.Nodes)
 	decls := e.lines
 	e.lines = nil
 	flag := e.module.InitFunc + "_done"

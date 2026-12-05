@@ -1,0 +1,40 @@
+// Namespaces with runtime values: functions, mutable exported state, nested
+// and dotted namespaces, merged declarations, private members, init order.
+export namespace Debug {
+	export let level = 1;
+	const prefix = "dbg:";
+	export function log(msg: string): string {
+		return level > 0 ? prefix + msg : "";
+	}
+	export function setLevel(l: number) { level = l; }
+	export namespace inner {
+		export const tag = "in" + level;
+		export function both() { return log(tag); }
+	}
+}
+namespace Counter {
+	let n = 0;
+	export function next() { return ++n; }
+	export interface Shape { size: number }
+	export function area(s: Shape) { return s.size * s.size; }
+}
+namespace Counter {
+	export function twice() { return Counter.next() + Counter.next(); }
+}
+namespace A.B.C {
+	export const deep = "abc";
+}
+const order: string[] = [];
+order.push("before");
+namespace Init {
+	order.push("ns-body");
+	export const ready = order.length;
+}
+order.push("after");
+console.log(Debug.log("hi"), Debug.inner.both(), Debug.level);
+Debug.setLevel(0);
+console.log(JSON.stringify(Debug.log("x")), Debug.level);
+Debug.level = 5;
+console.log(Debug.level, Debug.log("y"));
+console.log(Counter.next(), Counter.twice(), Counter.area({ size: 3 }));
+console.log(A.B.C.deep, Init.ready, order.join(","));
