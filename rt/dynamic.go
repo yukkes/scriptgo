@@ -1230,3 +1230,12 @@ func ObjectGetOwnPropertySymbols(v Value) *Array[Value] {
 	}
 	return out
 }
+
+// EnumSet adds member key = val to enum object e, with the reverse mapping
+// e[val] = key that a numeric member also gets (E[E["A"] = 0] = "A").
+func EnumSet(e Value, key string, val Value) {
+	SetProp(e, key, val)
+	if f, ok := val.(float64); ok {
+		SetIndex(e, f, key)
+	}
+}

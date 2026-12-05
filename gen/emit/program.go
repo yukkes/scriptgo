@@ -505,6 +505,8 @@ func (p *Plan) assignNames() {
 				}
 			case ast.IsExportAssignment(s) && !s.AsExportAssignment().IsExportEquals:
 				add(s, "default", m, true)
+			case emitsEnumObject(s) && p.firstEnumDeclaration(s) == s:
+				add(s, s.Name().Text(), m, exp)
 			}
 		}
 	}

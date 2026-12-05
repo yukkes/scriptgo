@@ -321,6 +321,11 @@ func (e *Emitter) EmitFile(entry bool) string {
 		case ast.IsClassDeclaration(s):
 			e.guard(s, func() { e.classDeclaration(s) })
 		case ast.IsInterfaceDeclaration(s) || ast.IsTypeAliasDeclaration(s):
+		case ast.IsEnumDeclaration(s):
+			if name := e.plan.nameOf(s); name != "" {
+				e.pkgLines = append(e.pkgLines, "var "+name+" rt.Value")
+			}
+			body = append(body, s)
 		case ast.IsImportDeclaration(s) || ast.IsExportDeclaration(s):
 			// Imports run first, in order, before the module's own code.
 			// Type-only imports and exports are erased at runtime and must not

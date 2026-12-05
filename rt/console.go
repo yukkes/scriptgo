@@ -4,13 +4,18 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 )
 
 // Object is a plain JavaScript object held dynamically: own string-keyed
 // properties in insertion order.
 type Object struct {
-	keys  []string
+	// keys are the string keys in JavaScript's enumeration order: array
+	// indexes ("0", "7") first, ascending, then the others as added.
+	keys []string
+	// nIdx is how many of keys are array indexes (they lead).
+	nIdx  int
 	props map[string]Value
 	// syms are the symbol-keyed properties, in order (not in keys: they
 	// are not in Object.keys, for...in or JSON).
@@ -90,7 +95,7 @@ func (o *Object) Get(k string) Value {
 func (o *Object) Put(k string, v Value) {
 	old, ok := o.props[k]
 	if !ok {
-		o.keys = append(o.keys, k)
+		o.addKey(k)
 	} else if a, isAcc := old.(*accessorProp); isAcc {
 		if a.set != nil {
 			a.set(v)
@@ -113,7 +118,7 @@ func (o *Object) DefineAccessor(k string, get func() Value, set func(Value)) *Ob
 			return o
 		}
 	} else {
-		o.keys = append(o.keys, k)
+		o.addKey(k)
 	}
 	o.props[k] = &accessorProp{get: get, set: set}
 	return o
@@ -123,10 +128,40 @@ func (o *Object) DefineAccessor(k string, get func() Value, set func(Value)) *Ob
 // writes go through get/set, while Object.getOwnPropertyDescriptor sees a data descriptor.
 func (o *Object) DefineVar(k string, get func() Value, set func(Value)) *Object {
 	if _, ok := o.props[k]; !ok {
-		o.keys = append(o.keys, k)
+		o.addKey(k)
 	}
 	o.props[k] = &accessorProp{get: get, set: set, isVar: true}
 	return o
+}
+
+// addKey records new key k in enumeration order.
+func (o *Object) addKey(k string) {
+	idx, ok := arrayIndex(k)
+	if !ok {
+		o.keys = append(o.keys, k)
+		return
+	}
+	// Ascending insertion (the usual case) lands right after the last index.
+	at := o.nIdx
+	if at > 0 {
+		if last, _ := arrayIndex(o.keys[at-1]); last > idx {
+			at = sort.Search(o.nIdx, func(i int) bool {
+				v, _ := arrayIndex(o.keys[i])
+				return v > idx
+			})
+		}
+	}
+	o.keys = append(o.keys, "")
+	copy(o.keys[at+1:], o.keys[at:])
+	o.keys[at] = k
+	o.nIdx++
+}
+
+func (o *Object) removeKeyAt(i int) {
+	if i < o.nIdx {
+		o.nIdx--
+	}
+	o.keys = append(o.keys[:i], o.keys[i+1:]...)
 }
 
 // Has reports whether k is an own property.
@@ -142,7 +177,7 @@ func (o *Object) DefineHidden(k string, v Value) {
 	if _, ok := o.props[k]; ok {
 		for i, key := range o.keys {
 			if key == k {
-				o.keys = append(o.keys[:i], o.keys[i+1:]...)
+				o.removeKeyAt(i)
 				break
 			}
 		}
@@ -158,7 +193,7 @@ func (o *Object) Delete(k string) bool {
 	delete(o.props, k)
 	for i, key := range o.keys {
 		if key == k {
-			o.keys = append(o.keys[:i], o.keys[i+1:]...)
+			o.removeKeyAt(i)
 			break
 		}
 	}
@@ -398,7 +433,7 @@ func (o *Object) SetSlot(k string, slot Value, had bool) {
 		return
 	}
 	if _, ok := o.props[k]; !ok {
-		o.keys = append(o.keys, k)
+		o.addKey(k)
 	}
 	o.props[k] = slot
 }

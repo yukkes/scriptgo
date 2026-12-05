@@ -273,6 +273,12 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			s = vs
 		}
 	}
+	if s != nil && s.Flags&ast.SymbolFlagsEnumMember != 0 {
+		// A member named inside its enum's initializers (B = A << 1).
+		if x, ok := e.enumMemberValue(s); ok {
+			return x
+		}
+	}
 	if ref, ok := e.plan.boundSyms[s]; ok {
 		e.useAlias(ref.spec.Alias, ref.spec.Package)
 		if ref.spec.ModuleObject && (ref.isNamespace ||

@@ -82,6 +82,8 @@ func (e *Emitter) statement(n *ast.Node) {
 	case ast.IsClassDeclaration(n):
 		e.localClassDeclaration(n)
 	case n.Kind == ast.KindEmptyStatement, ast.IsInterfaceDeclaration(n), ast.IsTypeAliasDeclaration(n):
+	case ast.IsEnumDeclaration(n):
+		e.enumDeclaration(n)
 	case n.Kind == ast.KindModuleDeclaration:
 		if isInstantiatedModule(n) {
 			e.fail(n, "namespace with runtime values")

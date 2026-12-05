@@ -67,6 +67,14 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 			return expr{c: "node_perf_hooks.Performance", t: Dyn}
 		}
 	}
+	// E.A of a program enum: the member's constant (or a read of the enum
+	// object when the value is computed at run time).
+	if s := e.c.GetSymbolAtLocation(n.Name()); s != nil && s.Flags&ast.SymbolFlagsEnumMember != 0 && !e.isLib(s) &&
+		s.ValueDeclaration != nil && !ast.GetSourceFileOfNode(s.ValueDeclaration).IsDeclarationFile {
+		if x, ok := e.enumMemberValue(s); ok {
+			return x
+		}
+	}
 	// A member of an enum declared by a package's .d.ts is its constant
 	// value, known at compile time.
 	if s := e.c.GetSymbolAtLocation(n.Name()); s != nil && len(s.Declarations) > 0 &&
@@ -414,6 +422,14 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 	ea := n.AsElementAccessExpression()
 	if ea.QuestionDotToken != nil && !e.plainRoot[n] {
 		e.fail(n, "optional chaining")
+	}
+	// E["A"] of a program enum, like E.A.
+	if lit := ast.SkipParentheses(ea.ArgumentExpression); ast.IsStringLiteralLike(lit) && e.isEnumObject(ea.Expression) {
+		if p := e.c.GetPropertyOfType(e.c.GetTypeAtLocation(ea.Expression), lit.Text()); p != nil && p.Flags&ast.SymbolFlagsEnumMember != 0 && !e.isLib(p) {
+			if x, ok := e.enumMemberValue(p); ok {
+				return x
+			}
+		}
 	}
 	obj := e.expr(ea.Expression)
 	arg := ea.ArgumentExpression
