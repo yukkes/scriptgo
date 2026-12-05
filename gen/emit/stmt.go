@@ -1,6 +1,7 @@
 package emit
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -2280,6 +2281,12 @@ func (e *Emitter) assignLoweredTo(target, t string, x *ast.Node, declared bool) 
 		}
 		keep := e.coerce(expr{c: lp.keep, t: lp.t}, t, x)
 		right := e.coerce(expr{c: lp.right, t: lp.t}, t, x)
+		if lp.zeroRight && containsGoIdent(goStringLits.ReplaceAllString(strings.Join(lp.heads, " ")+" "+keep, `""`), target) {
+			// The chain reads the target (x = x?.next): storing its
+			// undefined first would lose it.
+			e.line("%s = %s", target, e.coerce(v, t, x))
+			return
+		}
 		if lp.zeroRight {
 			// The chain's undefined first, then the value where it is there.
 			if !declared || t == Dyn || right != zeroOf(t) {
@@ -2418,3 +2425,6 @@ func (e *Emitter) topNamesReferenced(container *ast.Node) map[string]bool {
 	e.plan.topRefs[container] = m
 	return m
 }
+
+// goStringLits matches Go string literals (to look for identifiers outside them).
+var goStringLits = regexp.MustCompile("\"(?:[^\"\\\\]|\\\\.)*\"|`[^`]*`")

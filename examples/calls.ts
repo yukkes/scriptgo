@@ -288,3 +288,11 @@ function reduceFrom<T>(items: T[], f: (acc: any, x: T) => any, initial?: any): a
 }
 const collect = (acc: number[] | undefined, x: number) => [...(acc || []), x * 10];
 console.log("argc-undefined", JSON.stringify(reduceFrom([1, 2, 3], collect, undefined)), JSON.stringify(reduceFrom([1, 2, 3], (a: number, x: number) => a + x)));
+
+// Assigning a variable from an optional chain on itself.
+interface LexEnv { previous?: LexEnv; depth: number }
+let lexEnv: LexEnv | undefined;
+function enter() { lexEnv = { previous: lexEnv, depth: (lexEnv?.depth ?? 0) + 1 }; }
+function leave() { lexEnv = lexEnv?.previous; }
+enter(); enter(); leave();
+console.log("self-opt-chain", lexEnv?.depth, lexEnv?.previous === undefined);
