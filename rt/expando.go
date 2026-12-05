@@ -4,20 +4,62 @@ import (
 	"reflect"
 	"runtime"
 	"sync"
+	"unsafe"
+	"weak"
 )
 
 // Expando properties: JavaScript lets any object take properties it was not
 // declared with (component.previewPending = true on a Container). A Go
 // value whose type has no such field keeps them here, by its pointer, until
 // it is collected.
-var expandos sync.Map // uintptr -> *Object
+var expandos sync.Map // uintptr -> *expando
+
+// An expando entry remembers its object weakly: the address of a collected
+// object can be reused by a new one before the cleanup removes the entry,
+// and the new object must not see (or lose) the old one's properties.
+type expando struct {
+	owner weak.Pointer[byte]
+	props *Object
+}
 
 func expandoKey(v Value) (uintptr, bool) {
 	rv := reflect.ValueOf(v)
-	if rv.Kind() != reflect.Pointer || rv.IsNil() {
+	if rv.Kind() != reflect.Pointer || rv.IsNil() || rv.Type().Elem().Size() == 0 {
 		return 0, false
 	}
 	return rv.Pointer(), true
+}
+
+// expandoLoad is the property bag of the object at k, if it has one.
+func expandoLoad(k uintptr) (*Object, bool) {
+	e, ok := expandos.Load(k)
+	if !ok {
+		return nil, false
+	}
+	x := e.(*expando)
+	if uintptr(unsafe.Pointer(x.owner.Value())) != k {
+		return nil, false // a collected object's entry
+	}
+	return x.props, true
+}
+
+// expandoStore gives the object v (at k) the property bag props, unless it
+// has one already; it returns the bag v has.
+func expandoStore(v Value, k uintptr, props *Object) *Object {
+	if o, ok := expandoLoad(k); ok {
+		return o
+	}
+	ptr := (*byte)(reflect.ValueOf(v).UnsafePointer())
+	x := &expando{owner: weak.Make(ptr), props: props}
+	expandos.Store(k, x)
+	// Drop the entry when v is collected (unless a new object at the
+	// address has replaced it by then).
+	runtime.AddCleanup(ptr, func(k uintptr) {
+		if e, ok := expandos.Load(k); ok && e.(*expando) == x {
+			expandos.CompareAndDelete(k, e)
+		}
+	}, k)
+	return props
 }
 
 // expandoGet is the added property name of v.
@@ -26,12 +68,8 @@ func expandoGet(v Value, name string) (Value, bool) {
 	if !ok {
 		return nil, false
 	}
-	o, ok := expandos.Load(k)
-	if !ok {
-		return nil, false
-	}
-	obj := o.(*Object)
-	if !obj.Has(name) {
+	obj, ok := expandoLoad(k)
+	if !ok || !obj.Has(name) {
 		return nil, false
 	}
 	return obj.Get(name), true
@@ -44,19 +82,12 @@ func expandoSet(v Value, name string, value Value) bool {
 	if !ok {
 		return false
 	}
-	o, loaded := expandos.LoadOrStore(k, NewObject())
-	if !loaded {
-		addCleanup(v, k)
+	o, ok := expandoLoad(k)
+	if !ok {
+		o = expandoStore(v, k, NewObject())
 	}
-	o.(*Object).Put(name, value)
+	o.Put(name, value)
 	return true
-}
-
-// addCleanup drops v's properties when v is collected.
-func addCleanup(v Value, k uintptr) {
-	rv := reflect.ValueOf(v)
-	ptr := rv.UnsafePointer()
-	runtime.AddCleanup((*byte)(ptr), func(k uintptr) { expandos.Delete(k) }, k)
 }
 
 // expandoShare gives to the added properties of from (the same property
@@ -67,14 +98,12 @@ func expandoShare(from, to Value) {
 	if !ok {
 		return
 	}
-	o, ok := expandos.Load(fk)
+	o, ok := expandoLoad(fk)
 	if !ok {
 		return
 	}
 	if tk, ok := expandoKey(to); ok {
-		if _, loaded := expandos.LoadOrStore(tk, o); !loaded {
-			addCleanup(to, tk)
-		}
+		expandoStore(to, tk, o)
 	}
 }
 
@@ -84,9 +113,9 @@ func expandoKeys(v Value) []string {
 	if !ok {
 		return nil
 	}
-	o, ok := expandos.Load(k)
+	o, ok := expandoLoad(k)
 	if !ok {
 		return nil
 	}
-	return o.(*Object).Keys().Items
+	return o.Keys().Items
 }

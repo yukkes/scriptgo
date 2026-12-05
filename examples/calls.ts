@@ -278,3 +278,13 @@ function isMethod(star: number, next: number) {
 	return "property";
 }
 console.log("cond-chain", isMethod(0, 64), isMethod(42, 64), isMethod(0, 21), isMethod(0, 30));
+
+// arguments.length tells an explicit undefined from an omitted argument.
+function reduceFrom<T>(items: T[], f: (acc: any, x: T) => any, initial?: any): any {
+	let i = 0, acc = initial;
+	if (arguments.length <= 2) { acc = items[0]; i = 1; }
+	for (; i < items.length; i++) acc = f(acc, items[i]);
+	return acc;
+}
+const collect = (acc: number[] | undefined, x: number) => [...(acc || []), x * 10];
+console.log("argc-undefined", JSON.stringify(reduceFrom([1, 2, 3], collect, undefined)), JSON.stringify(reduceFrom([1, 2, 3], (a: number, x: number) => a + x)));

@@ -1349,6 +1349,10 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 					optT = t
 				}
 				out = append(out, e.coerce(e.expr(args[i]), optT, args[i]))
+			} else if t == Dyn && isUndefinedLiteral(args[i]) && e.plan.readsArgc(decl.Parent) {
+				// Given as undefined, which the callee's arguments.length
+				// tells from omitted (nil).
+				out = append(out, "rt.Undefined")
 			} else {
 				out = append(out, e.argExpr(args[i], t))
 			}
