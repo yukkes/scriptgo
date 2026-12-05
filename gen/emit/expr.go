@@ -617,11 +617,23 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 		// a?.b?.c: the inner chain's conditions, then this one on its value.
 		heads = append(append([]string(nil), innerParts.heads...), v+" := "+innerParts.keep+"; "+present)
 	}
-	if innerParts == nil && obj.t == Dyn && t == Dyn && ast.IsPropertyAccessExpression(n) && n.Expression() == object {
-		prefix := "return rt.GetProp(" + v + ", "
-		if strings.HasPrefix(body, prefix) && strings.HasSuffix(body, ")") {
-			key := body[len(prefix) : len(body)-1]
-			return expr{c: "rt.OptGetProp(" + obj.c + ", " + key + ")", t: Dyn}
+	if innerParts == nil && obj.t == Dyn && ast.IsPropertyAccessExpression(n) && n.Expression() == object {
+		propRead := "rt.GetProp(" + v + ", "
+		if strings.HasPrefix(inner.c, propRead) && strings.HasSuffix(inner.c, ")") {
+			key := inner.c[len(propRead) : len(inner.c)-1]
+			optProp := "rt.OptGetProp(" + obj.c + ", " + key + ")"
+			if t == Dyn && body == "return "+inner.c {
+				return expr{c: optProp, t: Dyn}
+			}
+			if strings.HasPrefix(keep, "rt.AsStruct[") ||
+				strings.HasPrefix(keep, "rt.As[") ||
+				strings.HasPrefix(keep, "rt.OptFrom[") ||
+				strings.HasPrefix(keep, "rt.AsArray(") ||
+				strings.HasPrefix(keep, "rt.RecordFromDyn(") {
+				if replaced := strings.Replace(keep, inner.c, optProp, 1); replaced != keep && !strings.Contains(replaced, v) {
+					return expr{c: replaced, t: t}
+				}
+			}
 		}
 	}
 	e.lastLogical = &logicalParts{node: n, heads: heads, keep: keep, right: strings.TrimSpace(zero), t: t, zeroRight: true}
@@ -756,8 +768,60 @@ func (e *Emitter) deleteExpr(n *ast.Node) expr {
 
 // exprReturn emits `return body` for an expression-bodied arrow; a void call
 // (such as process.exit()) runs as a statement and returns undefined.
+// isSimpleBranchAST reports whether n is a pure literal or identifier node
+// (so a non-nested conditional with two simple branches can stay a 1-line rt.If).
+func isSimpleBranchAST(n *ast.Node) bool {
+	n = ast.SkipParentheses(n)
+	if n == nil {
+		return false
+	}
+	switch n.Kind {
+	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindNumericLiteral, ast.KindTrueKeyword, ast.KindFalseKeyword,
+		ast.KindNullKeyword, ast.KindIdentifier:
+		return true
+	case ast.KindPrefixUnaryExpression:
+		pu := n.AsPrefixUnaryExpression()
+		return (pu.Operator == ast.KindPlusToken || pu.Operator == ast.KindMinusToken) &&
+			pu.Operand.Kind == ast.KindNumericLiteral
+	}
+	return false
+}
+
 func (e *Emitter) exprReturn(body *ast.Node, ret string) {
-	v := e.expr(body)
+	x := ast.SkipParentheses(body)
+	if ast.IsConditionalExpression(x) {
+		ce := x.AsConditionalExpression()
+		if isSimpleBranchAST(ce.WhenTrue) && isSimpleBranchAST(ce.WhenFalse) {
+			e.emitExprReturnVal(e.expr(x), x, ret)
+			return
+		}
+		for ast.IsConditionalExpression(x) {
+			ce := x.AsConditionalExpression()
+			e.line("if %s {", e.condition(ce.Condition))
+			e.indent++
+			e.exprReturn(ce.WhenTrue, ret)
+			e.indent--
+			e.line("}")
+			x = ast.SkipParentheses(ce.WhenFalse)
+		}
+		e.exprReturn(x, ret)
+		return
+	}
+	if isLogicalExpr(x) {
+		v, lp := e.lowered(x)
+		if lp != nil {
+			e.ifHeads(lp.heads, func() { e.emitExprReturnVal(expr{c: lp.keep, t: lp.t}, x, ret) })
+			e.emitExprReturnVal(expr{c: lp.right, t: lp.t}, x, ret)
+			return
+		}
+		e.emitExprReturnVal(v, x, ret)
+		return
+	}
+	e.emitExprReturnVal(e.expr(body), body, ret)
+}
+
+func (e *Emitter) emitExprReturnVal(v expr, body *ast.Node, ret string) {
 	if v.t == "" {
 		e.line("%s", v.c)
 		e.line("return %s", zeroOf(ret))

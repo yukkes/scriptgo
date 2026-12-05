@@ -329,8 +329,37 @@ func (e *Emitter) condition(n *ast.Node) string {
 		case ast.KindBarBarToken:
 			return "(" + e.condition(be.Left) + " || " + e.condition(be.Right) + ")"
 		}
+	case ast.IsOptionalChain(n) && ast.IsOptionalChainRoot(n) && ast.IsPropertyAccessExpression(n):
+		if cond, ok := e.optChainCondition(n); ok {
+			return cond
+		}
 	}
 	return e.truthy(e.expr(n), n)
+}
+
+// optChainCondition simplifies `if (ident?.prop)` on a nilable identifier/this
+// into `(ident != nil && truthy(ident.Prop))`, avoiding an IIFE.
+func (e *Emitter) optChainCondition(n *ast.Node) (string, bool) {
+	object := n.Expression()
+	o := ast.SkipParentheses(object)
+	if !ast.IsIdentifier(o) && o.Kind != ast.KindThisKeyword {
+		return "", false
+	}
+	obj := e.maybeMissing(object)
+	if !isGoIdent(obj.c) || (!nilable(obj.t) && e.plan.unionOf(obj.t) == nil) || hasPrefix(obj.t, "*rt.Record[") {
+		return "", false
+	}
+	e.preset[object] = expr{c: obj.c, t: obj.t}
+	e.plainRoot[n] = true
+	e.inChain[n] = true
+	inner := e.expr(n)
+	delete(e.preset, object)
+	delete(e.plainRoot, n)
+	delete(e.inChain, n)
+	if inner.t == "" {
+		return "", false
+	}
+	return "(" + obj.c + " != nil && " + e.truthy(inner, n) + ")", true
 }
 
 func (e *Emitter) truthy(v expr, n *ast.Node) string {
@@ -804,6 +833,9 @@ func (e *Emitter) newArrayCall(el string, items []string) string {
 // an async function that returns a Promise resolves with its settlement.
 func adoptPromise(v expr, ret string) expr {
 	if hasPrefix(v.t, "*rt.Promise[") && !hasPrefix(ret, "*rt.Promise[") && ret != Dyn && ret != "" {
+		if v.c == "nil" {
+			return expr{c: "nil", t: "nil"}
+		}
 		return expr{c: "rt.Await(" + v.c + ")", t: v.t[len("*rt.Promise[") : len(v.t)-1]}
 	}
 	return v

@@ -324,7 +324,19 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 // canShortVarDecl reports whether `name := v` has the exact same Go static type
 // as `var name t = v`.
 func (e *Emitter) canShortVarDecl(t string, initExpr expr, v string) bool {
-	if t == "" || t == Dyn || v == "" || v == "nil" || v == "rt.Undefined" {
+	if t == "" || v == "" || v == "nil" || v == "rt.Undefined" {
+		return false
+	}
+	if t == Dyn {
+		// Safe only when v is a single call whose Go return type is rt.Value.
+		open := strings.IndexByte(v, '(')
+		if open <= 0 || matchingClose(v, open) != len(v)-1 {
+			return false
+		}
+		switch v[:open] {
+		case "rt.GetProp", "rt.OptGetProp", "rt.GetIndex", "rt.CallMethod", "rt.CallDynamic", "rt.AwaitValue", "rt.NullishOr":
+			return true
+		}
 		return false
 	}
 	if t == "float64" && isBareIntLiteral(v) {
@@ -936,23 +948,24 @@ func (e *Emitter) emitReturn(n *ast.Node) {
 	case ret == "":
 		e.line("%s", e.simpleStatement(x))
 	case ast.IsConditionalExpression(ast.SkipParentheses(x)):
-		// return cond ? a : b as if cond { return a } else { return b }.
-		kw := "if"
+		// return cond ? a : b as flat `if cond { return a }; return b`
+		// (or one-line `return rt.If(...)` for simple literal/ident branches).
 		x = ast.SkipParentheses(x)
+		ce0 := x.AsConditionalExpression()
+		if isSimpleBranchAST(ce0.WhenTrue) && isSimpleBranchAST(ce0.WhenFalse) {
+			val = e.returnValue(x, n, ret)
+			break
+		}
 		for ast.IsConditionalExpression(x) {
 			ce := x.AsConditionalExpression()
-			e.line("%s %s {", kw, e.condition(ce.Condition))
+			e.line("if %s {", e.condition(ce.Condition))
 			e.indent++
 			e.emitReturnValue(e.returnValue(ce.WhenTrue, n, ret))
 			e.indent--
-			kw = "} else if"
+			e.line("}")
 			x = ast.SkipParentheses(ce.WhenFalse)
 		}
-		e.line("} else {")
-		e.indent++
 		e.emitReturnValue(e.returnValue(x, n, ret))
-		e.indent--
-		e.line("}")
 		return
 	case isLogicalExpr(ast.SkipParentheses(x)):
 		v, lp := e.lowered(ast.SkipParentheses(x))
