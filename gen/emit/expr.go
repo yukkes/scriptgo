@@ -419,6 +419,9 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		} else if e.plan.external(d) {
 			e.fail(n, "value from a package or Node module")
 		}
+		if x, ok := e.thisFuncValue(n, d, name); ok {
+			return x
+		}
 	}
 	if d := e.plan.declarationOf(s); d != nil {
 		if (ast.IsVariableDeclaration(d) || ast.IsParameterDeclaration(d) || ast.IsBindingElement(d)) && ast.IsIdentifier(d.Name()) {
@@ -1173,4 +1176,58 @@ func (e *Emitter) builtinMethodExists(callee *ast.Node) bool {
 	}
 	g := e.m.goType(t)
 	return e.m.isString(t) || hasPrefix(g, "*rt.Array[") || hasPrefix(g, "*rt.OrderedMap[") || hasPrefix(g, "*rt.OrderedSet[")
+}
+
+// thisFuncValue is a function declaration that reads `this` (function
+// Node(this: Node, kind) { this.kind = kind }) used as a value rather than
+// called: an rt.ThisFunc, so new f(...) gives it a fresh object as this
+// (rt.Construct) and f.call(obj, ...) passes obj.
+func (e *Emitter) thisFuncValue(n, d *ast.Node, name string) (expr, bool) {
+	if !ast.IsFunctionDeclaration(d) || d.Body() == nil {
+		return expr{}, false
+	}
+	if p := n.Parent; p != nil && ast.IsCallExpression(p) && ast.SkipParentheses(p.Expression()) == n {
+		return expr{}, false
+	}
+	params := d.Parameters()
+	if len(params) == 0 || !ast.IsIdentifier(params[0].Name()) || params[0].Name().Text() != "this" {
+		return expr{}, false
+	}
+	var callArgs []string
+	thisT := e.paramType(params[0])
+	self := "this"
+	if thisT != Dyn && thisT != "" {
+		self = "self"
+	}
+	callArgs = append(callArgs, self)
+	for i, p := range params[1:] {
+		pd := p.AsParameterDeclaration()
+		t := e.paramType(p)
+		if pd.DotDotDotToken != nil {
+			el := Dyn
+			if hasPrefix(t, "*rt.Array[") {
+				el = t[len("*rt.Array[") : len(t)-1]
+			}
+			callArgs = append(callArgs, "rt.RestOf(args, "+strconv.Itoa(i)+", "+dynConvFunc(e.coerce(expr{c: "_v", t: Dyn}, el, p), el)+")...")
+			break
+		}
+		callArgs = append(callArgs, e.coerce(expr{c: "rt.ArgAt(args, " + strconv.Itoa(i) + ")", t: Dyn}, t, p))
+	}
+	call := name + "(" + strings.Join(callArgs, ", ") + ")"
+	body := call + "; return rt.Undefined"
+	if sig := e.c.GetSignatureFromDeclaration(d); sig != nil {
+		if rt := e.m.goType(e.c.GetReturnTypeOfSignature(sig)); rt != "" {
+			body = "return " + e.coerce(expr{c: call, t: rt}, Dyn, n)
+		}
+	}
+	if self == "self" {
+		// this has a Go type: new allocates it; a call converts this to it.
+		alloc := "rt.NewObject()"
+		if strings.HasPrefix(thisT, "*") && e.plan.structOf(thisT) != nil {
+			alloc = "&" + thisT[1:] + "{}"
+		}
+		conv := e.coerce(expr{c: "this", t: Dyn}, thisT, params[0])
+		body = "var self " + thisT + "; if rt.IsNewTarget(this) { self = " + e.coerce(expr{c: alloc, t: strings.TrimPrefix(alloc, "&")}, thisT, params[0]) + "; " + call + "; return self }; self = " + conv + "; " + body
+	}
+	return expr{c: "rt.Value(rt.ThisFunc(func(this rt.Value, args ...rt.Value) rt.Value { " + body + " }))", t: Dyn}, true
 }

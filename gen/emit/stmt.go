@@ -1575,6 +1575,11 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 					return ref + " = ", ref
 				}, "", e.withStoreT(f.typ, value))
 			}
+			// A member the struct does not declare (one a sub-interface of
+			// its family adds): held dynamically.
+			return e.storePropOnce(obj.c, func(o string) (string, string) {
+				return "rt.SetProp(" + o + ", " + strconv.Quote(prop) + ", ", "rt.GetProp(" + o + ", " + strconv.Quote(prop) + ")"
+			}, ")", e.withStoreT(Dyn, value))
 		}
 		if obj.t == "*node_url.URL" {
 			// A URL property setter updates href and the other parts.

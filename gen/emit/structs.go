@@ -260,6 +260,11 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 		}
 	}
 
+	if namedSym != nil && interfaceFamilies {
+		if root := p.familyRoot(namedSym); root != namedSym {
+			return p.resolveStruct(p.c.GetDeclaredTypeOfSymbol(root), m)
+		}
+	}
 	if namedSym != nil {
 		if name, ok := p.structBySym[namedSym]; ok {
 			return name
@@ -1541,4 +1546,40 @@ func hasNullMember(t *checker.Type) bool {
 		}
 	}
 	return false
+}
+
+// interfaceFamilies is Config.InterfaceFamilies for this run.
+var interfaceFamilies bool
+
+// familyRoot follows the extends clauses of program interface s to the
+// ancestor whose struct the whole family shares (the first base that is a
+// program interface, repeatedly), or s itself.
+func (p *Plan) familyRoot(s *ast.Symbol) *ast.Symbol {
+	if r, ok := p.familyRoots[s]; ok {
+		return r
+	}
+	p.familyRoots[s] = s // a cycle (invalid TS) stops here
+	root := s
+	d := p.declarationOf(s)
+	if d != nil && ast.IsInterfaceDeclaration(d) {
+		if hc := d.AsInterfaceDeclaration().HeritageClauses; hc != nil {
+		find:
+			for _, clause := range hc.Nodes {
+				for _, ht := range clause.AsHeritageClause().Types.Nodes {
+					base := p.c.GetSymbolAtLocation(ht.Expression())
+					if base != nil && base.Flags&ast.SymbolFlagsAlias != 0 {
+						base = p.c.GetAliasedSymbol(base)
+					}
+					bd := p.declarationOf(base)
+					if bd == nil || !ast.IsInterfaceDeclaration(bd) || p.byFile[ast.GetSourceFileOfNode(bd)] == nil {
+						continue
+					}
+					root = p.familyRoot(base)
+					break find
+				}
+			}
+		}
+	}
+	p.familyRoots[s] = root
+	return root
 }

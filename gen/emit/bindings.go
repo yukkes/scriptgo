@@ -24,6 +24,12 @@ type Config struct {
 	// CompilerOptions are tsconfig-style compiler options ("strict": false,
 	// "target": "es5", "lib": [...]) laid over scriptgo's defaults.
 	CompilerOptions json.RawMessage `json:"compilerOptions,omitempty"`
+	// InterfaceFamilies maps every program interface that extends another
+	// to the Go struct of its root ancestor (structs.go familyRoot), so a
+	// value converted between related interfaces (Node, Expression,
+	// Identifier) keeps its identity; members the root does not declare are
+	// held dynamically.
+	InterfaceFamilies bool `json:"interfaceFamilies,omitempty"`
 	BaseDir         string          `json:"-"`
 }
 
@@ -97,6 +103,7 @@ func LoadConfig(path string) (*Config, error) {
 	abs, _ := filepath.Abs(path)
 	cfg.BaseDir = filepath.Dir(abs)
 	cfg.normalize()
+	interfaceFamilies = cfg.InterfaceFamilies
 	return &cfg, nil
 }
 

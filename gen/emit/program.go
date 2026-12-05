@@ -59,6 +59,7 @@ type Plan struct {
 	structBySym     map[*ast.Symbol]string
 	structByShape   map[string]string
 	resolving       map[*checker.Type]bool
+	familyRoots     map[*ast.Symbol]*ast.Symbol
 	anonSeq         int
 	// typeNames are the names of the program's named types (anonname.go).
 	typeNames     map[string]bool
@@ -126,6 +127,7 @@ func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		c:                c,
 		byFile:           map[*ast.SourceFile]*Module{},
 		names:            map[*ast.Node]string{},
+		familyRoots:      map[*ast.Symbol]*ast.Symbol{},
 		classes:          map[*ast.Node]string{},
 		base:             map[*ast.Node]*ast.Node{},
 		derived:          map[*ast.Node]bool{},

@@ -761,7 +761,9 @@ func (e *Emitter) call(n *ast.Node) expr {
 		if obj.t == "*rt.Error" && method == "toString" {
 			return expr{c: obj.c + ".JSString()", t: "string"}
 		}
-		if obj.t == Dyn {
+		if obj.t == Dyn || e.plan.structOf(obj.t) != nil || hasPrefix(obj.t, "*rt.Array[") {
+			// (a struct's undeclared member: one a sub-interface of its
+			// family adds, held dynamically)
 			return expr{c: "rt.CallMethod(" + obj.c + ", " + strconv.Quote(method) + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 		}
 		e.fail(n, "method call "+method+" on "+obj.t)
@@ -1266,6 +1268,15 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 		switch {
 		case pd.Initializer != nil:
 			if !e.callerSafe(pd.Initializer) {
+				if fn := decl.Parent; fn != nil && len(fn.TypeParameters()) > 0 && e.keepsGoGenerics(fn) {
+					// A Go generic callee infers T from every argument: the
+					// omitted one is typed with the call's instantiation.
+					if it := e.m.goType(e.c.GetTypeOfSymbol(param)); it != "" {
+						if _, alreadyOpt := isOptType(it); !alreadyOpt {
+							t = it
+						}
+					}
+				}
 				if _, alreadyOpt := isOptType(t); alreadyOpt {
 					out = append(out, t+"{}")
 				} else {
@@ -1616,7 +1627,7 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 	if !ast.IsIdentifier(ne.Expression) {
 		ctor := e.expr(ne.Expression)
 		if ctor.t == Dyn {
-			return expr{c: "rt.CallDynamic(" + ctor.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+			return expr{c: "rt.Construct(" + ctor.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 		}
 		if ast.IsPropertyAccessExpression(ne.Expression) {
 			obj := e.expr(ne.Expression.Expression())
@@ -1932,7 +1943,7 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 	if cls == "" {
 		ctor := e.expr(ne.Expression)
 		if ctor.t == Dyn {
-			return expr{c: "rt.CallDynamic(" + ctor.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+			return expr{c: "rt.Construct(" + ctor.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 		}
 		e.fail(n, "new of "+name)
 	}
