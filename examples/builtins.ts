@@ -275,3 +275,8 @@ const optOfMap: OptionOfMap = { type: narrowMap };
 function lookupOpt(o: { type: unknown }, k: string) { return (o as OptionOfMap).type.get(k); }
 optOfMap.type.set("es6", 6);
 console.log("map-view", lookupOpt(optOfMap, "es5"), narrowMap.get("es6" as string), (optOfMap.type as unknown) === narrowMap, narrowMap.size);
+
+// An undefined trailing argument to a built-in is an absent one.
+function pathFrom(parts: readonly string[], length?: number) { return parts[0] + parts.slice(1, length).join("/"); }
+function cut(s: string, end?: number) { return [s.slice(1, end), s.substring(1, end), s.substr(1, end), s.lastIndexOf("a", end)]; }
+console.log("opt-tail", pathFrom(["/", "a", "b", "c"]), pathFrom(["/", "a", "b", "c"], 2), JSON.stringify(cut("banana")), JSON.stringify(cut("banana", 3)));

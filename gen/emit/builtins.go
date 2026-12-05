@@ -671,13 +671,17 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		case "indexOf":
 			return call("rt.StrIndexOf", "float64", append([]string{strArg(0)}, numArgs(1)...)...)
 		case "lastIndexOf":
-			return call("rt.StrLastIndexOf", "float64", append([]string{strArg(0)}, numArgs(1)...)...)
-		case "slice":
-			return call("rt.StrSlice", "string", numArgs(0)...)
-		case "substring":
-			return call("rt.StrSubstring", "string", numArgs(0)...)
-		case "substr":
-			return call("rt.StrSubstr", "string", numArgs(0)...)
+			s0 := strArg(0)
+			return e.optTailCall(args, 1, numArg, func(c []string) expr {
+				r, _ := call("rt.StrLastIndexOf", "float64", append([]string{s0}, c...)...)
+				return r
+			}), true
+		case "slice", "substring", "substr":
+			fn := map[string]string{"slice": "rt.StrSlice", "substring": "rt.StrSubstring", "substr": "rt.StrSubstr"}[method]
+			return e.optTailCall(args, 0, numArg, func(c []string) expr {
+				r, _ := call(fn, "string", c...)
+				return r
+			}), true
 		case "charAt":
 			return call("rt.StrCharAt", "string", numArg(0))
 		case "charCodeAt":
@@ -816,7 +820,9 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		case "subarray":
 			return expr{c: b + ".Subarray(" + strings.Join(numArgs(0), ", ") + ")", t: "*rt.Bytes"}, true
 		case "slice":
-			return expr{c: b + ".Slice(" + strings.Join(numArgs(0), ", ") + ")", t: "*rt.Bytes"}, true
+			return e.optTailCall(args, 0, numArg, func(c []string) expr {
+				return expr{c: b + ".Slice(" + strings.Join(c, ", ") + ")", t: "*rt.Bytes"}
+			}), true
 		case "equals":
 			return expr{c: b + ".Equals(" + e.coerce(e.expr(args[0]), "*rt.Bytes", args[0]) + ")", t: "bool"}, true
 		case "readUInt8", "readUint8":
@@ -1180,7 +1186,9 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		case "includes":
 			return expr{c: arr + ".Includes(" + e.coerce(e.expr(args[0]), elem, args[0]) + ")", t: "bool"}, true
 		case "slice":
-			return expr{c: arr + ".Slice(" + strings.Join(numArgs(0), ", ") + ")", t: result}, true
+			return e.optTailCall(args, 0, numArg, func(c []string) expr {
+				return expr{c: arr + ".Slice(" + strings.Join(c, ", ") + ")", t: result}
+			}), true
 		case "map":
 			out := result[len("*rt.Array[") : len(result)-1]
 			cb := arrCb(args[0], out)
@@ -1391,4 +1399,37 @@ func isLibMember(e *Emitter, n *ast.Node, obj, name string) bool {
 	}
 	id, lib := e.libIdentifier(n.Expression())
 	return lib && id == obj
+}
+
+
+// optTailCall builds a built-in call whose last numeric argument may be
+// undefined at run time (an optional value): JavaScript reads an undefined
+// trailing argument as absent (s.slice(1, undefined) is s.slice(1)), so
+// the call is made without it then. build gets the argument code.
+func (e *Emitter) optTailCall(args []*ast.Node, from int, numArg func(int) string, build func([]string) expr) expr {
+	codes := func(n int) []string {
+		var out []string
+		for i := from; i < n; i++ {
+			out = append(out, numArg(i))
+		}
+		return out
+	}
+	if len(args) <= from {
+		return build(nil)
+	}
+	last := args[len(args)-1]
+	x := e.expr(last)
+	var cond, val string
+	switch {
+	case strings.HasPrefix(x.t, "rt.Opt["):
+		cond, val = "_t.Ok", e.coerce(expr{c: "_t.V", t: x.t[len("rt.Opt[") : len(x.t)-1]}, "float64", last)
+	case x.t == Dyn && !ast.IsNumericLiteral(last):
+		cond, val = "!rt.IsUndefined(_t)", "rt.ToNumber(_t)"
+	default:
+		return build(codes(len(args)))
+	}
+	head := codes(len(args) - 1)
+	with := build(append(append([]string(nil), head...), val))
+	without := build(head)
+	return expr{c: "func() " + with.t + " { _t := " + x.c + "; if " + cond + " { return " + with.c + " }; return " + without.c + " }()", t: with.t}
 }

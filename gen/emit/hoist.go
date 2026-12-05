@@ -143,7 +143,9 @@ func (e *Emitter) hoistIn(roots []*ast.Node, rootsAreStatement bool, emit func()
 				pure = false
 				return
 			}
-			visit(be.Left, "", false)
+			// The left side of a condition's && / || is a condition too
+			// (only its truthiness counts), not a value to hoist.
+			visit(be.Left, "", root && isLogicalExpr(n))
 			if isLogicalExpr(n) {
 				// The right side runs only sometimes: nothing in it moves.
 				pure = false

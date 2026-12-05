@@ -28,6 +28,13 @@ for (const lib of libs.libs) {
   const out = libs.paths[lib] || "lib." + lib + ".d.ts";
   fs.copyFileSync(path.join(src, lib + ".d.ts"), path.join(dst, out));
 }' "$ts/src/lib" "$work/src/compiler" || exit 1
+# The reference: the same sources bundled for Node (scripts/tsc-compare.py).
+esbuild=${ESBUILD:-$root/../pi-scriptgo/.work/pi-1.8.0/node_modules/.bin/esbuild}
+if [ -x "$esbuild" ]; then
+	mkdir -p "$work/nodetsc"
+	"$esbuild" "$work/src/tsc/tsc.ts" --bundle --platform=node --target=es2020 --format=cjs \
+		--packages=external --log-level=warning --outfile="$work/nodetsc/tsc.js" && cp "$work"/src/compiler/lib.*.d.ts "$work/nodetsc/"
+fi
 ln -sfn "$types_node" "$work/types/node"
 mkdir -p "$work/types/source-map-support"
 echo 'export function install(options?: any): void;' >"$work/types/source-map-support/index.d.ts"

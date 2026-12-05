@@ -268,3 +268,13 @@ function appendRange(n: number, _state: unknown, list: number[] = []): number[] 
 	return list;
 }
 console.log("extra-args", JSON.stringify(reduceRanges([1, 2, 3], appendRange, undefined, undefined as unknown as number[])));
+
+// A condition chaining an object-or-undefined with comparisons.
+interface Tok { kind: number }
+function optTok(k: number): Tok | undefined { return k === 42 ? { kind: 42 } : undefined; }
+function isMethod(star: number, next: number) {
+	const asterisk = optTok(star);
+	if (asterisk || next === 21 || next === 30) return "method";
+	return "property";
+}
+console.log("cond-chain", isMethod(0, 64), isMethod(42, 64), isMethod(0, 21), isMethod(0, 30));
