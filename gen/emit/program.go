@@ -67,6 +67,11 @@ type Plan struct {
 	anonSeq         int
 	// typeNames are the names of the program's named types (anonname.go).
 	typeNames      map[string]bool
+	// programInterfaces lists the non-generic interfaces the program declares
+	// (paramSuperStruct), built on first use.
+	programInterfaces []*ast.Symbol
+	interfacesListed  bool
+	fileTypeRefs      map[*ast.SourceFile]map[string]bool
 	unions         map[string]*unionInfo
 	unionOrder     []string
 	unionByKey     map[string]string

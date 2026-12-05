@@ -754,3 +754,13 @@ func (a *Array[T]) CopyWithin(target, start float64, end ...float64) *Array[T] {
 	}
 	return a
 }
+
+// nextValue is it.next() through rt.Value (a Map or Set iterator read as a
+// generator, generatorOf).
+func (it *Iter[T]) nextValue() (Value, bool) {
+	if it.pos >= len(it.Items) {
+		return nil, false
+	}
+	it.pos++
+	return it.Items[it.pos-1], true
+}

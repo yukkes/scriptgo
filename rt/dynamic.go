@@ -196,8 +196,8 @@ func As[T any](v Value) T {
 // it returns v directly without copying; if v is another *Array[U], it maps
 // each element with conv.
 func AsArray[T any](v Value, conv func(Value) T) *Array[T] {
-	if v == nil || v == Undefined || v == Null {
-		return nil
+	if v == nil || v == Undefined || v == Null || isNilPointer(v) {
+		return nil // undefined, also as a typed nil pointer
 	}
 	if a, ok := v.(*Array[T]); ok {
 		return a

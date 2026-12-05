@@ -1,5 +1,7 @@
 package rt
 
+import "reflect"
+
 type genStop struct{}
 
 type genCmd int
@@ -49,6 +51,44 @@ type Generator[T any] struct {
 	done    bool
 	cmd     chan genCmd
 	res     chan genEvent[T]
+	// src, when set, is another iterator this generator stands for (a Map's
+	// keys() typed as an IterableIterator): Next pulls from it directly.
+	src func() (Value, bool)
+}
+
+// setSource makes g stand for the iterator next pulls from.
+func (g *Generator[T]) setSource(next func() (Value, bool)) { g.src = next }
+
+// generatorOf is v (an iterator or iterable of another Go type) as a
+// *Generator of type target, when target is one.
+func generatorOf(v Value, target reflect.Type) (reflect.Value, bool) {
+	if target.Kind() != reflect.Pointer {
+		return reflect.Value{}, false
+	}
+	if _, ok := reflect.Zero(target).Interface().(interface{ setSource(func() (Value, bool)) }); !ok {
+		return reflect.Value{}, false
+	}
+	var next func() (Value, bool)
+	if it, ok := dynIterOf(v, false); ok {
+		next = it.nextDyn
+	} else if nx, ok := v.(interface{ nextValue() (Value, bool) }); ok {
+		next = nx.nextValue
+	} else if _, ok := v.(iterLike); ok {
+		vals := IterValues(v)
+		i := 0
+		next = func() (Value, bool) {
+			if i >= len(vals) {
+				return nil, false
+			}
+			i++
+			return vals[i-1], true
+		}
+	} else {
+		return reflect.Value{}, false
+	}
+	g := reflect.New(target.Elem())
+	g.Interface().(interface{ setSource(func() (Value, bool)) }).setSource(next)
+	return g, true
 }
 
 type genEvent[T any] struct {
@@ -101,6 +141,14 @@ func (g *Generator[T]) Next() *GenResult[T] {
 	if g.done {
 		return &GenResult[T]{Done: true}
 	}
+	if g.src != nil {
+		v, ok := g.src()
+		if !ok {
+			g.done = true
+			return &GenResult[T]{Done: true}
+		}
+		return &GenResult[T]{Value: As[T](v)}
+	}
 	if !g.started {
 		g.start()
 	}
@@ -121,7 +169,7 @@ func (g *Generator[T]) Close() {
 		return
 	}
 	g.done = true
-	if !g.started {
+	if !g.started || g.src != nil {
 		return
 	}
 	g.cmd <- genCmdClose

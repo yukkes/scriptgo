@@ -124,3 +124,14 @@ function inScope(scope: string) {
 	return [seen, sub.scope, sub.depth];
 }
 console.log("spread-copy", JSON.stringify(inScope("ns")), buildCtx.scope);
+
+// An all-optional parameter type literal is a view of the interface callers
+// pass: what the callee writes into it reaches the caller's object.
+interface OutputSink { notes?: string[]; quiet?: boolean }
+function reportInto(msg: string, out?: { notes?: string[] }) {
+    if (out) (out.notes || (out.notes = [])).push(msg);
+}
+const sink: OutputSink = { quiet: true };
+reportInto("first", sink);
+reportInto("second", sink);
+console.log("out-param", sink.notes?.join(","), sink.quiet);

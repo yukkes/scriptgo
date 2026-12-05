@@ -292,3 +292,11 @@ console.log("lib-static-values", String.fromCharCode.apply(undefined, charCodes)
 const dynStr: any = "Hello, world";
 console.log("dyn-string-methods", dynStr.charCodeAt(1), dynStr.codePointAt(0), dynStr.at(-1), dynStr.padStart(14, "*"), dynStr.substring(7),
 	dynStr.lastIndexOf("o"), dynStr.startsWith("world", 7), dynStr.concat("!", 1), dynStr.repeat(2).length, dynStr.search(/w/));
+
+// An absent object passed where an object-or-array is accepted.
+interface Chain { text: string; next?: Chain[] }
+function chainOf(details: Chain | Chain[] | undefined, text: string): Chain {
+	return { text, next: details === undefined || Array.isArray(details) ? details : [details] };
+}
+let noChain: Chain | undefined;
+console.log("nil-array-of", JSON.stringify(chainOf(noChain, "a")), JSON.stringify(chainOf(chainOf(undefined, "b"), "c")));

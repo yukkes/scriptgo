@@ -320,6 +320,9 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 	if name := p.spreadCopyStruct(t, m); name != "" {
 		return name
 	}
+	if name := p.paramSuperStruct(t, props, m); name != "" {
+		return name
+	}
 	fields := p.buildFields(props, m)
 	key := shapeKey(fields)
 	if name := p.sharedShape(key, t); name != "" {
@@ -1737,4 +1740,126 @@ func (p *Plan) spreadCopyStruct(t *checker.Type, m *typeMapper) string {
 		return ""
 	}
 	return src[1:]
+}
+
+// paramSuperStruct is the struct of the one program interface that a
+// parameter's all-optional object type literal is a narrower view of: the
+// literal's members are members of the interface with the same types, and
+// the interface's other members are optional. Such a parameter is an options
+// or out object (errorOutput?: { errors?: Diagnostic[] }) that callers pass
+// their interface value to: one struct keeps it one object, so what the
+// callee writes into it reaches the caller, and no conversion copies it.
+func (p *Plan) paramSuperStruct(t *checker.Type, props []*ast.Symbol, m *typeMapper) string {
+	sym := t.Symbol()
+	if sym == nil || len(sym.Declarations) != 1 || !ast.IsTypeLiteralNode(sym.Declarations[0]) {
+		return ""
+	}
+	if par := sym.Declarations[0].Parent; par == nil || par.Kind != ast.KindParameter {
+		return ""
+	}
+	for _, prop := range props {
+		if prop.Flags&ast.SymbolFlagsOptional == 0 {
+			return ""
+		}
+	}
+	if !p.interfacesListed {
+		p.interfacesListed = true
+		for _, mod := range p.Modules {
+			var visit func(n *ast.Node) bool
+			visit = func(n *ast.Node) bool {
+				if ast.IsInterfaceDeclaration(n) && len(n.TypeParameters()) == 0 && n.Symbol() != nil {
+					if d := p.declarationOf(n.Symbol()); d == n {
+						p.programInterfaces = append(p.programInterfaces, n.Symbol())
+					}
+				}
+				n.ForEachChild(visit)
+				return false
+			}
+			mod.File.AsNode().ForEachChild(visit)
+		}
+	}
+	// Only an interface the parameter's file names is a candidate: callers
+	// there pass it, where an unrelated interface elsewhere that happens to
+	// fit is no evidence.
+	refs := p.typeRefsOf(ast.GetSourceFileOfNode(sym.Declarations[0]))
+	found := ""
+	for _, is := range p.programInterfaces {
+		if !refs[is.Name] {
+			continue
+		}
+		it := p.c.GetDeclaredTypeOfSymbol(is)
+		if it == nil || !p.coversOptionalView(it, props) {
+			continue
+		}
+		name := p.resolveStruct(it, m)
+		if name == "" {
+			continue
+		}
+		if found != "" && found != name {
+			return "" // more than one candidate: no choice is the right one
+		}
+		found = name
+	}
+	return found
+}
+
+// coversOptionalView reports whether interface type it declares every one
+// of props with the same type, and only optional members besides.
+func (p *Plan) coversOptionalView(it *checker.Type, props []*ast.Symbol) bool {
+	iprops := p.c.GetPropertiesOfType(it)
+	if len(iprops) < len(props) {
+		return false
+	}
+	want := map[string]*ast.Symbol{}
+	for _, q := range props {
+		want[q.Name] = q
+	}
+	matched := 0
+	for _, ip := range iprops {
+		q, ok := want[ip.Name]
+		if !ok {
+			if ip.Flags&ast.SymbolFlagsOptional == 0 {
+				return false
+			}
+			continue
+		}
+		a, b := p.c.GetTypeOfSymbol(q), p.c.GetTypeOfSymbol(ip)
+		if !p.c.IsTypeAssignableTo(a, b) || !p.c.IsTypeAssignableTo(b, a) {
+			return false
+		}
+		matched++
+	}
+	return matched == len(props)
+}
+
+// typeRefsOf is the set of type names file f declares as interfaces or
+// writes in type references.
+func (p *Plan) typeRefsOf(f *ast.SourceFile) map[string]bool {
+	if p.fileTypeRefs == nil {
+		p.fileTypeRefs = map[*ast.SourceFile]map[string]bool{}
+	}
+	if r, ok := p.fileTypeRefs[f]; ok {
+		return r
+	}
+	r := map[string]bool{}
+	var visit func(n *ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		switch {
+		case ast.IsInterfaceDeclaration(n):
+			r[n.Name().Text()] = true
+		case ast.IsTypeReferenceNode(n):
+			tn := n.AsTypeReferenceNode().TypeName
+			if ast.IsQualifiedName(tn) {
+				tn = tn.AsQualifiedName().Right
+			}
+			r[tn.Text()] = true
+		}
+		n.ForEachChild(visit)
+		return false
+	}
+	if f != nil {
+		f.AsNode().ForEachChild(visit)
+	}
+	p.fileTypeRefs[f] = r
+	return r
 }

@@ -314,10 +314,45 @@ func StrReplaceRe(s string, r *RegExp, repl string) string {
 // f receives the match and the groups, with undefined for a group that did
 // not take part, then the UTF-16 offset of the match and the input.
 func StrReplaceReFunc(s string, r *RegExp, f func(groups []Value, offset float64, input string) string) string {
+	perUnit := r.matchesOneUnit()
 	return r.replace(s, func(m *regexp2.Match, p *positions) string {
 		a := r.matchArray(m, s, p)
+		if perUnit && len(a.Items) == 1 {
+			// Without the u flag JavaScript matches UTF-16 code units: a
+			// one-character pattern matches each half of an astral
+			// character on its own.
+			if u := unitsOf(ToString(a.Items[0])); len(u) == 2 {
+				return f([]Value{fromUnits(u[:1])}, a.Index, s) + f([]Value{fromUnits(u[1:])}, a.Index+1, s)
+			}
+		}
 		return f(a.Items, a.Index, s)
 	})
+}
+
+// matchesOneUnit reports a pattern that matches one character and has no u
+// flag (a character class or "."), which JavaScript applies to UTF-16 code
+// units.
+func (r *RegExp) matchesOneUnit() bool {
+	if strings.ContainsAny(r.Flags, "uv") {
+		return false
+	}
+	src := r.Source
+	if src == "." {
+		return true
+	}
+	if len(src) < 2 || src[0] != '[' || src[len(src)-1] != ']' {
+		return false
+	}
+	inner := src[1 : len(src)-1]
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '\\':
+			i++
+		case '[', ']':
+			return false // a nested or escaped-bracket form: not a plain class
+		}
+	}
+	return true
 }
 
 func expand(repl string, groups []*regexp2.Group, m *regexp2.Match, p *positions) string {
