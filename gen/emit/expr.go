@@ -440,6 +440,11 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		}
 	}
 	if d := e.plan.declarationOf(s); d != nil {
+		if ft, ok := e.optParamFuncType(d); ok && ft != t && !(n.Parent != nil && ast.IsCallExpression(n.Parent) && ast.SkipParentheses(n.Parent.Expression()) == n) {
+			// A function whose defaulted parameters arrive as rt.Opt: its Go
+			// type, which the use converts.
+			return expr{c: name, t: ft}
+		}
 		if (ast.IsVariableDeclaration(d) || ast.IsParameterDeclaration(d) || ast.IsBindingElement(d)) && ast.IsIdentifier(d.Name()) {
 			// The Go variable keeps its declared type; narrowing does not change it.
 			declT := e.m.goType(e.c.GetTypeAtLocation(d.Name()))
@@ -1270,4 +1275,31 @@ func (e *Emitter) providedGlobal(s *ast.Symbol) bool {
 		}
 	}
 	return true
+}
+
+// optParamFuncType is the Go type of non-generic function declaration d
+// (its implementation) when a defaulted parameter makes it differ from its
+// TypeScript type's mapping (the parameter arrives as rt.Opt).
+func (e *Emitter) optParamFuncType(d *ast.Node) (string, bool) {
+	if !ast.IsFunctionDeclaration(d) {
+		return "", false
+	}
+	d = e.implOrDecl(d)
+	if d.Body() == nil || len(d.TypeParameters()) > 0 {
+		return "", false
+	}
+	has := false
+	for _, p := range d.Parameters() {
+		pd := p.AsParameterDeclaration()
+		if pd.Initializer != nil && !e.callerSafe(pd.Initializer) && ast.IsIdentifier(p.Name()) {
+			has = true
+		} else if !ast.IsIdentifier(p.Name()) || pd.DotDotDotToken != nil || p.Name().Text() == "this" {
+			return "", false
+		}
+	}
+	if !has {
+		return "", false
+	}
+	sig := e.signature(d)
+	return "func(" + strings.Join(sig.types, ", ") + ")" + retSuffix(sig.ret), true
 }

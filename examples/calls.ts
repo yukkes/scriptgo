@@ -168,3 +168,13 @@ class DebugMapper {
 	(plain as any).source = "s";
 	console.log("narrowed-this", plain.describe());
 }
+
+// A function with a defaulted callback parameter passed as a value.
+function visitEach(nodes: number[], fn: (n: number) => void = n => console.log("default", n)): void {
+	for (const n of nodes) fn(n);
+}
+function walk(each: (nodes: number[], fn?: (n: number) => void) => void) {
+	each([1], undefined);
+	each([2], n => console.log("given", n));
+}
+walk(visitEach);
