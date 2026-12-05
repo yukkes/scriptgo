@@ -372,6 +372,16 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		e.useAlias("node_module", "scriptgo/rt/node/module")
 		return expr{c: "rt.Value(func(id rt.Value) rt.Value { return node_module.CreateRequire(\"\").Call(id) })", t: Dyn}
 	}
+	if e.isLib(s) {
+		switch n.Text() {
+		case "setTimeout", "setInterval":
+			// A timer global used as a value: fn and an optional delay.
+			fn := map[string]string{"setTimeout": "rt.SetTimeout", "setInterval": "rt.SetInterval"}[n.Text()]
+			return expr{c: "rt.Value(func(args ...rt.Value) rt.Value { f := rt.ArgAt(args, 0); var d []float64; if len(args) > 1 { d = append(d, rt.ToNumber(args[1])) }; extra := append([]rt.Value(nil), args[min(2, len(args)):]...); return " + fn + "(func() { rt.CallDynamic(f, extra...) }, d...) })", t: Dyn}
+		case "clearTimeout", "clearInterval":
+			return expr{c: "rt.Value(func(args ...rt.Value) rt.Value { if id, ok := rt.ArgAt(args, 0).(float64); ok { rt.ClearTimeout(id) }; return rt.Undefined })", t: Dyn}
+		}
+	}
 	if n.Text() == "Reflect" && e.isLib(s) {
 		return expr{c: "rt.Reflect", t: Dyn}
 	}
@@ -421,6 +431,10 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		}
 		if x, ok := e.thisFuncValue(n, d, name); ok {
 			return x
+		}
+		if d.Kind == ast.KindModuleDeclaration && s.Flags&ast.SymbolFlagsFunction == 0 && flatNamespaceOf(s) != nil {
+			// A flattened namespace used as a value: an object of its exports.
+			return expr{c: e.namespaceValue(s), t: Dyn}
 		}
 	}
 	if d := e.plan.declarationOf(s); d != nil {
@@ -1079,6 +1093,11 @@ func (e *Emitter) namespaceValue(mod *ast.Symbol) string {
 				continue
 			}
 			pairs = append(pairs, strconv.Quote(exp.Name), code)
+			continue
+		}
+		if decl.Kind == ast.KindModuleDeclaration && flatNamespaceOf(target) != nil {
+			// A flattened namespace: an object of its exports.
+			pairs = append(pairs, strconv.Quote(exp.Name), e.namespaceValue(target))
 			continue
 		}
 		code, ok := e.foreignValueOf(decl, "")

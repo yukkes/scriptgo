@@ -294,6 +294,7 @@ func (p *Plan) probeClassGenerics(n *ast.Node) bool {
 // default library, a declaration file, or a file under node_modules.
 func NewPlan(program *compiler.Program, c *checker.Checker) *Plan {
 	p := newEmptyPlan(program, c)
+	preserveConstEnums = program.Options().PreserveConstEnums.IsTrue()
 	stems := map[string]int{}
 	for _, sf := range program.GetSourceFiles() {
 		if sf.IsDeclarationFile || program.IsSourceFileDefaultLibrary(sf.Path()) || strings.Contains(sf.FileName(), "/node_modules/") {
@@ -525,7 +526,9 @@ func (p *Plan) assignNames() {
 			name = GoExportName(d.name)
 		}
 		// A class takes two names, the struct and its constructor New<Name>.
-		if count[name] > 1 || (d.name == "default" && !p.Exported) {
+		// (a struct named for an interface may already hold the name:
+		// let SourceMapSource: new () => SourceMapSource)
+		if count[name] > 1 || (d.name == "default" && !p.Exported) || p.usedNames[name] {
 			name = d.m.Stem + "_" + d.name
 			if p.Exported && d.exported {
 				// Other packages must be able to name it.

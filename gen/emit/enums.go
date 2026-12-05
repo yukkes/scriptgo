@@ -17,9 +17,12 @@ import (
 
 // emitsEnumObject reports whether the enum declaration creates an object.
 func emitsEnumObject(n *ast.Node) bool {
-	return ast.IsEnumDeclaration(n) && !ast.IsEnumConst(n) && n.Flags&ast.NodeFlagsAmbient == 0 &&
+	return ast.IsEnumDeclaration(n) && (!ast.IsEnumConst(n) || preserveConstEnums) && n.Flags&ast.NodeFlagsAmbient == 0 &&
 		!ast.HasSyntacticModifier(n, ast.ModifierFlagsAmbient)
 }
+
+// preserveConstEnums is the compiler option: const enums keep their object.
+var preserveConstEnums bool
 
 // firstEnumDeclaration is the declaration that creates the object of an enum
 // declared in several (merged) declarations.
