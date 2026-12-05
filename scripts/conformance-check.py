@@ -3,6 +3,13 @@
 
 Usage:
   scripts/conformance-check.py [--compiler] [--conformance] [--go-build] [--jobs 8] [--json out.json]
+                               [--baseline scripts/conformance/baseline.json]
+
+Each conformance test is converted with the compiler options its // @option
+directives set. With --baseline the run fails (exit 3) when any file gets less
+far than in the baseline (crash < blocked/diagnostics < scan-ok/go-fail < go-ok);
+refresh the baseline with --json scripts/conformance/baseline.json after a
+wave that only improves.
 
 Defaults to running both --compiler and --conformance (with --go-build).
 Requires the scriptgo binary at .work/bin/scriptgo (or --scriptgo PATH) and the
@@ -26,12 +33,65 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 DIR_RE = re.compile(r"^\s*//\s*@([A-Za-z0-9_]+)\s*:\s*(.*)$", re.IGNORECASE)
 
 
+# Test directives that are compiler options, by lower-case name. A directive
+# listing several values ("@target: es5, es2015") runs the first.
+OPTION_DIRECTIVES = {n.lower(): n for n in (
+    "strict", "noImplicitAny", "strictNullChecks", "strictFunctionTypes", "strictBindCallApply",
+    "strictPropertyInitialization", "noImplicitThis", "alwaysStrict", "useUnknownInCatchVariables",
+    "noImplicitReturns", "noImplicitOverride", "noUncheckedIndexedAccess", "exactOptionalPropertyTypes",
+    "noFallthroughCasesInSwitch", "noPropertyAccessFromIndexSignature", "target", "lib",
+    "useDefineForClassFields", "experimentalDecorators", "emitDecoratorMetadata", "downlevelIteration",
+    "importHelpers", "preserveConstEnums", "isolatedModules", "verbatimModuleSyntax", "noLib",
+    "allowUnreachableCode", "allowUnusedLabels", "noUnusedLocals", "noUnusedParameters",
+    "esModuleInterop", "allowSyntheticDefaultImports", "keyofStringsOnly", "suppressImplicitAnyIndexErrors",
+)}
+BOOL_OPTIONS = {k for k in OPTION_DIRECTIVES if k not in ("target", "lib")}
+
+
+def directive_options(text: str) -> dict:
+    """The compilerOptions a test's // @name: value directives set."""
+    opts = {}
+    for line in text.splitlines():
+        m = DIR_RE.match(line)
+        if not m or m.group(1).lower() not in OPTION_DIRECTIVES:
+            continue
+        key = m.group(1).lower()
+        raw = m.group(2).strip()
+        if key == "lib":
+            opts["lib"] = [x.strip().lower() for x in raw.split(",") if x.strip()]
+            continue
+        val = raw.split(",")[0].strip().lower()
+        if key in BOOL_OPTIONS:
+            if val not in ("true", "false"):
+                continue
+            opts[OPTION_DIRECTIVES[key]] = val == "true"
+        else:
+            opts[OPTION_DIRECTIVES[key]] = val
+    return opts
+
+
+def prepare_workdir(src: Path, work: Path) -> Path:
+    """Copy src into its own directory with a scriptgo.json carrying the
+    test's compiler options; returns the copied file."""
+    work.mkdir(parents=True, exist_ok=True)
+    text = src.read_text(encoding="utf-8", errors="replace")
+    dst = work / src.name
+    dst.write_text(text, encoding="utf-8")
+    opts = directive_options(text)
+    if opts:
+        (work / "scriptgo.json").write_text(json.dumps({"compilerOptions": opts}))
+    return dst
+
+
+AMBIENT_RE = re.compile(r"\bdeclare\s+(?:function|var|let|const|class|enum|namespace|module|abstract\s+class)\s+([A-Za-z_$][\w$]*)")
+
+
 def find_repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def run_scan_one(scriptgo: str, path: Path, base: Path):
-    rel = str(path.relative_to(base))
+def run_scan_one(scriptgo: str, path: Path, base: Path, rel: str | None = None):
+    rel = rel or str(path.relative_to(base))
     try:
         r = subprocess.run([scriptgo, "scan", str(path)], capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired:
@@ -166,9 +226,13 @@ def normalize_go_err(line: str) -> str:
 
 def bench_conformance(scriptgo: str, repo_root: Path, ts_root: Path, jobs: int, do_go_build: bool) -> dict:
     conf_dir, valid = collect_valid_conformance(ts_root)
+    work_root = Path(tempfile.mkdtemp(prefix="sg_conf_work_"))
+    copies = {}
+    for i, p in enumerate(valid):
+        copies[str(p.relative_to(conf_dir))] = prepare_workdir(p, work_root / f"w{i:04d}")
     t0 = time.time()
     with ThreadPoolExecutor(max_workers=jobs) as ex:
-        results = list(ex.map(lambda p: run_scan_one(scriptgo, p, conf_dir), valid))
+        results = list(ex.map(lambda kv: run_scan_one(scriptgo, kv[1], conf_dir, kv[0]), copies.items()))
     scan_dt = time.time() - t0
 
     crashes = []
@@ -242,7 +306,7 @@ def bench_conformance(scriptgo: str, repo_root: Path, ts_root: Path, jobs: int, 
             idx, rel = idx_rel
             pkg_dir = mod_dir / f"c{idx:04d}"
             pkg_dir.mkdir()
-            src = conf_dir / rel
+            src = copies[rel]
             try:
                 r = subprocess.run([scriptgo, "build", str(src), "-o", str(pkg_dir)], capture_output=True, text=True, timeout=30)
             except subprocess.TimeoutExpired:
@@ -287,6 +351,26 @@ def bench_conformance(scriptgo: str, repo_root: Path, ts_root: Path, jobs: int, 
         go_fail_cnt = len(fail_map)
         go_pass_cnt = len(emitted) - go_fail_cnt
 
+        # A package whose only errors are undefined names the test declares
+        # ambiently (declare function f(): T;) fails because of the test's
+        # shape: there is nothing to call at run time.
+        ambient_only = set()
+        for pkg, lines in fail_map.items():
+            text = copies[emitted[pkg]].read_text(encoding="utf-8", errors="replace")
+            ambient = set(AMBIENT_RE.findall(text))
+            msgs = [normalize_go_err(ln) for ln in lines if re.match(r"^\S+\.go:\d+:\d+: ", ln)]
+            if msgs and all(m.startswith("undefined: ") and m[len("undefined: "):] in ambient for m in msgs):
+                ambient_only.add(pkg)
+
+        status = {}
+        for rel, data, err in results:
+            status[rel] = "crash" if err else ("blocked" if data.get("blockedUnits", 0) else "scan-ok")
+        for _, rel, ok, err in emit_res:
+            if not ok:
+                status[rel] = "tsc-diag" if re.search(r"error TS\d+:", err) else "emit-fail"
+        for pkg, rel in emitted.items():
+            status[rel] = ("ambient" if pkg in ambient_only else "go-fail") if pkg in fail_map else "go-ok"
+
         err_buckets = Counter()
         undef_syms = Counter()
         for pkg, lines in fail_map.items():
@@ -306,6 +390,7 @@ def bench_conformance(scriptgo: str, repo_root: Path, ts_root: Path, jobs: int, 
         print(f"  Emit OK: {len(emitted)}/{len(clean_files)} in {emit_dt:.1f}s (tsc diag={tsc_diag_fails}, emitter err={emitter_fails})")
         print(f"  Go compile OK: {go_pass_cnt}/{len(emitted)} ({100.0*go_pass_cnt/max(1,len(emitted)):.1f}%) in {go_dt:.1f}s")
         print(f"  End-to-end (of {len(valid)}): {go_pass_cnt}/{len(valid)} ({100.0*go_pass_cnt/len(valid):.1f}%)")
+        print(f"  Go failures only from ambient test declarations: {len(ambient_only)}")
         print("  Top 10 Go compile error categories:")
         for k, v in err_buckets.most_common(10):
             print(f"    {v:4d}  {k}")
@@ -321,9 +406,27 @@ def bench_conformance(scriptgo: str, repo_root: Path, ts_root: Path, jobs: int, 
             "goCompileSeconds": round(go_dt, 2),
             "goErrorBuckets": err_buckets.most_common(25),
             "goUndefSyms": undef_syms.most_common(20),
+            "goAmbientOnly": len(ambient_only),
+            "files": dict(sorted(status.items())),
         })
 
+    shutil.rmtree(work_root, ignore_errors=True)
     return summary
+
+
+# Statuses ranked by how far a file got; a file going down is a regression.
+RANK = {"crash": 0, "blocked": 1, "emit-fail": 1, "tsc-diag": 1, "scan-ok": 2, "go-fail": 2, "ambient": 2, "go-ok": 3}
+
+
+def compare_baseline(report: dict, baseline_path: Path) -> int:
+    base = json.loads(baseline_path.read_text()).get("conformance", {}).get("files", {})
+    cur = report.get("conformance", {}).get("files", {})
+    worse = [(f, b, cur.get(f, "missing")) for f, b in base.items() if RANK.get(cur.get(f, ""), -1) < RANK.get(b, -1)]
+    better = [(f, b, cur[f]) for f, b in base.items() if f in cur and RANK.get(cur[f], -1) > RANK.get(b, -1)]
+    print(f"\n=== Against baseline {baseline_path.name}: {len(better)} better, {len(worse)} worse ===")
+    for f, b, c in worse[:40]:
+        print(f"  WORSE {f}: {b} -> {c}")
+    return len(worse)
 
 
 def main():
@@ -337,6 +440,7 @@ def main():
     ap.add_argument("--no-go-build", action="store_true", help="Skip emit & go-compile phase")
     ap.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4))
     ap.add_argument("--json", dest="json_out", help="Write full JSON summary to path")
+    ap.add_argument("--baseline", help="Earlier --json output: exit 3 when a file does worse than there")
     args = ap.parse_args()
 
     run_compiler = args.compiler or not args.conformance
@@ -364,6 +468,8 @@ def main():
     total_crashes = len(report.get("compiler", {}).get("crashes", [])) + len(report.get("conformance", {}).get("crashes", []))
     if total_crashes > 0:
         sys.exit(2)
+    if args.baseline and run_conformance and do_go_build and compare_baseline(report, Path(args.baseline)):
+        sys.exit(3)
 
 
 if __name__ == "__main__":

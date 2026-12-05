@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"runtime/pprof"
 	"sort"
@@ -71,6 +72,9 @@ func newProgramWithConfig(files []string, cfg *emit.Config) *compiler.Program {
 		NoEmit:                     core.TSTrue,
 		SkipLibCheck:               core.TSTrue,
 	}
+	if cfg != nil && len(cfg.CompilerOptions) > 0 {
+		applyCompilerOptions(opts, cfg, host)
+	}
 	if cfg != nil && len(cfg.Workspace) > 0 {
 		pm := &collections.OrderedMap[string, []string]{}
 		for _, w := range cfg.Workspace {
@@ -103,6 +107,35 @@ func newProgramWithConfig(files []string, cfg *emit.Config) *compiler.Program {
 	paths := tspath.ComparePathsOptions{CurrentDirectory: cwd, UseCaseSensitiveFileNames: true}
 	config := tsoptions.NewParsedCommandLine(opts, files, paths)
 	return compiler.NewProgram(compiler.ProgramOptions{Host: host, Config: config})
+}
+
+// applyCompilerOptions lays the config's tsconfig-style compilerOptions over
+// opts: every option the config sets replaces scriptgo's default.
+func applyCompilerOptions(opts *core.CompilerOptions, cfg *emit.Config, host compiler.CompilerHost) {
+	name := filepath.Join(cfg.BaseDir, "scriptgo.json")
+	text := `{"compilerOptions": ` + string(cfg.CompilerOptions) + `, "files": []}`
+	json, diags := tsoptions.ParseConfigFileTextToJson(name, tspath.Path(name), text)
+	if len(diags) > 0 {
+		fmt.Fprintln(os.Stderr, "scriptgo: invalid compilerOptions in", name)
+		return
+	}
+	parsed := tsoptions.ParseJsonConfigFileContent(json, host, cfg.BaseDir, nil, name, nil, nil, nil)
+	overlayOptions(opts, parsed.CompilerOptions())
+}
+
+// overlayOptions copies every field set (non-zero) in from into to.
+func overlayOptions(to, from *core.CompilerOptions) {
+	if from == nil {
+		return
+	}
+	dst := reflect.ValueOf(to).Elem()
+	src := reflect.ValueOf(from).Elem()
+	for i := 0; i < src.NumField(); i++ {
+		if !dst.Field(i).CanSet() || src.Field(i).IsZero() {
+			continue
+		}
+		dst.Field(i).Set(src.Field(i))
+	}
 }
 
 func absAll(files []string) []string {
@@ -166,7 +199,7 @@ func build(args []string) int {
 		return 1
 	}
 	files := absAll([]string{entry})
-	program := newProgram(files)
+	program := newProgramWithConfig(files, cfg)
 	ctx := context.Background()
 	if program.GetSourceFile(files[0]) == nil {
 		fmt.Fprintln(os.Stderr, "scriptgo: cannot read", entry)
@@ -440,12 +473,7 @@ func scan(args []string) int {
 		}
 		files = absAll(files)
 	}
-	var program *compiler.Program
-	if cfg != nil && len(cfg.Workspace) > 0 {
-		program = newProgramWithConfig(files, cfg)
-	} else {
-		program = newProgram(files)
-	}
+	program := newProgramWithConfig(files, cfg)
 	ctx := context.Background()
 	c, release := program.GetTypeChecker(ctx)
 	defer release()

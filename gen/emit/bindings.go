@@ -21,7 +21,10 @@ import (
 type Config struct {
 	Bindings  map[string]*BindingSpec `json:"bindings"`
 	Workspace []WorkspacePkg          `json:"workspace,omitempty"`
-	BaseDir   string                  `json:"-"`
+	// CompilerOptions are tsconfig-style compiler options ("strict": false,
+	// "target": "es5", "lib": [...]) laid over scriptgo's defaults.
+	CompilerOptions json.RawMessage `json:"compilerOptions,omitempty"`
+	BaseDir         string          `json:"-"`
 }
 
 // WorkspacePkg describes one npm workspace package to emit as its own Go package.
