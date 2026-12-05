@@ -38,3 +38,10 @@ Debug.level = 5;
 console.log(Debug.level, Debug.log("y"));
 console.log(Counter.next(), Counter.twice(), Counter.area({ size: 3 }));
 console.log(A.B.C.deep, Init.ready, order.join(","));
+
+// Destructuring in a namespace binds its members.
+namespace Destr {
+	const { a: first, b: second } = { a: 1, b: "two" };
+	export function both() { return first + ":" + second; }
+}
+console.log("ns-destructure", Destr.both());

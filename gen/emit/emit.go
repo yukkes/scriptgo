@@ -811,6 +811,11 @@ func (e *Emitter) signature(n *ast.Node) signature {
 	}
 	s.params = strings.Join(parts, ", ")
 	s.ret = e.m.goType(e.c.GetReturnTypeOfSignature(sig))
+	if e.plan.readsArgc(n) {
+		if lines, ok := e.argumentsCount(n, s.names, s.types); ok {
+			s.prologue = append(append(lines, "_ = arguments_length"), s.prologue...)
+		}
+	}
 	return s
 }
 

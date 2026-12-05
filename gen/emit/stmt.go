@@ -1874,6 +1874,14 @@ func tryJumps(ts *ast.TryStatement) (hasRet, hasBreak, hasCont bool) {
 }
 
 func (e *Emitter) isTopLevelStatement(n *ast.Node) bool {
+	if n.Parent != nil && n.Parent.Kind == ast.KindModuleBlock {
+		// A statement of a flattened namespace: its names are top level.
+		ns := n.Parent.Parent
+		for ns != nil && ns.Parent != nil && ns.Parent.Kind == ast.KindModuleDeclaration {
+			ns = ns.Parent
+		}
+		return ns != nil && isFlatNamespaceDecl(ns) && !namespaceMerged(ns) && e.isTopLevelStatement(ns)
+	}
 	return n.Parent != nil && ast.IsSourceFile(n.Parent)
 }
 

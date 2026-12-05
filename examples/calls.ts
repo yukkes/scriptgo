@@ -89,3 +89,37 @@ function anyOf<T>(array: readonly T[] | undefined, pred?: (value: T) => boolean)
 	const same = app(lists, [2, 3]);
 	console.log("overload-generic", same === lists, lists.length, anyOf(lists, l => l.length > 1), anyOf([] as string[]));
 }
+
+// A named function expression calls itself by its name.
+{
+	type Tree = { v: number; kids: Tree[] };
+	const tree: Tree = { v: 1, kids: [{ v: 2, kids: [] }, { v: 3, kids: [{ v: 4, kids: [] }] }] };
+	const visitAll = (t: Tree, f: (t: Tree) => number): number => f(t);
+	console.log("named-fn-expr", visitAll(tree, function sum(t: Tree): number {
+		return t.kids.reduce((acc, k) => acc + sum(k), t.v);
+	}));
+}
+
+// An overload returning a narrower type than its implementation.
+function tokenName(t: 1 | 2): string;
+function tokenName(t: number): string | undefined;
+function tokenName(t: number): string | undefined {
+	return t === 1 ? "one" : t === 2 ? "two" : undefined;
+}
+console.log("overload-ret", tokenName(1).toUpperCase(), tokenName(5) ?? "none");
+
+// arguments.length: an explicit undefined argument counts.
+function reduceL<T>(array: readonly T[], f: (memo: T, value: T) => T, initial?: T): T | undefined {
+	let pos = 0;
+	let result: T;
+	if (arguments.length <= 2) {
+		result = array[pos++];
+	}
+	else {
+		result = initial!;
+	}
+	while (pos < array.length) result = f(result, array[pos++]);
+	return result;
+}
+console.log("arguments-length", reduceL([1, 2, 3], (a, b) => a + b), reduceL([1, 2], (a, b) => a * 10 + b, 5),
+	String(reduceL<any>([1], (a, b) => [a, b].join("+"), undefined)));

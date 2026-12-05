@@ -60,30 +60,31 @@ type Plan struct {
 	structByShape   map[string]string
 	resolving       map[*checker.Type]bool
 	familyRoots     map[*ast.Symbol]*ast.Symbol
+	argcFns         map[*ast.Node]bool
 	anonSeq         int
 	// typeNames are the names of the program's named types (anonname.go).
-	typeNames     map[string]bool
-	unions        map[string]*unionInfo
-	unionOrder    []string
-	unionByKey    map[string]string
-	structUnions  map[string][]*unionInfo
-	convNames     map[string]string
-	convBodies    map[string]string
-	convPairs     map[string][2]*structInfo // struct->struct conversions, for sameLayout
-	convOrder     []string
-	litKeys       []string // object-literal key orders (litKeysVar)
-	classFields   map[string][]structField
-	classMethods  map[string][]classMethodInfo
-	classGetters  map[string][]structField
-	classSetters  map[string][]structField
-	dynClasses    map[string]bool
-	dynClassOrder []string
-	config        *Config
-	nodeDefaults  map[string]*BindingSpec
-	boundSyms     map[*ast.Symbol]*boundImportRef
-	boundTypes    map[*ast.Symbol]*boundClassInfo
-	boundBases    map[string]boundBaseRef // className -> embedded bound base
-	typesImports  map[string]string       // alias -> goPkgPath used in scriptgo_types.go
+	typeNames      map[string]bool
+	unions         map[string]*unionInfo
+	unionOrder     []string
+	unionByKey     map[string]string
+	structUnions   map[string][]*unionInfo
+	convNames      map[string]string
+	convBodies     map[string]string
+	convPairs      map[string][2]*structInfo // struct->struct conversions, for sameLayout
+	convOrder      []string
+	litKeys        []string // object-literal key orders (litKeysVar)
+	classFields    map[string][]structField
+	classMethods   map[string][]classMethodInfo
+	classGetters   map[string][]structField
+	classSetters   map[string][]structField
+	dynClasses     map[string]bool
+	dynClassOrder  []string
+	config         *Config
+	nodeDefaults   map[string]*BindingSpec
+	boundSyms      map[*ast.Symbol]*boundImportRef
+	boundTypes     map[*ast.Symbol]*boundClassInfo
+	boundBases     map[string]boundBaseRef // className -> embedded bound base
+	typesImports   map[string]string       // alias -> goPkgPath used in scriptgo_types.go
 	wsDirBindings  map[string]*BindingSpec
 	wsFileBindings map[*ast.SourceFile]*BindingSpec
 	wsDepInits     map[*Module][]wsDep

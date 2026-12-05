@@ -64,6 +64,11 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	if x, ok := e.namespaceMember(n); ok {
 		return x
 	}
+	if ast.IsIdentifier(pa.Expression) && pa.Expression.Text() == "arguments" && pa.Name().Text() == "length" {
+		if x, ok := e.argumentsLength(pa.Expression); ok {
+			return x
+		}
+	}
 	// globalThis.crypto / globalThis.performance are the Node globals.
 	if ast.IsIdentifier(pa.Expression) && pa.Expression.Text() == "globalThis" {
 		switch pa.Name().Text() {
@@ -658,4 +663,106 @@ func (e *Emitter) hasProtoTable(cls *ast.Node) bool {
 	}
 	d := e.plan.declarationOf(s)
 	return d != nil && len(e.plan.protoMethods(d)) > 0
+}
+
+// argumentsLength is arguments.length: the count the function computed on
+// entry (argumentsCount), if it could.
+func (e *Emitter) argumentsLength(id *ast.Node) (expr, bool) {
+	if s := e.c.GetSymbolAtLocation(id); s != nil && !e.isLib(s) && len(s.Declarations) > 0 {
+		return expr{}, false
+	}
+	fn := id.Parent
+	for fn != nil && (!ast.IsFunctionLike(fn) || ast.IsArrowFunction(fn)) {
+		fn = fn.Parent
+	}
+	if fn == nil || !e.plan.readsArgc(fn) {
+		return expr{}, false
+	}
+	return expr{c: "arguments_length", t: "float64"}, true
+}
+
+// readsArgumentsLength reports whether function fn reads arguments.length
+// (not in a nested non-arrow function).
+func readsArgumentsLength(fn *ast.Node) bool {
+	if fn == nil || fn.Body() == nil || ast.IsArrowFunction(fn) {
+		return false
+	}
+	found := false
+	var walk func(n *ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if found || (ast.IsFunctionLike(n) && !ast.IsArrowFunction(n)) {
+			return found
+		}
+		if ast.IsPropertyAccessExpression(n) && ast.IsIdentifier(n.Expression()) && n.Expression().Text() == "arguments" && n.Name().Text() == "length" {
+			found = true
+			return true
+		}
+		return n.ForEachChild(walk)
+	}
+	fn.Body().ForEachChild(walk)
+	return found
+}
+
+// argumentsCount is the code computing arguments.length on entry to fn from
+// its trailing optional parameters: each arrives as rt.Opt, a nil pointer,
+// or (rt.Value) Go nil when omitted, which the caller passes for a function
+// reading arguments.length (zeroOfArg), and is then made undefined. ok is
+// false when a parameter's presence cannot be told.
+func (e *Emitter) argumentsCount(fn *ast.Node, names, types []string) (lines []string, ok bool) {
+	params := fn.Parameters()
+	if len(names) != len(params) {
+		return nil, false
+	}
+	required := 0
+	var checks, fixes []string
+	for i, p := range params {
+		pd := p.AsParameterDeclaration()
+		if pd.DotDotDotToken != nil || !ast.IsIdentifier(p.Name()) {
+			return nil, false
+		}
+		if pd.QuestionToken == nil && pd.Initializer == nil {
+			if len(checks) > 0 {
+				return nil, false
+			}
+			required = i + 1
+			continue
+		}
+		name, t := names[i], types[i]
+		switch {
+		case hasPrefix(t, "rt.Opt["):
+			checks = append(checks, name+".Ok")
+		case pd.Initializer != nil:
+			// A caller-safe default: the caller passes it itself.
+			return nil, false
+		case nilable(t):
+			checks = append(checks, name+" != nil")
+		case t == Dyn:
+			checks = append(checks, name+" != nil")
+			fixes = append(fixes, "if "+name+" == nil { "+name+" = rt.Undefined }")
+		default:
+			return nil, false
+		}
+	}
+	code := "arguments_length := func() float64 { "
+	for i := len(checks) - 1; i >= 0; i-- {
+		code += "if " + checks[i] + " { return " + strconv.Itoa(required+i+1) + " }; "
+	}
+	code += "return " + strconv.Itoa(required) + " }()"
+	return append([]string{code}, fixes...), true
+}
+
+// readsArgc reports (and caches) whether fn reads arguments.length.
+func (p *Plan) readsArgc(fn *ast.Node) bool {
+	if fn == nil {
+		return false
+	}
+	if v, ok := p.argcFns[fn]; ok {
+		return v
+	}
+	if p.argcFns == nil {
+		p.argcFns = map[*ast.Node]bool{}
+	}
+	v := readsArgumentsLength(fn)
+	p.argcFns[fn] = v
+	return v
 }

@@ -401,6 +401,16 @@ func (e *Emitter) call(n *ast.Node) expr {
 			d := sig.Declaration()
 			if impl := e.implementationOf(d); impl != nil {
 				d = impl
+				if len(d.TypeParameters()) == 0 && d.Body() != nil && (ast.IsFunctionDeclaration(d) || ast.IsMethodDeclaration(d)) {
+					// An overload's call returns what the implementation's Go
+					// function returns (string | undefined, not the overload's
+					// string); the caller converts it where used.
+					if isig := e.c.GetSignatureFromDeclaration(d); isig != nil {
+						if rt := e.m.goType(e.c.GetReturnTypeOfSignature(isig)); rt != "" {
+							return rt
+						}
+					}
+				}
 			}
 			if ast.IsFunctionDeclaration(d) && len(d.TypeParameters()) > 0 && d.Body() != nil {
 				if !e.keepsGoGenerics(d) {
@@ -1291,6 +1301,11 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 				out = append(out, e.coerce(e.expr(pd.Initializer), t, pd.Initializer))
 			}
 		case pd.QuestionToken != nil:
+			if t == Dyn && e.plan.readsArgc(decl.Parent) {
+				// Omitted, as the callee's arguments.length tells.
+				out = append(out, "nil")
+				continue
+			}
 			out = append(out, zeroOf(t))
 		default:
 			e.fail(n, "call with omitted arguments")
