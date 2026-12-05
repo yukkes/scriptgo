@@ -1147,6 +1147,7 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 		e.fail(n, "unresolved call")
 	}
 	// An overload signature: the Go function is the implementation's.
+	resolved := sig
 	if impl := e.implementationOf(sig.Declaration()); impl != nil {
 		if isig := e.c.GetSignatureFromDeclaration(impl); isig != nil {
 			sig = isig
@@ -1154,6 +1155,7 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 	}
 	var out []string
 	params := sig.Parameters()
+	inst := e.overloadInstantiation(resolved, sig)
 	// f(a, ...xs) where xs covers fixed parameters: each takes its element
 	// of xs (undefined past the end), a rest parameter the elements left.
 	spreadAt := -1
@@ -1219,6 +1221,9 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 		}
 		pd := decl.AsParameterDeclaration()
 		t := e.m.goType(e.c.GetTypeOfSymbol(param))
+		if it, ok := inst[i]; ok {
+			t = it
+		}
 		if t != "" && e.plan.structOf(t) != nil && decl.Parent != nil && len(decl.Parent.TypeParameters()) > 0 {
 			// A generic function's object parameter mentioning a type
 			// parameter is one Go struct, of its declared (erased) type, not
@@ -1997,4 +2002,60 @@ func (e *Emitter) calleeIsFunctionDecl(callee *ast.Node, target expr) bool {
 	}
 	d := e.plan.declarationOf(sym)
 	return d != nil && ast.IsFunctionDeclaration(d) && d.Body() != nil && e.plan.nameOf(d) == target.c
+}
+
+// overloadInstantiation: for a call of an overloaded Go generic function,
+// the Go types of the implementation's parameters (by index) instantiated as
+// the overload the call resolved to has them, so Go infers the call's type
+// arguments; nil if the overload's parameter types do not instantiate the
+// implementation's consistently (then the erased types are used).
+func (e *Emitter) overloadInstantiation(resolved, impl *checker.Signature) map[int]string {
+	if resolved == impl || impl.Declaration() == nil || !e.keepsGoGenerics(impl.Declaration()) {
+		return nil
+	}
+	tps := map[string]bool{}
+	for _, tp := range impl.Declaration().TypeParameters() {
+		tps[GoName(tp.Name().Text())] = true
+	}
+	bind := map[string]string{}
+	out := map[int]string{}
+	rps := resolved.Parameters()
+	// The implementation's parameter types as its Go function declares them.
+	savedErase := e.m.eraseTypeParams
+	e.m.eraseTypeParams = false
+	pop := e.pushTypeParams(impl.Declaration())
+	defer func() { pop(); e.m.eraseTypeParams = savedErase }()
+	for i, param := range impl.Parameters() {
+		decl := param.ValueDeclaration
+		if i >= len(rps) || decl == nil || !ast.IsParameterDeclaration(decl) {
+			break
+		}
+		pd := decl.AsParameterDeclaration()
+		rd := rps[i].ValueDeclaration
+		if pd.DotDotDotToken != nil || pd.Initializer != nil || rd == nil || !ast.IsParameterDeclaration(rd) || rd.AsParameterDeclaration().DotDotDotToken != nil {
+			break
+		}
+		generic := e.paramType(decl)
+		if !mentionsAny(generic, tps) {
+			continue
+		}
+		e.m.eraseTypeParams = savedErase
+		it := e.m.goType(e.c.GetTypeOfSymbol(rps[i]))
+		e.m.eraseTypeParams = false
+		if it == "" || !unifyGoTypes(generic, it, tps, bind) {
+			return nil
+		}
+		out[i] = it
+	}
+	return out
+}
+
+// mentionsAny reports whether Go type t names one of the type parameters.
+func mentionsAny(t string, tps map[string]bool) bool {
+	for _, tok := range goTypeTokens(t) {
+		if tps[tok] {
+			return true
+		}
+	}
+	return false
 }

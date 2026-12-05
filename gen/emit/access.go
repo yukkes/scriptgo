@@ -532,6 +532,15 @@ func (e *Emitter) exprAs(n *ast.Node, t string) string {
 // implementationOf returns the implementation of an overloaded function or
 // method when decl is one of its body-less overload signatures, else nil.
 func (e *Emitter) implementationOf(decl *ast.Node) *ast.Node {
+	if decl != nil && decl.Body() == nil && ast.IsConstructorDeclaration(decl) && decl.Parent != nil {
+		// A constructor overload: the class's constructor with a body.
+		for _, m := range decl.Parent.Members() {
+			if ast.IsConstructorDeclaration(m) && m.Body() != nil {
+				return m
+			}
+		}
+		return nil
+	}
 	if decl == nil || decl.Body() != nil || decl.Name() == nil {
 		return nil
 	}

@@ -367,12 +367,12 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		}
 		return expr{c: strconv.Quote(e.sf.FileName()), t: "string"}
 	}
-	if n.Text() == "require" && s != nil && len(s.Declarations) > 0 && (e.isLib(s) || e.plan.external(s.Declarations[0])) {
+	if n.Text() == "require" && e.providedGlobal(s) {
 		// Node's require used as a value (typeof require): a function.
 		e.useAlias("node_module", "scriptgo/rt/node/module")
 		return expr{c: "rt.Value(func(id rt.Value) rt.Value { return node_module.CreateRequire(\"\").Call(id) })", t: Dyn}
 	}
-	if e.isLib(s) {
+	if e.providedGlobal(s) {
 		switch n.Text() {
 		case "setTimeout", "setInterval":
 			// A timer global used as a value: fn and an optional delay.
@@ -1249,4 +1249,23 @@ func (e *Emitter) thisFuncValue(n, d *ast.Node, name string) (expr, bool) {
 		body = "var self " + thisT + "; if rt.IsNewTarget(this) { self = " + e.coerce(expr{c: alloc, t: strings.TrimPrefix(alloc, "&")}, thisT, params[0]) + "; " + call + "; return self }; self = " + conv + "; " + body
 	}
 	return expr{c: "rt.Value(rt.ThisFunc(func(this rt.Value, args ...rt.Value) rt.Value { " + body + " }))", t: Dyn}, true
+}
+
+// providedGlobal reports whether s is a global the environment provides: one
+// declared in the default library, in a declaration package (@types/node), or
+// only by ambient declarations in the program (declare function setTimeout),
+// which are not emitted, so the name means the global at run time.
+func (e *Emitter) providedGlobal(s *ast.Symbol) bool {
+	if s == nil || len(s.Declarations) == 0 {
+		return false
+	}
+	if e.isLib(s) || e.plan.external(s.Declarations[0]) {
+		return true
+	}
+	for _, d := range s.Declarations {
+		if d.Flags&ast.NodeFlagsAmbient == 0 {
+			return false
+		}
+	}
+	return true
 }

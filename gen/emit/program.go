@@ -551,6 +551,11 @@ func (p *Plan) declarationOf(s *ast.Symbol) *ast.Node {
 		return nil
 	}
 	if s.Flags&ast.SymbolFlagsAlias != 0 {
+		// A type-only import merged with a local value of the same name
+		// (import { Src }; let Src: new () => Src): the local value.
+		if vd := s.ValueDeclaration; vd != nil && !ast.IsAliasSymbolDeclaration(vd) {
+			return vd
+		}
 		if target := p.c.GetAliasedSymbol(s); target != nil {
 			s = target
 		}
