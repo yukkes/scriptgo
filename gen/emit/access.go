@@ -129,7 +129,8 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		}
 	}
 	if id, lib := e.libIdentifier(object); lib && id == "Math" {
-		if c := map[string]string{"PI": "math.Pi", "E": "math.E"}[name]; c != "" {
+		if c := map[string]string{"PI": "math.Pi", "E": "math.E", "LN2": "math.Ln2", "LN10": "math.Ln10",
+			"LOG2E": "math.Log2E", "LOG10E": "math.Log10E", "SQRT2": "math.Sqrt2", "SQRT1_2": "(1 / math.Sqrt2)"}[name]; c != "" {
 			e.use("math")
 			return expr{c: c, t: "float64"}
 		}

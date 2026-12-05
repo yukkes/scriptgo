@@ -402,3 +402,27 @@ func StrReplaceFunc(s, pattern string, f func(groups []Value, offset float64, in
 }
 
 func nan() float64 { return ToNumber(Undefined) }
+
+// StrSubstr is String.prototype.substr(start, length).
+func StrSubstr(s string, start float64, length ...float64) string {
+	n := StrLen(s)
+	if start != start {
+		start = 0
+	}
+	start = math.Trunc(start)
+	if start < 0 {
+		start = math.Max(n+start, 0)
+	}
+	l := n - start
+	if len(length) > 0 {
+		l = length[0]
+		if l != l {
+			l = 0
+		}
+		l = math.Min(math.Max(math.Trunc(l), 0), n-start)
+	}
+	if start >= n || l <= 0 {
+		return ""
+	}
+	return StrSlice(s, start, start+l)
+}

@@ -714,3 +714,15 @@ func (it *valueIter) closeDyn() {}
 
 // NewValueIter iterates items dynamically.
 func NewValueIter(items []Value) DynIter { return &valueIter{items: items} }
+
+// ForEach is Map.prototype.forEach: f(value, key, map) for the live entries.
+func (m *OrderedMap[K, V]) ForEach(f func(V, K, *OrderedMap[K, V])) {
+	m.Entries(func(k K, v V) bool { f(v, k, m); return true })
+}
+
+// ForEach is Set.prototype.forEach: f(value, value, set) for the live values.
+func (s *OrderedSet[T]) ForEach(f func(T, T, *OrderedSet[T])) {
+	for v := range s.All() {
+		f(v, v, s)
+	}
+}

@@ -50,6 +50,10 @@ type tryCtx struct {
 
 // Emitter translates one source file.
 type Emitter struct {
+	// labels are the enclosing labeled statements, innermost last (labels.go).
+	labels []*labelCtx
+	// pendingLabel is put before the next `for` line (labels.go).
+	pendingLabel string
 	// commented are the source comments already written (comments.go).
 	commented map[int]bool
 	// lastLogical are the parts of the last &&, || or ?? translated (expr.go).
@@ -154,6 +158,10 @@ func (e *Emitter) line(format string, args ...any) {
 	s := format
 	if len(args) > 0 {
 		s = fmt.Sprintf(format, args...)
+	}
+	if e.pendingLabel != "" && strings.HasPrefix(s, "for ") {
+		e.lines = append(e.lines, strings.Repeat("\t", e.indent)+e.pendingLabel+":")
+		e.pendingLabel = ""
 	}
 	e.lines = append(e.lines, strings.Repeat("\t", e.indent)+s)
 }

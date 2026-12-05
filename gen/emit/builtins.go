@@ -650,6 +650,8 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return call("rt.StrSlice", "string", numArgs(0)...)
 		case "substring":
 			return call("rt.StrSubstring", "string", numArgs(0)...)
+		case "substr":
+			return call("rt.StrSubstr", "string", numArgs(0)...)
 		case "charAt":
 			return call("rt.StrCharAt", "string", numArg(0))
 		case "charCodeAt":
@@ -1216,6 +1218,10 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: set + ".Clear()"}, true
 		case "values", "keys":
 			return expr{c: set + ".ValuesIter()", t: "*rt.Iter[" + el + "]"}, true
+		case "forEach":
+			if len(args) == 1 {
+				return expr{c: set + ".ForEach(" + e.callback(args[0], []string{el, el, e.m.goType(objType)}, "") + ")"}, true
+			}
 		}
 		e.fail(n, "Set method "+method)
 	}
@@ -1243,6 +1249,10 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: m + ".ValuesIter()", t: "*rt.Iter[" + v + "]"}, true
 		case "entries":
 			return expr{c: m + ".EntriesIter()", t: "*rt.Iter[*rt.Array[rt.Value]]"}, true
+		case "forEach":
+			if len(args) == 1 {
+				return expr{c: m + ".ForEach(" + e.callback(args[0], []string{v, k, e.m.goType(objType)}, "") + ")"}, true
+			}
 		}
 		e.fail(n, "Map method "+method)
 	}

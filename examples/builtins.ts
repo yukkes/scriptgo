@@ -201,3 +201,17 @@ console.log({ k: "\r" }, new Map([["\n", "\x00"]]), ["both ' \""]);
 	const cloned = structuredClone(cyclic);
 	console.log("clone-cycle", cloned !== cyclic, cloned.name, cloned.self === cloned);
 }
+
+// Map/Set forEach (live: entries added during the visit are seen), substr, Math constants.
+{
+	const m = new Map<string, number>([["a", 1], ["b", 2]]);
+	const seen: string[] = [];
+	m.forEach((v, k, map) => { seen.push(k + v); if (k === "a") map.set("c", 3); });
+	m.forEach((v) => seen.push("v" + v));
+	const s = new Set<number>([3, 1]);
+	s.forEach((v, v2, set) => seen.push(String(v + v2) + set.size));
+	console.log("forEach", seen.join(","));
+	const str = "héllo world";
+	console.log("substr", str.substr(1, 3), str.substr(-5), str.substr(4), JSON.stringify(str.substr(20, 2)), str.substr(-100, 2));
+	console.log("math-consts", Math.LN2.toFixed(6), Math.LOG10E.toFixed(6), Math.SQRT1_2.toFixed(6));
+}

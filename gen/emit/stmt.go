@@ -61,15 +61,19 @@ func (e *Emitter) statement(n *ast.Node) {
 		e.leaveLoop(true)
 		e.line("}")
 	case n.Kind == ast.KindBreakStatement:
-		if n.AsBreakStatement().Label != nil {
-			e.fail(n, "labeled break")
+		if l := n.AsBreakStatement().Label; l != nil {
+			e.labeledJump(n, l.Text(), false)
+			break
 		}
 		e.emitBreak()
 	case n.Kind == ast.KindContinueStatement:
-		if n.AsContinueStatement().Label != nil {
-			e.fail(n, "labeled continue")
+		if l := n.AsContinueStatement().Label; l != nil {
+			e.labeledJump(n, l.Text(), true)
+			break
 		}
 		e.emitContinue()
+	case n.Kind == ast.KindLabeledStatement:
+		e.labeledStatement(n)
 	case ast.IsThrowStatement(n):
 		// A thrown class instance is read dynamically where it is caught.
 		e.line("rt.Throw(%s)", e.coerce(e.expr(n.Expression()), Dyn, n.Expression()))
@@ -1263,12 +1267,15 @@ func (e *Emitter) switchStatement(n *ast.Node) {
 		}
 		last := stmts[len(stmts)-1]
 		ends := stmtEndsCase(last)
-		if last.Kind == ast.KindBreakStatement {
+		if last.Kind == ast.KindBreakStatement && last.AsBreakStatement().Label == nil {
 			stmts = stmts[:len(stmts)-1]
 		}
 		switch {
 		case isDefault && len(pending) > 0:
-			e.fail(clause, "case grouped with default")
+			// case a: default: ... — the cases fall through into default.
+			e.line("case %s:", strings.Join(pending, ", "))
+			e.line("\tfallthrough")
+			e.line("default:")
 		case isDefault:
 			e.line("default:")
 		default:
@@ -1277,7 +1284,7 @@ func (e *Emitter) switchStatement(n *ast.Node) {
 		pending = nil
 		e.indent++
 		for _, s := range stmts {
-			if s.Kind == ast.KindBreakStatement {
+			if s.Kind == ast.KindBreakStatement && s.AsBreakStatement().Label == nil {
 				e.fail(s, "break inside case")
 			}
 			e.statement(s)
