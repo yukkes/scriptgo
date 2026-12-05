@@ -178,3 +178,7 @@ function walk(each: (nodes: number[], fn?: (n: number) => void) => void) {
 	each([2], n => console.log("given", n));
 }
 walk(visitEach);
+
+// Parameters named _ and __, and an unused defaulted parameter.
+function pick(_: number, __: number, ___: number, keep: string, _unused = keep.length): string { return keep; }
+console.log("underscores", pick(1, 2, 3, "k"), [10, 20].map((_, i) => i).join(","));

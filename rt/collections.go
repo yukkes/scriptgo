@@ -665,7 +665,7 @@ func IterToSlice[T any](v Value, conv func(Value) T) []T {
 
 // ConvertMap copies a Map converting keys and values (a Map<K, V> seen as a
 // Map of other Go element types).
-func ConvertMap[K1 comparable, V1 any, K2 comparable, V2 any](m *OrderedMap[K1, V1], kc func(K1) K2, vc func(V1) V2) *OrderedMap[K2, V2] {
+func ConvertMap[K1 any, V1 any, K2 any, V2 any](m *OrderedMap[K1, V1], kc func(K1) K2, vc func(V1) V2) *OrderedMap[K2, V2] {
 	if m == nil {
 		return nil
 	}

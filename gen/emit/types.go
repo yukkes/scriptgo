@@ -26,9 +26,10 @@ func init() {
 // trailing underscore.
 func GoName(name string) string {
 	safe := strings.ReplaceAll(name, "$", "_S_")
-	if safe == "_" {
+	if strings.Trim(safe, "_") == "" && safe != "" {
 		// Go's blank identifier cannot be read; a JS variable named _ can.
-		return "__"
+		// (_ is __, __ is ___, ...: one more underscore keeps them apart.)
+		return safe + "_"
 	}
 	if goReserved[safe] {
 		return safe + "_"

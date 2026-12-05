@@ -720,9 +720,10 @@ type signature struct {
 }
 
 type paramDefault struct {
-	name string
-	typ  string
-	init *ast.Node
+	name  string
+	typ   string
+	init  *ast.Node
+	param *ast.Node
 }
 
 type paramPattern struct {
@@ -793,7 +794,7 @@ func (e *Emitter) signature(n *ast.Node) signature {
 			s.names = append(s.names, name+"_opt")
 			s.types = append(s.types, optT)
 			parts = append(parts, name+"_opt "+optT)
-			s.defaults = append(s.defaults, paramDefault{name: name, typ: t, init: pd.Initializer})
+			s.defaults = append(s.defaults, paramDefault{name: name, typ: t, init: pd.Initializer, param: p})
 			continue
 		}
 		s.names = append(s.names, name)
@@ -1026,6 +1027,9 @@ func (e *Emitter) paramPrologue(sig signature) {
 		e.line("%s = %s", d.name, e.coerce(e.expr(d.init), d.typ, d.init))
 		e.indent--
 		e.line("}")
+		if d.param != nil && ast.IsIdentifier(d.param.Name()) && e.unused(d.param.Name()) {
+			e.line("_ = %s", d.name)
+		}
 	}
 }
 
