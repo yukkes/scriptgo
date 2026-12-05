@@ -61,6 +61,21 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			return "rt.Void{}"
 		}
 		return "func() rt.Void { _ = " + x.c + "; return rt.Void{} }()"
+	case want == Dyn && e.genericFuncRef(x, n) != nil:
+		// A Go generic function held as a value: Go cannot infer its type
+		// arguments from an rt.Value slot; instantiate it erased.
+		fn := e.genericFuncRef(x, n)
+		bind := map[string]string{}
+		var args []string
+		for _, tp := range fn.TypeParameters() {
+			bind[GoName(tp.Name().Text())] = Dyn
+			args = append(args, Dyn)
+		}
+		t, ok := substGoTypeParams(x.t, fn, bind)
+		if !ok {
+			t = x.t
+		}
+		return e.coerce(expr{c: x.c + "[" + strings.Join(args, ", ") + "]", t: t}, want, nil)
 	case want == Dyn:
 		if x.t == "" {
 			return "func() rt.Value { " + x.c + "; return rt.Undefined }()"
@@ -843,4 +858,31 @@ func adoptPromise(v expr, ret string) expr {
 		return expr{c: "rt.Await(" + v.c + ")", t: v.t[len("*rt.Promise[") : len(v.t)-1]}
 	}
 	return v
+}
+
+// genericFuncRef is the declaration of the Go generic function that x, the
+// value of identifier n, names uninstantiated, or nil.
+func (e *Emitter) genericFuncRef(x expr, n *ast.Node) *ast.Node {
+	if n == nil || !isGoIdent(x.c) {
+		return nil
+	}
+	n = ast.SkipParentheses(n)
+	if !ast.IsIdentifier(n) {
+		return nil
+	}
+	s := e.c.GetSymbolAtLocation(n)
+	if n.Parent != nil && ast.IsShorthandPropertyAssignment(n.Parent) {
+		if vs := e.c.GetShorthandAssignmentValueSymbol(n.Parent); vs != nil {
+			s = vs
+		}
+	}
+	d := e.plan.declarationOf(s)
+	if d == nil || !ast.IsFunctionDeclaration(d) {
+		return nil
+	}
+	d = e.implOrDecl(d)
+	if d.Body() == nil || !e.keepsGoGenerics(d) || e.plan.nameOf(d) != x.c {
+		return nil
+	}
+	return d
 }

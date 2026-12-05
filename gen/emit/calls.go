@@ -1644,6 +1644,17 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 				return expr{c: ref.spec.Alias + ".New" + goName + "(" + e.boundArguments(args, sig, n) + ")", t: goType}
 			}
 		}
+		if id, lib := e.libIdentifier(ne.Expression.Expression()); lib && id == "Intl" && ne.Expression.Name().Text() == "Collator" {
+			e.useAlias("rt_intl", "scriptgo/rt/intl")
+			locale, options := "rt.Undefined", "rt.Undefined"
+			if len(args) > 0 {
+				locale = e.coerce(e.expr(args[0]), Dyn, args[0])
+			}
+			if len(args) > 1 {
+				options = e.coerce(e.expr(args[1]), Dyn, args[1])
+			}
+			return expr{c: "rt_intl.NewCollator(" + locale + ", " + options + ")", t: Dyn}
+		}
 		if id, lib := e.libIdentifier(ne.Expression.Expression()); lib && id == "Intl" && ne.Expression.Name().Text() == "Segmenter" {
 			locale := `""`
 			if len(args) > 0 && !isUndefinedLiteral(args[0]) {

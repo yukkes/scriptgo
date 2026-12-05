@@ -141,3 +141,10 @@ function filterTo<T>(array: readonly T[], f: (x: T) => boolean): T[] {
 	const strs: string[] = filterTo(mixed, (x): x is string => typeof x === "string");
 	console.log("generic-default", includes(words, "bb"), includes(words, "BB", (a, b) => a.toLowerCase() === b.toLowerCase()), strs.join(","));
 }
+
+// A generic function held as a dynamic value.
+function ident<T>(x: T): T { return x; }
+{
+	const rules: any = { first: ident, second: (x: number) => x * 2 };
+	console.log("generic-value", rules.first(41), rules.second(2), typeof rules.first);
+}

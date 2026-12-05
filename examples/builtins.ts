@@ -223,3 +223,10 @@ console.log({ k: "\r" }, new Map([["\n", "\x00"]]), ["both ' \""]);
 	const rep = (s as any).repeat as (n: number) => string;
 	console.log("method-values", !!s.repeat, typeof s.repeat, !!a.fill, typeof a.fill, typeof rep);
 }
+
+// Intl.Collator: locale-aware ordering, numeric option.
+{
+	const cmp = new Intl.Collator(undefined, { usage: "sort", sensitivity: "variant", numeric: true }).compare;
+	const items = ["file10", "file2", "File1", "apple", "Banana", "éclair", "eclair"];
+	console.log("collator", [...items].sort(cmp).join(" "), cmp("a", "a"), cmp("a", "B") < 0);
+}
