@@ -178,6 +178,15 @@ func (a *Array[T]) Sort(cmp ...func(T, T) float64) *Array[T] {
 // Splice removes deleteCount elements starting at start, inserts items, and
 // returns the removed elements.
 func (a *Array[T]) Splice(start float64, hasCount bool, deleteCount float64, items ...T) *Array[T] {
+	return a.splice(start, hasCount, deleteCount, true, items)
+}
+
+// SpliceVoid is Splice when the returned array of removed elements is unused.
+func (a *Array[T]) SpliceVoid(start float64, hasCount bool, deleteCount float64, items ...T) {
+	a.splice(start, hasCount, deleteCount, false, items)
+}
+
+func (a *Array[T]) splice(start float64, hasCount bool, deleteCount float64, keepRemoved bool, items []T) *Array[T] {
 	n := len(a.Items)
 	s := int(start)
 	if start < 0 {
@@ -199,12 +208,90 @@ func (a *Array[T]) Splice(start float64, hasCount bool, deleteCount float64, ite
 			dc = n - s
 		}
 	}
-	removed := append([]T(nil), a.Items[s:s+dc]...)
-	next := make([]T, 0, n-dc+len(items))
-	next = append(next, a.Items[:s]...)
-	next = append(next, items...)
-	next = append(next, a.Items[s+dc:]...)
-	a.Items = next
+	var removed []T
+	if keepRemoved && dc > 0 {
+		removed = append([]T(nil), a.Items[s:s+dc]...)
+	}
+	m := len(items)
+	newLen := n - dc + m
+	if m == 0 {
+		if dc > 0 {
+			copy(a.Items[s:], a.Items[s+dc:])
+			clear(a.Items[newLen:n])
+			a.Items = a.Items[:newLen]
+		}
+	} else if m == 1 {
+		v0 := items[0]
+		switch {
+		case dc == 1:
+			a.Items[s] = v0
+		case dc > 1:
+			copy(a.Items[s+1:], a.Items[s+dc:])
+			a.Items[s] = v0
+			clear(a.Items[newLen:n])
+			a.Items = a.Items[:newLen]
+		default: // dc == 0: pure 1-element insertion
+			if newLen <= cap(a.Items) {
+				a.Items = a.Items[:newLen]
+				copy(a.Items[s+1:], a.Items[s:n])
+				a.Items[s] = v0
+			} else {
+				newCap := cap(a.Items) * 2
+				if newCap < 4 {
+					newCap = 4
+				}
+				if newCap < newLen {
+					newCap = newLen
+				}
+				next := make([]T, newLen, newCap)
+				copy(next, a.Items[:s])
+				next[s] = v0
+				copy(next[s+1:], a.Items[s:])
+				a.Items = next
+			}
+		}
+	} else {
+		// m > 1: check whether items aliases a.Items before mutating in place.
+		aliases := false
+		if cap(a.Items) > 0 {
+			var elem T
+			if sz := unsafe.Sizeof(elem); sz > 0 {
+				aStart := uintptr(unsafe.Pointer(unsafe.SliceData(a.Items)))
+				aEnd := aStart + uintptr(cap(a.Items))*sz
+				iStart := uintptr(unsafe.Pointer(unsafe.SliceData(items)))
+				aliases = iStart >= aStart && iStart < aEnd
+			}
+		}
+		if aliases || newLen > cap(a.Items) {
+			newCap := newLen
+			if newLen > cap(a.Items) {
+				if doubled := cap(a.Items) * 2; doubled > newCap {
+					newCap = doubled
+				}
+				if newCap < 4 {
+					newCap = 4
+				}
+			}
+			next := make([]T, newLen, newCap)
+			copy(next, a.Items[:s])
+			copy(next[s:], items)
+			copy(next[s+m:], a.Items[s+dc:])
+			a.Items = next
+		} else {
+			if m > dc {
+				a.Items = a.Items[:newLen]
+				copy(a.Items[s+m:], a.Items[s+dc:n])
+			} else if m < dc {
+				copy(a.Items[s+m:], a.Items[s+dc:])
+				clear(a.Items[newLen:n])
+				a.Items = a.Items[:newLen]
+			}
+			copy(a.Items[s:], items)
+		}
+	}
+	if !keepRemoved {
+		return nil
+	}
 	return &Array[T]{Items: removed}
 }
 

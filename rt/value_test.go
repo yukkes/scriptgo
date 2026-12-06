@@ -92,3 +92,56 @@ func TestDisposeAndAsyncDispose(t *testing.T) {
 		}
 	}
 }
+
+func TestArraySplice(t *testing.T) {
+	eq := func(got, want []int) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+		}
+	}
+
+	// Insert in-place (dc == 0, m == 1) with spare capacity.
+	a := &Array[int]{Items: make([]int, 3, 8)}
+	copy(a.Items, []int{1, 2, 4})
+	rem := a.Splice(2, true, 0, 3)
+	eq(a.Items, []int{1, 2, 3, 4})
+	eq(rem.Items, nil)
+
+	// Delete only (m == 0)
+	rem = a.Splice(1, true, 2)
+	eq(a.Items, []int{1, 4})
+	eq(rem.Items, []int{2, 3})
+
+	// Replace same length (m == dc == 1)
+	rem = a.Splice(0, true, 1, 10)
+	eq(a.Items, []int{10, 4})
+	eq(rem.Items, []int{1})
+
+	// Replace multi-item grow and self-aliasing splice(1, 0, ...arr)
+	a = NewArray(1, 2, 3)
+	a.SpliceVoid(1, true, 0, a.Items...)
+	eq(a.Items, []int{1, 1, 2, 3, 2, 3})
+
+	// Shrink with multi-item replace
+	rem = a.Splice(1, true, 4, 9, 8)
+	eq(a.Items, []int{1, 9, 8, 3})
+	eq(rem.Items, []int{1, 2, 3, 2})
+
+	// Zero-allocation check for in-place SpliceVoid when capacity is available.
+	buf := &Array[int]{Items: make([]int, 4, 16)}
+	copy(buf.Items, []int{1, 2, 3, 4})
+	allocs := testing.AllocsPerRun(50, func() {
+		buf.SpliceVoid(2, true, 0, 99)
+		buf.SpliceVoid(2, true, 1)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs for in-place SpliceVoid, got %v", allocs)
+	}
+	eq(buf.Items, []int{1, 2, 3, 4})
+}
