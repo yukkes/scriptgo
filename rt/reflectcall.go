@@ -372,6 +372,7 @@ func callReflect(fn Value, args []Value) (Value, bool) {
 	}
 	t := rv.Type()
 	n := t.NumIn()
+	var inBuf [8]reflect.Value
 	var in []reflect.Value
 	if t.IsVariadic() {
 		capN := n - 1
@@ -379,7 +380,11 @@ func callReflect(fn Value, args []Value) (Value, bool) {
 			capN = len(args)
 		}
 		if capN > 0 {
-			in = make([]reflect.Value, 0, capN)
+			if capN <= len(inBuf) {
+				in = inBuf[:0]
+			} else {
+				in = make([]reflect.Value, 0, capN)
+			}
 		}
 		for i := 0; i < n; i++ {
 			if i == n-1 {
@@ -396,7 +401,11 @@ func callReflect(fn Value, args []Value) (Value, bool) {
 			in = append(in, toReflect(a, t.In(i)))
 		}
 	} else if n > 0 {
-		in = make([]reflect.Value, n)
+		if n <= len(inBuf) {
+			in = inBuf[:n]
+		} else {
+			in = make([]reflect.Value, n)
+		}
 		for i := 0; i < n; i++ {
 			var a Value = Undefined
 			if i < len(args) {

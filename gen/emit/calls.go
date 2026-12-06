@@ -1182,7 +1182,7 @@ func (e *Emitter) boundArguments(args []*ast.Node, sig *checker.Signature, n *as
 	return strings.Join(out, ", ")
 }
 
-// typedDynMethodCall emits rt.CallMethod0..4 / CallMethodVoid0..4 when a method
+// typedDynMethodCall emits rt.CallMethod0..7 / CallMethodVoid0..7 when a method
 // on a dynamic receiver has a single unambiguous Go function signature in TS,
 // allowing direct typed calls on *rt.Object without boxing or reflect.
 func (e *Emitter) typedDynMethodCall(obj expr, callee *ast.Node, method string, args []*ast.Node, n *ast.Node) (expr, bool) {
@@ -1209,7 +1209,7 @@ func (e *Emitter) typedDynMethodCall(obj expr, callee *ast.Node, method string, 
 		return expr{}, false
 	}
 	paramTypes, retT, ok := parseGoFuncSig(fnGoT)
-	if !ok || len(paramTypes) > 4 || len(args) > len(paramTypes) {
+	if !ok || len(paramTypes) > 7 || len(args) > len(paramTypes) {
 		return expr{}, false
 	}
 	for i, pt := range paramTypes {
