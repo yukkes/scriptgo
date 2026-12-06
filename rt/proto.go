@@ -91,16 +91,33 @@ func IncIndex(obj, key Value, delta float64, post bool) float64 {
 	return old + delta
 }
 
+var constructObjPool = sync.Pool{
+	New: func() any {
+		o := &Object{}
+		o.keys = o.inK[:0]
+		return o
+	},
+}
+
 // Construct is new ctor(...args) on a dynamic constructor: a function that
 // reads `this` (function Node(this, kind) { this.kind = kind }) gets a new
 // object as this, which new yields unless the function returns an object;
 // anything else (a class's constructor function) is called.
 func Construct(ctor Value, args ...Value) Value {
 	if tf, ok := ctor.(ThisFunc); ok {
-		obj := NewObject()
-		pushNewTarget(obj)
-		defer popNewTarget(obj)
+		obj := constructObjPool.Get().(*Object)
+		obj.constructing = true
+		obj.discarded = false
+		var poolBack bool
+		defer func() {
+			obj.constructing = false
+			obj.discarded = false
+			if poolBack {
+				constructObjPool.Put(obj)
+			}
+		}()
 		if r := tf(obj, args...); isConstructResult(r) {
+			poolBack = obj.discarded && len(obj.keys) == 0 && obj.props == nil && len(obj.syms) == 0
 			return r
 		}
 		return obj
@@ -108,48 +125,16 @@ func Construct(ctor Value, args ...Value) Value {
 	return CallDynamic(ctor, args...)
 }
 
-// newTargets are the objects new is constructing, innermost last: a
-// constructor runs synchronously, so they nest.
-var newTargets struct {
-	sync.Mutex
-	objs []*Object
-}
-
-func pushNewTarget(o *Object) {
-	newTargets.Lock()
-	newTargets.objs = append(newTargets.objs, o)
-	newTargets.Unlock()
-}
-
-func popNewTarget(o *Object) {
-	newTargets.Lock()
-	for i := len(newTargets.objs) - 1; i >= 0; i-- {
-		if newTargets.objs[i] == o {
-			copy(newTargets.objs[i:], newTargets.objs[i+1:])
-			newTargets.objs[len(newTargets.objs)-1] = nil
-			newTargets.objs = newTargets.objs[:len(newTargets.objs)-1]
-			break
-		}
-	}
-	newTargets.Unlock()
-}
-
 // IsNewTarget reports whether this is the object new is constructing: a
 // function whose this has a Go struct type allocates that struct instead
 // and returns it.
 func IsNewTarget(this Value) bool {
 	o, ok := this.(*Object)
-	if !ok {
+	if !ok || !o.constructing {
 		return false
 	}
-	newTargets.Lock()
-	defer newTargets.Unlock()
-	for i := len(newTargets.objs) - 1; i >= 0; i-- {
-		if newTargets.objs[i] == o {
-			return true
-		}
-	}
-	return false
+	o.discarded = true
+	return true
 }
 
 func isConstructResult(v Value) bool {

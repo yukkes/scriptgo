@@ -1313,9 +1313,11 @@ func ObjectGetOwnPropertyNames(v Value) *Array[string] {
 			seen[k] = true
 		}
 		var hidden []string
-		for k := range o.props {
-			if !seen[k] {
-				hidden = append(hidden, k)
+		if o.props != nil {
+			for k := range o.props {
+				if !seen[k] {
+					hidden = append(hidden, k)
+				}
 			}
 		}
 		sort.Strings(hidden)

@@ -708,7 +708,7 @@ func ObjectGetOwnPropertyDescriptor(v Value, key Value) Value {
 		return Undefined
 	}
 	if o, ok := v.(*Object); ok {
-		if raw, exists := o.props[k]; exists {
+		if raw, exists := o.Slot(k); exists {
 			if acc, isAcc := raw.(*accessorProp); isAcc && !acc.isVar {
 				var getV Value = Undefined
 				var setV Value = Undefined

@@ -276,3 +276,154 @@ func TestBoxNumAndFastIsNilPointer(t *testing.T) {
 		t.Fatalf("isNilPointer goArray failed")
 	}
 }
+
+func TestSmallObjectAndPromotion(t *testing.T) {
+	o := NewObject("b", float64(2), "10", "ten", "2", "two")
+	if o.props != nil {
+		t.Fatalf("expected inline mode for 3 props")
+	}
+	wantKeys := []string{"2", "10", "b"}
+	if !reflect.DeepEqual(o.keys, wantKeys) {
+		t.Fatalf("small keys = %v, want %v", o.keys, wantKeys)
+	}
+	if o.Get("2") != "two" || o.Get("10") != "ten" || o.Get("b") != float64(2) || o.Get("missing") != Undefined {
+		t.Fatalf("small Get mismatch")
+	}
+	// Accessor in small mode
+	var backed Value = "init"
+	o.DefineVar("v", func() Value { return backed }, func(x Value) { backed = x })
+	if o.props != nil {
+		t.Fatalf("expected inline mode for 4 props")
+	}
+	o.Put("v", "updated")
+	if o.Get("v") != "updated" || backed != "updated" {
+		t.Fatalf("small DefineVar mismatch: get=%v backed=%v", o.Get("v"), backed)
+	}
+	// Delete in small mode
+	o.Delete("10")
+	if !reflect.DeepEqual(o.keys, []string{"2", "b", "v"}) || o.Has("10") || o.Get("b") != float64(2) || o.Get("v") != "updated" {
+		t.Fatalf("small Delete corrupted state: keys=%v", o.keys)
+	}
+	// Promote on 5th property
+	o.Put("c", float64(3))
+	o.Put("d", float64(4))
+	if o.props == nil {
+		t.Fatalf("expected map promotion at 5 props")
+	}
+	if !reflect.DeepEqual(o.keys, []string{"2", "b", "v", "c", "d"}) || o.Get("2") != "two" || o.Get("d") != float64(4) {
+		t.Fatalf("post-promote state mismatch: keys=%v", o.keys)
+	}
+	// DefineHidden promotes from small mode
+	o2 := NewObject("a", float64(1))
+	o2.DefineHidden("h", float64(9))
+	if o2.props == nil || !o2.Has("h") || o2.Get("h") != float64(9) || !reflect.DeepEqual(o2.keys, []string{"a"}) {
+		t.Fatalf("DefineHidden from small mode failed: keys=%v", o2.keys)
+	}
+}
+
+func TestConstructPoolAndNesting(t *testing.T) {
+	// Struct constructor using IsNewTarget (pooled object is discarded and reused).
+	var inner ThisFunc
+	inner = func(this Value, args ...Value) Value {
+		if IsNewTarget(this) {
+			return &sampleStruct{B: ToNumber(args[0])}
+		}
+		return Undefined
+	}
+	var outer ThisFunc
+	outer = func(this Value, args ...Value) Value {
+		if !IsNewTarget(this) {
+			t.Fatalf("expected outer IsNewTarget to be true")
+		}
+		child := Construct(inner, float64(42))
+		return NewObject("child", child)
+	}
+	for i := 0; i < 10; i++ {
+		res := Construct(outer)
+		o, ok := res.(*Object)
+		if !ok {
+			t.Fatalf("expected *Object, got %T", res)
+		}
+		child, ok := o.Get("child").(*sampleStruct)
+		if !ok || child.B != 42 {
+			t.Fatalf("child mismatch: %#v", o.Get("child"))
+		}
+	}
+	// Normal JS constructor that mutates this and returns undefined must NOT pool this.
+	var plain ThisFunc = func(this Value, args ...Value) Value {
+		this.(*Object).Put("x", args[0])
+		return Undefined
+	}
+	a := Construct(plain, float64(1)).(*Object)
+	b := Construct(plain, float64(2)).(*Object)
+	if a == b || a.Get("x") != float64(1) || b.Get("x") != float64(2) {
+		t.Fatalf("plain constructors aliased or lost state: a=%v b=%v", a.Get("x"), b.Get("x"))
+	}
+	if IsNewTarget(a) {
+		t.Fatalf("IsNewTarget should be false after Construct returns")
+	}
+	// Throwing constructor must clear constructing flag even if this escaped.
+	var escaped Value
+	var throwing ThisFunc = func(this Value, args ...Value) Value {
+		escaped = this
+		Throw(NewError("boom"))
+		return Undefined
+	}
+	func() {
+		defer func() { _ = recover() }()
+		Construct(throwing)
+	}()
+	if IsNewTarget(escaped) {
+		t.Fatalf("IsNewTarget should be false after throwing Construct")
+	}
+}
+
+func TestRegExpPositions(t *testing.T) {
+	// ASCII fast path
+	re := NewRegExp("foo", "g")
+	if !re.Test("bar foo baz") || re.LastIndex != 7 {
+		t.Fatalf("ASCII Test failed: lastIndex=%v", re.LastIndex)
+	}
+	if re.Test("bar foo baz") || re.LastIndex != 0 {
+		t.Fatalf("ASCII Test 2nd call failed: lastIndex=%v", re.LastIndex)
+	}
+	if got := StrSearch("abc foo", NewRegExp("foo")); got != 4 {
+		t.Fatalf("ASCII StrSearch = %v, want 4", got)
+	}
+	if got := StrReplaceRe("abc", NewRegExp("zzz"), "!"); got != "abc" {
+		t.Fatalf("ASCII no-match StrReplaceRe = %q, want %q", got, "abc")
+	}
+	if got := StrReplaceRe("a1b2", NewRegExp("[0-9]", "g"), "X"); got != "aXbX" {
+		t.Fatalf("ASCII StrReplaceRe = %q, want %q", got, "aXbX")
+	}
+	// Non-ASCII BMP (UTF-8 multi-byte, 1 UTF-16 code unit per rune)
+	bmp := "あいうfooえお"
+	if got := StrSearch(bmp, NewRegExp("foo")); got != 3 {
+		t.Fatalf("BMP StrSearch = %v, want 3", got)
+	}
+	if got := StrReplaceRe(bmp, NewRegExp("foo"), "BAR"); got != "あいうBARえお" {
+		t.Fatalf("BMP StrReplaceRe = %q", got)
+	}
+	// Astral (surrogate pair: 2 UTF-16 code units)
+	astral := "😀foo😀bar"
+	if got := StrSearch(astral, NewRegExp("foo")); got != 2 {
+		t.Fatalf("Astral StrSearch = %v, want 2", got)
+	}
+	reA := NewRegExp("bar", "g")
+	reA.LastIndex = 7 // 😀(2) + foo(3) + 😀(2) = 7
+	m := reA.Exec(astral)
+	ma, ok := m.(*MatchArray)
+	if !ok || ma.Index != 7 || reA.LastIndex != 10 {
+		t.Fatalf("Astral Exec mismatch: %#v lastIndex=%v", m, reA.LastIndex)
+	}
+	// Nested RegExp inside replace callback
+	nested := StrReplaceReFunc("a1b2", NewRegExp("[0-9]", "g"), func(groups []Value, offset float64, input string) string {
+		if NewRegExp("2").Test(ToString(groups[0])) {
+			return "TWO"
+		}
+		return "ONE"
+	})
+	if nested != "aONEbTWO" {
+		t.Fatalf("nested StrReplaceReFunc = %q, want %q", nested, "aONEbTWO")
+	}
+}
