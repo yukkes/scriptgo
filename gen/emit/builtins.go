@@ -149,6 +149,12 @@ func (e *Emitter) globalFunction(name string, args []*ast.Node, n *ast.Node) exp
 		return expr{c: e.newArrayCall(el, items), t: "*rt.Array[" + el + "]"}
 	case "require":
 		e.useAlias("node_module", "scriptgo/rt/node/module")
+		if len(args) == 1 && ast.IsStringLiteral(args[0]) {
+			// require("fs"): link the built-in's package so require finds it.
+			if spec := e.plan.lookupBinding(args[0].Text()); spec != nil {
+				e.link(spec.Package)
+			}
+		}
 		return expr{c: "node_module.CreateRequire(\"\").Call(" + e.coerce(a(0), "string", args[0]) + ")", t: Dyn}
 	case "Object":
 		if len(args) == 0 {
@@ -515,6 +521,26 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return e.bufferStaticCall(method, args, n)
 		case "Object":
 			switch method {
+			case "create":
+				// Object.create(null) and Object.create(Object.prototype) are
+				// plain objects; another prototype throws when it runs.
+				if len(args) == 1 {
+					if isNullLiteral(args[0]) || isLibMember(e, args[0], "Object", "prototype") {
+						return expr{c: "rt.Value(rt.NewObject())", t: Dyn}, true
+					}
+					return expr{c: "rt.ObjectWithPrototype(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: Dyn}, true
+				}
+			case "setPrototypeOf":
+				if len(args) == 2 {
+					if isNullLiteral(args[1]) || isLibMember(e, args[1], "Object", "prototype") {
+						return expr{c: e.coerce(e.expr(args[0]), Dyn, args[0]), t: Dyn}, true
+					}
+					return expr{c: "rt.ObjectWithPrototype(" + e.coerce(e.expr(args[1]), Dyn, args[1]) + ")", t: Dyn}, true
+				}
+			case "getOwnPropertyNames":
+				if len(args) == 1 {
+					return expr{c: "rt.ObjectGetOwnPropertyNames(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "*rt.Array[string]"}, true
+				}
 			case "getOwnPropertySymbols":
 				if len(args) == 1 {
 					return expr{c: "rt.ObjectGetOwnPropertySymbols(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ")", t: "*rt.Array[rt.Value]"}, true
@@ -645,11 +671,17 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		case "indexOf":
 			return call("rt.StrIndexOf", "float64", append([]string{strArg(0)}, numArgs(1)...)...)
 		case "lastIndexOf":
-			return call("rt.StrLastIndexOf", "float64", append([]string{strArg(0)}, numArgs(1)...)...)
-		case "slice":
-			return call("rt.StrSlice", "string", numArgs(0)...)
-		case "substring":
-			return call("rt.StrSubstring", "string", numArgs(0)...)
+			s0 := strArg(0)
+			return e.optTailCall(args, 1, numArg, func(c []string) expr {
+				r, _ := call("rt.StrLastIndexOf", "float64", append([]string{s0}, c...)...)
+				return r
+			}), true
+		case "slice", "substring", "substr":
+			fn := map[string]string{"slice": "rt.StrSlice", "substring": "rt.StrSubstring", "substr": "rt.StrSubstr"}[method]
+			return e.optTailCall(args, 0, numArg, func(c []string) expr {
+				r, _ := call(fn, "string", c...)
+				return r
+			}), true
 		case "charAt":
 			return call("rt.StrCharAt", "string", numArg(0))
 		case "charCodeAt":
@@ -788,7 +820,9 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		case "subarray":
 			return expr{c: b + ".Subarray(" + strings.Join(numArgs(0), ", ") + ")", t: "*rt.Bytes"}, true
 		case "slice":
-			return expr{c: b + ".Slice(" + strings.Join(numArgs(0), ", ") + ")", t: "*rt.Bytes"}, true
+			return e.optTailCall(args, 0, numArg, func(c []string) expr {
+				return expr{c: b + ".Slice(" + strings.Join(c, ", ") + ")", t: "*rt.Bytes"}
+			}), true
 		case "equals":
 			return expr{c: b + ".Equals(" + e.coerce(e.expr(args[0]), "*rt.Bytes", args[0]) + ")", t: "bool"}, true
 		case "readUInt8", "readUint8":
@@ -1015,7 +1049,21 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: num, t: "float64"}, true
 		}
 	}
-	if arrGoT := e.m.goType(objType); hasPrefix(arrGoT, "*rt.Array[") {
+	arrGoT := e.m.goType(objType)
+	if !hasPrefix(arrGoT, "*rt.Array[") && e.m.arrayLikeMethod(objType, method) {
+		// An interface extending Array (NodeArray<T>), or a union of
+		// array types, held as an array: its Go type is the variable's.
+		if t := e.goTypeOf(object); hasPrefix(t, "*rt.Array[") {
+			arrGoT = t
+		} else if isPureReference(object) {
+			// A narrowed variable (readonly T[] & NodeArray<T>) keeps its
+			// declared Go type.
+			if t := e.expr(object).t; hasPrefix(t, "*rt.Array[") {
+				arrGoT = t
+			}
+		}
+	}
+	if hasPrefix(arrGoT, "*rt.Array[") {
 		arrObj := e.expr(object)
 		if arrObj.t != arrGoT {
 			switch method {
@@ -1121,6 +1169,8 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 				}
 			}
 			return expr{c: "rt.Concat(" + strings.Join(parts, ", ") + ")", t: result}, true
+		case "copyWithin":
+			return expr{c: arr + ".CopyWithin(" + strings.Join(numArgs(0), ", ") + ")", t: e.goTypeOf(n)}, true
 		case "fill":
 			extra := []string{e.coerce(e.expr(args[0]), elem, args[0])}
 			extra = append(extra, numArgs(1)...)
@@ -1136,7 +1186,9 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		case "includes":
 			return expr{c: arr + ".Includes(" + e.coerce(e.expr(args[0]), elem, args[0]) + ")", t: "bool"}, true
 		case "slice":
-			return expr{c: arr + ".Slice(" + strings.Join(numArgs(0), ", ") + ")", t: result}, true
+			return e.optTailCall(args, 0, numArg, func(c []string) expr {
+				return expr{c: arr + ".Slice(" + strings.Join(c, ", ") + ")", t: result}
+			}), true
 		case "map":
 			out := result[len("*rt.Array[") : len(result)-1]
 			cb := arrCb(args[0], out)
@@ -1216,6 +1268,10 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: set + ".Clear()"}, true
 		case "values", "keys":
 			return expr{c: set + ".ValuesIter()", t: "*rt.Iter[" + el + "]"}, true
+		case "forEach":
+			if len(args) == 1 {
+				return expr{c: set + ".ForEach(" + e.callback(args[0], []string{el, el, e.m.goType(objType)}, "") + ")"}, true
+			}
 		}
 		e.fail(n, "Set method "+method)
 	}
@@ -1243,6 +1299,10 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			return expr{c: m + ".ValuesIter()", t: "*rt.Iter[" + v + "]"}, true
 		case "entries":
 			return expr{c: m + ".EntriesIter()", t: "*rt.Iter[*rt.Array[rt.Value]]"}, true
+		case "forEach":
+			if len(args) == 1 {
+				return expr{c: m + ".ForEach(" + e.callback(args[0], []string{v, k, e.m.goType(objType)}, "") + ")"}, true
+			}
 		}
 		e.fail(n, "Map method "+method)
 	}
@@ -1325,4 +1385,51 @@ func (e *Emitter) replacer(cb *ast.Node) string {
 		call = "rt.ToString(" + call + ")"
 	}
 	return "func(groups []rt.Value, offset float64, input string) string { return " + call + " }"
+}
+
+func isNullLiteral(n *ast.Node) bool {
+	return ast.SkipParentheses(n).Kind == ast.KindNullKeyword
+}
+
+// isLibMember reports n as obj.name of the built-in obj (Object.prototype).
+func isLibMember(e *Emitter, n *ast.Node, obj, name string) bool {
+	n = ast.SkipParentheses(n)
+	if !ast.IsPropertyAccessExpression(n) || n.Name().Text() != name {
+		return false
+	}
+	id, lib := e.libIdentifier(n.Expression())
+	return lib && id == obj
+}
+
+
+// optTailCall builds a built-in call whose last numeric argument may be
+// undefined at run time (an optional value): JavaScript reads an undefined
+// trailing argument as absent (s.slice(1, undefined) is s.slice(1)), so
+// the call is made without it then. build gets the argument code.
+func (e *Emitter) optTailCall(args []*ast.Node, from int, numArg func(int) string, build func([]string) expr) expr {
+	codes := func(n int) []string {
+		var out []string
+		for i := from; i < n; i++ {
+			out = append(out, numArg(i))
+		}
+		return out
+	}
+	if len(args) <= from {
+		return build(nil)
+	}
+	last := args[len(args)-1]
+	x := e.expr(last)
+	var cond, val string
+	switch {
+	case strings.HasPrefix(x.t, "rt.Opt["):
+		cond, val = "_t.Ok", e.coerce(expr{c: "_t.V", t: x.t[len("rt.Opt[") : len(x.t)-1]}, "float64", last)
+	case x.t == Dyn && !ast.IsNumericLiteral(last):
+		cond, val = "!rt.IsUndefined(_t)", "rt.ToNumber(_t)"
+	default:
+		return build(codes(len(args)))
+	}
+	head := codes(len(args) - 1)
+	with := build(append(append([]string(nil), head...), val))
+	without := build(head)
+	return expr{c: "func() " + with.t + " { _t := " + x.c + "; if " + cond + " { return " + with.c + " }; return " + without.c + " }()", t: with.t}
 }

@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/big"
 	"strings"
+	"unsafe"
 )
 
 // Value is a JavaScript value held without a static type. Its dynamic type is
@@ -47,35 +48,38 @@ func IsNullish(v Value) bool {
 		return false
 	case *Object:
 		return x == nil
-	}
-	v = unwrapOpt(v)
-	switch v.(type) {
-	case nil, UndefinedType, NullType:
-		return true
+	case Ordered, goArray, mapCoreProvider, setCoreProvider:
+		return (*ifaceHeader)(unsafe.Pointer(&v)).data == nil
+	case optValuer:
+		return IsNullish(x.OptValue())
 	}
 	return isNilPointer(v)
 }
 
 // Truthy is ToBoolean.
 func Truthy(v Value) bool {
-	v = unwrapOpt(v)
 	switch x := v.(type) {
 	case nil, UndefinedType, NullType:
 		return false
 	case bool:
 		return x
 	case float64:
-		return x != 0 && !math.IsNaN(x)
+		return x != 0 && x == x
 	case string:
 		return x != ""
+	case *Object:
+		return x != nil
+	case Ordered, goArray, mapCoreProvider, setCoreProvider:
+		return (*ifaceHeader)(unsafe.Pointer(&v)).data != nil
+	case optValuer:
+		return Truthy(x.OptValue())
 	}
 	return !isNilPointer(v)
 }
 
 // TypeOf is the typeof operator.
 func TypeOf(v Value) string {
-	v = unwrapOpt(v)
-	switch v.(type) {
+	switch x := v.(type) {
 	case nil, UndefinedType:
 		return "undefined"
 	case NullType:
@@ -92,6 +96,8 @@ func TypeOf(v Value) string {
 		return "bigint"
 	case Func:
 		return "function"
+	case optValuer:
+		return TypeOf(x.OptValue())
 	}
 	if isNilPointer(v) {
 		return "undefined"
@@ -107,8 +113,9 @@ func TypeOf(v Value) string {
 
 // ToNumber is the ToNumber abstract operation for the values this runtime holds.
 func ToNumber(v Value) float64 {
-	v = unwrapOpt(v)
 	switch x := v.(type) {
+	case float64:
+		return x
 	case nil, UndefinedType:
 		return math.NaN()
 	case NullType:
@@ -118,8 +125,6 @@ func ToNumber(v Value) float64 {
 			return 1
 		}
 		return 0
-	case float64:
-		return x
 	case string:
 		return StringToNumber(x)
 	case *Date:
@@ -130,6 +135,8 @@ func ToNumber(v Value) float64 {
 			return f
 		}
 		return 0
+	case optValuer:
+		return ToNumber(x.OptValue())
 	}
 	return math.NaN()
 }
@@ -245,6 +252,23 @@ func RelGt(a, b Value) bool { c, ok := relCmp(a, b); return ok && c > 0 }
 func RelGe(a, b Value) bool { c, ok := relCmp(a, b); return ok && c >= 0 }
 
 // ToString is the ToString abstract operation.
+// AsString is a dynamic value typed as a string held in a Go string. A
+// nullish value there (behind a non-null assertion or a loose type) becomes
+// "", which stays falsy as the value was, where ToString would make it the
+// truthy "undefined".
+func AsString(v Value) string {
+	switch x := unwrapOpt(v).(type) {
+	case string:
+		return x
+	case nil, UndefinedType, NullType:
+		return ""
+	}
+	if isNilPointer(v) {
+		return ""
+	}
+	return ToString(v)
+}
+
 func ToString(v Value) string {
 	v = unwrapOpt(v)
 	if isNilPointer(v) {
@@ -318,6 +342,23 @@ func StrictEquals(a, b Value) bool {
 	if a == b {
 		return true
 	}
+	// Copies of one array made by conversions (array views).
+	if _, ok := a.(goArray); ok {
+		if _, ok := b.(goArray); ok {
+			return SameArray(a, b)
+		}
+	}
+	// Views of one Map or Set as other instantiations (viewCollection).
+	if ma, ok := a.(mapCoreProvider); ok {
+		if mb, ok := b.(mapCoreProvider); ok {
+			return !isNilPointer(a) && !isNilPointer(b) && ma.mapCore() == mb.mapCore()
+		}
+	}
+	if sa, ok := a.(setCoreProvider); ok {
+		if sb, ok := b.(setCoreProvider); ok {
+			return !isNilPointer(a) && !isNilPointer(b) && sa.setCore() == sb.setCore()
+		}
+	}
 	// A record viewing or copied from an object is that object.
 	ia, ib := ObjectIdentity(a), ObjectIdentity(b)
 	if ia == nil {
@@ -363,10 +404,17 @@ func LooseEquals(a, b Value) bool {
 }
 
 func isUndefined(v Value) bool {
-	v = unwrapOpt(v)
-	switch v.(type) {
+	switch x := v.(type) {
 	case nil, UndefinedType:
 		return true
+	case NullType, string, float64, bool:
+		return false
+	case *Object:
+		return x == nil
+	case Ordered, goArray, mapCoreProvider, setCoreProvider:
+		return (*ifaceHeader)(unsafe.Pointer(&v)).data == nil
+	case optValuer:
+		return isUndefined(x.OptValue())
 	}
 	return isNilPointer(v)
 }
@@ -399,4 +447,44 @@ func NilAsNull(v Value) Value {
 		return Null
 	}
 	return v
+}
+
+// OnceValue is *slot, set by mk on first use (a namespace's one object).
+func OnceValue(slot *Value, mk func() Value) Value {
+	if *slot == nil {
+		*slot = mk()
+	}
+	return *slot
+}
+
+// OrUndefined is v, or undefined for a nil v (a value stored where nil means
+// absent and undefined means present).
+func OrUndefined(v Value) Value {
+	if v == nil {
+		return Undefined
+	}
+	return v
+}
+
+const (
+	smallNumMin = -1
+	smallNumMax = 1024
+)
+
+var smallNums [smallNumMax - smallNumMin + 1]Value
+
+func init() {
+	for i := smallNumMin; i <= smallNumMax; i++ {
+		smallNums[i-smallNumMin] = float64(i)
+	}
+}
+
+// BoxNum boxes a float64 into a dynamic Value, reusing pre-boxed values for
+// small integers (-1..1024, excluding -0.0) to avoid heap allocations.
+func BoxNum(x float64) Value {
+	i := int(x)
+	if i >= smallNumMin && i <= smallNumMax && float64(i) == x && (i != 0 || !math.Signbit(x)) {
+		return smallNums[i-smallNumMin]
+	}
+	return x
 }

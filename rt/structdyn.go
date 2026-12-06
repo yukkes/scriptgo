@@ -34,7 +34,12 @@ func CloneStruct[T any, PT interface {
 		return out
 	}
 	*out = *src
-	_, decl := src.XKeys()
+	srcKeys, decl := src.XKeys()
+	if k := *srcKeys; k != nil && k.fresh {
+		// Never share a mutable fresh Keys: copy its snapshot as immutable.
+		outKeys, _ := PT(out).XKeys()
+		*outKeys = &Keys{names: append([]string(nil), k.names...)}
+	}
 	decl.init()
 	n := len(decl.names)
 	sv := reflect.ValueOf(out).Elem()
@@ -65,9 +70,9 @@ func structInspect(s Ordered) (string, []string, []Value) {
 			continue
 		}
 		fv := fieldVal(sv, i)
-		opt := i < len(decl.Opts) && decl.Opts[i] == '1'
+		opt := decl.optional(i)
 		if opt {
-			if fv.Kind() == reflect.Struct && strings.HasPrefix(fv.Type().Name(), "Opt[") {
+			if fv.Kind() == reflect.Struct && fv.Type().PkgPath() == "scriptgo/rt" && strings.HasPrefix(fv.Type().Name(), "Opt[") {
 				if fv.Field(1).Bool() {
 					ks = append(ks, name)
 					vs = append(vs, fv.Field(0).Interface())
@@ -84,7 +89,12 @@ func structInspect(s Ordered) (string, []string, []Value) {
 			case reflect.Interface:
 				if fv.Type() == valueType {
 					v := fv.Interface()
-					if !IsUndefined(v) {
+					if decl.Opts[i] == '2' {
+						if v != nil {
+							ks = append(ks, name)
+							vs = append(vs, v)
+						}
+					} else if !IsUndefined(v) {
 						ks = append(ks, name)
 						vs = append(vs, v)
 					}
@@ -132,14 +142,17 @@ func structSetField(s Ordered, name string, v Value) bool {
 	if !rv.IsValid() || rv.IsNil() {
 		return false
 	}
-	_, decl := s.XKeys()
+	keys, decl := s.XKeys()
 	decl.init()
 	sv := rv.Elem()
 	if i, ok := decl.index[name]; ok {
-		if i < len(decl.Opts) && decl.Opts[i] == '1' {
+		if decl.optional(i) || (*keys != nil && (*keys).fresh) {
 			KeyTouch(s, name)
 		}
 		fv := fieldVal(sv, i)
+		if decl.optional(i) && decl.Opts[i] == '2' && v == nil {
+			v = Undefined
+		}
 		fv.Set(convertForField(v, fv.Type()))
 		return true
 	}
@@ -173,7 +186,7 @@ func convertForField(v Value, ft reflect.Type) reflect.Value {
 	case reflect.Bool:
 		return reflect.ValueOf(Truthy(v))
 	case reflect.Struct:
-		if strings.HasPrefix(ft.Name(), "Opt[") {
+		if ft.PkgPath() == "scriptgo/rt" && strings.HasPrefix(ft.Name(), "Opt[") {
 			if IsNullish(v) {
 				return reflect.Zero(ft)
 			}
@@ -301,11 +314,20 @@ func recordFromDynReflect(v Value, target reflect.Type) reflect.Value {
 
 // AsStruct converts a dynamic Value v into generated data struct *S (T),
 // matching the former per-struct as_S helper. All pointer types share one
-// GC shape in Go generics.
+// GC shape in Go generics. The fast path stays tiny so Go can inline it.
 func AsStruct[T Ordered](v Value) T {
 	if s, ok := v.(T); ok {
 		return s
 	}
+	if v == nil || v == Undefined || v == Null {
+		var zero T
+		return zero
+	}
+	return asStructSlow[T](v)
+}
+
+//go:noinline
+func asStructSlow[T Ordered](v Value) T {
 	var zero T
 	if IsNullish(v) {
 		return zero
@@ -318,6 +340,24 @@ func structFromDynReflect(v Value, target reflect.Type) reflect.Value {
 	if IsNullish(v) {
 		return reflect.Zero(target)
 	}
+	// A falsy primitive asserted to an object type (false as Node) has no
+	// properties of its own: return nil so it stays falsy. A truthy primitive
+	// (or a string converted to a shape like { length: number } whose property
+	// it actually has) still builds the struct below.
+	switch x := v.(type) {
+	case bool:
+		if !x {
+			return reflect.Zero(target)
+		}
+	case float64:
+		if x == 0 || x != x {
+			return reflect.Zero(target)
+		}
+	case *BigInt:
+		if x == nil || x.V == nil || x.V.Sign() == 0 {
+			return reflect.Zero(target)
+		}
+	}
 	if rv := reflect.ValueOf(v); rv.IsValid() && rv.Type().AssignableTo(target) {
 		return rv.Convert(target)
 	}
@@ -325,10 +365,29 @@ func structFromDynReflect(v Value, target reflect.Type) reflect.Value {
 	ord := out.Interface().(Ordered)
 	_, decl := ord.XKeys()
 	decl.init()
+	if s, ok := v.(string); ok && s == "" {
+		hasAny := false
+		for _, name := range decl.names {
+			if HasProp(v, name) {
+				hasAny = true
+				break
+			}
+		}
+		if !hasAny {
+			return reflect.Zero(target)
+		}
+	}
 	sv := out.Elem()
 	for i, name := range decl.names {
+		if decl.optional(i) && decl.Opts[i] == '2' && !HasProp(v, name) {
+			continue
+		}
 		fv := fieldVal(sv, i)
-		fv.Set(convertForField(GetProp(v, name), fv.Type()))
+		val := GetProp(v, name)
+		if decl.optional(i) && decl.Opts[i] == '2' && val == nil {
+			val = Undefined
+		}
+		fv.Set(convertForField(val, fv.Type()))
 	}
 	rest := UndeclaredProps(v, ord)
 	if rest != nil {

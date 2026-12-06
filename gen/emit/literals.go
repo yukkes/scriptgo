@@ -379,7 +379,7 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 			}
 		}
 		st.noteLiteralOrder(keys)
-		var inits []string
+		var inits, rest []string
 		for _, p := range props {
 			var name string
 			var val expr
@@ -408,9 +408,19 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 			}
 			f, ok := st.fieldMap[name]
 			if !ok {
+				// A property the struct does not declare (the literal's type
+				// is a sub-interface sharing its family's struct).
+				rest = append(rest, strconv.Quote(name), e.coerce(val, Dyn, p))
 				continue
 			}
-			inits = append(inits, f.goName+": "+e.coerce(val, f.typ, p))
+			v := e.coerce(val, f.typ, p)
+			if f.keepsUndefined {
+				v = "rt.OrUndefined(" + v + ")"
+			}
+			inits = append(inits, f.goName+": "+v)
+		}
+		if len(rest) > 0 {
+			inits = append(inits, "X_rest: rt.NewObject("+strings.Join(rest, ", ")+")")
 		}
 		lit := "&" + st.name + "{" + strings.Join(inits, ", ") + "}"
 		var fieldKeys []string
@@ -486,11 +496,23 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 			}
 		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
 			if f, ok := st.fieldMap[p.Name().Text()]; ok {
-				stmts = append(stmts, kl+".Add("+strconv.Quote(f.tsName)+")", o+"."+f.goName+" = "+e.coerce(e.expr(p.Initializer()), f.typ, p.Initializer()))
+				v := e.coerce(e.expr(p.Initializer()), f.typ, p.Initializer())
+				if f.keepsUndefined {
+					v = "rt.OrUndefined(" + v + ")"
+				}
+				stmts = append(stmts, kl+".Add("+strconv.Quote(f.tsName)+")", o+"."+f.goName+" = "+v)
+			} else {
+				stmts = append(stmts, o+".X_rest = rt.RestPut("+o+".X_rest, "+strconv.Quote(p.Name().Text())+", "+e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer())+")")
 			}
 		case ast.IsShorthandPropertyAssignment(p):
 			if f, ok := st.fieldMap[p.Name().Text()]; ok {
-				stmts = append(stmts, kl+".Add("+strconv.Quote(f.tsName)+")", o+"."+f.goName+" = "+e.coerce(e.identifier(p.Name()), f.typ, p))
+				v := e.coerce(e.identifier(p.Name()), f.typ, p)
+				if f.keepsUndefined {
+					v = "rt.OrUndefined(" + v + ")"
+				}
+				stmts = append(stmts, kl+".Add("+strconv.Quote(f.tsName)+")", o+"."+f.goName+" = "+v)
+			} else {
+				stmts = append(stmts, o+".X_rest = rt.RestPut("+o+".X_rest, "+strconv.Quote(p.Name().Text())+", "+e.coerce(e.identifier(p.Name()), Dyn, p)+")")
 			}
 		case ast.IsMethodDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
 			if f, ok := st.fieldMap[p.Name().Text()]; ok {
@@ -585,7 +607,9 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 		}()
 	}
 	params, types := sig.params, append([]string(nil), sig.types...)
-	if padTypes != nil {
+	// A rest parameter takes the extra arguments itself (adaptFunc maps a
+	// fixed-arity function type onto it); nothing may follow it.
+	if padTypes != nil && !(len(types) > 0 && strings.HasPrefix(types[len(types)-1], "...")) {
 		for i := len(sig.names); i < len(padTypes); i++ {
 			if params != "" {
 				params += ", "
@@ -657,7 +681,44 @@ func (e *Emitter) functionLiteral(n *ast.Node, padTypes []string, wantRet ...str
 		b.WriteString(pad + l + "\n")
 	}
 	b.WriteString(pad + "}")
-	return expr{c: b.String(), t: "func(" + strings.Join(types, ", ") + ")" + retSuffix(sig.ret)}
+	ft := "func(" + strings.Join(types, ", ") + ")" + retSuffix(sig.ret)
+	if ast.IsFunctionExpression(n) && n.Name() != nil && e.selfReferenced(n) {
+		// A named function expression calling itself by its name: the name
+		// is bound inside the function only.
+		name := GoName(n.Name().Text())
+		// The name has the function's own type, as references to it see it.
+		own := e.goTypeOf(n)
+		if own == "" {
+			own = ft
+		}
+		val := e.coerce(expr{c: b.String(), t: ft}, own, n)
+		back := e.coerce(expr{c: name, t: own}, ft, n)
+		return expr{c: "func() " + ft + " { var " + name + " " + own + "; " + name + " = " + val + "; return " + back + " }()", t: ft}
+	}
+	return expr{c: b.String(), t: ft}
+}
+
+// selfReferenced reports whether named function expression fn refers to
+// itself by its name.
+func (e *Emitter) selfReferenced(fn *ast.Node) bool {
+	sym := fn.Symbol()
+	name := fn.Name().Text()
+	found := false
+	var walk func(n *ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if found {
+			return true
+		}
+		if ast.IsIdentifier(n) && n.Text() == name && n != fn.Name() {
+			if s := e.c.GetSymbolAtLocation(n); s != nil && s == sym {
+				found = true
+				return true
+			}
+		}
+		return n.ForEachChild(walk)
+	}
+	fn.Body().ForEachChild(walk)
+	return found
 }
 
 func paramHasSpreadCall(root *ast.Node, name string) bool {
@@ -935,6 +996,9 @@ func presentCond(x string, f structField) string {
 		return x + " != nil"
 	}
 	if f.typ == Dyn {
+		if f.keepsUndefined {
+			return x + " != nil"
+		}
 		return "!rt.IsUndefined(" + x + ")"
 	}
 	return ""

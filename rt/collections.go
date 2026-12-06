@@ -1,17 +1,50 @@
 package rt
 
 import (
+	"math"
 	"reflect"
 	"sort"
+	"unsafe"
 )
 
 // Array is a JavaScript array of T. Arrays are reference values, so generated
 // code always holds *Array[T].
 type Array[T any] struct {
-	Items []T
+	Items   []T
+	expando *Object
+	origin  Value // source array when this Array is a small converted view (len <= 64)
 }
 
 func (*Array[T]) isGoArray() {}
+
+func (a *Array[T]) expandoSlot() **Object {
+	if a == nil {
+		return nil
+	}
+	return &a.expando
+}
+
+func (a *Array[T]) viewOrigin() Value {
+	if a == nil {
+		return nil
+	}
+	return a.origin
+}
+
+func (a *Array[T]) setViewOrigin(v Value) bool {
+	if a == nil || len(a.Items) > 64 {
+		return false
+	}
+	a.origin = v
+	return true
+}
+
+func (a *Array[T]) viewLen() int {
+	if a == nil {
+		return 0
+	}
+	return len(a.Items)
+}
 
 // NewArray builds an array from its elements.
 func NewArray[T any](items ...T) *Array[T] {
@@ -387,6 +420,8 @@ func mapKey(k any) any {
 		return k
 	case string, bool, int:
 		return k
+	case *Object, Ordered, goArray, mapCoreProvider, setCoreProvider, *Error, *RegExp, *Date:
+		return k
 	case *BigInt:
 		if x != nil {
 			return bigKey(x.V.String())
@@ -412,7 +447,7 @@ type OrderedMap[K any, V any] struct {
 
 // NewMap builds an empty Map.
 func NewMap[K any, V any]() *OrderedMap[K, V] {
-	return &OrderedMap[K, V]{orderedMapCore: orderedMapCore{index: map[any]int{}}}
+	return &OrderedMap[K, V]{}
 }
 
 // Get is Map.prototype.get; a missing key yields the zero value.
@@ -466,21 +501,23 @@ func (m *OrderedMap[K, V]) Delete(k K) bool {
 // Entries visits the live entries in insertion order, including entries added
 // during the visit, as a for-of over a Map does.
 func (m *OrderedMap[K, V]) Entries(f func(K, V) bool) {
-	for i := 0; i < len(m.keys); i++ {
-		if !m.live[i] {
+	for i := 0; i < len(m.entries); i++ {
+		ek := m.entries[i].k
+		if ek == deletedMapKey {
 			continue
 		}
 		var k K
-		if kv, ok := m.keys[i].(K); ok {
+		if kv, ok := ek.(K); ok {
 			k = kv
 		} else {
-			k = As[K](m.keys[i])
+			k = As[K](ek)
 		}
+		ev := m.entries[i].v
 		var v V
-		if vv, ok := m.vals[i].(V); ok {
+		if vv, ok := ev.(V); ok {
 			v = vv
 		} else {
-			v = As[V](m.vals[i])
+			v = As[V](ev)
 		}
 		if !f(k, v) {
 			return
@@ -505,7 +542,7 @@ type OrderedSet[T any] struct {
 
 // NewSet builds a Set from initial values.
 func NewSet[T any](values ...T) *OrderedSet[T] {
-	s := &OrderedSet[T]{orderedSetCore: orderedSetCore{m: orderedMapCore{index: map[any]int{}}}}
+	s := &OrderedSet[T]{}
 	for _, v := range values {
 		s.m.setKV(v, struct{}{})
 	}
@@ -527,15 +564,16 @@ func (s *OrderedSet[T]) Delete(v T) bool { return s.m.deleteKey(v) }
 // All iterates the values in insertion order, as for-of over a Set does.
 func (s *OrderedSet[T]) All() func(yield func(T) bool) {
 	return func(yield func(T) bool) {
-		for i := 0; i < len(s.m.keys); i++ {
-			if !s.m.live[i] {
+		for i := 0; i < len(s.m.entries); i++ {
+			ek := s.m.entries[i].k
+			if ek == deletedMapKey {
 				continue
 			}
 			var k T
-			if kv, ok := s.m.keys[i].(T); ok {
+			if kv, ok := ek.(T); ok {
 				k = kv
 			} else {
-				k = As[T](s.m.keys[i])
+				k = As[T](ek)
 			}
 			if !yield(k) {
 				return
@@ -642,9 +680,13 @@ func (m *OrderedMap[K, V]) KeysIter() *Iter[K]   { return &Iter[K]{Items: m.Keys
 func (m *OrderedMap[K, V]) ValuesIter() *Iter[V] { return &Iter[V]{Items: m.ValuesArray().Items} }
 func (m *OrderedMap[K, V]) Clone() *OrderedMap[K, V] {
 	out := NewMap[K, V]()
-	for i := 0; i < len(m.keys); i++ {
-		if m.live[i] {
-			out.orderedMapCore.setKV(m.keys[i], m.vals[i])
+	if m.size > mapSmallCap {
+		out.index = make(map[any]int, m.size)
+		out.entries = make([]mapEntry, 0, m.size)
+	}
+	for i := range m.entries {
+		if m.entries[i].k != deletedMapKey {
+			out.orderedMapCore.setKV(m.entries[i].k, m.entries[i].v)
 		}
 	}
 	return out
@@ -664,16 +706,14 @@ func IterToSlice[T any](v Value, conv func(Value) T) []T {
 
 // ConvertMap copies a Map converting keys and values (a Map<K, V> seen as a
 // Map of other Go element types).
-func ConvertMap[K1 comparable, V1 any, K2 comparable, V2 any](m *OrderedMap[K1, V1], kc func(K1) K2, vc func(V1) V2) *OrderedMap[K2, V2] {
+func ConvertMap[K1 any, V1 any, K2 any, V2 any](m *OrderedMap[K1, V1], kc func(K1) K2, vc func(V1) V2) *OrderedMap[K2, V2] {
 	if m == nil {
 		return nil
 	}
-	out := NewMap[K2, V2]()
-	keys := m.KeysArray().Items
-	for _, k := range keys {
-		out.Set(kc(k), vc(m.Get(k)))
-	}
-	return out
+	// One storage, seen with other key and value types (as JavaScript
+	// has one Map): typed reads convert each value (Get).
+	_, _ = kc, vc
+	return (*OrderedMap[K2, V2])(unsafe.Pointer(&m.orderedMapCore))
 }
 
 // ItemsOrNil is a.Items, or nil for an undefined (nil) array: new Set(x) and
@@ -691,7 +731,56 @@ func ToValueArray[T any](a *Array[T]) *Array[Value] {
 	if a == nil {
 		return nil
 	}
-	return NewArray[Value](ToValues(a.Items)...)
+	if a.origin != nil {
+		if v, ok := arrayViewOf[Value](a, nil); ok {
+			return v
+		}
+	} else if len(a.Items) > 64 {
+		if v, ok := arrayViewOf[Value](a, nil); ok {
+			return v
+		}
+	}
+	n := len(a.Items)
+	if n == 0 {
+		return &Array[Value]{expando: a.expando, origin: a}
+	}
+	if n == 1 {
+		var box struct {
+			arr  Array[Value]
+			elem [1]Value
+		}
+		box.elem[0] = a.Items[0]
+		box.arr.Items = box.elem[:]
+		box.arr.expando = a.expando
+		box.arr.origin = a
+		return &box.arr
+	}
+	vals := ToValues(a.Items)
+	out := &Array[Value]{Items: vals, expando: a.expando}
+	if n <= 64 {
+		out.origin = a
+	} else {
+		noteArrayView(out, a)
+	}
+	return out
+}
+
+// FromValueArray converts a []Value array to element type T: the array it
+// is a view of when there is one (viewOrigin), else a converted copy.
+func FromValueArray[T any](a *Array[Value], conv func(Value) T) *Array[T] {
+	if a == nil {
+		return nil
+	}
+	if o, ok := arrayViewOf[T](a, a.Items); ok {
+		return o
+	}
+	out := make([]T, len(a.Items))
+	for i, v := range a.Items {
+		out[i] = conv(v)
+	}
+	res := &Array[T]{Items: out}
+	noteArrayView(res, a)
+	return res
 }
 
 // valueIter is a DynIter over a fixed list (a non-generic Iter, for
@@ -714,3 +803,51 @@ func (it *valueIter) closeDyn() {}
 
 // NewValueIter iterates items dynamically.
 func NewValueIter(items []Value) DynIter { return &valueIter{items: items} }
+
+// ForEach is Map.prototype.forEach: f(value, key, map) for the live entries.
+func (m *OrderedMap[K, V]) ForEach(f func(V, K, *OrderedMap[K, V])) {
+	m.Entries(func(k K, v V) bool { f(v, k, m); return true })
+}
+
+// ForEach is Set.prototype.forEach: f(value, value, set) for the live values.
+func (s *OrderedSet[T]) ForEach(f func(T, T, *OrderedSet[T])) {
+	for v := range s.All() {
+		f(v, v, s)
+	}
+}
+
+func (m *orderedMapCore) jsToStringTag() string { return "Map" }
+func (s *OrderedSet[T]) jsToStringTag() string  { return "Set" }
+
+// CopyWithin is Array.prototype.copyWithin(target, start, end?).
+func (a *Array[T]) CopyWithin(target, start float64, end ...float64) *Array[T] {
+	n := float64(len(a.Items))
+	rel := func(x float64) int {
+		if x != x {
+			x = 0
+		}
+		x = math.Trunc(x)
+		if x < 0 {
+			x = math.Max(n+x, 0)
+		}
+		return int(math.Min(x, n))
+	}
+	to, from, fin := rel(target), rel(start), len(a.Items)
+	if len(end) > 0 {
+		fin = rel(end[0])
+	}
+	if fin > from {
+		copy(a.Items[to:], a.Items[from:fin])
+	}
+	return a
+}
+
+// nextValue is it.next() through rt.Value (a Map or Set iterator read as a
+// generator, generatorOf).
+func (it *Iter[T]) nextValue() (Value, bool) {
+	if it.pos >= len(it.Items) {
+		return nil, false
+	}
+	it.pos++
+	return it.Items[it.pos-1], true
+}

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"runtime/pprof"
 	"sort"
@@ -65,11 +66,14 @@ func newProgramWithConfig(files []string, cfg *emit.Config) *compiler.Program {
 		Target:                     core.ScriptTargetES2024,
 		Module:                     core.ModuleKindESNext,
 		ModuleResolution:           core.ModuleResolutionKindBundler,
-		Lib:                        []string{"lib.es2024.d.ts", "lib.dom.d.ts"},
+		Lib:                        []string{"lib.es2024.d.ts", "lib.esnext.disposable.d.ts", "lib.dom.d.ts"},
 		AllowImportingTsExtensions: core.TSTrue,
 		ResolveJsonModule:          core.TSTrue,
 		NoEmit:                     core.TSTrue,
 		SkipLibCheck:               core.TSTrue,
+	}
+	if cfg != nil && len(cfg.CompilerOptions) > 0 {
+		applyCompilerOptions(opts, cfg, host)
 	}
 	if cfg != nil && len(cfg.Workspace) > 0 {
 		pm := &collections.OrderedMap[string, []string]{}
@@ -103,6 +107,45 @@ func newProgramWithConfig(files []string, cfg *emit.Config) *compiler.Program {
 	paths := tspath.ComparePathsOptions{CurrentDirectory: cwd, UseCaseSensitiveFileNames: true}
 	config := tsoptions.NewParsedCommandLine(opts, files, paths)
 	return compiler.NewProgram(compiler.ProgramOptions{Host: host, Config: config})
+}
+
+// applyCompilerOptions lays the config's tsconfig-style compilerOptions over
+// opts: every option the config sets replaces scriptgo's default.
+func applyCompilerOptions(opts *core.CompilerOptions, cfg *emit.Config, host compiler.CompilerHost) {
+	name := filepath.Join(cfg.BaseDir, "scriptgo.json")
+	text := `{"compilerOptions": ` + string(cfg.CompilerOptions) + `, "files": []}`
+	json, diags := tsoptions.ParseConfigFileTextToJson(name, tspath.Path(name), text)
+	if len(diags) > 0 {
+		fmt.Fprintln(os.Stderr, "scriptgo: invalid compilerOptions in", name)
+		return
+	}
+	parsed := tsoptions.ParseJsonConfigFileContent(json, host, cfg.BaseDir, nil, name, nil, nil, nil)
+	overlayOptions(opts, parsed.CompilerOptions())
+}
+
+// overlayOptions copies every field set (non-zero) in from into to.
+func overlayOptions(to, from *core.CompilerOptions) {
+	if from == nil {
+		return
+	}
+	dst := reflect.ValueOf(to).Elem()
+	src := reflect.ValueOf(from).Elem()
+	for i := 0; i < src.NumField(); i++ {
+		if !dst.Field(i).CanSet() || src.Field(i).IsZero() {
+			continue
+		}
+		dst.Field(i).Set(src.Field(i))
+	}
+}
+
+// goFileName is the Go file a module is written to. go build ignores files
+// whose names start with "_" or "." (_namespaces/ts.ts), and treats _test
+// and _<GOOS>/_<GOARCH> suffixes specially; such stems get a prefix.
+func goFileName(stem string) string {
+	if strings.HasPrefix(stem, "_") || strings.HasPrefix(stem, ".") {
+		stem = "m" + stem
+	}
+	return stem + ".go"
 }
 
 func absAll(files []string) []string {
@@ -166,7 +209,7 @@ func build(args []string) int {
 		return 1
 	}
 	files := absAll([]string{entry})
-	program := newProgram(files)
+	program := newProgramWithConfig(files, cfg)
 	ctx := context.Background()
 	if program.GetSourceFile(files[0]) == nil {
 		fmt.Fprintln(os.Stderr, "scriptgo: cannot read", entry)
@@ -206,7 +249,7 @@ func build(args []string) int {
 		} else {
 			fmt.Fprintln(os.Stderr, "scriptgo: generated code does not parse:", m.Stem, err)
 		}
-		if err := os.WriteFile(filepath.Join(out, m.Stem+".go"), src, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(out, goFileName(m.Stem)), src, 0o644); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
@@ -364,7 +407,7 @@ func buildWorkspace(cfg *emit.Config, outRoot string) int {
 		for _, m := range plan.Modules {
 			e := emit.New(plan, m)
 			isEntry := entryAbs != "" && filepath.Clean(m.File.FileName()) == entryAbs
-			writeGo(filepath.Join(pkgOut, m.Stem+".go"), []byte(e.EmitFile(isEntry)), m.Stem)
+			writeGo(filepath.Join(pkgOut, goFileName(m.Stem)), []byte(e.EmitFile(isEntry)), m.Stem)
 			for _, u := range e.Unsupported {
 				fmt.Fprintf(os.Stderr, "%s:%d: unsupported %s: %s\n", u.File, u.Line, u.Kind, u.Text)
 			}
@@ -440,12 +483,7 @@ func scan(args []string) int {
 		}
 		files = absAll(files)
 	}
-	var program *compiler.Program
-	if cfg != nil && len(cfg.Workspace) > 0 {
-		program = newProgramWithConfig(files, cfg)
-	} else {
-		program = newProgram(files)
-	}
+	program := newProgramWithConfig(files, cfg)
 	ctx := context.Background()
 	c, release := program.GetTypeChecker(ctx)
 	defer release()

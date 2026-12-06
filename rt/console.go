@@ -4,17 +4,31 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 )
 
+const objSmallCap = 4
+
 // Object is a plain JavaScript object held dynamically: own string-keyed
-// properties in insertion order.
+// properties in insertion order. Up to objSmallCap enumerable properties are
+// stored inline in inK/inV with props == nil, avoiding a Go map allocation
+// for the small objects (and X_rest bags) that dominate JS programs.
 type Object struct {
-	keys  []string
-	props map[string]Value
+	// keys are the string keys in JavaScript's enumeration order: array
+	// indexes ("0", "7") first, ascending, then the others as added.
+	// When props == nil, keys aliases inK[:len(keys)] and values live in inV.
+	keys []string
+	// nIdx is how many of keys are array indexes (they lead).
+	nIdx         int
+	constructing bool // true while Construct is running a constructor on this object
+	discarded    bool // set by IsNewTarget when a struct constructor replaces this object
+	props        map[string]Value
 	// syms are the symbol-keyed properties, in order (not in keys: they
 	// are not in Object.keys, for...in or JSON).
 	syms []symProp
+	inK  [objSmallCap]string
+	inV  [objSmallCap]Value
 }
 
 type symProp struct {
@@ -50,7 +64,8 @@ func (o *Object) SymSet(s *Symbol, v Value) {
 
 // NewObject builds an object from alternating keys and values.
 func NewObject(kv ...Value) *Object {
-	o := &Object{props: map[string]Value{}}
+	o := &Object{}
+	o.keys = o.inK[:0]
 	for i := 0; i+1 < len(kv); i += 2 {
 		if k, ok := kv[i].(string); ok {
 			o.Put(k, kv[i+1])
@@ -64,6 +79,43 @@ func NewObject(kv ...Value) *Object {
 	return o
 }
 
+// promote switches o from inline small-object storage to a Go map.
+func (o *Object) promote() {
+	if o.props != nil {
+		return
+	}
+	n := len(o.keys)
+	m := make(map[string]Value, n+4)
+	ks := make([]string, n, n+4)
+	for i := 0; i < n; i++ {
+		k := o.keys[i]
+		ks[i] = k
+		m[k] = o.inV[i]
+	}
+	clear(o.inK[:])
+	clear(o.inV[:])
+	o.keys = ks
+	o.props = m
+}
+
+func (o *Object) putSmallNew(k string, v Value) {
+	if len(o.keys) >= objSmallCap {
+		o.promote()
+		o.addKey(k)
+		o.props[k] = v
+		return
+	}
+	if o.keys == nil {
+		o.keys = o.inK[:0]
+	}
+	oldLen := len(o.keys)
+	at := o.addKeyAt(k)
+	if at < oldLen {
+		copy(o.inV[at+1:oldLen+1], o.inV[at:oldLen])
+	}
+	o.inV[at] = v
+}
+
 // accessorProp is an accessor property (get/set in an object literal).
 type accessorProp struct {
 	get   func() Value
@@ -74,6 +126,21 @@ type accessorProp struct {
 // Get reads a property; a missing one is undefined. An accessor property
 // calls its getter.
 func (o *Object) Get(k string) Value {
+	if o.props == nil {
+		for i, key := range o.keys {
+			if key == k {
+				v := o.inV[i]
+				if a, ok := v.(*accessorProp); ok {
+					if a.get == nil {
+						return Undefined
+					}
+					return a.get()
+				}
+				return v
+			}
+		}
+		return Undefined
+	}
 	if v, ok := o.props[k]; ok {
 		if a, ok := v.(*accessorProp); ok {
 			if a.get == nil {
@@ -88,9 +155,25 @@ func (o *Object) Get(k string) Value {
 
 // Put writes a property. An accessor property calls its setter.
 func (o *Object) Put(k string, v Value) {
+	if o.props == nil {
+		for i, key := range o.keys {
+			if key == k {
+				if a, isAcc := o.inV[i].(*accessorProp); isAcc {
+					if a.set != nil {
+						a.set(v)
+					}
+					return
+				}
+				o.inV[i] = v
+				return
+			}
+		}
+		o.putSmallNew(k, v)
+		return
+	}
 	old, ok := o.props[k]
 	if !ok {
-		o.keys = append(o.keys, k)
+		o.addKey(k)
 	} else if a, isAcc := old.(*accessorProp); isAcc {
 		if a.set != nil {
 			a.set(v)
@@ -102,6 +185,25 @@ func (o *Object) Put(k string, v Value) {
 
 // DefineAccessor defines an accessor property: get and/or set may be nil.
 func (o *Object) DefineAccessor(k string, get func() Value, set func(Value)) *Object {
+	if o.props == nil {
+		for i, key := range o.keys {
+			if key == k {
+				if a, isAcc := o.inV[i].(*accessorProp); isAcc {
+					if get != nil {
+						a.get = get
+					}
+					if set != nil {
+						a.set = set
+					}
+					return o
+				}
+				o.inV[i] = &accessorProp{get: get, set: set}
+				return o
+			}
+		}
+		o.putSmallNew(k, &accessorProp{get: get, set: set})
+		return o
+	}
 	if old, ok := o.props[k]; ok {
 		if a, isAcc := old.(*accessorProp); isAcc {
 			if get != nil {
@@ -113,7 +215,7 @@ func (o *Object) DefineAccessor(k string, get func() Value, set func(Value)) *Ob
 			return o
 		}
 	} else {
-		o.keys = append(o.keys, k)
+		o.addKey(k)
 	}
 	o.props[k] = &accessorProp{get: get, set: set}
 	return o
@@ -122,15 +224,67 @@ func (o *Object) DefineAccessor(k string, get func() Value, set func(Value)) *Ob
 // DefineVar defines a Go-backed data property (like process.platform): reads and
 // writes go through get/set, while Object.getOwnPropertyDescriptor sees a data descriptor.
 func (o *Object) DefineVar(k string, get func() Value, set func(Value)) *Object {
+	if o.props == nil {
+		for i, key := range o.keys {
+			if key == k {
+				o.inV[i] = &accessorProp{get: get, set: set, isVar: true}
+				return o
+			}
+		}
+		o.putSmallNew(k, &accessorProp{get: get, set: set, isVar: true})
+		return o
+	}
 	if _, ok := o.props[k]; !ok {
-		o.keys = append(o.keys, k)
+		o.addKey(k)
 	}
 	o.props[k] = &accessorProp{get: get, set: set, isVar: true}
 	return o
 }
 
+// addKey records new key k in enumeration order.
+func (o *Object) addKey(k string) { _ = o.addKeyAt(k) }
+
+func (o *Object) addKeyAt(k string) int {
+	idx, ok := arrayIndex(k)
+	if !ok {
+		at := len(o.keys)
+		o.keys = append(o.keys, k)
+		return at
+	}
+	// Ascending insertion (the usual case) lands right after the last index.
+	at := o.nIdx
+	if at > 0 {
+		if last, _ := arrayIndex(o.keys[at-1]); last > idx {
+			at = sort.Search(o.nIdx, func(i int) bool {
+				v, _ := arrayIndex(o.keys[i])
+				return v > idx
+			})
+		}
+	}
+	o.keys = append(o.keys, "")
+	copy(o.keys[at+1:], o.keys[at:])
+	o.keys[at] = k
+	o.nIdx++
+	return at
+}
+
+func (o *Object) removeKeyAt(i int) {
+	if i < o.nIdx {
+		o.nIdx--
+	}
+	o.keys = append(o.keys[:i], o.keys[i+1:]...)
+}
+
 // Has reports whether k is an own property.
 func (o *Object) Has(k string) bool {
+	if o.props == nil {
+		for _, key := range o.keys {
+			if key == k {
+				return true
+			}
+		}
+		return false
+	}
 	_, ok := o.props[k]
 	return ok
 }
@@ -139,10 +293,11 @@ func (o *Object) Has(k string) bool {
 // `in`, but left out of keys, spread, JSON and inspection (a property in
 // props that is not in keys).
 func (o *Object) DefineHidden(k string, v Value) {
+	o.promote()
 	if _, ok := o.props[k]; ok {
 		for i, key := range o.keys {
 			if key == k {
-				o.keys = append(o.keys[:i], o.keys[i+1:]...)
+				o.removeKeyAt(i)
 				break
 			}
 		}
@@ -152,13 +307,26 @@ func (o *Object) DefineHidden(k string, v Value) {
 
 // Delete removes a property.
 func (o *Object) Delete(k string) bool {
+	if o.props == nil {
+		for i, key := range o.keys {
+			if key == k {
+				last := len(o.keys) - 1
+				o.removeKeyAt(i)
+				copy(o.inV[i:last], o.inV[i+1:last+1])
+				o.inV[last] = nil
+				o.inK[last] = ""
+				return true
+			}
+		}
+		return true
+	}
 	if _, ok := o.props[k]; !ok {
 		return true
 	}
 	delete(o.props, k)
 	for i, key := range o.keys {
 		if key == k {
-			o.keys = append(o.keys[:i], o.keys[i+1:]...)
+			o.removeKeyAt(i)
 			break
 		}
 	}
@@ -386,6 +554,14 @@ func inspectFields(name string, keys []string, at func(int) Value, depth int) st
 // Slot is k's own property as stored, a value or an accessor, so that code
 // replacing it for a while (vi.spyOn) can put it back with SetSlot.
 func (o *Object) Slot(k string) (slot Value, had bool) {
+	if o.props == nil {
+		for i, key := range o.keys {
+			if key == k {
+				return o.inV[i], true
+			}
+		}
+		return nil, false
+	}
 	slot, had = o.props[k]
 	return slot, had
 }
@@ -397,8 +573,18 @@ func (o *Object) SetSlot(k string, slot Value, had bool) {
 		o.Delete(k)
 		return
 	}
+	if o.props == nil {
+		for i, key := range o.keys {
+			if key == k {
+				o.inV[i] = slot
+				return
+			}
+		}
+		o.putSmallNew(k, slot)
+		return
+	}
 	if _, ok := o.props[k]; !ok {
-		o.keys = append(o.keys, k)
+		o.addKey(k)
 	}
 	o.props[k] = slot
 }
@@ -472,4 +658,11 @@ func quoteInspect(x string) string {
 	}
 	b.WriteByte(quote)
 	return b.String()
+}
+
+// With sets property k to v and returns o (for building an object in one
+// expression).
+func (o *Object) With(k string, v Value) *Object {
+	o.Put(k, v)
+	return o
 }

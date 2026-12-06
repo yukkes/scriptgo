@@ -1,10 +1,12 @@
 package emit
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/microsoft/typescript-go/internal/ast"
+	"github.com/microsoft/typescript-go/internal/checker"
 )
 
 func hasPrefix(s, p string) bool { return strings.HasPrefix(s, p) }
@@ -41,6 +43,18 @@ func (e *Emitter) isTypeParamName(t string) bool {
 
 // coerce converts x to the Go type want.
 func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
+	if want != x.t && (hasPrefix(want, "func(") || want == Dyn) && hasPrefix(x.t, "func(") && n != nil && e.hoist == nil {
+		if ce := ast.SkipParentheses(n); ast.IsConditionalExpression(ce) && (want != Dyn || e.armsDifferInFuncType(ce)) {
+			// cond ? f : g where a function type is wanted: each arm becomes
+			// that type itself. Through the conditional's own type (one
+			// arm's, after TypeScript's subtype reduction) the other arm
+			// would lose arguments its parameters accept (a string-only
+			// parameter type turning an object into "[object Object]").
+			c := ce.AsConditionalExpression()
+			return "func() " + want + " { if " + e.condition(c.Condition) + " { return " + e.coerce(e.expr(c.WhenTrue), want, c.WhenTrue) +
+				" }; return " + e.coerce(e.expr(c.WhenFalse), want, c.WhenFalse) + " }()"
+		}
+	}
 	switch {
 	case want == "" || x.t == want:
 		return x.c
@@ -52,11 +66,75 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		return "node_process.Stream(" + strconv.Quote(strings.ToLower(strings.TrimPrefix(x.c, "node_process."))) + ")"
 	case want == "rt.Void" && x.t == "":
 		return "func() rt.Void { " + x.c + "; return rt.Void{} }()"
+	case x.t == "" && n != nil && e.typeOf(n) != nil && e.typeOf(n).Flags()&checker.TypeFlagsNever != 0:
+		// A call that never returns (Debug.fail()) where a value is expected.
+		return "func() " + want + " { " + x.c + "; panic(\"unreachable\") }()"
 	case want == "rt.Void":
 		if x.c == "rt.Undefined" || x.c == "rt.Null" {
 			return "rt.Void{}"
 		}
 		return "func() rt.Void { _ = " + x.c + "; return rt.Void{} }()"
+	case hasPrefix(want, "func(") && e.genericFuncRef(x, n) != nil:
+		// A Go generic function passed as a function value: instantiate it
+		// with what the wanted type binds (rt.Value for the rest), then adapt.
+		fn := e.genericFuncRef(x, n)
+		tps := map[string]bool{}
+		for _, tp := range fn.TypeParameters() {
+			tps[GoName(tp.Name().Text())] = true
+		}
+		savedErase := e.m.eraseTypeParams
+		e.m.eraseTypeParams = false
+		pop := e.pushTypeParams(fn)
+		gsig := e.signature(fn)
+		pop()
+		e.m.eraseTypeParams = savedErase
+		goT := "func(" + strings.Join(gsig.types, ", ") + ")" + retSuffix(gsig.ret)
+		bind := map[string]string{}
+		if wp, _, ok := parseGoFuncSig(want); ok {
+			for i, gp := range gsig.types {
+				if i < len(wp) && mentionsAny(gp, tps) {
+					trial := map[string]string{}
+					for k, v := range bind {
+						trial[k] = v
+					}
+					if unifyGoTypes(gp, wp[i], tps, trial) {
+						bind = trial
+					}
+				}
+			}
+		}
+		var args []string
+		for _, tp := range fn.TypeParameters() {
+			name := GoName(tp.Name().Text())
+			if _, ok := bind[name]; !ok {
+				bind[name] = Dyn
+			}
+			args = append(args, bind[name])
+		}
+		t, ok := substGoTypeParams(goT, fn, bind)
+		if !ok {
+			return x.c
+		}
+		inst := expr{c: x.c + "[" + strings.Join(args, ", ") + "]", t: t}
+		if t == want {
+			return inst.c
+		}
+		return e.coerce(inst, want, nil)
+	case want == Dyn && e.genericFuncRef(x, n) != nil:
+		// A Go generic function held as a value: Go cannot infer its type
+		// arguments from an rt.Value slot; instantiate it erased.
+		fn := e.genericFuncRef(x, n)
+		bind := map[string]string{}
+		var args []string
+		for _, tp := range fn.TypeParameters() {
+			bind[GoName(tp.Name().Text())] = Dyn
+			args = append(args, Dyn)
+		}
+		t, ok := substGoTypeParams(x.t, fn, bind)
+		if !ok {
+			t = x.t
+		}
+		return e.coerce(expr{c: x.c + "[" + strings.Join(args, ", ") + "]", t: t}, want, nil)
 	case want == Dyn:
 		if x.t == "" {
 			return "func() rt.Value { " + x.c + "; return rt.Undefined }()"
@@ -71,7 +149,13 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			if x.c == x.t+"{}" {
 				return "rt.Undefined"
 			}
+			if x.t == "rt.Opt[float64]" {
+				return "rt.OptNumValue(" + x.c + ")"
+			}
 			return x.c + ".OptValue()"
+		}
+		if x.t == "float64" && !isConstNumExpr(x.c) {
+			return "rt.BoxNum(" + x.c + ")"
 		}
 		if strings.HasPrefix(x.t, "*") && n != nil && nullNotUndefined(e.typeOf(n)) {
 			// T | null is a pointer, nil for null: as a dynamic value a nil
@@ -166,7 +250,7 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		}
 		if fromEl == Dyn {
 			if x.c != "nil" {
-				return "rt.Map(" + x.c + ", func(_e rt.Value, _ float64) " + toEl + " { return " + e.coerce(expr{c: "_e", t: Dyn}, toEl, n) + " })"
+				return "rt.FromValueArray(" + x.c + ", func(_e rt.Value) " + toEl + " { return " + e.coerce(expr{c: "_e", t: Dyn}, toEl, n) + " })"
 			}
 			return "rt.Map[rt.Value, " + toEl + "](" + x.c + ", func(_e rt.Value, _ float64) " + toEl + " { return " + e.coerce(expr{c: "_e", t: Dyn}, toEl, n) + " })"
 		}
@@ -508,7 +592,18 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 			callArgs = append(callArgs, zeroOf(fromP[i]))
 		}
 	}
-	isLiteral := strings.HasPrefix(x.c, "func(") && strings.HasSuffix(x.c, "}")
+	// Narrowing drops parameters the function declares; widening adds ones
+	// it does not. JS still passes a caller's extra arguments on, so a
+	// narrowed adapter remembers the function, and a widened one calls that
+	// function with every argument when there is one (TS lets a callback
+	// typed with fewer parameters be called with more, as reduce-style
+	// helpers do).
+	narrows := !fromVariadic && len(fromP) > len(toP)
+	widens := !fromVariadic && len(toP) > len(fromP)
+	isLiteral := strings.HasPrefix(x.c, "func(") && strings.HasSuffix(x.c, "}") && !narrows
+	if isLiteral {
+		widens = false // a func literal was not narrowed from anything
+	}
 	callee := fnVar
 	if isLiteral {
 		callee = x.c
@@ -522,11 +617,39 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 	} else {
 		body = "return " + e.coerce(expr{c: call, t: fromR}, toR, n)
 	}
+	if widens {
+		var all []string
+		for i := range toP {
+			all = append(all, "_p"+strconv.Itoa(i))
+		}
+		dyn := "rt.CallDynamic(_o" + commaList(strings.Join(all, ", ")) + ")"
+		var viaOrigin string
+		if toR == "" {
+			viaOrigin = dyn + "; return"
+		} else {
+			viaOrigin = "return " + e.coerce(expr{c: dyn, t: Dyn}, toR, n)
+		}
+		body = "if _o, ok := rt.NarrowedOrigin(" + callee + "); ok { " + viaOrigin + " }; " + body
+	}
 	if isLiteral {
 		return "func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " }", true
 	}
-	return "func(" + fnVar + " " + x.t + ") " + want + " { if " + fnVar + " == nil { return nil }; return func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " } }(" + x.c + ")", true
+	adapter := "func(" + strings.Join(decls, ", ") + ")" + retSuffix(toR) + " { " + body + " }"
+	if narrows {
+		adapter = "rt.NoteNarrowed(" + adapter + ", rt.Value(" + fnVar + "))"
+	}
+	mk := "func(" + fnVar + " " + x.t + ") " + want + " { if " + fnVar + " == nil { return nil }; return " + adapter + " }"
+	if adaptCachable.MatchString(x.c) {
+		// A function named by a variable is adapted the same way each time:
+		// the site reuses its last adapter for the same function, so the
+		// adapted value stays one function value (=== holds across calls,
+		// as for keys compared by identity) and is not reallocated.
+		return "rt.Adapt(" + e.plan.adaptCacheVar() + ", " + x.c + ", " + mk + ")", true
+	}
+	return mk + "(" + x.c + ")", true
 }
+
+var adaptCachable = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$`)
 
 // canInferOptType reports whether Go infers type want from rt.Some(code) without
 // needing an explicit type argument.
@@ -839,4 +962,53 @@ func adoptPromise(v expr, ret string) expr {
 		return expr{c: "rt.Await(" + v.c + ")", t: v.t[len("*rt.Promise[") : len(v.t)-1]}
 	}
 	return v
+}
+
+// genericFuncRef is the declaration of the Go generic function that x, the
+// value of identifier n, names uninstantiated, or nil.
+func (e *Emitter) genericFuncRef(x expr, n *ast.Node) *ast.Node {
+	if n == nil || !isGoIdent(x.c) {
+		return nil
+	}
+	n = ast.SkipParentheses(n)
+	if !ast.IsIdentifier(n) {
+		return nil
+	}
+	s := e.c.GetSymbolAtLocation(n)
+	if n.Parent != nil && ast.IsShorthandPropertyAssignment(n.Parent) {
+		if vs := e.c.GetShorthandAssignmentValueSymbol(n.Parent); vs != nil {
+			s = vs
+		}
+	}
+	d := e.plan.declarationOf(s)
+	if d == nil || !ast.IsFunctionDeclaration(d) {
+		return nil
+	}
+	d = e.implOrDecl(d)
+	if d.Body() == nil || !e.keepsGoGenerics(d) || e.plan.nameOf(d) != x.c {
+		return nil
+	}
+	return d
+}
+
+// isConstNumExpr reports whether c is a Go numeric constant expression (such as
+// "0", "42", "float64(1)"), which Go boxes statically without heap allocation.
+func isConstNumExpr(c string) bool {
+	if strings.HasPrefix(c, "float64(") && strings.HasSuffix(c, ")") {
+		c = c[len("float64(") : len(c)-1]
+	}
+	if strings.HasPrefix(c, "-") {
+		c = c[1:]
+	}
+	if len(c) == 0 || c[0] < '0' || c[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(c); i++ {
+		ch := c[i]
+		if (ch >= '0' && ch <= '9') || ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-' || ch == 'x' || ch == 'X' || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') {
+			continue
+		}
+		return false
+	}
+	return true
 }

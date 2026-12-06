@@ -27,7 +27,15 @@ func (e *Emitter) namespaceMember(n *ast.Node) (expr, bool) {
 		return expr{}, false
 	}
 	d := e.plan.declarationOf(objSym)
-	if d == nil || (!ast.IsSourceFile(d) && d.Kind != ast.KindNamespaceExport) {
+	if objSym != nil && objSym.Flags&ast.SymbolFlagsAlias != 0 {
+		if t := e.c.GetAliasedSymbol(objSym); t != nil {
+			objSym = t
+		}
+	}
+	if ns := flatNamespaceOf(objSym); ns != nil {
+		d = ns
+	}
+	if d == nil || (!ast.IsSourceFile(d) && d.Kind != ast.KindNamespaceExport && !isFlatNamespaceDecl(d)) {
 		return expr{}, false
 	}
 	if ast.IsSourceFile(d) {
@@ -44,6 +52,8 @@ func (e *Emitter) namespaceMember(n *ast.Node) (expr, bool) {
 	t := e.goTypeOf(n)
 	if member != nil && ast.IsVariableDeclaration(member) {
 		t = e.declaredType(member)
+	} else if member != nil && ast.IsEnumDeclaration(member) {
+		t = Dyn
 	}
 	return expr{c: name, t: t}, true
 }
@@ -56,6 +66,11 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	if x, ok := e.namespaceMember(n); ok {
 		return x
 	}
+	if ast.IsIdentifier(pa.Expression) && pa.Expression.Text() == "arguments" && pa.Name().Text() == "length" {
+		if x, ok := e.argumentsLength(pa.Expression); ok {
+			return x
+		}
+	}
 	// globalThis.crypto / globalThis.performance are the Node globals.
 	if ast.IsIdentifier(pa.Expression) && pa.Expression.Text() == "globalThis" {
 		switch pa.Name().Text() {
@@ -65,6 +80,14 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		case "performance":
 			e.useAlias("node_perf_hooks", "scriptgo/rt/node/perfhooks")
 			return expr{c: "node_perf_hooks.Performance", t: Dyn}
+		}
+	}
+	// E.A of a program enum: the member's constant (or a read of the enum
+	// object when the value is computed at run time).
+	if s := e.c.GetSymbolAtLocation(n.Name()); s != nil && s.Flags&ast.SymbolFlagsEnumMember != 0 && !e.isLib(s) &&
+		s.ValueDeclaration != nil && !ast.GetSourceFileOfNode(s.ValueDeclaration).IsDeclarationFile {
+		if x, ok := e.enumMemberValue(s); ok {
+			return x
 		}
 	}
 	// A member of an enum declared by a package's .d.ts is its constant
@@ -121,7 +144,8 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		}
 	}
 	if id, lib := e.libIdentifier(object); lib && id == "Math" {
-		if c := map[string]string{"PI": "math.Pi", "E": "math.E"}[name]; c != "" {
+		if c := map[string]string{"PI": "math.Pi", "E": "math.E", "LN2": "math.Ln2", "LN10": "math.Ln10",
+			"LOG2E": "math.Log2E", "LOG10E": "math.Log10E", "SQRT2": "math.Sqrt2", "SQRT1_2": "(1 / math.Sqrt2)"}[name]; c != "" {
 			e.use("math")
 			return expr{c: c, t: "float64"}
 		}
@@ -137,6 +161,9 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		}
 		if name == "sign" {
 			return expr{c: "rt.MathSign", t: "func(float64) float64"}
+		}
+		if fn := map[string]string{"max": "rt.MathMax", "min": "rt.MathMin", "hypot": "rt.MathHypot"}[name]; fn != "" {
+			return expr{c: fn, t: "func(...float64) float64"}
 		}
 		e.fail(n, "Math."+name)
 	}
@@ -168,6 +195,18 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		}
 		return expr{c: "node_process." + GoExportName(name), t: t}
 	}
+	if x, ok := e.libProtoMethod(n); ok {
+		return x
+	}
+	if id, lib := e.libIdentifier(object); lib && id == "Date" && name == "now" {
+		// Date.now as a value (a call is handled by builtinCall).
+		return expr{c: "rt.DateNow", t: "func() float64"}
+	}
+	if id, lib := e.libIdentifier(object); lib {
+		if x, ok := e.libStaticValue(id, name); ok {
+			return x
+		}
+	}
 	if id, lib := e.libIdentifier(object); lib && id == "Number" {
 		switch name {
 		case "MAX_SAFE_INTEGER":
@@ -193,8 +232,17 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 			return expr{c: "math.SmallestNonzeroFloat64", t: "float64"}
 		}
 	}
-	if id, lib := e.libIdentifier(object); lib && id == "Symbol" && name == "iterator" {
-		return expr{c: "rt.SymbolIterator", t: Dyn}
+	if id, lib := e.libIdentifier(object); lib && id == "Symbol" {
+		switch name {
+		case "iterator":
+			return expr{c: "rt.SymbolIterator", t: Dyn}
+		case "dispose":
+			return expr{c: "rt.SymbolDispose", t: Dyn}
+		case "asyncDispose":
+			return expr{c: "rt.SymbolAsyncDispose", t: Dyn}
+		case "toStringTag":
+			return expr{c: "rt.SymbolToStringTag", t: Dyn}
+		}
 	}
 	// (C as any).prototype: the class's prototype all the same.
 	if inner := skipCasts(object); name == "prototype" && inner != object && ast.IsIdentifier(inner) {
@@ -231,7 +279,11 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 				if t == "" {
 					t = Dyn
 				}
-				return expr{c: cls + "_" + e.plan.memberGoName(name), t: t}
+				memberName := e.plan.memberGoName(name)
+				if ast.IsPrivateIdentifier(n.Name()) {
+					memberName = privateGoName(name)
+				}
+				return expr{c: cls + "_" + memberName, t: t}
 			}
 		}
 	}
@@ -242,6 +294,11 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		return expr{c: "rt.StrLen(" + e.coerce(obj, "string", object) + ")", t: "float64"}
 	case (name == "length" || name == "byteLength") && obj.t == "*rt.Bytes":
 		return expr{c: obj.c + ".Length()", t: "float64"}
+	case name == "length" && (obj.t == "*rt.Uint16Array" || obj.t == "*rt.Int32Array" || obj.t == "*rt.Float32Array"):
+		return expr{c: obj.c + ".Length()", t: "float64"}
+	case name == "length" && hasPrefix(obj.t, "func("):
+		// A function's length: its declared parameter count.
+		return expr{c: "rt.FuncLength(" + obj.c + ")", t: "float64"}
 	case name == "length" && hasPrefix(obj.t, "*rt.Array["):
 		return expr{c: obj.c + ".Length()", t: "float64"}
 	case name == "size" && (hasPrefix(obj.t, "*rt.OrderedMap[") || hasPrefix(obj.t, "*rt.OrderedSet[")):
@@ -389,11 +446,21 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 			}
 			return expr{c: "rt.GetProp(" + obj.c + ", " + strconv.Quote(name) + ")", t: Dyn}
 		}
+		if s != nil && !e.isLib(s) && len(s.Declarations) > 0 && !e.plan.external(s.Declarations[0]) && !e.isClassMember(s) {
+			// Not a member of a class (a property of the type the object is
+			// narrowed to, e.g. this after an assertion): dynamic.
+			return expr{c: "rt.GetProp(" + obj.c + ", " + strconv.Quote(name) + ")", t: Dyn}
+		}
 		return expr{c: obj.c + "." + goProp, t: t}
 	case hasPrefix(obj.t, "*rt.Record["):
 		return expr{c: obj.c + ".Get(" + strconv.Quote(name) + ")", t: obj.t[len("*rt.Record[") : len(obj.t)-1]}
 	case obj.t == Dyn || e.isTypeParamName(obj.t) || hasPrefix(obj.t, "*rt.AsyncGenerator["):
 		return expr{c: "rt.GetProp(" + obj.c + ", \"" + name + "\")", t: Dyn}
+	}
+	if hasPrefix(obj.t, "*rt.Array[") || hasPrefix(obj.t, "*rt.OrderedMap[") || hasPrefix(obj.t, "*rt.OrderedSet[") || obj.t == "string" {
+		// A member an interface adds to an array (NodeArray.pos), or a
+		// built-in method read as a value (array.fill): dynamic.
+		return expr{c: "rt.GetProp(" + obj.c + ", " + strconv.Quote(name) + ")", t: Dyn}
 	}
 	e.fail(n, "property "+name+" of "+obj.t)
 	return expr{}
@@ -403,6 +470,14 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 	ea := n.AsElementAccessExpression()
 	if ea.QuestionDotToken != nil && !e.plainRoot[n] {
 		e.fail(n, "optional chaining")
+	}
+	// E["A"] of a program enum, like E.A.
+	if lit := ast.SkipParentheses(ea.ArgumentExpression); ast.IsStringLiteralLike(lit) && e.isEnumObject(ea.Expression) {
+		if p := e.c.GetPropertyOfType(e.c.GetTypeAtLocation(ea.Expression), lit.Text()); p != nil && p.Flags&ast.SymbolFlagsEnumMember != 0 && !e.isLib(p) {
+			if x, ok := e.enumMemberValue(p); ok {
+				return x
+			}
+		}
 	}
 	obj := e.expr(ea.Expression)
 	arg := ea.ArgumentExpression
@@ -429,6 +504,9 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 	case obj.t == Dyn && ast.IsStringLiteral(arg):
 		return expr{c: "rt.GetProp(" + obj.c + ", \"" + arg.Text() + "\")", t: Dyn}
 	case obj.t == Dyn || e.plan.structOf(obj.t) != nil || isClassPointer(obj.t) || isClassInterface(obj.t) || e.plan.unionOf(obj.t) != nil || e.isTypeParamName(obj.t):
+		return expr{c: "rt.GetIndex(" + obj.c + ", " + e.coerce(e.expr(arg), Dyn, arg) + ")", t: Dyn}
+	case hasPrefix(obj.t, "*rt.OrderedMap[") || hasPrefix(obj.t, "*rt.OrderedSet[") || hasPrefix(obj.t, "*rt.Iter["):
+		// m[Symbol.toStringTag], m[Symbol.iterator], ...: read dynamically.
 		return expr{c: "rt.GetIndex(" + obj.c + ", " + e.coerce(e.expr(arg), Dyn, arg) + ")", t: Dyn}
 	}
 	e.fail(n, "element access on "+obj.t)
@@ -481,6 +559,15 @@ func (e *Emitter) exprAs(n *ast.Node, t string) string {
 // implementationOf returns the implementation of an overloaded function or
 // method when decl is one of its body-less overload signatures, else nil.
 func (e *Emitter) implementationOf(decl *ast.Node) *ast.Node {
+	if decl != nil && decl.Body() == nil && ast.IsConstructorDeclaration(decl) && decl.Parent != nil {
+		// A constructor overload: the class's constructor with a body.
+		for _, m := range decl.Parent.Members() {
+			if ast.IsConstructorDeclaration(m) && m.Body() != nil {
+				return m
+			}
+		}
+		return nil
+	}
 	if decl == nil || decl.Body() != nil || decl.Name() == nil {
 		return nil
 	}
@@ -550,6 +637,31 @@ func (e *Emitter) hasAsyncIterMethod(x *ast.Node) bool {
 	return false
 }
 
+// sourceOrderExports is exps in declaration order (a namespace object gets
+// its members in the order its body assigns them).
+func sourceOrderExports(exps []*ast.Symbol) []*ast.Symbol {
+	out := append([]*ast.Symbol(nil), exps...)
+	pos := func(s *ast.Symbol) (string, int) {
+		d := s.ValueDeclaration
+		if d == nil && len(s.Declarations) > 0 {
+			d = s.Declarations[0]
+		}
+		if d == nil {
+			return "", 0
+		}
+		return ast.GetSourceFileOfNode(d).FileName(), d.Pos()
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		fi, pi := pos(out[i])
+		fj, pj := pos(out[j])
+		if fi != fj {
+			return fi < fj
+		}
+		return pi < pj
+	})
+	return out
+}
+
 // sortedExports orders a module's exports by name, as a module namespace
 // object lists its keys (and so the output does not vary between runs).
 func sortedExports(exps []*ast.Symbol) []*ast.Symbol {
@@ -598,4 +710,173 @@ func (e *Emitter) hasProtoTable(cls *ast.Node) bool {
 	}
 	d := e.plan.declarationOf(s)
 	return d != nil && len(e.plan.protoMethods(d)) > 0
+}
+
+// argumentsLength is arguments.length: the count the function computed on
+// entry (argumentsCount), if it could.
+func (e *Emitter) argumentsLength(id *ast.Node) (expr, bool) {
+	if s := e.c.GetSymbolAtLocation(id); s != nil && !e.isLib(s) && len(s.Declarations) > 0 {
+		return expr{}, false
+	}
+	fn := id.Parent
+	for fn != nil && (!ast.IsFunctionLike(fn) || ast.IsArrowFunction(fn)) {
+		fn = fn.Parent
+	}
+	if fn == nil || !e.plan.readsArgc(fn) {
+		return expr{}, false
+	}
+	return expr{c: "arguments_length", t: "float64"}, true
+}
+
+// readsArgumentsLength reports whether function fn reads arguments.length
+// (not in a nested non-arrow function).
+func readsArgumentsLength(fn *ast.Node) bool {
+	if fn == nil || fn.Body() == nil || ast.IsArrowFunction(fn) {
+		return false
+	}
+	found := false
+	var walk func(n *ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if found || (ast.IsFunctionLike(n) && !ast.IsArrowFunction(n)) {
+			return found
+		}
+		if ast.IsPropertyAccessExpression(n) && ast.IsIdentifier(n.Expression()) && n.Expression().Text() == "arguments" && n.Name().Text() == "length" {
+			found = true
+			return true
+		}
+		return n.ForEachChild(walk)
+	}
+	fn.Body().ForEachChild(walk)
+	return found
+}
+
+// argumentsCount is the code computing arguments.length on entry to fn from
+// its trailing optional parameters: each arrives as rt.Opt, a nil pointer,
+// or (rt.Value) Go nil when omitted, which the caller passes for a function
+// reading arguments.length (zeroOfArg), and is then made undefined. ok is
+// false when a parameter's presence cannot be told.
+func (e *Emitter) argumentsCount(fn *ast.Node, names, types []string) (lines []string, ok bool) {
+	params := fn.Parameters()
+	if len(names) != len(params) {
+		return nil, false
+	}
+	required := 0
+	var checks, fixes []string
+	for i, p := range params {
+		pd := p.AsParameterDeclaration()
+		if pd.DotDotDotToken != nil || !ast.IsIdentifier(p.Name()) {
+			return nil, false
+		}
+		if pd.QuestionToken == nil && pd.Initializer == nil {
+			if len(checks) > 0 {
+				return nil, false
+			}
+			required = i + 1
+			continue
+		}
+		name, t := names[i], types[i]
+		switch {
+		case hasPrefix(t, "rt.Opt["):
+			checks = append(checks, name+".Ok")
+		case pd.Initializer != nil:
+			// A caller-safe default: the caller passes it itself.
+			return nil, false
+		case nilable(t):
+			checks = append(checks, name+" != nil")
+		case t == Dyn:
+			checks = append(checks, name+" != nil")
+			fixes = append(fixes, "if "+name+" == nil { "+name+" = rt.Undefined }")
+		default:
+			return nil, false
+		}
+	}
+	code := "arguments_length := func() float64 { "
+	for i := len(checks) - 1; i >= 0; i-- {
+		code += "if " + checks[i] + " { return " + strconv.Itoa(required+i+1) + " }; "
+	}
+	code += "return " + strconv.Itoa(required) + " }()"
+	return append([]string{code}, fixes...), true
+}
+
+// readsArgc reports (and caches) whether fn reads arguments.length.
+func (p *Plan) readsArgc(fn *ast.Node) bool {
+	if fn == nil {
+		return false
+	}
+	if v, ok := p.argcFns[fn]; ok {
+		return v
+	}
+	if p.argcFns == nil {
+		p.argcFns = map[*ast.Node]bool{}
+	}
+	v := readsArgumentsLength(fn)
+	p.argcFns[fn] = v
+	return v
+}
+
+// isClassMember reports whether s is declared in a class (or class
+// expression), or by a constructor parameter property.
+func (e *Emitter) isClassMember(s *ast.Symbol) bool {
+	d := e.plan.declarationOf(s)
+	for d != nil && !ast.IsClassLike(d) {
+		if ast.IsSourceFile(d) || ast.IsInterfaceDeclaration(d) || ast.IsTypeLiteralNode(d) {
+			return false
+		}
+		d = d.Parent
+	}
+	return d != nil
+}
+
+// libProtoMethod is a built-in prototype's method read as a value
+// (Object.prototype.hasOwnProperty): a function of its this, so that
+// m.call(obj, ...) runs it on obj.
+func (e *Emitter) libProtoMethod(n *ast.Node) (expr, bool) {
+	if !ast.IsPropertyAccessExpression(n) {
+		return expr{}, false
+	}
+	proto := skipCasts(n.Expression())
+	if !ast.IsPropertyAccessExpression(proto) || proto.Name().Text() != "prototype" {
+		return expr{}, false
+	}
+	id, lib := e.libIdentifier(proto.Expression())
+	if !lib {
+		return expr{}, false
+	}
+	switch id {
+	case "Object", "Array", "String", "Number", "Boolean", "Function", "Map", "Set", "RegExp", "Date":
+	default:
+		return expr{}, false
+	}
+	body := "rt.CallMethod(this, " + strconv.Quote(n.Name().Text()) + ", args...)"
+	if id == "Object" && n.Name().Text() == "hasOwnProperty" {
+		body = "rt.ObjectHasOwn(this, rt.ArgAt(args, 0))"
+	}
+	return expr{c: "rt.Value(rt.ThisFunc(func(this rt.Value, args ...rt.Value) rt.Value { return " + body + " }))", t: Dyn}, true
+}
+
+// isLibProtoMethodInit reports a variable initialized with a built-in
+// prototype's method (const has = Object.prototype.hasOwnProperty): it holds
+// the dynamic function libProtoMethod makes.
+func (e *Emitter) isLibProtoMethodInit(d *ast.Node) bool {
+	if !ast.IsVariableDeclaration(d) || d.Initializer() == nil {
+		return false
+	}
+	_, ok := e.libProtoMethod(skipCasts(d.Initializer()))
+	return ok
+}
+
+// libStaticValue is a built-in static method read as a value
+// (String.fromCharCode.apply(undefined, codes), xs.map(Math.abs)): the Go
+// function builtinCall calls, as a typed func value.
+func (e *Emitter) libStaticValue(obj, name string) (expr, bool) {
+	switch obj {
+	case "String":
+		switch name {
+		case "fromCharCode":
+			return expr{c: "rt.StrFromCharCode", t: "func(...float64) string"}, true
+		case "fromCodePoint":
+			return expr{c: "rt.StrFromCodePoint", t: "func(...float64) string"}, true
+		}
+	}
+	return expr{}, false
 }

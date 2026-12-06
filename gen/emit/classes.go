@@ -47,6 +47,10 @@ func (e *Emitter) computedMemberKey(nameNode *ast.Node) (goIdent, keyExpr string
 				return "AsyncIterator", "rt.SymbolIterator", true
 			case "iterator":
 				return "Iterator", "rt.SymbolIterator", true
+			case "dispose":
+				return "SymbolDispose", "rt.SymbolDispose", true
+			case "asyncDispose":
+				return "SymbolAsyncDispose", "rt.SymbolAsyncDispose", true
 			}
 		}
 	}
@@ -248,10 +252,37 @@ func (e *Emitter) constructorOf(n *ast.Node) *ast.Node {
 	return nil
 }
 
+// checkUnsupportedClassFeatures fails explicitly on class features that the
+// emitter does not yet translate instead of silently dropping them.
+func (e *Emitter) checkUnsupportedClassFeatures(n *ast.Node) {
+	if ast.HasDecorators(n) {
+		e.fail(n, "decorator")
+	}
+	for _, member := range n.Members() {
+		if member.Kind == ast.KindClassStaticBlockDeclaration {
+			e.fail(member, "class static block")
+		}
+		if ast.HasDecorators(member) {
+			e.fail(member, "decorator")
+		}
+		if ast.IsPropertyDeclaration(member) && ast.HasSyntacticModifier(member, ast.ModifierFlagsAccessor) {
+			e.fail(member, "auto-accessor property")
+		}
+		if ast.IsMethodDeclaration(member) || ast.IsConstructorDeclaration(member) || ast.IsSetAccessorDeclaration(member) {
+			for _, p := range member.Parameters() {
+				if ast.HasDecorators(p) {
+					e.fail(p, "decorator")
+				}
+			}
+		}
+	}
+}
+
 func (e *Emitter) classDeclaration(n *ast.Node) {
 	if e.plan.nameOf(n) == "" {
 		e.fail(n, "anonymous class")
 	}
+	e.checkUnsupportedClassFeatures(n)
 	e.leadingComments(n)
 	boundBase, boundBaseField := e.boundBaseClass(n)
 	if e.plan.extendsExpression(n) != nil && e.plan.base[n] == nil && boundBase == nil {
@@ -279,8 +310,13 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 	sfields := e.staticFields(n)
 	baseTA := e.baseTypeArgs(n)
 
+	late := e.hasLateStatics(n)
 	for _, sf := range sfields {
-		if sf.init != nil {
+		if sf.init != nil && late {
+			// Initialized where the class is in the module's code
+			// (staticInits), which may read what runs before it.
+			e.line("var %s_%s %s", name, sf.name, sf.typ)
+		} else if sf.init != nil {
 			e.line("var %s_%s %s = %s", name, sf.name, sf.typ, e.coerce(e.expr(sf.init), sf.typ, sf.init))
 		} else {
 			e.line("var %s_%s %s", name, sf.name, sf.typ)
@@ -583,7 +619,8 @@ func (e *Emitter) classDeclaration(n *ast.Node) {
 				e.emitHookBody(fnName+"_spy, "+fnName+"_spy != nil", fnName+"_impl", member.Name().Text(), msig, false, false)
 				e.line("func %s_impl(%s)%s {", fnName, msig.params, retSuffix(msig.ret))
 			} else {
-				e.line("func %s_%s%s(%s)%s {", name, method, tp, msig.params, retSuffix(msig.ret))
+				// (a static member cannot use the class's type parameters)
+				e.line("func %s_%s(%s)%s {", name, method, msig.params, retSuffix(msig.ret))
 			}
 		} else if hooked, fake := e.memberHook(n, member); hooked {
 			e.emitHookedMember(name, tpUse, method, member, msig, isGet, fake)
@@ -1363,6 +1400,7 @@ func (e *Emitter) localClassDeclaration(n *ast.Node) {
 }
 
 func (e *Emitter) localClassExpr(n *ast.Node, classVar string) string {
+	e.checkUnsupportedClassFeatures(n)
 	selfVar := e.fresh("self")
 	argsVar := e.fresh("args")
 
@@ -1587,4 +1625,32 @@ func localMemberKey(e *Emitter, nameNode *ast.Node) string {
 		return e.propertyKey(nameNode.AsComputedPropertyName().Expression)
 	}
 	return ""
+}
+
+// hasLateStatics reports whether class n has static fields initialized in
+// the module's code (staticInits).
+func (e *Emitter) hasLateStatics(n *ast.Node) bool {
+	for _, m := range n.Members() {
+		if ast.IsPropertyDeclaration(m) && ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) && m.Initializer() != nil && !e.callerSafe(m.Initializer()) {
+			return true
+		}
+	}
+	return false
+}
+
+// staticInits assigns the static fields of top-level class n whose
+// initializers run in module order, in declaration order.
+func (e *Emitter) staticInits(n *ast.Node) {
+	name := e.plan.nameOf(n)
+	if len(n.TypeParameters()) > 0 {
+		savedErase := e.m.eraseTypeParams
+		e.m.eraseTypeParams = true
+		defer func() { e.m.eraseTypeParams = savedErase }()
+	}
+	// (all of them, so they initialize in declaration order)
+	for _, sf := range e.staticFields(n) {
+		if sf.init != nil {
+			e.line("%s_%s = %s", name, sf.name, e.coerce(e.expr(sf.init), sf.typ, sf.init))
+		}
+	}
 }

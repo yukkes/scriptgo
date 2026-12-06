@@ -60,3 +60,66 @@ func FuncOrigin(v Value) Value {
 	}
 	return v
 }
+
+// NoteNarrowed records that w, an adapter calling full with fewer
+// parameters than full declares, stands for full: JavaScript passes a caller's
+// extra arguments on to full, which a later widening adapter does through
+// NarrowedOrigin.
+func NoteNarrowed[F any](w F, full Value) F {
+	a := any(w)
+	// The record holds a weak pointer to w's closure, which must be on the
+	// heap: storing it makes w escape.
+	narrowSink.Store(&a)
+	noteFuncOrigin(a, full)
+	return w
+}
+
+var narrowSink atomic.Pointer[any]
+
+// NarrowedOrigin is the function the Go func fn was narrowed from
+// (NoteNarrowed or a converted callable object), if any.
+func NarrowedOrigin(fn Value) (Value, bool) {
+	if !haveFuncOrigins.Load() {
+		return nil, false
+	}
+	p := funcIdentity(fn)
+	if p == 0 {
+		return nil, false
+	}
+	funcOrigins.Lock()
+	e, ok := funcOrigins.m[p]
+	funcOrigins.Unlock()
+	if ok && uintptr(unsafe.Pointer(e.fn.Value())) == p {
+		return e.origin, true
+	}
+	return nil, false
+}
+
+// AdaptCache is one adapter site's last adapter and the function it adapts.
+type AdaptCache struct{ last atomic.Pointer[adaptEntry] }
+
+type adaptEntry struct {
+	id uintptr
+	fn any // keeps the adapted function, so id is not reused while cached
+	f  any
+}
+
+// Adapt is mk(fn), reusing the adapter the site made last when fn is the
+// same function: a function adapted to another Go func type stays one
+// function value across conversions.
+func Adapt[F, G any](c *AdaptCache, fn F, mk func(F) G) G {
+	id := funcIdentity(any(fn))
+	if id == 0 {
+		return mk(fn)
+	}
+	if e := c.last.Load(); e != nil && e.id == id {
+		// A site in a generic function serves each instantiation: the
+		// cached adapter counts only when it has this one's type.
+		if g, ok := e.f.(G); ok {
+			return g
+		}
+	}
+	g := mk(fn)
+	c.last.Store(&adaptEntry{id, fn, g})
+	return g
+}

@@ -417,9 +417,15 @@ func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) s
 				return bang + "rt.BoolEq(" + right.c + ", " + left.c + ")"
 			}
 		}
-		if left.t == right.t && left.t != Dyn && left.t != "" && !hasPrefix(left.t, "func(") && !hasPrefix(left.t, "*rt.Record[") {
+		if left.t == right.t && left.t != Dyn && left.t != "" && !hasPrefix(left.t, "func(") && !hasPrefix(left.t, "*rt.Record[") && !e.m.inScopeTP[left.t] {
+			// (a type parameter's values are not Go-comparable: rt.StrictEquals)
 			// (records compare through rt.StrictEquals: two records made
 			// from one object are that object)
+			if hasPrefix(left.t, "*rt.Array[") && left.c != "nil" && right.c != "nil" {
+				// Copies of one array made by element-type conversions
+				// are that array (rt.SameArray).
+				return bang + "rt.SameArray(" + left.c + ", " + right.c + ")"
+			}
 			if _, ok := isOptType(left.t); !ok {
 				return left.c + " " + eq + " " + right.c
 			}

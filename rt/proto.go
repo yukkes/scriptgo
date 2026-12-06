@@ -1,5 +1,7 @@
 package rt
 
+import "sync"
+
 // ThisFunc is a function that reads `this`: a class method taken from the
 // class's prototype (Reflect.get(C.prototype, "m"), C.prototype.m), whose
 // body runs on whatever object it is called with. f.call(obj, ...),
@@ -87,4 +89,58 @@ func IncIndex(obj, key Value, delta float64, post bool) float64 {
 		return old
 	}
 	return old + delta
+}
+
+var constructObjPool = sync.Pool{
+	New: func() any {
+		o := &Object{}
+		o.keys = o.inK[:0]
+		return o
+	},
+}
+
+// Construct is new ctor(...args) on a dynamic constructor: a function that
+// reads `this` (function Node(this, kind) { this.kind = kind }) gets a new
+// object as this, which new yields unless the function returns an object;
+// anything else (a class's constructor function) is called.
+func Construct(ctor Value, args ...Value) Value {
+	if tf, ok := ctor.(ThisFunc); ok {
+		obj := constructObjPool.Get().(*Object)
+		obj.constructing = true
+		obj.discarded = false
+		var poolBack bool
+		defer func() {
+			obj.constructing = false
+			obj.discarded = false
+			if poolBack {
+				constructObjPool.Put(obj)
+			}
+		}()
+		if r := tf(obj, args...); isConstructResult(r) {
+			poolBack = obj.discarded && len(obj.keys) == 0 && obj.props == nil && len(obj.syms) == 0
+			return r
+		}
+		return obj
+	}
+	return CallDynamic(ctor, args...)
+}
+
+// IsNewTarget reports whether this is the object new is constructing: a
+// function whose this has a Go struct type allocates that struct instead
+// and returns it.
+func IsNewTarget(this Value) bool {
+	o, ok := this.(*Object)
+	if !ok || !o.constructing {
+		return false
+	}
+	o.discarded = true
+	return true
+}
+
+func isConstructResult(v Value) bool {
+	switch v.(type) {
+	case nil, bool, float64, string, *BigInt:
+		return false
+	}
+	return !IsNullish(v)
 }

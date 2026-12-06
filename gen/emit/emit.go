@@ -50,6 +50,10 @@ type tryCtx struct {
 
 // Emitter translates one source file.
 type Emitter struct {
+	// labels are the enclosing labeled statements, innermost last (labels.go).
+	labels []*labelCtx
+	// pendingLabel is put before the next `for` line (labels.go).
+	pendingLabel string
 	// commented are the source comments already written (comments.go).
 	commented map[int]bool
 	// lastLogical are the parts of the last &&, || or ?? translated (expr.go).
@@ -80,19 +84,20 @@ type Emitter struct {
 	indent        int
 	imports       map[string]bool
 	importAliases map[string]string // alias -> goPkgPath
+	links         map[string]bool   // packages linked for their init (blank import) unless aliased
 	// storeT is the Go type of the current value store passes to its
 	// callback when it is not the target's own type.
 	storeT string
 	// objThis names the variable holding an object literal whose methods use this.
 	objThis           map[*ast.Node]string
 	paramTypeOverride map[*ast.Node]string
-	refs         map[*ast.Symbol]int
-	topLevel     map[*ast.Symbol]bool
-	returnType   []string
-	tryStack     []*tryCtx
+	refs              map[*ast.Symbol]int
+	topLevel          map[*ast.Symbol]bool
+	returnType        []string
+	tryStack          []*tryCtx
 	// openIters are the iterators of the enclosing for-of loops of the
 	// function being emitted, innermost last: a return closes them.
-	openIters []openIter
+	openIters    []openIter
 	genYieldType string
 	genAsync     bool
 	tmp          int
@@ -102,6 +107,9 @@ type Emitter struct {
 	plainRoot   map[*ast.Node]bool
 	inChain     map[*ast.Node]bool
 	predeclared map[*ast.Node]bool
+	// hoistedFuncs are local function declarations already written at the
+	// top of their block (they are used before where they are written).
+	hoistedFuncs map[*ast.Node]bool
 	// nsObjs names the cached namespace object of each module used as a
 	// value in this file (one object per module, as in JS).
 	nsObjs map[*ast.Symbol]string
@@ -117,6 +125,7 @@ func New(plan *Plan, m *Module) *Emitter {
 		sf:            m.File,
 		imports:       map[string]bool{"scriptgo/rt": true},
 		importAliases: map[string]string{},
+		links:         map[string]bool{},
 		objThis:       map[*ast.Node]string{},
 		refs:          map[*ast.Symbol]int{},
 		topLevel:      map[*ast.Symbol]bool{},
@@ -124,6 +133,7 @@ func New(plan *Plan, m *Module) *Emitter {
 		plainRoot:     map[*ast.Node]bool{},
 		inChain:       map[*ast.Node]bool{},
 		predeclared:   map[*ast.Node]bool{},
+		hoistedFuncs:  map[*ast.Node]bool{},
 	}
 	e.m = &typeMapper{
 		c:         plan.c,
@@ -154,6 +164,10 @@ func (e *Emitter) line(format string, args ...any) {
 	s := format
 	if len(args) > 0 {
 		s = fmt.Sprintf(format, args...)
+	}
+	if e.pendingLabel != "" && strings.HasPrefix(s, "for ") {
+		e.lines = append(e.lines, strings.Repeat("\t", e.indent)+e.pendingLabel+":")
+		e.pendingLabel = ""
 	}
 	e.lines = append(e.lines, strings.Repeat("\t", e.indent)+s)
 }
@@ -216,6 +230,10 @@ func (e *Emitter) use(pkg string) { e.imports[pkg] = true }
 func (e *Emitter) useAlias(alias, pkg string) {
 	e.importAliases[alias] = pkg
 }
+
+// link links pkg into the program for its init side effects (a Node
+// built-in registering itself for require/import of a specifier).
+func (e *Emitter) link(pkg string) { e.links[pkg] = true }
 
 func (e *Emitter) countReferences(root *ast.Node) {
 	var visit func(n *ast.Node) bool
@@ -314,61 +332,76 @@ func (e *Emitter) EmitFile(entry bool) string {
 	}
 	var body []*ast.Node
 	var inits []string
-	for _, s := range e.sf.Statements.Nodes {
-		switch {
-		case ast.IsFunctionDeclaration(s):
-			e.guard(s, func() { e.functionDeclaration(s) })
-		case ast.IsClassDeclaration(s):
-			e.guard(s, func() { e.classDeclaration(s) })
-		case ast.IsInterfaceDeclaration(s) || ast.IsTypeAliasDeclaration(s):
-		case ast.IsImportDeclaration(s) || ast.IsExportDeclaration(s):
-			// Imports run first, in order, before the module's own code.
-			// Type-only imports and exports are erased at runtime and must not
-			// create runtime initialization edges (which can introduce false cycles).
-			if isTypeOnlyImportOrExport(s) {
-				continue
-			}
-			var specifier *ast.Node
-			if ast.IsImportDeclaration(s) {
-				specifier = s.AsImportDeclaration().ModuleSpecifier
-			} else {
-				specifier = s.AsExportDeclaration().ModuleSpecifier
-			}
-			if specifier == nil {
-				continue
-			}
-			if m := e.plan.moduleOf(specifier); m != nil {
-				inits = append(inits, m.InitFunc+"()")
-			}
-		case ast.IsExportAssignment(s):
-			if s.AsExportAssignment().IsExportEquals {
-				e.guard(s, func() { e.fail(s, "export =") })
-				continue
-			}
-			e.pkgLines = append(e.pkgLines, fmt.Sprintf("var %s %s", e.plan.nameOf(s), e.valueType(s.Expression())))
-			body = append(body, s)
-		case ast.IsVariableStatement(s):
-			for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
-				if !ast.IsIdentifier(d.Name()) {
-					forEachBinding(d.Name(), func(el *ast.Node) {
-						t := e.paramType(el)
-						if e.missingElementLocal(el) {
-							t = Dyn
-						}
-						e.pkgLines = append(e.pkgLines, fmt.Sprintf("var %s %s", e.plan.nameOf(el), t))
-					})
+	var topStmts func(stmts []*ast.Node)
+	topStmts = func(stmts []*ast.Node) {
+		for _, s := range stmts {
+			switch {
+			case flatNamespace(s) && !namespaceMerged(s):
+				inner, _ := namespaceBody(s, "")
+				topStmts(inner)
+			case ast.IsFunctionDeclaration(s):
+				e.guard(s, func() { e.functionDeclaration(s) })
+			case ast.IsClassDeclaration(s):
+				e.guard(s, func() { e.classDeclaration(s) })
+				if e.hasLateStatics(s) {
+					body = append(body, s)
+				}
+			case ast.IsInterfaceDeclaration(s) || ast.IsTypeAliasDeclaration(s):
+			case ast.IsEnumDeclaration(s):
+				if name := e.plan.nameOf(s); name != "" {
+					e.pkgLines = append(e.pkgLines, "var "+name+" rt.Value")
+				}
+				body = append(body, s)
+			case ast.IsImportDeclaration(s) || ast.IsExportDeclaration(s):
+				// Imports run first, in order, before the module's own code.
+				// Type-only imports and exports are erased at runtime and must not
+				// create runtime initialization edges (which can introduce false cycles).
+				if isTypeOnlyImportOrExport(s) {
 					continue
 				}
-				if sym := e.c.GetSymbolAtLocation(d.Name()); sym != nil {
-					e.topLevel[sym] = true
+				var specifier *ast.Node
+				if ast.IsImportDeclaration(s) {
+					specifier = s.AsImportDeclaration().ModuleSpecifier
+				} else {
+					specifier = s.AsExportDeclaration().ModuleSpecifier
 				}
-				e.pkgLines = append(e.pkgLines, fmt.Sprintf("var %s %s", e.plan.nameOf(d), e.declaredType(d)))
+				if specifier == nil {
+					continue
+				}
+				if m := e.plan.moduleOf(specifier); m != nil {
+					inits = append(inits, m.InitFunc+"()")
+				}
+			case ast.IsExportAssignment(s):
+				if s.AsExportAssignment().IsExportEquals {
+					e.guard(s, func() { e.fail(s, "export =") })
+					continue
+				}
+				e.pkgLines = append(e.pkgLines, fmt.Sprintf("var %s %s", e.plan.nameOf(s), e.valueType(s.Expression())))
+				body = append(body, s)
+			case ast.IsVariableStatement(s):
+				for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+					if !ast.IsIdentifier(d.Name()) {
+						forEachBinding(d.Name(), func(el *ast.Node) {
+							t := e.paramType(el)
+							if e.missingElementLocal(el) {
+								t = Dyn
+							}
+							e.pkgLines = append(e.pkgLines, fmt.Sprintf("var %s %s", e.plan.nameOf(el), t))
+						})
+						continue
+					}
+					if sym := e.c.GetSymbolAtLocation(d.Name()); sym != nil {
+						e.topLevel[sym] = true
+					}
+					e.pkgLines = append(e.pkgLines, fmt.Sprintf("var %s %s", e.plan.nameOf(d), e.declaredType(d)))
+				}
+				body = append(body, s)
+			default:
+				body = append(body, s)
 			}
-			body = append(body, s)
-		default:
-			body = append(body, s)
 		}
 	}
+	topStmts(e.sf.Statements.Nodes)
 	decls := e.lines
 	e.lines = nil
 	flag := e.module.InitFunc + "_done"
@@ -405,6 +438,10 @@ func (e *Emitter) EmitFile(entry bool) string {
 				e.line("%s = %s", e.plan.nameOf(s), e.coerce(e.expr(x), e.valueType(x), x))
 				return
 			}
+			if ast.IsClassDeclaration(s) {
+				e.staticInits(s)
+				return
+			}
 			e.statement(s)
 		})
 	}
@@ -433,6 +470,15 @@ func (e *Emitter) EmitFile(entry bool) string {
 		if usesQualifier(bodyText, alias) {
 			imports = append(imports, "\t"+alias+" \""+pkg+"\"")
 			haveAlias[alias] = true
+		}
+	}
+	for pkg := range e.links {
+		linked := false
+		for alias, p := range e.importAliases {
+			linked = linked || (p == pkg && haveAlias[alias])
+		}
+		if !linked {
+			imports = append(imports, "\t_ \""+pkg+"\"")
 		}
 	}
 	// Types taken from another package's plan can name packages this file
@@ -485,16 +531,54 @@ func (e *Emitter) guard(n *ast.Node, f func()) {
 }
 
 func (e *Emitter) declaredType(d *ast.Node) string {
-	if isProxyVariable(d) || e.castWriteLocal(d) {
+	if isProxyVariable(d) || e.castWriteLocal(d) || e.isLibProtoMethodInit(d) {
 		return Dyn
 	}
 	if e.missingElementLocal(d) || e.typeofTestedDynRead(d) {
 		return Dyn
 	}
+	if t := e.initStructView(d); t != "" {
+		return t
+	}
 	if t := e.m.goType(e.c.GetTypeAtLocation(d.Name())); t != "" {
 		return t
 	}
 	return Dyn
+}
+
+// initStructView is the Go type of a variable annotated with an object type
+// literal (`const out: { errors?: E[] } = container || {}`) whose
+// initializer is a named struct having every annotated property: that
+// struct's type, so the variable is the initializer's object, not a copy of
+// it with fewer fields (writes through it reach the original).
+func (e *Emitter) initStructView(d *ast.Node) string {
+	if !ast.IsVariableDeclaration(d) || d.Type() == nil || !ast.IsTypeLiteralNode(d.Type()) || d.Initializer() == nil {
+		return ""
+	}
+	declT := e.m.goType(e.c.GetTypeAtLocation(d.Name()))
+	ds := e.plan.structOf(declT)
+	if ds == nil {
+		return ""
+	}
+	src := ast.SkipParentheses(d.Initializer())
+	if ast.IsBinaryExpression(src) {
+		switch src.AsBinaryExpression().OperatorToken.Kind {
+		case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+			src = ast.SkipParentheses(src.AsBinaryExpression().Left)
+		}
+	}
+	srcT := e.m.goType(e.c.GetNonNullableType(e.typeOf(src)))
+	ss := e.plan.structOf(srcT)
+	if ss == nil || ss == ds {
+		return ""
+	}
+	for name, f := range ds.fieldMap {
+		sf, ok := ss.fieldMap[name]
+		if !ok || sf.typ != f.typ {
+			return ""
+		}
+	}
+	return srcT
 }
 
 // missingElementLocal reports an unannotated variable initialized with an
@@ -700,9 +784,10 @@ type signature struct {
 }
 
 type paramDefault struct {
-	name string
-	typ  string
-	init *ast.Node
+	name  string
+	typ   string
+	init  *ast.Node
+	param *ast.Node
 }
 
 type paramPattern struct {
@@ -743,6 +828,15 @@ func (e *Emitter) signature(n *ast.Node) signature {
 		name := GoName(p.Name().Text())
 		t := e.paramType(p)
 		if pd.DotDotDotToken != nil {
+			if t == Dyn {
+				// ...args: a union of tuples (Parameters<A | B>): the
+				// arguments as a dynamic array.
+				s.names = append(s.names, name)
+				s.types = append(s.types, "..."+Dyn)
+				parts = append(parts, name+"_rest ..."+Dyn)
+				s.prologue = append(s.prologue, "var "+name+" rt.Value = rt.NewArray("+name+"_rest...)")
+				continue
+			}
 			if !hasPrefix(t, "*rt.Array[") {
 				e.fail(p, "rest parameter of type "+t)
 			}
@@ -764,7 +858,7 @@ func (e *Emitter) signature(n *ast.Node) signature {
 			s.names = append(s.names, name+"_opt")
 			s.types = append(s.types, optT)
 			parts = append(parts, name+"_opt "+optT)
-			s.defaults = append(s.defaults, paramDefault{name: name, typ: t, init: pd.Initializer})
+			s.defaults = append(s.defaults, paramDefault{name: name, typ: t, init: pd.Initializer, param: p})
 			continue
 		}
 		s.names = append(s.names, name)
@@ -782,6 +876,11 @@ func (e *Emitter) signature(n *ast.Node) signature {
 	}
 	s.params = strings.Join(parts, ", ")
 	s.ret = e.m.goType(e.c.GetReturnTypeOfSignature(sig))
+	if e.plan.readsArgc(n) {
+		if lines, ok := e.argumentsCount(n, s.names, s.types); ok {
+			s.prologue = append(append(lines, "_ = arguments_length"), s.prologue...)
+		}
+	}
 	return s
 }
 
@@ -992,6 +1091,9 @@ func (e *Emitter) paramPrologue(sig signature) {
 		e.line("%s = %s", d.name, e.coerce(e.expr(d.init), d.typ, d.init))
 		e.indent--
 		e.line("}")
+		if d.param != nil && ast.IsIdentifier(d.param.Name()) && e.unused(d.param.Name()) {
+			e.line("_ = %s", d.name)
+		}
 	}
 }
 
@@ -1078,8 +1180,64 @@ func (e *Emitter) keepsGoGenerics(n *ast.Node) bool {
 			break
 		}
 	}
+	if keep && e.passesTypeParamArrayDynamically(n) {
+		keep = false
+	}
 	e.plan.keepGeneric[n] = keep
 	return keep
+}
+
+// passesTypeParamArrayDynamically reports whether generic function n passes
+// an array of one of its type parameters (T[]) to a function value called
+// dynamically (stack[i](items), fn(items)): the callee sees the array as
+// []Value, which Go can give it only as a copy, losing its writes. Erasing
+// n's type parameters keeps such arrays []Value from the start.
+func (e *Emitter) passesTypeParamArrayDynamically(n *ast.Node) bool {
+	if n.Body() == nil {
+		return false
+	}
+	own := map[*ast.Symbol]bool{}
+	for _, tp := range n.TypeParameters() {
+		if sym := e.c.GetSymbolAtLocation(tp.Name()); sym != nil {
+			own[sym] = true
+		}
+	}
+	isOwnParamArray := func(arg *ast.Node) bool {
+		el := e.m.arrayElement(e.typeOf(arg))
+		return el != nil && el.Flags()&checker.TypeFlagsTypeParameter != 0 && own[el.Symbol()]
+	}
+	dynamicCallee := func(callee *ast.Node) bool {
+		callee = ast.SkipParentheses(callee)
+		if ast.IsElementAccessExpression(callee) {
+			return true
+		}
+		if !ast.IsIdentifier(callee) {
+			return false
+		}
+		sym := e.c.GetSymbolAtLocation(callee)
+		if sym == nil || sym.Flags&ast.SymbolFlagsFunction != 0 {
+			return false
+		}
+		return sym.Flags&(ast.SymbolFlagsVariable|ast.SymbolFlagsProperty) != 0
+	}
+	found := false
+	var walk func(x *ast.Node) bool
+	walk = func(x *ast.Node) bool {
+		if found {
+			return true
+		}
+		if ast.IsCallExpression(x) && dynamicCallee(x.Expression()) && x.Arguments() != nil {
+			for _, a := range x.Arguments() {
+				if isOwnParamArray(a) {
+					found = true
+					return true
+				}
+			}
+		}
+		return x.ForEachChild(walk)
+	}
+	walk(n.Body())
+	return found
 }
 
 // erasedSignature is the Go signature of a function declaration whose type

@@ -16,7 +16,10 @@ for src in "$root"/examples/*.ts "$root"/examples/*/main.ts; do
   out=$work/$name
   rm -rf "$out" && mkdir -p "$out"
   "$node" --experimental-transform-types --no-warnings "$src" >"$out/node.stdout" 2>"$out/node.stderr"; echo $? >"$out/node.code"
-  if ! "$root/.work/bin/scriptgo" build "$src" -o "$root/.work/out/$name" 2>"$out/gen.log"; then
+  cfg=()
+  # examples/NAME.json: the example's scriptgo.json (options it exercises).
+  [ -f "${src%.ts}.json" ] && cfg=(-c "${src%.ts}.json")
+  if ! "$root/.work/bin/scriptgo" build "${cfg[@]}" "$src" -o "$root/.work/out/$name" 2>"$out/gen.log"; then
     echo "FAIL $name (generate)"; sed 's/^/    /' "$out/gen.log" | head -20; fail=$((fail + 1)); continue
   fi
   if ! (cd "$root" && go build -o "$out/bin" "./.work/out/$name") 2>"$out/build.log"; then

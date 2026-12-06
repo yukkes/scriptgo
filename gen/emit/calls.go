@@ -119,7 +119,7 @@ func (e *Emitter) dynamicImport(args []*ast.Node, n *ast.Node) expr {
 			}
 		}
 		if spec := e.plan.lookupBinding(specStr); spec != nil {
-			e.useAlias(spec.Alias, spec.Package)
+			e.link(spec.Package)
 			return expr{c: "rt.ImportModule(" + strconv.Quote(specStr) + ")", t: "*rt.Promise[rt.Value]"}
 		}
 		return expr{c: "rt.ImportModule(" + strconv.Quote(specStr) + ")", t: "*rt.Promise[rt.Value]"}
@@ -401,6 +401,16 @@ func (e *Emitter) call(n *ast.Node) expr {
 			d := sig.Declaration()
 			if impl := e.implementationOf(d); impl != nil {
 				d = impl
+				if len(d.TypeParameters()) == 0 && d.Body() != nil && (ast.IsFunctionDeclaration(d) || ast.IsMethodDeclaration(d)) {
+					// An overload's call returns what the implementation's Go
+					// function returns (string | undefined, not the overload's
+					// string); the caller converts it where used.
+					if isig := e.c.GetSignatureFromDeclaration(d); isig != nil {
+						if rt := e.m.goType(e.c.GetReturnTypeOfSignature(isig)); rt != "" {
+							return rt
+						}
+					}
+				}
 			}
 			if ast.IsFunctionDeclaration(d) && len(d.TypeParameters()) > 0 && d.Body() != nil {
 				if !e.keepsGoGenerics(d) {
@@ -428,6 +438,36 @@ func (e *Emitter) call(n *ast.Node) expr {
 					if !mentionsTP {
 						return declRet
 					}
+					if d != sig.Declaration() {
+						// An overload: the implementation's return type with
+						// the type arguments the call's overload binds.
+						if isig := e.c.GetSignatureFromDeclaration(d); isig != nil {
+							if _, bind := e.overloadBinding(sig, isig); bind != nil {
+								// (a type parameter the overload does not have
+								// is rt.Value, as Go instantiates it)
+								for _, tp := range d.TypeParameters() {
+									if _, ok := bind[GoName(tp.Name().Text())]; !ok {
+										bind[GoName(tp.Name().Text())] = Dyn
+									}
+								}
+								if r, ok := substGoTypeParams(declRet, d, bind); ok {
+									return r
+								}
+							} else {
+								// The overload does not instantiate the
+								// implementation consistently: the arguments
+								// are passed erased, and Go instantiates every
+								// type parameter as rt.Value.
+								all := map[string]string{}
+								for _, tp := range d.TypeParameters() {
+									all[GoName(tp.Name().Text())] = Dyn
+								}
+								if r, ok := substGoTypeParams(declRet, d, all); ok {
+									return r
+								}
+							}
+						}
+					}
 				}
 			}
 			if dsig := e.c.GetSignatureFromDeclaration(d); dsig != nil {
@@ -444,7 +484,15 @@ func (e *Emitter) call(n *ast.Node) expr {
 		}
 		if fn, ok := e.namespaceMember(callee); ok {
 			sig := e.c.GetResolvedSignature(n)
-			return expr{c: fn.c + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, fn.t)}
+			if d := e.implOrDecl(sig.Declaration()); d != nil && ast.IsFunctionDeclaration(d) && len(d.TypeParameters()) > 0 && d.Body() != nil && !e.keepsGoGenerics(d) {
+				// An erased generic function, as when called by its name.
+				return expr{c: fn.c + "(" + e.typedArguments(args, e.erasedSignature(d).types, sig, n) + ")", t: retType(sig, fn.t)}
+			}
+			fc := fn.c
+			if isGoIdent(fc) {
+				fc += e.explicitTypeArgs(sig, args, n)
+			}
+			return expr{c: fc + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, fn.t)}
 		}
 		if x, ok := e.boundCall(callee, args, n, retType); ok {
 			return x
@@ -507,6 +555,9 @@ func (e *Emitter) call(n *ast.Node) expr {
 		if e.m.className(e.objectType(object)) != "" {
 			obj := e.expr(object)
 			if obj.t == Dyn {
+				if typed, ok := e.typedDynMethodCall(obj, callee, method, args, n); ok {
+					return typed
+				}
 				return expr{c: "rt.CallMethod(" + obj.c + ", " + strconv.Quote(method) + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 			}
 			sig := e.c.GetResolvedSignature(n)
@@ -761,7 +812,12 @@ func (e *Emitter) call(n *ast.Node) expr {
 		if obj.t == "*rt.Error" && method == "toString" {
 			return expr{c: obj.c + ".JSString()", t: "string"}
 		}
-		if obj.t == Dyn {
+		if obj.t == Dyn || e.plan.structOf(obj.t) != nil || hasPrefix(obj.t, "*rt.Array[") {
+			if typed, ok := e.typedDynMethodCall(obj, callee, method, args, n); ok {
+				return typed
+			}
+			// (a struct's undeclared member: one a sub-interface of its
+			// family adds, held dynamically)
 			return expr{c: "rt.CallMethod(" + obj.c + ", " + strconv.Quote(method) + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 		}
 		e.fail(n, "method call "+method+" on "+obj.t)
@@ -782,8 +838,12 @@ func (e *Emitter) call(n *ast.Node) expr {
 			return e.globalFunction(name, args, n)
 		}
 		target := e.expr(callee)
-		if target.t == Dyn {
+		if target.t == Dyn && !e.calleeIsFunctionDecl(callee, target) {
 			return expr{c: "rt.CallDynamic(" + target.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+		}
+		if e.isTypeParamName(target.t) {
+			// A value of a type parameter constrained to functions.
+			return expr{c: "rt.CallDynamic(rt.Value(" + target.c + ")" + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 		}
 		if target.t == "func(rt.Value)" && len(args) == 0 {
 			return expr{c: target.c + "(rt.Undefined)", t: ""}
@@ -799,7 +859,11 @@ func (e *Emitter) call(n *ast.Node) expr {
 		}
 		sig := e.c.GetResolvedSignature(n)
 		isFnDecl := false
-		if sym := e.c.GetSymbolAtLocation(callee); sym != nil {
+		symNode := callee
+		if ast.IsPropertyAccessExpression(callee) {
+			symNode = callee.Name()
+		}
+		if sym := e.c.GetSymbolAtLocation(symNode); sym != nil {
 			if d := e.plan.declarationOf(sym); d != nil && ast.IsFunctionDeclaration(d) {
 				isFnDecl = true
 			}
@@ -822,7 +886,11 @@ func (e *Emitter) call(n *ast.Node) expr {
 		if d := e.implOrDecl(sig.Declaration()); isFnDecl && d != nil && len(d.TypeParameters()) > 0 && !e.keepsGoGenerics(d) {
 			return expr{c: target.c + "(" + e.typedArguments(args, e.erasedSignature(d).types, sig, n) + ")", t: retType(sig, target.t)}
 		}
-		return expr{c: target.c + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, target.t)}
+		callee := target.c
+		if isGoIdent(callee) {
+			callee += e.explicitTypeArgs(sig, args, n)
+		}
+		return expr{c: callee + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, target.t)}
 	}
 	target := e.expr(callee)
 	if hasPrefix(target.t, "func(") {
@@ -840,7 +908,11 @@ func (e *Emitter) call(n *ast.Node) expr {
 		}
 		sig := e.c.GetResolvedSignature(n)
 		isFnDecl := false
-		if sym := e.c.GetSymbolAtLocation(callee); sym != nil {
+		symNode := callee
+		if ast.IsPropertyAccessExpression(callee) {
+			symNode = callee.Name()
+		}
+		if sym := e.c.GetSymbolAtLocation(symNode); sym != nil {
 			if d := e.plan.declarationOf(sym); d != nil && ast.IsFunctionDeclaration(d) {
 				isFnDecl = true
 			}
@@ -859,6 +931,10 @@ func (e *Emitter) call(n *ast.Node) expr {
 			if fParams, fRet, ok := parseGoFuncSig(target.t); ok {
 				return expr{c: target.c + "(" + e.typedArguments(args, fParams, sig, n) + ")", t: fRet}
 			}
+		}
+		if d := e.implOrDecl(sig.Declaration()); isFnDecl && d != nil && len(d.TypeParameters()) > 0 && !e.keepsGoGenerics(d) {
+			// (ns.f(...): an erased generic function, as when called by name)
+			return expr{c: target.c + "(" + e.typedArguments(args, e.erasedSignature(d).types, sig, n) + ")", t: retType(sig, target.t)}
 		}
 		return expr{c: target.c + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, target.t)}
 	}
@@ -1096,6 +1172,80 @@ func (e *Emitter) boundArguments(args []*ast.Node, sig *checker.Signature, n *as
 	return strings.Join(out, ", ")
 }
 
+// typedDynMethodCall emits rt.CallMethod0..4 / CallMethodVoid0..4 when a method
+// on a dynamic receiver has a single unambiguous Go function signature in TS,
+// allowing direct typed calls on *rt.Object without boxing or reflect.
+func (e *Emitter) typedDynMethodCall(obj expr, callee *ast.Node, method string, args []*ast.Node, n *ast.Node) (expr, bool) {
+	if obj.t != Dyn {
+		return expr{}, false
+	}
+	for _, a := range args {
+		if ast.IsSpreadElement(a) {
+			return expr{}, false
+		}
+	}
+	if sym := e.c.GetSymbolAtLocation(callee.Name()); e.isLib(sym) {
+		// Built-in library methods (Array/Map/Set/String/etc.) dispatch via
+		// rt.callDynMethod/strMethod rather than *rt.Object closures, and their
+		// lib.d.ts callback signatures carry extra parameters (index, array).
+		return expr{}, false
+	}
+	calleeT := e.typeOf(callee)
+	if calleeT == nil {
+		return expr{}, false
+	}
+	fnGoT := e.m.goType(calleeT)
+	if !strings.HasPrefix(fnGoT, "func(") {
+		return expr{}, false
+	}
+	paramTypes, retT, ok := parseGoFuncSig(fnGoT)
+	if !ok || len(paramTypes) > 4 || len(args) > len(paramTypes) {
+		return expr{}, false
+	}
+	for i, pt := range paramTypes {
+		if strings.HasPrefix(pt, "...") || pt == "" || pt == "rt.Void" {
+			return expr{}, false
+		}
+		if i >= len(args) {
+			if _, isOpt := isOptType(pt); !isOpt && pt != Dyn && !nilable(pt) && e.plan.unionOf(pt) == nil {
+				return expr{}, false
+			}
+		}
+	}
+	if retT == "rt.Void" || isClassInterface(retT) || e.isTypeParamName(retT) ||
+		hasPrefix(retT, "*rt.Generator[") || hasPrefix(retT, "*rt.AsyncGenerator[") ||
+		hasPrefix(retT, "*rt.Iter[") || hasPrefix(retT, "*rt.StreamReader[") {
+		return expr{}, false
+	}
+	for _, pt := range paramTypes {
+		if isClassPointer(pt) || isClassInterface(pt) {
+			e.plan.markDynClass(pt)
+		}
+	}
+	sig := e.c.GetResolvedSignature(n)
+	argStr := e.typedArguments(args, paramTypes, sig, n)
+	k := len(paramTypes)
+	if retT == "" {
+		if k == 0 {
+			return expr{c: "rt.CallMethodVoid0(" + obj.c + ", " + strconv.Quote(method) + ")", t: ""}, true
+		}
+		return expr{
+			c: "rt.CallMethodVoid" + strconv.Itoa(k) + "[" + strings.Join(paramTypes, ", ") + "](" +
+				obj.c + ", " + strconv.Quote(method) + ", " + strconv.Itoa(len(args)) + ", " + argStr + ")",
+			t: "",
+		}, true
+	}
+	if k == 0 {
+		return expr{c: "rt.CallMethod0[" + retT + "](" + obj.c + ", " + strconv.Quote(method) + ")", t: retT}, true
+	}
+	typeArgs := strings.Join(append(append([]string(nil), paramTypes...), retT), ", ")
+	return expr{
+		c: "rt.CallMethod" + strconv.Itoa(k) + "[" + typeArgs + "](" +
+			obj.c + ", " + strconv.Quote(method) + ", " + strconv.Itoa(len(args)) + ", " + argStr + ")",
+		t: retT,
+	}, true
+}
+
 // typedArguments emits call arguments coerced to explicit Go parameter types
 // (used for function values and type-erased generic methods so the argument
 // types match the Go declaration verbatim).
@@ -1145,6 +1295,7 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 		e.fail(n, "unresolved call")
 	}
 	// An overload signature: the Go function is the implementation's.
+	resolved := sig
 	if impl := e.implementationOf(sig.Declaration()); impl != nil {
 		if isig := e.c.GetSignatureFromDeclaration(impl); isig != nil {
 			sig = isig
@@ -1152,8 +1303,62 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 	}
 	var out []string
 	params := sig.Parameters()
+	inst := e.overloadInstantiation(resolved, sig)
+	if ab := e.arrayArgBinding(sig, args, n); ab != nil {
+		// The array arguments' binding wins (see arrayArgBinding).
+		if inst == nil {
+			inst = map[int]string{}
+		}
+		for i, t := range ab {
+			inst[i] = t
+		}
+	}
+	// f(a, ...xs) where xs covers fixed parameters: each takes its element
+	// of xs (undefined past the end), a rest parameter the elements left.
+	spreadAt := -1
+	var spreadSrc string
+	if len(args) == 1 && ast.IsSpreadElement(args[0]) && !isPureReference(args[0].Expression()) && len(params) >= 1 && len(params) <= 4 {
+		// f(...g()) onto fixed parameters: g() once, its elements as the
+		// multiple results of rt.SpreadN, which Go passes as the arguments.
+		var convs []string
+		ok := true
+		for _, p := range params {
+			d := p.ValueDeclaration
+			if d == nil || !ast.IsParameterDeclaration(d) || d.AsParameterDeclaration().DotDotDotToken != nil {
+				ok = false
+				break
+			}
+			t := e.paramType(d)
+			convs = append(convs, dynConvFunc(e.coerce(expr{c: "_v", t: Dyn}, t, args[0]), t))
+		}
+		if ok {
+			src := e.coerce(e.expr(args[0].Expression()), Dyn, args[0].Expression())
+			return "rt.Spread" + strconv.Itoa(len(params)) + "(" + src + ", " + strings.Join(convs, ", ") + ")"
+		}
+	}
+	if k := len(args) - 1; k >= 0 && k < len(params) && ast.IsSpreadElement(args[k]) && isPureReference(args[k].Expression()) {
+		if d := params[k].ValueDeclaration; d != nil && ast.IsParameterDeclaration(d) && d.AsParameterDeclaration().DotDotDotToken == nil {
+			spreadAt = k
+			spreadSrc = e.coerce(e.expr(args[k].Expression()), Dyn, args[k].Expression())
+		}
+	}
 	for i, param := range params {
 		decl := param.ValueDeclaration
+		if spreadAt >= 0 && i >= spreadAt && decl != nil && ast.IsParameterDeclaration(decl) {
+			at := strconv.Itoa(i - spreadAt)
+			t := e.paramType(decl)
+			if decl.AsParameterDeclaration().DotDotDotToken != nil {
+				el := Dyn
+				if hasPrefix(t, "*rt.Array[") {
+					el = t[len("*rt.Array[") : len(t)-1]
+				}
+				conv := dynConvFunc(e.coerce(expr{c: "_v", t: Dyn}, el, args[spreadAt]), el)
+				out = append(out, "rt.SpreadRest("+spreadSrc+", "+at+", "+conv+")...")
+				break
+			}
+			out = append(out, e.coerce(expr{c: "rt.SpreadArg(" + spreadSrc + ", " + at + ")", t: Dyn}, t, args[spreadAt]))
+			continue
+		}
 		if decl == nil || !ast.IsParameterDeclaration(decl) {
 			// A function value's type has no declarations to read defaults from.
 			for _, a := range args {
@@ -1173,6 +1378,13 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 		}
 		pd := decl.AsParameterDeclaration()
 		t := e.m.goType(e.c.GetTypeOfSymbol(param))
+		if it, ok := inst[i]; ok {
+			t = it
+		} else if gt, ok := e.goGenericParamFixed(decl); ok && pd.DotDotDotToken == nil {
+			// A Go generic callee's parameter whose Go type does not use its
+			// type parameters (erased: conditional types of them): that type.
+			t = gt
+		}
 		if t != "" && e.plan.structOf(t) != nil && decl.Parent != nil && len(decl.Parent.TypeParameters()) > 0 {
 			// A generic function's object parameter mentioning a type
 			// parameter is one Go struct, of its declared (erased) type, not
@@ -1203,25 +1415,52 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 		if i < len(args) && ast.IsSpreadElement(args[i]) {
 			e.fail(args[i], "spread argument")
 		}
-		if pd.Initializer != nil && !e.callerSafe(pd.Initializer) {
-			// The callee takes rt.Opt of its declared parameter type (unless already rt.Opt).
-			t = e.paramType(decl)
+		// A destructured parameter with a default arrives whole (its default
+		// applied by the callee when it is undefined), not as rt.Opt.
+		calleeOpt := pd.Initializer != nil && !e.callerSafe(pd.Initializer) && !ast.IsBindingPattern(decl.Name())
+		if calleeOpt {
+			// The callee takes rt.Opt of its declared parameter type (unless
+			// already rt.Opt); a Go generic callee's, as the call instantiates it.
+			var rp *ast.Symbol
+			if i < len(resolved.Parameters()) {
+				rp = resolved.Parameters()[i]
+			}
+			if it, ok := e.genericParamInst(decl, rp); ok {
+				t = it
+			} else {
+				t = e.paramType(decl)
+			}
 		}
 		if i < len(args) && !(pd.Initializer != nil && isUndefinedLiteral(args[i])) {
-			if pd.Initializer != nil && !e.callerSafe(pd.Initializer) {
+			if calleeOpt {
 				optT := "rt.Opt[" + t + "]"
 				if _, alreadyOpt := isOptType(t); alreadyOpt {
 					optT = t
 				}
 				out = append(out, e.coerce(e.expr(args[i]), optT, args[i]))
+			} else if t == Dyn && isUndefinedLiteral(args[i]) && e.plan.readsArgc(decl.Parent) {
+				// Given as undefined, which the callee's arguments.length
+				// tells from omitted (nil).
+				out = append(out, "rt.Undefined")
 			} else {
 				out = append(out, e.argExpr(args[i], t))
 			}
 			continue
 		}
 		switch {
+		case pd.Initializer != nil && ast.IsBindingPattern(decl.Name()) && !e.callerSafe(pd.Initializer):
+			out = append(out, zeroOf(t))
 		case pd.Initializer != nil:
 			if !e.callerSafe(pd.Initializer) {
+				if fn := decl.Parent; fn != nil && len(fn.TypeParameters()) > 0 && e.keepsGoGenerics(fn) {
+					// A Go generic callee infers T from every argument: the
+					// omitted one is typed with the call's instantiation.
+					if it := e.m.goType(e.c.GetTypeOfSymbol(param)); it != "" {
+						if _, alreadyOpt := isOptType(it); !alreadyOpt {
+							t = it
+						}
+					}
+				}
 				if _, alreadyOpt := isOptType(t); alreadyOpt {
 					out = append(out, t+"{}")
 				} else {
@@ -1231,6 +1470,11 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 				out = append(out, e.coerce(e.expr(pd.Initializer), t, pd.Initializer))
 			}
 		case pd.QuestionToken != nil:
+			if t == Dyn && e.plan.readsArgc(decl.Parent) {
+				// Omitted, as the callee's arguments.length tells.
+				out = append(out, "nil")
+				continue
+			}
 			out = append(out, zeroOf(t))
 		default:
 			e.fail(n, "call with omitted arguments")
@@ -1299,6 +1543,30 @@ func (e *Emitter) variadicArgs(args []*ast.Node, el string, n *ast.Node) string 
 		return "rt.Concat(" + strings.Join(parts, ", ") + ").Items..."
 	}
 	return "rt.Concat[" + el + "](" + strings.Join(parts, ", ") + ").Items..."
+}
+
+// isPureReference reports an expression that reads a variable or a chain of
+// properties, so evaluating it more than once is harmless.
+func isPureReference(n *ast.Node) bool {
+	for ast.IsParenthesizedExpression(n) || ast.IsAsExpression(n) || ast.IsNonNullExpression(n) || ast.IsSatisfiesExpression(n) {
+		n = n.Expression()
+	}
+	switch {
+	case ast.IsIdentifier(n), n.Kind == ast.KindThisKeyword, ast.IsStringLiteralLike(n), ast.IsNumericLiteral(n):
+		return true
+	case ast.IsPropertyAccessExpression(n):
+		return isPureReference(n.Expression())
+	case ast.IsElementAccessExpression(n):
+		return isPureReference(n.Expression()) && isPureReference(n.AsElementAccessExpression().ArgumentExpression)
+	case ast.IsArrayLiteralExpression(n):
+		for _, el := range n.Elements() {
+			if !isPureReference(el) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func isUndefinedLiteral(n *ast.Node) bool {
@@ -1473,6 +1741,14 @@ func (e *Emitter) callback(arg *ast.Node, paramTypes []string, retType string) s
 			p := e.fresh("p")
 			decls = append(decls, p+" "+pt)
 			ft := e.m.goType(e.c.GetTypeOfSymbol(fnParams[i]))
+			if gps, _, ok := parseGoFuncSig(fn.t); ok {
+				// The Go function's own parameter types, when known.
+				if i < len(gps) && !strings.HasPrefix(gps[i], "...") {
+					ft = gps[i]
+				} else if len(gps) > 0 && strings.HasPrefix(gps[len(gps)-1], "...") && i >= len(gps)-1 {
+					ft = strings.TrimPrefix(gps[len(gps)-1], "...")
+				}
+			}
 			if ft == "" {
 				ft = Dyn
 			}
@@ -1490,6 +1766,9 @@ func (e *Emitter) callback(arg *ast.Node, paramTypes []string, retType string) s
 		}
 	}
 	fnRet := e.m.goType(e.c.GetReturnTypeOfSignature(sig))
+	if _, gr, ok := parseGoFuncSig(fn.t); ok {
+		fnRet = gr
+	}
 	call := fn.c + "(" + strings.Join(callArgs, ", ") + ")"
 	if retType == "" {
 		return "func(" + strings.Join(decls, ", ") + ") { " + call + " }"
@@ -1525,6 +1804,17 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 				return expr{c: ref.spec.Alias + ".New" + goName + "(" + e.boundArguments(args, sig, n) + ")", t: goType}
 			}
 		}
+		if id, lib := e.libIdentifier(ne.Expression.Expression()); lib && id == "Intl" && ne.Expression.Name().Text() == "Collator" {
+			e.useAlias("rt_intl", "scriptgo/rt/intl")
+			locale, options := "rt.Undefined", "rt.Undefined"
+			if len(args) > 0 {
+				locale = e.coerce(e.expr(args[0]), Dyn, args[0])
+			}
+			if len(args) > 1 {
+				options = e.coerce(e.expr(args[1]), Dyn, args[1])
+			}
+			return expr{c: "rt_intl.NewCollator(" + locale + ", " + options + ")", t: Dyn}
+		}
 		if id, lib := e.libIdentifier(ne.Expression.Expression()); lib && id == "Intl" && ne.Expression.Name().Text() == "Segmenter" {
 			locale := `""`
 			if len(args) > 0 && !isUndefinedLiteral(args[0]) {
@@ -1548,7 +1838,7 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 	if !ast.IsIdentifier(ne.Expression) {
 		ctor := e.expr(ne.Expression)
 		if ctor.t == Dyn {
-			return expr{c: "rt.CallDynamic(" + ctor.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+			return expr{c: "rt.Construct(" + ctor.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 		}
 		if ast.IsPropertyAccessExpression(ne.Expression) {
 			obj := e.expr(ne.Expression.Expression())
@@ -1864,7 +2154,7 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 	if cls == "" {
 		ctor := e.expr(ne.Expression)
 		if ctor.t == Dyn {
-			return expr{c: "rt.CallDynamic(" + ctor.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+			return expr{c: "rt.Construct(" + ctor.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 		}
 		e.fail(n, "new of "+name)
 	}
@@ -1906,4 +2196,399 @@ func (e *Emitter) varOverrideArguments(args []*ast.Node, sig *checker.Signature,
 		out = append(out, e.coerce(e.expr(args[i]), Dyn, args[i]))
 	}
 	return strings.Join(out, ", ")
+}
+
+// calleeIsFunctionDecl reports a call of a program function declaration
+// (an overloaded one's type is not one Go func type, so the identifier reads
+// as dynamic): it is called directly, through its implementation.
+func (e *Emitter) calleeIsFunctionDecl(callee *ast.Node, target expr) bool {
+	sym := e.c.GetSymbolAtLocation(callee)
+	if sym == nil {
+		return false
+	}
+	d := e.plan.declarationOf(sym)
+	return d != nil && ast.IsFunctionDeclaration(d) && d.Body() != nil && e.plan.nameOf(d) == target.c
+}
+
+// overloadInstantiation: for a call of an overloaded Go generic function,
+// the Go types of the implementation's parameters (by index) instantiated as
+// the overload the call resolved to has them, so Go infers the call's type
+// arguments; nil if the overload's parameter types do not instantiate the
+// implementation's consistently (then the erased types are used).
+func (e *Emitter) overloadInstantiation(resolved, impl *checker.Signature) map[int]string {
+	out, _ := e.overloadBinding(resolved, impl)
+	return out
+}
+
+// overloadBinding is overloadInstantiation with the type parameters' Go
+// types it unified (bind), nil if inconsistent.
+func (e *Emitter) overloadBinding(resolved, impl *checker.Signature) (map[int]string, map[string]string) {
+	if impl.Declaration() == nil || !e.keepsGoGenerics(impl.Declaration()) {
+		return nil, nil
+	}
+	tps := map[string]bool{}
+	for _, tp := range impl.Declaration().TypeParameters() {
+		tps[GoName(tp.Name().Text())] = true
+	}
+	bind := map[string]string{}
+	generics := map[int]string{}
+	insts := map[int]string{}
+	rps := resolved.Parameters()
+	// The call's parameter types, as the caller sees them.
+	callTypes := map[int]string{}
+	for i, rp := range rps {
+		callTypes[i] = e.m.goType(e.c.GetTypeOfSymbol(rp))
+	}
+	// The implementation's parameter types as its Go function declares them.
+	savedErase := e.m.eraseTypeParams
+	e.m.eraseTypeParams = false
+	pop := e.pushTypeParams(impl.Declaration())
+	defer func() { pop(); e.m.eraseTypeParams = savedErase }()
+	for i, param := range impl.Parameters() {
+		decl := param.ValueDeclaration
+		if i >= len(rps) || decl == nil || !ast.IsParameterDeclaration(decl) {
+			break
+		}
+		pd := decl.AsParameterDeclaration()
+		rd := rps[i].ValueDeclaration
+		if pd.DotDotDotToken != nil || pd.Initializer != nil || rd == nil || !ast.IsParameterDeclaration(rd) || rd.AsParameterDeclaration().DotDotDotToken != nil {
+			break
+		}
+		generic := e.paramType(decl)
+		if !mentionsAny(generic, tps) {
+			continue
+		}
+		it := callTypes[i]
+		if it == "" || !unifyGoTypes(generic, it, tps, bind) {
+			// Not consistently instantiable: the caller's types as before.
+			return nil, nil
+		}
+		generics[i], insts[i] = generic, it
+	}
+	// Each parameter as Go instantiates it: the generic type with the
+	// bindings (rt.Value where the Go type erases what the call's type has).
+	out := map[int]string{}
+	for i, g := range generics {
+		if st, ok := substGoTypeParams(g, impl.Declaration(), bind); ok {
+			out[i] = st
+		} else {
+			out[i] = insts[i]
+		}
+	}
+	return out, bind
+}
+
+// mentionsAny reports whether Go type t names one of the type parameters.
+func mentionsAny(t string, tps map[string]bool) bool {
+	for _, tok := range goTypeTokens(t) {
+		if tps[tok] {
+			return true
+		}
+	}
+	return false
+}
+
+// substGoTypeParams replaces fn's type parameters in Go type t by their
+// bindings; ok is false if one it mentions is unbound.
+func substGoTypeParams(t string, fn *ast.Node, bind map[string]string) (string, bool) {
+	tps := map[string]bool{}
+	for _, tp := range fn.TypeParameters() {
+		tps[GoName(tp.Name().Text())] = true
+	}
+	var b strings.Builder
+	for _, tok := range goTypeTokens(t) {
+		if tps[tok] {
+			v, ok := bind[tok]
+			if !ok {
+				return "", false
+			}
+			tok = v
+		}
+		b.WriteString(tok)
+	}
+	return b.String(), true
+}
+
+// genericParamInst is the Go type of parameter decl of a Go generic function
+// as the call's signature parameter rp instantiates it, if that unifies with
+// the parameter's generic Go type.
+func (e *Emitter) genericParamInst(decl *ast.Node, rp *ast.Symbol) (string, bool) {
+	fn := decl.Parent
+	if rp == nil || fn == nil || !e.keepsGoGenerics(fn) {
+		return "", false
+	}
+	tps := map[string]bool{}
+	for _, tp := range fn.TypeParameters() {
+		tps[GoName(tp.Name().Text())] = true
+	}
+	savedErase := e.m.eraseTypeParams
+	e.m.eraseTypeParams = false
+	pop := e.pushTypeParams(fn)
+	generic := e.paramType(decl)
+	pop()
+	e.m.eraseTypeParams = savedErase
+	if !mentionsAny(generic, tps) {
+		return "", false
+	}
+	it := e.m.goType(e.c.RemoveMissingOrUndefinedType(e.c.GetTypeOfSymbol(rp)))
+	if it == "" || !unifyGoTypes(generic, it, tps, map[string]string{}) {
+		return "", false
+	}
+	return it, true
+}
+
+// goGenericParamFixed is the Go type of parameter decl of a Go generic
+// function when it names none of the function's type parameters.
+func (e *Emitter) goGenericParamFixed(decl *ast.Node) (string, bool) {
+	fn := decl.Parent
+	if fn == nil || !ast.IsFunctionDeclaration(fn) || len(fn.TypeParameters()) == 0 || !e.keepsGoGenerics(fn) {
+		return "", false
+	}
+	tps := map[string]bool{}
+	for _, tp := range fn.TypeParameters() {
+		tps[GoName(tp.Name().Text())] = true
+	}
+	savedErase := e.m.eraseTypeParams
+	e.m.eraseTypeParams = false
+	pop := e.pushTypeParams(fn)
+	generic := e.paramType(decl)
+	pop()
+	e.m.eraseTypeParams = savedErase
+	if generic == "" || mentionsAny(generic, tps) {
+		return "", false
+	}
+	return generic, true
+}
+
+// explicitTypeArgs is "[A, B]" for a call of a Go generic function when Go
+// could not infer every type parameter from the arguments given (one is only
+// in an omitted or undefined argument, or there are none): those the given
+// arguments bind, the call's explicit type arguments, else rt.Value. "" when
+// Go infers them.
+func (e *Emitter) explicitTypeArgs(resolved *checker.Signature, args []*ast.Node, n *ast.Node) string {
+	if resolved == nil || resolved.Declaration() == nil {
+		return ""
+	}
+	fn := e.implOrDecl(resolved.Declaration())
+	if fn == nil || !ast.IsFunctionDeclaration(fn) || fn.Body() == nil || !e.keepsGoGenerics(fn) {
+		return ""
+	}
+	impl := e.c.GetSignatureFromDeclaration(fn)
+	if impl == nil {
+		return ""
+	}
+	tpNodes := fn.TypeParameters()
+	if _, ab := e.arrayArgBind(impl, args, n); ab != nil {
+		// The array arguments bind the type parameters (arrayArgBinding):
+		// the other arguments are converted to that instantiation, which
+		// Go does not infer from them.
+		var out []string
+		for _, tp := range tpNodes {
+			v := ab[GoName(tp.Name().Text())]
+			if v == "" {
+				v = Dyn
+			}
+			out = append(out, v)
+		}
+		return "[" + strings.Join(out, ", ") + "]"
+	}
+	tps := map[string]bool{}
+	for _, tp := range tpNodes {
+		tps[GoName(tp.Name().Text())] = true
+	}
+	rps := resolved.Parameters()
+	callTypes := map[int]string{}
+	for i, rp := range rps {
+		callTypes[i] = e.m.goType(e.c.GetTypeOfSymbol(rp))
+	}
+	savedErase := e.m.eraseTypeParams
+	e.m.eraseTypeParams = false
+	pop := e.pushTypeParams(fn)
+	bind := map[string]string{}
+	inferFails := false
+	// (an overload's instantiation is not the implementation's: the call
+	// converts to the implementation's own, see overloadInstantiation)
+	noOverload := resolved.Declaration() == fn
+	for i, param := range impl.Parameters() {
+		decl := param.ValueDeclaration
+		if i >= len(args) || i >= len(rps) || decl == nil || !ast.IsParameterDeclaration(decl) {
+			break
+		}
+		if ast.IsSpreadElement(args[i]) || decl.AsParameterDeclaration().DotDotDotToken != nil {
+			// (a rest parameter's arguments bind what they bind)
+			pop()
+			e.m.eraseTypeParams = savedErase
+			return ""
+		}
+		if isUndefinedLiteral(args[i]) || args[i].Kind == ast.KindNullKeyword {
+			continue
+		}
+		generic := e.paramType(decl)
+		if !mentionsAny(generic, tps) {
+			continue
+		}
+		trial := map[string]string{}
+		for k, v := range bind {
+			trial[k] = v
+		}
+		if it := callTypes[i]; it != "" && unifyGoTypes(generic, it, tps, trial) {
+			bind = trial
+			if at := e.m.goType(e.typeOf(args[i])); noOverload && at != it && at != "" && isTypeParamName(generic, tps) {
+				// The argument converts to the instantiation's type
+				// (*Cell to rt.Value), which Go does not infer from it.
+				inferFails = true
+			}
+		} else {
+			// Go infers from this argument as it can.
+			for tp := range tps {
+				if containsGoIdent(generic, tp) {
+					if _, ok := bind[tp]; !ok {
+						bind[tp] = ""
+					}
+				}
+			}
+		}
+	}
+	pop()
+	e.m.eraseTypeParams = savedErase
+	missing := false
+	for tp := range tps {
+		if _, ok := bind[tp]; !ok {
+			missing = true
+		}
+	}
+	if !missing && !inferFails {
+		return ""
+	}
+	var explicit []*ast.Node
+	if n != nil && ast.IsCallExpression(n) && n.AsCallExpression().TypeArguments != nil {
+		explicit = n.AsCallExpression().TypeArguments.Nodes
+	}
+	var out []string
+	for i, tp := range tpNodes {
+		name := GoName(tp.Name().Text())
+		v := bind[name]
+		if v == "" && i < len(explicit) {
+			v = e.m.goType(e.c.GetTypeFromTypeNode(explicit[i]))
+		}
+		if v == "" {
+			v = Dyn
+		}
+		out = append(out, v)
+	}
+	return "[" + strings.Join(out, ", ") + "]"
+}
+
+// isTypeParamName reports a Go parameter type that is one of the type
+// parameters tps itself (T, not *rt.Array[T]).
+func isTypeParamName(t string, tps map[string]bool) bool {
+	return tps[t]
+}
+
+// arrayArgBinding instantiates a Go generic callee from its array arguments
+// first: f<V>(map: V[][], value: V) called with an Identifier[][] and a
+// wider value has V = ModuleExportName in TypeScript, but passing the array
+// as [][]Value would copy it, losing f's writes. So V follows the array's
+// element type, and the other arguments are converted to it. Nil when no
+// array argument binds a type parameter.
+//
+// Only where the call's other Go types do not depend on the instantiation:
+// every parameter given (an omitted one is typed with TypeScript's), and a
+// result that names no type parameter or is unused.
+func (e *Emitter) arrayArgBinding(sig *checker.Signature, args []*ast.Node, call *ast.Node) map[int]string {
+	out, _ := e.arrayArgBind(sig, args, call)
+	return out
+}
+
+// arrayArgBind is arrayArgBinding with the type parameter binding it uses.
+func (e *Emitter) arrayArgBind(sig *checker.Signature, args []*ast.Node, call *ast.Node) (map[int]string, map[string]string) {
+	fn := sig.Declaration()
+	if fn == nil || !ast.IsFunctionDeclaration(fn) || len(fn.TypeParameters()) == 0 || !e.keepsGoGenerics(fn) {
+		return nil, nil
+	}
+	if sym := fn.Symbol(); sym != nil && len(sym.Declarations) > 1 {
+		// An overloaded function: the call's overload types its arguments,
+		// not the implementation's parameters (overloadInstantiation).
+		return nil, nil
+	}
+	for _, p := range sig.Parameters()[min(len(args), len(sig.Parameters())):] {
+		// An omitted argument is fine only for an optional parameter.
+		d := p.ValueDeclaration
+		if d == nil || !ast.IsParameterDeclaration(d) {
+			return nil, nil
+		}
+		pd := d.AsParameterDeclaration()
+		if pd.QuestionToken == nil && pd.Initializer == nil && pd.DotDotDotToken == nil {
+			return nil, nil
+		}
+	}
+	tps := map[string]bool{}
+	for _, tp := range fn.TypeParameters() {
+		tps[GoName(tp.Name().Text())] = true
+	}
+	params := sig.Parameters()
+	generic := make([]string, len(params))
+	savedErase := e.m.eraseTypeParams
+	e.m.eraseTypeParams = false
+	pop := e.pushTypeParams(fn)
+	ret := e.m.goType(e.c.GetReturnTypeOfSignature(e.c.GetSignatureFromDeclaration(fn)))
+	resultUsed := call == nil || call.Parent == nil || !ast.IsExpressionStatement(call.Parent)
+	if resultUsed && mentionsAny(ret, tps) {
+		pop()
+		e.m.eraseTypeParams = savedErase
+		return nil, nil
+	}
+	for i, p := range params {
+		if d := p.ValueDeclaration; d != nil && ast.IsParameterDeclaration(d) && d.AsParameterDeclaration().DotDotDotToken == nil {
+			generic[i] = e.paramType(d)
+		}
+	}
+	pop()
+	e.m.eraseTypeParams = savedErase
+	for i := len(args); i < len(params); i++ {
+		hasDefault := false
+		if d := params[i].ValueDeclaration; d != nil && ast.IsParameterDeclaration(d) {
+			hasDefault = d.AsParameterDeclaration().Initializer != nil
+		}
+		if mentionsAny(generic[i], tps) && (hasDefault || generic[i] == "" || hasPrefix(generic[i], "rt.Opt[") || tps[generic[i]]) {
+			// An omitted argument's zero (rt.None[...]) is written for the
+			// resolved instantiation, not this one; nil fits any.
+			return nil, nil
+		}
+	}
+	bind := map[string]string{}
+	for i := range params {
+		if i >= len(args) || ast.IsSpreadElement(args[i]) || !hasPrefix(generic[i], "*rt.Array[") || !mentionsAny(generic[i], tps) {
+			continue
+		}
+		if a := ast.SkipParentheses(args[i]); !ast.IsIdentifier(a) && !ast.IsPropertyAccessExpression(a) && !ast.IsElementAccessExpression(a) {
+			continue // a new array (a literal, a call's result): nothing shares it
+		}
+		at := e.m.goType(e.typeOf(args[i]))
+		if !hasPrefix(at, "*rt.Array[") {
+			continue
+		}
+		b := map[string]string{}
+		for k, v := range bind {
+			b[k] = v
+		}
+		if unifyGoTypes(generic[i], at, tps, b) {
+			bind = b
+		}
+	}
+	if len(bind) == 0 {
+		return nil, nil
+	}
+	out := map[int]string{}
+	for i, g := range generic {
+		if g == "" || !mentionsAny(g, tps) {
+			continue
+		}
+		t, ok := substGoTypeParams(g, fn, bind)
+		if !ok {
+			return nil, nil // a type parameter the arrays do not bind
+		}
+		out[i] = t
+	}
+	return out, bind
 }

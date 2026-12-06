@@ -2,6 +2,7 @@ package process
 
 import (
 	"os"
+	"runtime"
 	"time"
 
 	"scriptgo/rt"
@@ -62,3 +63,15 @@ var startTime = time.Now()
 
 // Getuid is process.getuid().
 func Getuid() float64 { return float64(os.Getuid()) }
+
+// ExecArgv is process.execArgv: the runtime's own options, which a compiled
+// program has none of.
+var ExecArgv = rt.NewArray[string]()
+
+// MemoryUsage is process.memoryUsage(), from the Go runtime's statistics.
+func MemoryUsage() rt.Value {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return rt.NewObject("rss", float64(m.Sys), "heapTotal", float64(m.HeapSys), "heapUsed", float64(m.HeapAlloc),
+		"external", 0.0, "arrayBuffers", 0.0)
+}

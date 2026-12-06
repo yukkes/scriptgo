@@ -12,13 +12,14 @@ import (
 // ECMAScript mode. regexp2 counts positions in runes; JavaScript counts
 // UTF-16 code units, so positions are converted at the boundary.
 type RegExp struct {
-	Source    string
-	Flags     string
-	LastIndex float64
-	global    bool
-	sticky    bool
-	re        *regexp2.Regexp
-	order     []groupRef
+	Source         string
+	Flags          string
+	LastIndex      float64
+	global         bool
+	sticky         bool
+	anchoredPrefix string
+	re             *regexp2.Regexp
+	order          []groupRef
 }
 
 // groupRef names a capture group of regexp2 in JavaScript's numbering:
@@ -30,8 +31,61 @@ type groupRef struct {
 }
 
 type compiledRegExp struct {
-	re    *regexp2.Regexp
-	order []groupRef
+	re             *regexp2.Regexp
+	order          []groupRef
+	anchoredPrefix string
+}
+
+// anchoredLiteralPrefix returns a required ASCII literal prefix at index 0
+// when the pattern is anchored with ^ (without i/m flags or top-level |),
+// allowing fast rejection of non-matching strings without converting to []rune.
+func anchoredLiteralPrefix(pattern, flags string) string {
+	if len(pattern) < 2 || pattern[0] != '^' {
+		return ""
+	}
+	if strings.ContainsAny(flags, "im") {
+		return ""
+	}
+	// Reject if there is any top-level alternation '|'.
+	depth, inClass := 0, false
+	for i := 1; i < len(pattern); i++ {
+		c := pattern[i]
+		switch {
+		case c == '\\':
+			i++
+		case inClass:
+			if c == ']' {
+				inClass = false
+			}
+		case c == '[':
+			inClass = true
+		case c == '(':
+			depth++
+		case c == ')':
+			if depth > 0 {
+				depth--
+			}
+		case c == '|' && depth == 0:
+			return ""
+		}
+	}
+	end := 1
+	for end < len(pattern) {
+		c := pattern[end]
+		if c >= 0x80 || strings.IndexByte(".^$*+?()[]{}|\\", c) >= 0 {
+			break
+		}
+		end++
+	}
+	if end > 1 && end < len(pattern) {
+		if q := pattern[end]; q == '*' || q == '?' || q == '{' {
+			end--
+		}
+	}
+	if end <= 1 {
+		return ""
+	}
+	return pattern[1:end]
 }
 
 // captureOrder lists the capture groups of a pattern in JavaScript's order.
@@ -118,31 +172,111 @@ func NewRegExp(pattern string, flags ...string) *RegExp {
 		if err != nil {
 			Throw(&Error{Name: "SyntaxError", Message: "Invalid regular expression: /" + pattern + "/" + f + ": " + v8RegExpMessage(err)})
 		}
-		re, _ = compiled.LoadOrStore(key, &compiledRegExp{re: c, order: captureOrder(pattern)})
+		re, _ = compiled.LoadOrStore(key, &compiledRegExp{
+			re:             c,
+			order:          captureOrder(pattern),
+			anchoredPrefix: anchoredLiteralPrefix(pattern, f),
+		})
 	}
 	c := re.(*compiledRegExp)
-	return &RegExp{Source: pattern, Flags: f, global: strings.ContainsRune(f, 'g'), sticky: strings.ContainsRune(f, 'y'), re: c.re, order: c.order}
+	return &RegExp{
+		Source:         pattern,
+		Flags:          f,
+		global:         strings.ContainsRune(f, 'g'),
+		sticky:         strings.ContainsRune(f, 'y'),
+		anchoredPrefix: c.anchoredPrefix,
+		re:             c.re,
+		order:          c.order,
+	}
 }
 
 // JSString is RegExp.prototype.toString.
 func (r *RegExp) JSString() string { return "/" + r.Source + "/" + r.Flags }
 
-// positions converts between rune and UTF-16 offsets of one string.
-type positions struct {
-	runes []rune
-	u16   []int // u16[i] is the UTF-16 offset of rune i; u16[len] is the length
+var runeBufPool = sync.Pool{
+	New: func() any {
+		b := make([]rune, 0, 256)
+		return &b
+	},
 }
 
-func newPositions(s string) *positions {
-	rs := []rune(s)
-	p := &positions{runes: rs, u16: make([]int, len(rs)+1)}
-	for i, r := range rs {
-		p.u16[i+1] = p.u16[i] + utf16.RuneLen(r)
+// positions converts between rune and UTF-16 offsets of one string.
+// When u16 is nil, every rune is BMP (1 UTF-16 unit) so rune index == UTF-16 offset.
+type positions struct {
+	runes  []rune
+	u16    []int // nil when all runes are BMP; otherwise u16[i] is UTF-16 offset of rune i
+	pooled *[]rune
+	ascii  bool
+}
+
+func newPositions(s string) positions {
+	bp := runeBufPool.Get().(*[]rune)
+	rs := (*bp)[:0]
+	ascii := isASCII(s)
+	hasAstral := false
+	if ascii {
+		if cap(rs) < len(s) {
+			rs = make([]rune, len(s))
+		} else {
+			rs = rs[:len(s)]
+		}
+		for i := 0; i < len(s); i++ {
+			rs[i] = rune(s[i])
+		}
+	} else {
+		for _, r := range s {
+			if r >= 0x10000 {
+				hasAstral = true
+			}
+			rs = append(rs, r)
+		}
+	}
+	*bp = rs
+	p := positions{runes: rs, pooled: bp, ascii: ascii}
+	if hasAstral {
+		u16 := make([]int, len(rs)+1)
+		for i, r := range rs {
+			u16[i+1] = u16[i] + utf16.RuneLen(r)
+		}
+		p.u16 = u16
 	}
 	return p
 }
 
+func (p *positions) slice(s string, lo, hi int) string {
+	if p.ascii {
+		return s[lo:hi]
+	}
+	return string(p.runes[lo:hi])
+}
+
+func (p *positions) release() {
+	if p.pooled != nil {
+		if cap(*p.pooled) <= 256*1024 {
+			*p.pooled = (*p.pooled)[:0]
+			runeBufPool.Put(p.pooled)
+		}
+		p.pooled = nil
+	}
+}
+
+func (p *positions) u16At(i int) int {
+	if p.u16 == nil {
+		return i
+	}
+	return p.u16[i]
+}
+
 func (p *positions) toRune(u int) int {
+	if p.u16 == nil {
+		if u < 0 {
+			return 0
+		}
+		if u > len(p.runes) {
+			return len(p.runes)
+		}
+		return u
+	}
 	for i, x := range p.u16 {
 		if x >= u {
 			return i
@@ -156,7 +290,7 @@ func (p *positions) toRune(u int) int {
 func (r *RegExp) match(s string, p *positions) *regexp2.Match {
 	start := 0
 	if r.global || r.sticky {
-		if r.LastIndex > float64(p.u16[len(p.runes)]) {
+		if r.LastIndex > float64(p.u16At(len(p.runes))) {
 			r.LastIndex = 0
 			return nil
 		}
@@ -170,13 +304,24 @@ func (r *RegExp) match(s string, p *positions) *regexp2.Match {
 		return nil
 	}
 	if r.global || r.sticky {
-		r.LastIndex = float64(p.u16[m.Index+m.Length])
+		r.LastIndex = float64(p.u16At(m.Index + m.Length))
 	}
 	return m
 }
 
 // Test is RegExp.prototype.test.
-func (r *RegExp) Test(s string) bool { return r.match(s, newPositions(s)) != nil }
+func (r *RegExp) Test(s string) bool {
+	if r.anchoredPrefix != "" && (!strings.HasPrefix(s, r.anchoredPrefix) || ((r.global || r.sticky) && r.LastIndex > 0)) {
+		if r.global || r.sticky {
+			r.LastIndex = 0
+		}
+		return false
+	}
+	p := newPositions(s)
+	ok := r.match(s, &p) != nil
+	p.release()
+	return ok
+}
 
 // MatchArray is the array exec and match return: the match and its groups,
 // with the index, input and named groups as properties.
@@ -192,7 +337,7 @@ func (m *MatchArray) arrayLen() int          { return len(m.Items) }
 func (m *MatchArray) arrayAt(i int) Value    { return m.Items[i] }
 
 func (r *RegExp) matchArray(m *regexp2.Match, s string, p *positions) *MatchArray {
-	out := &MatchArray{Index: float64(p.u16[m.Index]), Input: s, Groups: Undefined}
+	out := &MatchArray{Index: float64(p.u16At(m.Index)), Input: s, Groups: Undefined}
 	var named *Object
 	for i, g := range r.groups(m) {
 		var v Value = Undefined
@@ -215,18 +360,31 @@ func (r *RegExp) matchArray(m *regexp2.Match, s string, p *positions) *MatchArra
 
 // Exec is RegExp.prototype.exec: a MatchArray, or null.
 func (r *RegExp) Exec(s string) Value {
-	p := newPositions(s)
-	m := r.match(s, p)
-	if m == nil {
+	if r.anchoredPrefix != "" && (!strings.HasPrefix(s, r.anchoredPrefix) || ((r.global || r.sticky) && r.LastIndex > 0)) {
+		if r.global || r.sticky {
+			r.LastIndex = 0
+		}
 		return Null
 	}
-	return r.matchArray(m, s, p)
+	p := newPositions(s)
+	m := r.match(s, &p)
+	if m == nil {
+		p.release()
+		return Null
+	}
+	res := r.matchArray(m, s, &p)
+	p.release()
+	return res
 }
 
 // StrMatch is String.prototype.match with a RegExp.
 func StrMatch(s string, r *RegExp) Value {
 	if !r.global {
 		return r.Exec(s)
+	}
+	if r.anchoredPrefix != "" && !strings.HasPrefix(s, r.anchoredPrefix) {
+		r.LastIndex = 0
+		return Null
 	}
 	p := newPositions(s)
 	var all []Value
@@ -235,6 +393,7 @@ func StrMatch(s string, r *RegExp) Value {
 		all = append(all, m.String())
 		m, _ = r.re.FindNextMatch(m)
 	}
+	p.release()
 	r.LastIndex = 0
 	if len(all) == 0 {
 		return Null
@@ -252,7 +411,7 @@ func StrMatchAll(s string, r *RegExp) *Array[Value] {
 	start := p.toRune(int(r.LastIndex))
 	m, _ := r.re.FindRunesMatchStartingAt(p.runes, start)
 	for m != nil {
-		all = append(all, r.matchArray(m, s, p))
+		all = append(all, r.matchArray(m, s, &p))
 		if m.Length == 0 {
 			next := m.Index + 1
 			if next > len(p.runes) {
@@ -263,6 +422,7 @@ func StrMatchAll(s string, r *RegExp) *Array[Value] {
 			m, _ = r.re.FindNextMatch(m)
 		}
 	}
+	p.release()
 	if all == nil {
 		all = []Value{}
 	}
@@ -271,31 +431,50 @@ func StrMatchAll(s string, r *RegExp) *Array[Value] {
 
 // StrSearch is String.prototype.search.
 func StrSearch(s string, r *RegExp) float64 {
+	if r.anchoredPrefix != "" && !strings.HasPrefix(s, r.anchoredPrefix) {
+		return -1
+	}
 	p := newPositions(s)
 	m, _ := r.re.FindRunesMatchStartingAt(p.runes, 0)
 	if m == nil {
+		p.release()
 		return -1
 	}
-	return float64(p.u16[m.Index])
+	res := float64(p.u16At(m.Index))
+	p.release()
+	return res
 }
 
 // replaceAll visits the matches replace would replace: every match for a
 // global expression, else the first.
 func (r *RegExp) replace(s string, sub func(m *regexp2.Match, p *positions) string) string {
+	if r.anchoredPrefix != "" && !strings.HasPrefix(s, r.anchoredPrefix) {
+		if r.global {
+			r.LastIndex = 0
+		}
+		return s
+	}
 	p := newPositions(s)
+	defer p.release()
+	m, _ := r.re.FindRunesMatchStartingAt(p.runes, 0)
+	if m == nil {
+		if r.global {
+			r.LastIndex = 0
+		}
+		return s
+	}
 	var b strings.Builder
 	last := 0
-	m, _ := r.re.FindRunesMatchStartingAt(p.runes, 0)
 	for m != nil {
-		b.WriteString(string(p.runes[last:m.Index]))
-		b.WriteString(sub(m, p))
+		b.WriteString(p.slice(s, last, m.Index))
+		b.WriteString(sub(m, &p))
 		last = m.Index + m.Length
 		if !r.global {
 			break
 		}
 		m, _ = r.re.FindNextMatch(m)
 	}
-	b.WriteString(string(p.runes[last:]))
+	b.WriteString(p.slice(s, last, len(p.runes)))
 	if r.global {
 		r.LastIndex = 0
 	}
@@ -314,10 +493,45 @@ func StrReplaceRe(s string, r *RegExp, repl string) string {
 // f receives the match and the groups, with undefined for a group that did
 // not take part, then the UTF-16 offset of the match and the input.
 func StrReplaceReFunc(s string, r *RegExp, f func(groups []Value, offset float64, input string) string) string {
+	perUnit := r.matchesOneUnit()
 	return r.replace(s, func(m *regexp2.Match, p *positions) string {
 		a := r.matchArray(m, s, p)
+		if perUnit && len(a.Items) == 1 {
+			// Without the u flag JavaScript matches UTF-16 code units: a
+			// one-character pattern matches each half of an astral
+			// character on its own.
+			if u := unitsOf(ToString(a.Items[0])); len(u) == 2 {
+				return f([]Value{fromUnits(u[:1])}, a.Index, s) + f([]Value{fromUnits(u[1:])}, a.Index+1, s)
+			}
+		}
 		return f(a.Items, a.Index, s)
 	})
+}
+
+// matchesOneUnit reports a pattern that matches one character and has no u
+// flag (a character class or "."), which JavaScript applies to UTF-16 code
+// units.
+func (r *RegExp) matchesOneUnit() bool {
+	if strings.ContainsAny(r.Flags, "uv") {
+		return false
+	}
+	src := r.Source
+	if src == "." {
+		return true
+	}
+	if len(src) < 2 || src[0] != '[' || src[len(src)-1] != ']' {
+		return false
+	}
+	inner := src[1 : len(src)-1]
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '\\':
+			i++
+		case '[', ']':
+			return false // a nested or escaped-bracket form: not a plain class
+		}
+	}
+	return true
 }
 
 func expand(repl string, groups []*regexp2.Group, m *regexp2.Match, p *positions) string {
@@ -380,16 +594,23 @@ func expand(repl string, groups []*regexp2.Group, m *regexp2.Match, p *positions
 // StrSplitRe is String.prototype.split with a RegExp separator. Groups of
 // the separator are spliced into the result, as in JavaScript.
 func StrSplitRe(s string, r *RegExp) *Array[string] {
+	if r.anchoredPrefix != "" && !strings.HasPrefix(s, r.anchoredPrefix) {
+		return NewArray(s)
+	}
 	p := newPositions(s)
+	defer p.release()
 	if len(p.runes) == 0 {
 		if m, _ := r.re.FindRunesMatchStartingAt(p.runes, 0); m != nil {
 			return NewArray[string]()
 		}
 		return NewArray(s)
 	}
+	m, _ := r.re.FindRunesMatchStartingAt(p.runes, 0)
+	if m == nil {
+		return NewArray(s)
+	}
 	var out []string
 	last := 0
-	m, _ := r.re.FindRunesMatchStartingAt(p.runes, 0)
 	for m != nil {
 		if m.Length == 0 && (m.Index == last || m.Index >= len(p.runes)) {
 			if m.Index >= len(p.runes) {
@@ -397,12 +618,12 @@ func StrSplitRe(s string, r *RegExp) *Array[string] {
 			}
 			m, _ = r.re.FindRunesMatchStartingAt(p.runes, m.Index+1)
 			if m != nil && m.Length == 0 {
-				out = append(out, string(p.runes[last:m.Index]))
+				out = append(out, p.slice(s, last, m.Index))
 				last = m.Index
 			}
 			continue
 		}
-		out = append(out, string(p.runes[last:m.Index]))
+		out = append(out, p.slice(s, last, m.Index))
 		for _, g := range r.groups(m)[1:] {
 			if g != nil {
 				out = append(out, g.String())
@@ -413,7 +634,7 @@ func StrSplitRe(s string, r *RegExp) *Array[string] {
 		last = m.Index + m.Length
 		m, _ = r.re.FindNextMatch(m)
 	}
-	out = append(out, string(p.runes[last:]))
+	out = append(out, p.slice(s, last, len(p.runes)))
 	return NewArray(out...)
 }
 

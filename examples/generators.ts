@@ -117,3 +117,12 @@ async function main(): Promise<void> {
 }
 
 main();
+
+// A Map's keys() iterator typed as an IterableIterator and walked by for-of.
+interface ReadonlyColl<K> { keys(): IterableIterator<K>; readonly size: number }
+function firstKeyOver<K>(coll: ReadonlyColl<K>, pred: (k: K) => boolean): K | undefined {
+	const it = coll.keys();
+	for (const k of it) { if (pred(k)) return k; }
+	return undefined;
+}
+console.log("map-keys-iter", firstKeyOver(new Map([["a", 1], ["bb", 2], ["ccc", 3]]), k => k.length > 1), firstKeyOver(new Set([1, 2]), k => k > 5));

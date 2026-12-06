@@ -51,3 +51,7 @@ console.log(Array.from(new TextEncoder().encode(hi)).join(","), new TextEncoder(
 // Hangul shares the lead byte with surrogates in UTF-8 and is not one.
 const k = "한국어";
 console.log(copyUnits(k) === k, k.length, k.split("").join("-"));
+
+// A one-character pattern without the u flag replaces each surrogate half.
+const astral = "a\u{1F622}b\u{10FFFF}";
+console.log("per-unit-replace", astral.replace(/[^\u0000-\u007F]/g, ch => "\\u" + ch.charCodeAt(0).toString(16).toUpperCase()));

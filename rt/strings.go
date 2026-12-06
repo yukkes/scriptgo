@@ -2,7 +2,9 @@ package rt
 
 import (
 	"math"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unicode"
 	"unicode/utf16"
@@ -39,45 +41,154 @@ type strInfo struct {
 	p     *byte
 	n     int
 	ascii bool
-	u     []uint16 // UTF-16 units of a non-ASCII string, built on demand
+	n16   int                      // length in UTF-16 units
+	u     atomic.Pointer[[]uint16] // UTF-16 units of a non-ASCII string, built on demand
 }
 
-var strCache [4]atomic.Pointer[strInfo]
+// units is the string's UTF-16 units, built on first use.
+func (c *strInfo) units(s string) []uint16 {
+	if u := c.u.Load(); u != nil {
+		return *u
+	}
+	u := unitsOf(s)
+	c.u.Store(&u)
+	return u
+}
+
+var strCache [16]atomic.Pointer[strInfo]
 var strCacheNext atomic.Uint32
+
+// Large strings (source texts) also stay in a bounded 2-generation map:
+// a program working through many of them in turn would evict them from
+// strCache and rescan each one on every return. On each GC cycle, cur shifts
+// to prev and unused entries from prev are dropped so long-running programs
+// (like a TUI) do not retain old strings or their backing buffers forever.
+const (
+	strBigMin      = 4096
+	strBigMaxEntry = 8 << 20
+	strBigMaxBytes = 32 << 20
+)
+
+var strBig struct {
+	sync.Mutex
+	cur   map[strKey]*strInfo
+	prev  map[strKey]*strInfo
+	bytes int // total length of strings in cur
+	armed bool
+}
+
+type strKey struct {
+	p *byte
+	n int
+}
+
+func armStrBigSweep() {
+	sentinel := new(byte)
+	runtime.AddCleanup(sentinel, func(struct{}) {
+		strBig.Lock()
+		strBig.prev = strBig.cur
+		strBig.cur = nil
+		strBig.bytes = 0
+		keep := len(strBig.prev) > 0
+		strBig.armed = keep
+		strBig.Unlock()
+		if keep {
+			armStrBigSweep()
+		}
+	}, struct{}{})
+}
 
 func strInfoOf(s string) *strInfo {
 	p := unsafe.StringData(s)
 	for i := range strCache {
-		if c := strCache[i].Load(); c != nil && c.p == p && c.n == len(s) {
+		if c := strCache[i].Load(); c != nil && c.n == len(s) && c.p == p {
 			return c
 		}
 	}
-	c := &strInfo{p: p, n: len(s), ascii: scanASCII(s)}
-	if !c.ascii {
-		c.u = unitsOf(s)
+	big := len(s) >= strBigMin && len(s) <= strBigMaxEntry
+	if big {
+		key := strKey{p, len(s)}
+		strBig.Lock()
+		c := strBig.cur[key]
+		if c == nil && strBig.prev != nil {
+			if c = strBig.prev[key]; c != nil {
+				// Promote back to cur so active strings stay cached across GCs.
+				if strBig.cur == nil || len(strBig.cur) >= 512 || strBig.bytes+len(s) > strBigMaxBytes {
+					strBig.cur = map[strKey]*strInfo{}
+					strBig.bytes = 0
+				}
+				strBig.cur[key] = c
+				strBig.bytes += len(s)
+			}
+		}
+		strBig.Unlock()
+		if c != nil {
+			strCache[strCacheNext.Add(1)%uint32(len(strCache))].Store(c)
+			return c
+		}
+	}
+	c := newStrInfo(s, p)
+	if big {
+		key := strKey{p, len(s)}
+		strBig.Lock()
+		if strBig.cur == nil || len(strBig.cur) >= 512 || strBig.bytes+len(s) > strBigMaxBytes {
+			strBig.cur = map[strKey]*strInfo{}
+			strBig.bytes = 0
+		}
+		if _, existed := strBig.cur[key]; !existed {
+			strBig.cur[key] = c
+			strBig.bytes += len(s)
+		}
+		needArm := !strBig.armed
+		if needArm {
+			strBig.armed = true
+		}
+		strBig.Unlock()
+		if needArm {
+			armStrBigSweep()
+		}
 	}
 	strCache[strCacheNext.Add(1)%uint32(len(strCache))].Store(c)
 	return c
 }
 
-// StrLen is the length property of a string.
-func StrLen(s string) float64 {
-	if isASCII(s) {
-		return float64(len(s))
+func newStrInfo(s string, p *byte) *strInfo {
+	c := &strInfo{p: p, n: len(s), ascii: scanASCII(s)}
+	if c.ascii {
+		c.n16 = len(s)
+	} else {
+		c.n16 = unitCount(s)
 	}
+	return c
+}
+
+// unitCount is the length of s in UTF-16 units.
+func unitCount(s string) int {
 	n := 0
 	for i := 0; i < len(s); {
 		u, size := unitLen(s[i:])
 		n += u
 		i += size
 	}
-	return float64(n)
+	return n
+}
+
+// StrLen is the length property of a string.
+func StrLen(s string) float64 {
+	if len(s) >= strCacheMin {
+		// A long string's units are cached: no rescan per read.
+		return float64(strInfoOf(s).n16)
+	}
+	if scanASCII(s) {
+		return float64(len(s))
+	}
+	return float64(unitCount(s))
 }
 
 func units(s string) []uint16 {
 	if len(s) >= strCacheMin {
-		if c := strInfoOf(s); c.u != nil {
-			return c.u
+		if c := strInfoOf(s); !c.ascii {
+			return c.units(s)
 		}
 	}
 	return unitsOf(s)
@@ -227,21 +338,33 @@ func StrCharCodeAt(s string, i float64) float64 {
 
 // StrCodePointAt is String.prototype.codePointAt.
 func StrCodePointAt(s string, i float64) Value {
+	if isASCII(s) {
+		n := 0
+		if i == i { // NaN reads index 0
+			n = int(i)
+		}
+		if i < 0 || n >= len(s) {
+			return Undefined
+		}
+		return BoxNum(float64(s[n]))
+	}
 	u := units(s)
-	n := int(i)
-	if n < 0 || n >= len(u) {
+	n := 0
+	if i == i { // NaN reads index 0
+		n = int(i)
+	}
+	if i < 0 || n >= len(u) {
 		return Undefined
 	}
 	first := u[n]
 	if first >= 0xD800 && first <= 0xDBFF && n+1 < len(u) {
 		second := u[n+1]
 		if second >= 0xDC00 && second <= 0xDFFF {
-			return float64(utf16.DecodeRune(rune(first), rune(second)))
+			return BoxNum(float64(utf16.DecodeRune(rune(first), rune(second))))
 		}
 	}
-	return float64(first)
+	return BoxNum(float64(first))
 }
-
 
 // StrFromCharCode is String.fromCharCode.
 func StrFromCharCode(codes ...float64) string {
@@ -402,3 +525,139 @@ func StrReplaceFunc(s, pattern string, f func(groups []Value, offset float64, in
 }
 
 func nan() float64 { return ToNumber(Undefined) }
+
+// StrSubstr is String.prototype.substr(start, length).
+func StrSubstr(s string, start float64, length ...float64) string {
+	n := StrLen(s)
+	if start != start {
+		start = 0
+	}
+	start = math.Trunc(start)
+	if start < 0 {
+		start = math.Max(n+start, 0)
+	}
+	l := n - start
+	if len(length) > 0 {
+		l = length[0]
+		if l != l {
+			l = 0
+		}
+		l = math.Min(math.Max(math.Trunc(l), 0), n-start)
+	}
+	if start >= n || l <= 0 {
+		return ""
+	}
+	return StrSlice(s, start, start+l)
+}
+
+// strMethod is String.prototype's method name called on s, for dynamic
+// calls (CallMethod and string method values); false for a name it lacks.
+func strMethod(s, name string, args []Value) (Value, bool) {
+	num := func(i int) float64 { return ToNumber(argOr(args, i)) }
+	str := func(i int) string { return ToString(argOr(args, i)) }
+	// optNums are the numeric arguments from i on, up to the first
+	// undefined one (an undefined trailing argument is an absent one).
+	optNums := func(i int) []float64 {
+		var out []float64
+		for ; i < len(args) && !IsUndefined(args[i]); i++ {
+			out = append(out, ToNumber(args[i]))
+		}
+		return out
+	}
+	optStrs := func(i int) []string {
+		if i < len(args) && !IsUndefined(args[i]) {
+			return []string{ToString(args[i])}
+		}
+		return nil
+	}
+	switch name {
+	case "charCodeAt":
+		return StrCharCodeAt(s, num(0)), true
+	case "codePointAt":
+		return StrCodePointAt(s, num(0)), true
+	case "charAt":
+		return StrCharAt(s, num(0)), true
+	case "at":
+		n := StrLen(s)
+		i := num(0)
+		if i != i {
+			i = 0
+		}
+		i = math.Trunc(i)
+		if i < 0 {
+			i += n
+		}
+		if i < 0 || i >= n {
+			return Undefined, true
+		}
+		return StrCharAt(s, i), true
+	case "indexOf":
+		return StrIndexOf(s, str(0), optNums(1)...), true
+	case "lastIndexOf":
+		return StrLastIndexOf(s, str(0), optNums(1)...), true
+	case "substring":
+		return StrSubstring(s, num(0), optNums(1)...), true
+	case "substr":
+		return StrSubstr(s, num(0), optNums(1)...), true
+	case "slice":
+		return StrSlice(s, optNums(0)...), true
+	case "repeat":
+		return StrRepeat(s, num(0)), true
+	case "padStart":
+		return StrPadStart(s, num(0), optStrs(1)...), true
+	case "padEnd":
+		return StrPadEnd(s, num(0), optStrs(1)...), true
+	case "localeCompare":
+		return StrLocaleCompare(s, str(0)), true
+	case "normalize":
+		return StrNormalize(s, optStrs(0)...), true
+	case "concat":
+		var b strings.Builder
+		b.WriteString(s)
+		for i := range args {
+			b.WriteString(ToString(args[i]))
+		}
+		return b.String(), true
+	case "includes":
+		return StrIndexOf(s, str(0), optNums(1)...) >= 0, true
+	case "startsWith":
+		if p := optNums(1); len(p) > 0 {
+			return strings.HasPrefix(StrSlice(s, p[0]), str(0)), true
+		}
+		return strings.HasPrefix(s, str(0)), true
+	case "endsWith":
+		if p := optNums(1); len(p) > 0 {
+			return strings.HasSuffix(StrSlice(s, 0, p[0]), str(0)), true
+		}
+		return strings.HasSuffix(s, str(0)), true
+	case "toLowerCase", "toLocaleLowerCase":
+		return strings.ToLower(s), true
+	case "toUpperCase", "toLocaleUpperCase":
+		return strings.ToUpper(s), true
+	case "trim":
+		return StrTrim(s), true
+	case "trimStart":
+		return StrTrimStart(s), true
+	case "trimEnd":
+		return StrTrimEnd(s), true
+	case "isWellFormed":
+		return StrIsWellFormed(s), true
+	case "toWellFormed":
+		return StrToWellFormed(s), true
+	case "toString", "valueOf":
+		return s, true
+	case "match", "search", "matchAll":
+		re, ok := argOr(args, 0).(*RegExp)
+		if !ok {
+			return nil, false
+		}
+		switch name {
+		case "match":
+			return StrMatch(s, re), true
+		case "search":
+			return StrSearch(s, re), true
+		}
+		return StrMatchAll(s, re), true
+	}
+	return nil, false
+}

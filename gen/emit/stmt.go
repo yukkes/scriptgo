@@ -1,6 +1,7 @@
 package emit
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -61,15 +62,19 @@ func (e *Emitter) statement(n *ast.Node) {
 		e.leaveLoop(true)
 		e.line("}")
 	case n.Kind == ast.KindBreakStatement:
-		if n.AsBreakStatement().Label != nil {
-			e.fail(n, "labeled break")
+		if l := n.AsBreakStatement().Label; l != nil {
+			e.labeledJump(n, l.Text(), false)
+			break
 		}
 		e.emitBreak()
 	case n.Kind == ast.KindContinueStatement:
-		if n.AsContinueStatement().Label != nil {
-			e.fail(n, "labeled continue")
+		if l := n.AsContinueStatement().Label; l != nil {
+			e.labeledJump(n, l.Text(), true)
+			break
 		}
 		e.emitContinue()
+	case n.Kind == ast.KindLabeledStatement:
+		e.labeledStatement(n)
 	case ast.IsThrowStatement(n):
 		// A thrown class instance is read dynamically where it is caught.
 		e.line("rt.Throw(%s)", e.coerce(e.expr(n.Expression()), Dyn, n.Expression()))
@@ -78,10 +83,14 @@ func (e *Emitter) statement(n *ast.Node) {
 	case ast.IsSwitchStatement(n):
 		e.switchStatement(n)
 	case ast.IsFunctionDeclaration(n):
-		e.localFunction(n)
+		if !e.hoistedFuncs[n] {
+			e.localFunction(n)
+		}
 	case ast.IsClassDeclaration(n):
 		e.localClassDeclaration(n)
-	case n.Kind == ast.KindEmptyStatement, ast.IsInterfaceDeclaration(n), ast.IsTypeAliasDeclaration(n):
+	case n.Kind == ast.KindEmptyStatement, n.Kind == ast.KindDebuggerStatement, ast.IsInterfaceDeclaration(n), ast.IsTypeAliasDeclaration(n):
+	case ast.IsEnumDeclaration(n):
+		e.enumDeclaration(n)
 	case n.Kind == ast.KindModuleDeclaration:
 		if isInstantiatedModule(n) {
 			e.fail(n, "namespace with runtime values")
@@ -112,12 +121,13 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 		}
 		sig := e.signature(s)
 		e.m.eraseTypeParams = savedErase
-		e.line("var %s func(%s)%s", GoName(s.Name().Text()), strings.Join(sig.types, ", "), retSuffix(sig.ret))
+		e.line("var %s func(%s)%s", e.localFuncName(s), strings.Join(sig.types, ", "), retSuffix(sig.ret))
 		if e.unused(s.Name()) {
-			e.line("_ = %s", GoName(s.Name().Text()))
+			e.line("_ = %s", e.localFuncName(s))
 		}
 		e.predeclared[s] = true
 	}
+	early := e.earlyLocalFunctions(stmts)
 	// Index all block-local variable declarations by symbol and declaration order.
 	declPos := map[*ast.Symbol]int{}
 	declNode := map[*ast.Symbol]*ast.Node{}
@@ -162,7 +172,7 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 		var walk func(n *ast.Node) bool
 		walk = func(n *ast.Node) bool {
 			if ast.IsIdentifier(n) {
-				if sym := e.c.GetSymbolAtLocation(n); sym != nil {
+				if sym := e.valueSymbolAt(n); sym != nil {
 					if dp, ok := declPos[sym]; ok && dp >= minPos {
 						forwardUsed[declNode[sym]] = true
 					}
@@ -173,6 +183,12 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 		walk(root)
 	}
 	for idx, s := range stmts {
+		if early[s] {
+			// Written at the top of the block: every block variable it
+			// reads is declared before it.
+			markFrom(s, 0)
+			continue
+		}
 		if !ast.IsVariableStatement(s) {
 			markFrom(s, stmtPos[idx]+1)
 			continue
@@ -230,6 +246,103 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 			e.predeclared[d] = true
 		}
 	}
+	for _, s := range stmts {
+		if early[s] {
+			e.localFunction(s)
+			e.hoistedFuncs[s] = true
+		}
+	}
+}
+
+// valueSymbolAt is the symbol of the value an identifier reads: for a
+// shorthand property ({ x }), the variable x rather than the property.
+func (e *Emitter) valueSymbolAt(n *ast.Node) *ast.Symbol {
+	if p := n.Parent; p != nil && ast.IsShorthandPropertyAssignment(p) && p.Name() == n {
+		if vs := e.c.GetShorthandAssignmentValueSymbol(p); vs != nil {
+			return vs
+		}
+	}
+	return e.c.GetSymbolAtLocation(n)
+}
+
+// earlyLocalFunctions are the block's local function declarations that code
+// before them may call (a reference in an earlier statement, or in another
+// such function): JS hoists a function declaration whole, so these are
+// assigned at the top of the block rather than where they are written.
+func (e *Emitter) earlyLocalFunctions(stmts []*ast.Node) map[*ast.Node]bool {
+	fnAt := map[*ast.Symbol]int{}
+	for i, s := range stmts {
+		if !ast.IsFunctionDeclaration(s) || s.Body() == nil || s.Name() == nil {
+			continue
+		}
+		if sym := e.c.GetSymbolAtLocation(s.Name()); sym != nil && !e.topLevel[sym] {
+			fnAt[sym] = i
+		}
+	}
+	if len(fnAt) == 0 {
+		return nil
+	}
+	// direct[f] are the local functions f's body refers to.
+	direct := map[*ast.Node][]*ast.Node{}
+	refsOf := func(root *ast.Node) []*ast.Node {
+		var out []*ast.Node
+		var walk func(n *ast.Node) bool
+		walk = func(n *ast.Node) bool {
+			if ast.IsIdentifier(n) {
+				if sym := e.valueSymbolAt(n); sym != nil {
+					if j, ok := fnAt[sym]; ok {
+						out = append(out, stmts[j])
+					}
+				}
+			}
+			return n.ForEachChild(walk)
+		}
+		walk(root)
+		return out
+	}
+	index := map[*ast.Node]int{}
+	for _, j := range fnAt {
+		direct[stmts[j]] = refsOf(stmts[j].Body())
+		index[stmts[j]] = j
+	}
+	early := map[*ast.Node]bool{}
+	for i, s := range stmts {
+		if ast.IsFunctionDeclaration(s) {
+			continue
+		}
+		// Statement i may call any function it reaches; one written
+		// after i (or reached through an early one) must be assigned first.
+		seen := map[*ast.Node]bool{}
+		queue := refsOf(s)
+		for len(queue) > 0 {
+			f := queue[0]
+			queue = queue[1:]
+			if seen[f] {
+				continue
+			}
+			seen[f] = true
+			if index[f] > i {
+				early[f] = true
+			}
+			queue = append(queue, direct[f]...)
+		}
+	}
+	// Functions reached from an early one run before their place too.
+	var queue []*ast.Node
+	for f := range early {
+		queue = append(queue, f)
+	}
+	for len(queue) > 0 {
+		f := queue[0]
+		queue = queue[1:]
+		for _, g := range direct[f] {
+			if !early[g] {
+				early[g] = true
+				queue = append(queue, g)
+			}
+		}
+	}
+	return early
 }
 
 func (e *Emitter) block(n *ast.Node) {
@@ -252,8 +365,30 @@ func (e *Emitter) body(n *ast.Node) {
 	e.indent--
 }
 
+func isDirectFuncBodyStmt(n *ast.Node) bool {
+	if n == nil || n.Parent == nil || !ast.IsBlock(n.Parent) {
+		return false
+	}
+	gp := n.Parent.Parent
+	if gp == nil {
+		return false
+	}
+	switch gp.Kind {
+	case ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindArrowFunction,
+		ast.KindMethodDeclaration, ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor:
+		return true
+	}
+	return false
+}
+
 func (e *Emitter) variableStatement(n *ast.Node) {
-	for _, d := range n.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+	declList := n.AsVariableStatement().DeclarationList
+	isUsing := declList.Flags&ast.NodeFlagsUsing != 0
+	isAwaitUsing := declList.Flags&ast.NodeFlagsBlockScoped == ast.NodeFlagsAwaitUsing
+	if isUsing && !isDirectFuncBodyStmt(n) {
+		e.fail(n, "using declaration outside function body")
+	}
+	for _, d := range declList.AsVariableDeclarationList().Declarations.Nodes {
 		if ast.IsBindingPattern(d.Name()) {
 			if d.Initializer() == nil {
 				e.fail(d, "destructuring declaration without an initializer")
@@ -319,7 +454,13 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 		} else if e.predeclared[d] && t == Dyn {
 			e.line("%s = rt.Undefined", name)
 		}
-		if !top && e.unused(d.Name()) {
+		if isUsing {
+			if isAwaitUsing {
+				e.line("defer rt.AsyncDispose(%s)", name)
+			} else {
+				e.line("defer rt.Dispose(%s)", name)
+			}
+		} else if !top && e.unused(d.Name()) {
 			e.line("_ = %s", name)
 		}
 	}
@@ -385,7 +526,7 @@ func (e *Emitter) localFunction(n *ast.Node) {
 		defer func() { e.m.eraseTypeParams = savedErase }()
 	}
 	sig := e.signature(n)
-	name := GoName(n.Name().Text())
+	name := e.localFuncName(n)
 	if !e.predeclared[n] {
 		e.line("var %s func(%s)%s", name, strings.Join(sig.types, ", "), retSuffix(sig.ret))
 	}
@@ -482,6 +623,9 @@ func (e *Emitter) forStatement(n *ast.Node) {
 	wrapped := false
 	if fs.Initializer != nil {
 		if ast.IsVariableDeclarationList(fs.Initializer) {
+			if fs.Initializer.Flags&ast.NodeFlagsUsing != 0 {
+				e.fail(fs.Initializer, "using declaration")
+			}
 			decls := fs.Initializer.AsVariableDeclarationList().Declarations.Nodes
 			if len(decls) == 1 && ast.IsIdentifier(decls[0].Name()) && decls[0].Initializer() != nil {
 				d := decls[0]
@@ -625,6 +769,9 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 	fo := n.AsForInOrOfStatement()
 	if !ast.IsVariableDeclarationList(fo.Initializer) || len(fo.Initializer.AsVariableDeclarationList().Declarations.Nodes) != 1 {
 		e.fail(n, "for-of target")
+	}
+	if fo.Initializer.Flags&ast.NodeFlagsUsing != 0 {
+		e.fail(fo.Initializer, "using declaration")
 	}
 	target := fo.Initializer.AsVariableDeclarationList().Declarations.Nodes[0].Name()
 	iterable := e.typeOf(fo.Expression)
@@ -1208,7 +1355,16 @@ func (e *Emitter) tryStatement(n *ast.Node) {
 func (e *Emitter) switchStatement(n *ast.Node) {
 	ss := n.AsSwitchStatement()
 	subject := e.expr(ss.Expression)
-	e.line("switch %s {", subject.c)
+	// Go cannot switch on a function (or type parameter) value: compare by
+	// identity (===) in a tagless switch.
+	tagless := hasPrefix(subject.t, "func(") || e.m.inScopeTP[subject.t]
+	sv := ""
+	if tagless {
+		sv = e.fresh("sw")
+		e.line("switch %s := %s; {", sv, subject.c)
+	} else {
+		e.line("switch %s {", subject.c)
+	}
 	e.enterLoop(false)
 	var pending []string
 	clauses := ss.CaseBlock.AsCaseBlock().Clauses.Nodes
@@ -1216,7 +1372,11 @@ func (e *Emitter) switchStatement(n *ast.Node) {
 		isDefault := clause.Kind == ast.KindDefaultClause
 		cl := clause.AsCaseOrDefaultClause()
 		if !isDefault {
-			pending = append(pending, e.coerce(e.expr(cl.Expression), subject.t, cl.Expression))
+			c := e.coerce(e.expr(cl.Expression), subject.t, cl.Expression)
+			if tagless {
+				c = "rt.StrictEquals(" + sv + ", " + c + ")"
+			}
+			pending = append(pending, c)
 		}
 		stmts := cl.Statements.Nodes
 		if len(stmts) == 0 {
@@ -1227,12 +1387,15 @@ func (e *Emitter) switchStatement(n *ast.Node) {
 		}
 		last := stmts[len(stmts)-1]
 		ends := stmtEndsCase(last)
-		if last.Kind == ast.KindBreakStatement {
+		if last.Kind == ast.KindBreakStatement && last.AsBreakStatement().Label == nil {
 			stmts = stmts[:len(stmts)-1]
 		}
 		switch {
 		case isDefault && len(pending) > 0:
-			e.fail(clause, "case grouped with default")
+			// case a: default: ... — the cases fall through into default.
+			e.line("case %s:", strings.Join(pending, ", "))
+			e.line("\tfallthrough")
+			e.line("default:")
 		case isDefault:
 			e.line("default:")
 		default:
@@ -1241,7 +1404,7 @@ func (e *Emitter) switchStatement(n *ast.Node) {
 		pending = nil
 		e.indent++
 		for _, s := range stmts {
-			if s.Kind == ast.KindBreakStatement {
+			if s.Kind == ast.KindBreakStatement && s.AsBreakStatement().Label == nil {
 				e.fail(s, "break inside case")
 			}
 			e.statement(s)
@@ -1347,11 +1510,18 @@ func (e *Emitter) assignment(x *ast.Node) string {
 		obj := be.Left.Expression()
 		if st := e.plan.structOf(e.goTypeOf(obj)); st != nil {
 			name := be.Left.Name().Text()
+			ctorThis := obj.Kind == ast.KindThisKeyword && inPlainFunction(x)
+			if ctorThis {
+				// A constructor function's this.x = ...: the order every
+				// object it builds gets its properties in.
+				st.noteCtorAssign(name)
+			}
 			st.noteAssign(name)
 			// Adding an optional property puts it after those the object
 			// has (rt/keys.go). The object is read twice, so only a plain
-			// reference.
-			if f, ok := st.fieldMap[name]; ok && f.optional && isPlainRef(obj) {
+			// reference. A constructor function's this records required
+			// properties too: new builds it from no properties.
+			if f, ok := st.fieldMap[name]; ok && (f.optional || ctorThis) && isPlainRef(obj) {
 				if ox := e.expr(obj); ox.t == "*"+st.name {
 					touch = "rt.KeyTouch(" + ox.c + ", " + strconv.Quote(name) + "); "
 				}
@@ -1498,10 +1668,18 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 		// The variable keeps its declared Go type whatever narrowing says.
 		return name + " = " + e.withStoreT(e.expr(target).t, value)(name)
 	case ast.IsPropertyAccessExpression(target):
+		// NS.x = v on a flattened namespace's variable.
+		if x, ok := e.namespaceMember(target); ok {
+			return x.c + " = " + e.withStoreT(x.t, value)(x.c)
+		}
 		if ast.IsIdentifier(target.Expression()) {
 			if s := e.c.GetSymbolAtLocation(target.Expression()); s != nil && s.Flags&ast.SymbolFlagsClass != 0 && !e.isLib(s) {
 				if cls := e.plan.className(s); cls != "" {
-					f := cls + "_" + e.plan.memberGoName(target.Name().Text())
+					memberName := e.plan.memberGoName(target.Name().Text())
+					if ast.IsPrivateIdentifier(target.Name()) {
+						memberName = privateGoName(target.Name().Text())
+					}
+					f := cls + "_" + memberName
 					return f + " = " + value(f)
 				}
 			}
@@ -1519,11 +1697,22 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 		}
 		if st := e.plan.structOf(obj.t); st != nil {
 			if f, ok := st.fieldMap[prop]; ok {
+				if f.keepsUndefined {
+					return e.storePropOnce(obj.c, func(o string) (string, string) {
+						ref := o + "." + f.goName
+						return ref + " = rt.OrUndefined(", ref
+					}, ")", e.withStoreT(f.typ, value))
+				}
 				return e.storePropOnce(obj.c, func(o string) (string, string) {
 					ref := o + "." + f.goName
 					return ref + " = ", ref
 				}, "", e.withStoreT(f.typ, value))
 			}
+			// A member the struct does not declare (one a sub-interface of
+			// its family adds): held dynamically.
+			return e.storePropOnce(obj.c, func(o string) (string, string) {
+				return "rt.SetProp(" + o + ", " + strconv.Quote(prop) + ", ", "rt.GetProp(" + o + ", " + strconv.Quote(prop) + ")"
+			}, ")", e.withStoreT(Dyn, value))
 		}
 		if obj.t == "*node_url.URL" {
 			// A URL property setter updates href and the other parts.
@@ -1610,7 +1799,7 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 				}, ")", e.withStoreT(Dyn, value))
 			}
 		}
-		if obj.t == Dyn || e.plan.unionOf(obj.t) != nil || e.isTypeParamName(obj.t) {
+		if obj.t == Dyn || e.plan.unionOf(obj.t) != nil || e.isTypeParamName(obj.t) || hasPrefix(obj.t, "*rt.Array[") {
 			return e.storePropOnce(obj.c, func(o string) (string, string) {
 				return "rt.SetProp(" + o + ", " + strconv.Quote(prop) + ", ", "rt.GetProp(" + o + ", " + strconv.Quote(prop) + ")"
 			}, ")", e.withStoreT(Dyn, value))
@@ -1639,7 +1828,7 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 				return o + ".Set(" + k + ", ", o + ".At(" + k + ")"
 			}, ")", value)
 		}
-		if obj.t == Dyn || e.plan.structOf(obj.t) != nil || isClassPointer(obj.t) || isClassInterface(obj.t) {
+		if obj.t == Dyn || e.plan.structOf(obj.t) != nil || isClassPointer(obj.t) || isClassInterface(obj.t) || e.isTypeParamName(obj.t) || e.plan.unionOf(obj.t) != nil {
 			arg := target.AsElementAccessExpression().ArgumentExpression
 			key := e.coerce(e.expr(arg), Dyn, arg)
 			return e.storeElemOnce(obj.c, key, func(o, k string) (string, string) {
@@ -1818,6 +2007,14 @@ func tryJumps(ts *ast.TryStatement) (hasRet, hasBreak, hasCont bool) {
 }
 
 func (e *Emitter) isTopLevelStatement(n *ast.Node) bool {
+	if n.Parent != nil && n.Parent.Kind == ast.KindModuleBlock {
+		// A statement of a flattened namespace: its names are top level.
+		ns := n.Parent.Parent
+		for ns != nil && ns.Parent != nil && ns.Parent.Kind == ast.KindModuleDeclaration {
+			ns = ns.Parent
+		}
+		return ns != nil && isFlatNamespaceDecl(ns) && !namespaceMerged(ns) && e.isTopLevelStatement(ns)
+	}
 	return n.Parent != nil && ast.IsSourceFile(n.Parent)
 }
 
@@ -2097,6 +2294,12 @@ func (e *Emitter) assignLoweredTo(target, t string, x *ast.Node, declared bool) 
 		}
 		keep := e.coerce(expr{c: lp.keep, t: lp.t}, t, x)
 		right := e.coerce(expr{c: lp.right, t: lp.t}, t, x)
+		if lp.zeroRight && containsGoIdent(goStringLits.ReplaceAllString(strings.Join(lp.heads, " ")+" "+keep, `""`), target) {
+			// The chain reads the target (x = x?.next): storing its
+			// undefined first would lose it.
+			e.line("%s = %s", target, e.coerce(v, t, x))
+			return
+		}
 		if lp.zeroRight {
 			// The chain's undefined first, then the value where it is there.
 			if !declared || t == Dyn || right != zeroOf(t) {
@@ -2182,4 +2385,77 @@ func (e *Emitter) ifHeads(heads []string, body func()) {
 		e.indent--
 		e.line("}")
 	}
+}
+
+// localFuncName is the Go name of a function declared in a function body:
+// its own name, unless that is the Go name of a top-level declaration the
+// enclosing function refers to (through another name, e.g. an import
+// alias), which the local would shadow; then it is suffixed.
+func (e *Emitter) localFuncName(fn *ast.Node) string {
+	name := GoName(fn.Name().Text())
+	if v, ok := e.plan.localRenames[fn]; ok {
+		return v
+	}
+	if e.plan.localRenames == nil {
+		e.plan.localRenames = map[*ast.Node]string{}
+	}
+	result := name
+	container := fn.Parent
+	for container != nil && !ast.IsFunctionLike(container) && !ast.IsSourceFile(container) {
+		container = container.Parent
+	}
+	if container != nil && !ast.IsSourceFile(container) && e.topNamesReferenced(container)[name] {
+		result = name + "_local"
+	}
+	e.plan.localRenames[fn] = result
+	return result
+}
+
+// topNamesReferenced is the set of Go names of top-level declarations that
+// identifiers in function container refer to (cached per container).
+func (e *Emitter) topNamesReferenced(container *ast.Node) map[string]bool {
+	if m, ok := e.plan.topRefs[container]; ok {
+		return m
+	}
+	if e.plan.topRefs == nil {
+		e.plan.topRefs = map[*ast.Node]map[string]bool{}
+	}
+	m := map[string]bool{}
+	var walk func(n *ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if ast.IsIdentifier(n) {
+			if s := e.c.GetSymbolAtLocation(n); s != nil {
+				if d := e.plan.declarationOf(s); d != nil {
+					if top := e.plan.nameOf(d); top != "" {
+						m[top] = true
+					}
+				}
+			}
+		}
+		return n.ForEachChild(walk)
+	}
+	container.ForEachChild(walk)
+	e.plan.topRefs[container] = m
+	return m
+}
+
+// goStringLits matches Go string literals (to look for identifiers outside them).
+var goStringLits = regexp.MustCompile("\"(?:[^\"\\\\]|\\\\.)*\"|`[^`]*`")
+
+// inPlainFunction reports whether n is in a function declaration or
+// expression (not an arrow function, method or class member), where this is
+// the function's own receiver.
+func inPlainFunction(n *ast.Node) bool {
+	for p := n.Parent; p != nil; p = p.Parent {
+		switch p.Kind {
+		case ast.KindArrowFunction:
+			continue
+		case ast.KindFunctionDeclaration, ast.KindFunctionExpression:
+			return true
+		case ast.KindMethodDeclaration, ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor,
+			ast.KindClassDeclaration, ast.KindClassExpression, ast.KindPropertyDeclaration, ast.KindClassStaticBlockDeclaration, ast.KindSourceFile:
+			return false
+		}
+	}
+	return false
 }

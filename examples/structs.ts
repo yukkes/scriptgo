@@ -73,3 +73,65 @@ while (cur !== undefined) {
   cur = cur.next;
 }
 console.log("list", vals.join("->"));
+
+// A static field initialized from module state defined before the class.
+const versionPattern = /^(\d+)\.(\d+)$/;
+class Ver {
+	static readonly zero = Ver.parse("0.0");
+	static count = 0;
+	constructor(readonly major: number, readonly minor: number) { Ver.count++; }
+	static parse(s: string): Ver {
+		const m = versionPattern.exec(s)!;
+		return new Ver(+m[1], +m[2]);
+	}
+}
+console.log("static-init-order", Ver.zero.major, Ver.zero.minor, Ver.count);
+
+// A type alias naming a generic interface's instantiation is that interface:
+// a value passed between the two names stays one object.
+interface PrivEnv<TData, TEntry> { data: TData; identifiers?: Map<string, TEntry> }
+interface PrivInfo { kind: string }
+type ClassPrivEnv = PrivEnv<{ className: string }, PrivInfo>;
+let currentEnv: PrivEnv<{ className: string }, PrivInfo> | undefined;
+function getEnv(): ClassPrivEnv { currentEnv ??= { data: { className: "C" } }; return currentEnv; }
+function setPriv<D, E>(env: PrivEnv<D, E>, name: string, entry: E) { env.identifiers ??= new Map(); env.identifiers.set(name, entry); }
+setPriv(getEnv(), "#x", { kind: "field" });
+console.log("alias-of-interface", currentEnv?.identifiers?.get("#x")?.kind, getEnv() === currentEnv);
+
+// A variable typed with an object type literal, initialized from a named
+// object with more fields: the same object, so writes reach the caller.
+interface ErrorBox { errors?: string[]; skipLogging?: boolean }
+function check(ok: boolean, box?: ErrorBox): boolean {
+	const out: { errors?: string[] } = box || {};
+	if (!ok) (out.errors ||= []).push("not ok");
+	return ok;
+}
+const errBox: ErrorBox = { skipLogging: true };
+check(false, errBox);
+check(true);
+console.log("literal-typed-view", JSON.stringify(errBox));
+
+// { ...ctx, member: v } copies ctx with its added properties.
+interface BuildCtx { depth: number; scope?: string }
+let buildCtx: BuildCtx = { depth: 1 };
+(buildCtx as any).remapped = new Map<number, string>([[1, "a"]]);
+function inScope(scope: string) {
+	const old = buildCtx;
+	const sub = { ...buildCtx, scope };
+	buildCtx = sub;
+	const seen = ((buildCtx as any).remapped as Map<number, string>).get(1);
+	buildCtx = old;
+	return [seen, sub.scope, sub.depth];
+}
+console.log("spread-copy", JSON.stringify(inScope("ns")), buildCtx.scope);
+
+// An all-optional parameter type literal is a view of the interface callers
+// pass: what the callee writes into it reaches the caller's object.
+interface OutputSink { notes?: string[]; quiet?: boolean }
+function reportInto(msg: string, out?: { notes?: string[] }) {
+    if (out) (out.notes || (out.notes = [])).push(msg);
+}
+const sink: OutputSink = { quiet: true };
+reportInto("first", sink);
+reportInto("second", sink);
+console.log("out-param", sink.notes?.join(","), sink.quiet);

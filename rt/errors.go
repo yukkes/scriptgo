@@ -22,6 +22,7 @@ func (t *Thrown) Error() string {
 
 // Throw is the throw statement.
 func Throw(v Value) {
+	pendingThis = nil
 	if traceThrows {
 		ErrorLog("scriptgo: throw " + Inspect(v) + "\n" + string(debug.Stack()))
 	}

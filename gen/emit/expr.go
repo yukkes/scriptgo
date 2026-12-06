@@ -74,6 +74,11 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 			// of the class made from it (rt.AsClass) unless it is one.
 			return expr{c: "rt.AsClass[" + want + ", *" + strings.TrimSuffix(want, "Like") + "](" + inner.c + ")", t: want}
 		}
+		if inner.t == Dyn && want == "string" && (ast.IsNonNullExpression(n) || ast.IsAsExpression(n) || ast.IsTypeAssertion(n)) {
+			// A value asserted to be a string that is missing stays falsy
+			// ("" where ToString would make it "undefined").
+			return expr{c: "rt.AsString(" + inner.c + ")", t: want}
+		}
 		if inner.t == Dyn && want != "" && want != Dyn {
 			return expr{c: e.coerce(inner, want, n), t: want}
 		}
@@ -273,6 +278,12 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			s = vs
 		}
 	}
+	if s != nil && s.Flags&ast.SymbolFlagsEnumMember != 0 {
+		// A member named inside its enum's initializers (B = A << 1).
+		if x, ok := e.enumMemberValue(s); ok {
+			return x
+		}
+	}
 	if ref, ok := e.plan.boundSyms[s]; ok {
 		e.useAlias(ref.spec.Alias, ref.spec.Package)
 		if ref.spec.ModuleObject && (ref.isNamespace ||
@@ -361,6 +372,21 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		}
 		return expr{c: strconv.Quote(e.sf.FileName()), t: "string"}
 	}
+	if n.Text() == "require" && e.providedGlobal(s) {
+		// Node's require used as a value (typeof require): a function.
+		e.useAlias("node_module", "scriptgo/rt/node/module")
+		return expr{c: "rt.Value(func(id rt.Value) rt.Value { return node_module.CreateRequire(\"\").Call(id) })", t: Dyn}
+	}
+	if e.providedGlobal(s) {
+		switch n.Text() {
+		case "setTimeout", "setInterval":
+			// A timer global used as a value: fn and an optional delay.
+			fn := map[string]string{"setTimeout": "rt.SetTimeout", "setInterval": "rt.SetInterval"}[n.Text()]
+			return expr{c: "rt.Value(func(args ...rt.Value) rt.Value { f := rt.ArgAt(args, 0); var d []float64; if len(args) > 1 { d = append(d, rt.ToNumber(args[1])) }; extra := append([]rt.Value(nil), args[min(2, len(args)):]...); return " + fn + "(func() { rt.CallDynamic(f, extra...) }, d...) })", t: Dyn}
+		case "clearTimeout", "clearInterval":
+			return expr{c: "rt.Value(func(args ...rt.Value) rt.Value { if id, ok := rt.ArgAt(args, 0).(float64); ok { rt.ClearTimeout(id) }; return rt.Undefined })", t: Dyn}
+		}
+	}
 	if n.Text() == "Reflect" && e.isLib(s) {
 		return expr{c: "rt.Reflect", t: Dyn}
 	}
@@ -405,19 +431,35 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 	if d := e.plan.declarationOf(s); d != nil {
 		if top := e.plan.nameOf(d); top != "" {
 			name = top
+		} else if ast.IsFunctionDeclaration(d) {
+			name = e.localFuncName(d)
 		} else if e.plan.external(d) {
 			e.fail(n, "value from a package or Node module")
 		}
+		if x, ok := e.thisFuncValue(n, d, name); ok {
+			return x
+		}
+		if d.Kind == ast.KindModuleDeclaration && s.Flags&ast.SymbolFlagsFunction == 0 && flatNamespaceOf(s) != nil {
+			// A flattened namespace used as a value: an object of its exports.
+			return expr{c: e.namespaceValue(s), t: Dyn}
+		}
 	}
 	if d := e.plan.declarationOf(s); d != nil {
+		if ft, ok := e.optParamFuncType(d); ok && ft != t && !(n.Parent != nil && ast.IsCallExpression(n.Parent) && ast.SkipParentheses(n.Parent.Expression()) == n) {
+			// A function whose defaulted parameters arrive as rt.Opt: its Go
+			// type, which the use converts.
+			return expr{c: name, t: ft}
+		}
 		if (ast.IsVariableDeclaration(d) || ast.IsParameterDeclaration(d) || ast.IsBindingElement(d)) && ast.IsIdentifier(d.Name()) {
 			// The Go variable keeps its declared type; narrowing does not change it.
 			declT := e.m.goType(e.c.GetTypeAtLocation(d.Name()))
 			if ov, ok := e.paramTypeOverride[d]; ok {
 				declT = ov
 			}
-			if isProxyVariable(d) || e.castWriteLocal(d) {
+			if isProxyVariable(d) || e.castWriteLocal(d) || e.isLibProtoMethodInit(d) {
 				declT = Dyn
+			} else if vt := e.initStructView(d); vt != "" {
+				declT = vt
 			}
 			if e.typeofTestedDynRead(d) {
 				// Whatever the data holds, wherever it is read.
@@ -450,6 +492,23 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		}
 		if ast.IsFunctionDeclaration(d) {
 			t = e.m.goType(e.c.GetTypeOfSymbolAtLocation(s, n))
+			if impl := overloadImpl(s); impl != nil && !e.topLevel[s] &&
+				!(n.Parent != nil && ast.IsCallExpression(n.Parent) && ast.SkipParentheses(n.Parent.Expression()) == n) {
+				// An overloaded local function is a Go variable of its
+				// implementation's signature, not of its first overload's.
+				savedErase := e.m.eraseTypeParams
+				if len(impl.TypeParameters()) > 0 {
+					e.m.eraseTypeParams = true
+				}
+				sig := e.signature(impl)
+				e.m.eraseTypeParams = savedErase
+				if strings.HasPrefix(t, "func(") {
+					t = "func(" + strings.Join(sig.types, ", ") + ")" + retSuffix(sig.ret)
+				}
+			}
+		}
+		if ast.IsEnumDeclaration(d) {
+			t = Dyn
 		}
 		// A class used as a value (stored, passed): its constructor (or static spy object).
 		if ast.IsClassDeclaration(d) && e.plan.classes[d] != "" {
@@ -521,6 +580,15 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 		root = root.Expression()
 	}
 	object := root.Expression()
+	if root == n && ast.IsCallExpression(n) && e.builtinMethodExists(object) {
+		// m.get?.(k) on a Map (or another built-in whose method is always
+		// there): a plain call.
+		e.plainRoot[n] = true
+		e.inChain[n] = true
+		defer delete(e.plainRoot, n)
+		defer delete(e.inChain, n)
+		return e.expr(n)
+	}
 	var obj expr
 	var innerParts *logicalParts
 	if ast.IsOptionalChain(object) {
@@ -794,7 +862,11 @@ func (e *Emitter) deleteExpr(n *ast.Node) expr {
 		}
 		if st := e.plan.structOf(obj.t); st != nil {
 			if f, ok := st.fieldMap[target.Name().Text()]; ok {
-				return expr{c: "func() bool { o := " + obj.c + "; o." + f.goName + " = " + zeroOf(f.typ) + "; rt.KeyDelete(o, " + key + "); return true }()", t: "bool"}
+				zero := zeroOf(f.typ)
+				if f.keepsUndefined {
+					zero = "nil"
+				}
+				return expr{c: "func() bool { o := " + obj.c + "; o." + f.goName + " = " + zero + "; rt.KeyDelete(o, " + key + "); return true }()", t: "bool"}
 			}
 		}
 		return expr{c: "rt.DeleteProp(" + obj.c + ", " + key + ")", t: "bool"}
@@ -980,6 +1052,12 @@ func (e *Emitter) namespaceObject(ns *ast.Node) string {
 	if mod == nil {
 		return "rt.Value(rt.NewObject())"
 	}
+	return e.namespaceValue(mod)
+}
+
+func (e *Emitter) namespaceValue(mod *ast.Symbol) string {
+	// A namespace is one object: built once per package on first use, with a
+	// per-file helper so repeated references do not duplicate the initializer.
 	if name, ok := e.nsObjs[mod]; ok {
 		return name + "()"
 	}
@@ -988,18 +1066,25 @@ func (e *Emitter) namespaceObject(ns *ast.Node) string {
 	}
 	name := fmt.Sprintf("ns%d_%s", len(e.nsObjs)+1, e.module.InitFunc)
 	e.nsObjs[mod] = name
-	e.pkgLines = append(e.pkgLines, "var "+name+"_v rt.Value", "",
-		"func "+name+"() rt.Value {", "\tif "+name+"_v == nil {", "\t\t"+name+"_v = "+e.namespaceValue(mod), "\t}", "\treturn "+name+"_v", "}", "")
+	v := e.plan.namespaceVar(mod)
+	e.pkgLines = append(e.pkgLines,
+		"func "+name+"() rt.Value {",
+		"\treturn rt.OnceValue(&"+v+", func() rt.Value { return "+e.namespaceObjectValue(mod)+" })",
+		"}", "")
 	return name + "()"
 }
 
-func (e *Emitter) namespaceValue(mod *ast.Symbol) string {
-	var pairs []string
-	var accessors strings.Builder
+func (e *Emitter) namespaceObjectValue(mod *ast.Symbol) string {
+	var accessors strings.Builder // the members, in order
 	h := e.plan.hooks()
-	for _, exp := range sortedExports(e.c.GetExportsOfModule(mod)) {
+	isFlat := flatNamespaceOf(mod) != nil
+	exports := sortedExports(e.c.GetExportsOfModule(mod))
+	if isFlat {
+		exports = sourceOrderExports(e.c.GetExportsOfModule(mod))
+	}
+	for _, exp := range exports {
 		if code, ok := e.boundReexportValue(exp); ok {
-			pairs = append(pairs, strconv.Quote(exp.Name), code)
+			fmt.Fprintf(&accessors, ".With(%q, %s)", exp.Name, code)
 			continue
 		}
 		target := exp
@@ -1055,12 +1140,23 @@ func (e *Emitter) namespaceValue(mod *ast.Symbol) string {
 			if !ok {
 				continue
 			}
-			pairs = append(pairs, strconv.Quote(exp.Name), code)
+			fmt.Fprintf(&accessors, ".With(%q, %s)", exp.Name, code)
+			continue
+		}
+		if decl.Kind == ast.KindModuleDeclaration && flatNamespaceOf(target) != nil {
+			// A flattened namespace: an object of its exports.
+			fmt.Fprintf(&accessors, ".With(%q, %s)", exp.Name, e.namespaceValue(target))
 			continue
 		}
 		code, ok := e.foreignValueOf(decl, "")
+		var localExpr expr
+		isLocal := false
 		if !ok {
-			code, ok = e.tryValueOf(decl.Name())
+			localExpr, ok = e.tryIdentExpr(decl.Name())
+			if ok {
+				code = e.coerce(localExpr, Dyn, decl.Name())
+				isLocal = true
+			}
 		}
 		if !ok {
 			continue
@@ -1078,27 +1174,33 @@ func (e *Emitter) namespaceValue(mod *ast.Symbol) string {
 				owner.markDynClass("*" + cls)
 			}
 		}
-		if ast.IsVariableDeclaration(decl) && decl.Parent != nil && decl.Parent.Flags&ast.NodeFlagsConst == 0 {
+		if ast.IsVariableDeclaration(decl) {
+			if isFlat && isLocal && isGoIdent(localExpr.c) && localExpr.t != "" {
+				// A TS namespace object has plain writable data properties backed
+				// by the flattened Go variables.
+				set := "func(_v rt.Value) { " + localExpr.c + " = " + e.coerce(expr{c: "_v", t: Dyn}, localExpr.t, decl) + " }"
+				fmt.Fprintf(&accessors, ".DefineVar(%q, func() rt.Value { return %s }, %s)", exp.Name, code, set)
+				continue
+			}
 			fmt.Fprintf(&accessors, ".DefineAccessor(%q, func() rt.Value { return %s }, nil)", exp.Name, code)
 			continue
 		}
-		pairs = append(pairs, strconv.Quote(exp.Name), code)
+		fmt.Fprintf(&accessors, ".With(%q, %s)", exp.Name, code)
 	}
-	return "rt.Value(rt.NewObject(" + strings.Join(pairs, ", ") + ")" + accessors.String() + ")"
+	return "rt.Value(rt.NewObject()" + accessors.String() + ")"
 }
 
-// tryValueOf is the declaration name n read as a dynamic value, or false
+// tryIdentExpr is the declaration name n as a typed Go expression, or false
 // when the converter cannot give it as one.
-func (e *Emitter) tryValueOf(n *ast.Node) (code string, ok bool) {
+func (e *Emitter) tryIdentExpr(n *ast.Node) (v expr, ok bool) {
 	saved := len(e.Unsupported)
 	defer func() {
 		if r := recover(); r != nil {
 			e.Unsupported = e.Unsupported[:saved]
-			code, ok = "", false
+			v, ok = expr{}, false
 		}
 	}()
-	v := e.identifier(n)
-	return e.coerce(v, Dyn, n), true
+	return e.identifier(n), true
 }
 
 // foreignValueOf is the value of a declaration of another workspace package
@@ -1134,4 +1236,141 @@ func (e *Emitter) foreignValueOf(decl *ast.Node, typeArgs string) (string, bool)
 	}
 	e.useAlias(owner.wsAlias, owner.goPackage)
 	return "rt.Value(" + owner.wsAlias + "." + name + ")", true
+}
+
+// builtinMethodExists reports x.m naming a method of a built-in Map, Set,
+// array or string, which is never undefined.
+func (e *Emitter) builtinMethodExists(callee *ast.Node) bool {
+	callee = ast.SkipParentheses(callee)
+	if !ast.IsPropertyAccessExpression(callee) || ast.IsOptionalChain(callee.Expression()) {
+		return false
+	}
+	s := e.c.GetSymbolAtLocation(callee.Name())
+	if s == nil || s.Flags&ast.SymbolFlagsMethod == 0 || !e.isLib(s) {
+		return false
+	}
+	t := e.objectType(callee.Expression())
+	if t == nil {
+		return false
+	}
+	g := e.m.goType(t)
+	return e.m.isString(t) || hasPrefix(g, "*rt.Array[") || hasPrefix(g, "*rt.OrderedMap[") || hasPrefix(g, "*rt.OrderedSet[")
+}
+
+// thisFuncValue is a function declaration that reads `this` (function
+// Node(this: Node, kind) { this.kind = kind }) used as a value rather than
+// called: an rt.ThisFunc, so new f(...) gives it a fresh object as this
+// (rt.Construct) and f.call(obj, ...) passes obj.
+func (e *Emitter) thisFuncValue(n, d *ast.Node, name string) (expr, bool) {
+	if !ast.IsFunctionDeclaration(d) || d.Body() == nil {
+		return expr{}, false
+	}
+	if p := n.Parent; p != nil && ast.IsCallExpression(p) && ast.SkipParentheses(p.Expression()) == n {
+		return expr{}, false
+	}
+	params := d.Parameters()
+	if len(params) == 0 || !ast.IsIdentifier(params[0].Name()) || params[0].Name().Text() != "this" {
+		return expr{}, false
+	}
+	var callArgs []string
+	thisT := e.paramType(params[0])
+	self := "this"
+	if thisT != Dyn && thisT != "" {
+		self = "self"
+	}
+	callArgs = append(callArgs, self)
+	for i, p := range params[1:] {
+		pd := p.AsParameterDeclaration()
+		t := e.paramType(p)
+		if pd.DotDotDotToken != nil {
+			el := Dyn
+			if hasPrefix(t, "*rt.Array[") {
+				el = t[len("*rt.Array[") : len(t)-1]
+			}
+			callArgs = append(callArgs, "rt.RestOf(args, "+strconv.Itoa(i)+", "+dynConvFunc(e.coerce(expr{c: "_v", t: Dyn}, el, p), el)+")...")
+			break
+		}
+		callArgs = append(callArgs, e.coerce(expr{c: "rt.ArgAt(args, " + strconv.Itoa(i) + ")", t: Dyn}, t, p))
+	}
+	call := name + "(" + strings.Join(callArgs, ", ") + ")"
+	body := call + "; return rt.Undefined"
+	if sig := e.c.GetSignatureFromDeclaration(d); sig != nil {
+		if rt := e.m.goType(e.c.GetReturnTypeOfSignature(sig)); rt != "" {
+			body = "return " + e.coerce(expr{c: call, t: rt}, Dyn, n)
+		}
+	}
+	if self == "self" {
+		// this has a Go type: new allocates it; a call converts this to it.
+		alloc := "rt.NewObject()"
+		construct := call
+		if strings.HasPrefix(thisT, "*") && e.plan.structOf(thisT) != nil {
+			alloc = "&" + thisT[1:] + "{}"
+			// The new object has no properties until the constructor
+			// assigns them: they are listed in the order it does.
+			construct = "rt.KeyFresh(self); defer rt.KeyDone(self); " + call
+		}
+		conv := e.coerce(expr{c: "this", t: Dyn}, thisT, params[0])
+		body = "var self " + thisT + "; if rt.IsNewTarget(this) { self = " + e.coerce(expr{c: alloc, t: strings.TrimPrefix(alloc, "&")}, thisT, params[0]) + "; " + construct + "; return self }; self = " + conv + "; " + body
+	}
+	return expr{c: "rt.Value(rt.ThisFunc(func(this rt.Value, args ...rt.Value) rt.Value { " + body + " }))", t: Dyn}, true
+}
+
+// providedGlobal reports whether s is a global the environment provides: one
+// declared in the default library, in a declaration package (@types/node), or
+// only by ambient declarations in the program (declare function setTimeout),
+// which are not emitted, so the name means the global at run time.
+func (e *Emitter) providedGlobal(s *ast.Symbol) bool {
+	if s == nil || len(s.Declarations) == 0 {
+		return false
+	}
+	if e.isLib(s) || e.plan.external(s.Declarations[0]) {
+		return true
+	}
+	for _, d := range s.Declarations {
+		if d.Flags&ast.NodeFlagsAmbient == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// optParamFuncType is the Go type of non-generic function declaration d
+// (its implementation) when a defaulted parameter makes it differ from its
+// TypeScript type's mapping (the parameter arrives as rt.Opt).
+func (e *Emitter) optParamFuncType(d *ast.Node) (string, bool) {
+	if !ast.IsFunctionDeclaration(d) {
+		return "", false
+	}
+	d = e.implOrDecl(d)
+	if d.Body() == nil || len(d.TypeParameters()) > 0 {
+		return "", false
+	}
+	has := false
+	for _, p := range d.Parameters() {
+		pd := p.AsParameterDeclaration()
+		if pd.Initializer != nil && !e.callerSafe(pd.Initializer) && ast.IsIdentifier(p.Name()) {
+			has = true
+		} else if !ast.IsIdentifier(p.Name()) || pd.DotDotDotToken != nil || p.Name().Text() == "this" {
+			return "", false
+		}
+	}
+	if !has {
+		return "", false
+	}
+	sig := e.signature(d)
+	return "func(" + strings.Join(sig.types, ", ") + ")" + retSuffix(sig.ret), true
+}
+
+// overloadImpl is the implementation (the declaration with a body) of an
+// overloaded function, or nil when s is not overloaded.
+func overloadImpl(s *ast.Symbol) *ast.Node {
+	if s == nil || len(s.Declarations) < 2 {
+		return nil
+	}
+	for _, d := range s.Declarations {
+		if ast.IsFunctionDeclaration(d) && d.Body() != nil {
+			return d
+		}
+	}
+	return nil
 }

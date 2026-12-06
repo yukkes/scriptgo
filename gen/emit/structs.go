@@ -16,6 +16,10 @@ type structField struct {
 	goName   string
 	typ      string
 	optional bool
+	// keepsUndefined: an rt.Value field whose undefined value is still an
+	// own property (only nil is absent), as for a property a constructor
+	// sets to undefined.
+	keepsUndefined bool
 }
 
 type structInfo struct {
@@ -32,6 +36,9 @@ type structInfo struct {
 	// them are first emitted: properties added later go after the
 	// literal's, in the order the code adds them.
 	lateOrder []string
+	// ctorOrder lists the fields constructor functions assign to this, in
+	// order; they come before lateOrder.
+	ctorOrder []string
 	// src is the owner package's struct when this is another workspace
 	// package's struct seen from here (foreignStruct): its field order.
 	src *structInfo
@@ -68,6 +75,20 @@ func sameLayout(a, b *structInfo) bool {
 	return true
 }
 
+// noteCtorAssign records an assignment to field name of a constructor
+// function's this.
+func (st *structInfo) noteCtorAssign(name string) {
+	if _, ok := st.fieldMap[name]; !ok {
+		return
+	}
+	for _, k := range st.ctorOrder {
+		if k == name {
+			return
+		}
+	}
+	st.ctorOrder = append(st.ctorOrder, name)
+}
+
 // noteAssign records an assignment to field name of an existing object.
 func (st *structInfo) noteAssign(name string) {
 	if _, ok := st.fieldMap[name]; !ok {
@@ -84,9 +105,35 @@ func (st *structInfo) noteAssign(name string) {
 // litKeysVar returns the package variable holding an object literal's key
 // order (rt.LitKeys), emitted with the types file.
 func (p *Plan) litKeysVar(keys []string) string {
-	name := fmt.Sprintf("xlit_%d", len(p.litKeys))
+	name := fmt.Sprintf("xlit_%d", p.litSeq)
+	p.litSeq++
 	p.litKeys = append(p.litKeys, fmt.Sprintf("var %s = rt.LitKeys{Names: %s}\n", name, strconv.Quote(strings.Join(keys, "\x00"))))
 	return "&" + name
+}
+
+// adaptCacheVar returns a new package variable caching one adapter site's
+// last adapter (rt.Adapt), emitted with the types file.
+func (p *Plan) adaptCacheVar() string {
+	name := fmt.Sprintf("xadapt_%d", p.adaptSeq)
+	p.adaptSeq++
+	p.litKeys = append(p.litKeys, fmt.Sprintf("var %s rt.AdaptCache\n", name))
+	return "&" + name
+}
+
+// namespaceVar returns the package variable holding namespace mod's object
+// (one object per namespace, built on first use), emitted with the types
+// file.
+func (p *Plan) namespaceVar(mod *ast.Symbol) string {
+	if v, ok := p.nsVars[mod]; ok {
+		return v
+	}
+	if p.nsVars == nil {
+		p.nsVars = map[*ast.Symbol]string{}
+	}
+	name := fmt.Sprintf("xns_%d", len(p.nsVars))
+	p.nsVars[mod] = name
+	p.litKeys = append(p.litKeys, fmt.Sprintf("var %s rt.Value\n", name))
+	return name
 }
 
 // noteLiteralOrder records the key order of an object literal of st.
@@ -110,12 +157,12 @@ func (st *structInfo) noteLiteralOrder(keys []string) {
 // orderedFields is st.fields in literal order, the fields no literal sets
 // after them in declaration order.
 func (st *structInfo) orderedFields() []structField {
-	if len(st.litOrder) == 0 && len(st.lateOrder) == 0 {
+	if len(st.litOrder) == 0 && len(st.lateOrder) == 0 && len(st.ctorOrder) == 0 {
 		return st.fields
 	}
 	out := make([]structField, 0, len(st.fields))
 	seen := map[string]bool{}
-	for _, k := range append(append([]string(nil), st.litOrder...), st.lateOrder...) {
+	for _, k := range append(append(append([]string(nil), st.litOrder...), st.ctorOrder...), st.lateOrder...) {
 		if seen[k] {
 			continue
 		}
@@ -248,7 +295,20 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 	// instantiation: one type, one set of methods, whatever the type arguments.
 	var namedSym *ast.Symbol
 	generic := false
-	if al := t.Alias(); al != nil && al.Symbol() != nil && !m.isLib(al.Symbol()) {
+	// A type alias that only names an instantiation of a program interface
+	// (type Env = Environment<A, B>) is that interface: one struct, so a
+	// value converted between the two names stays one object.
+	aliasOfInterface := false
+	if al := t.Alias(); al != nil && al.Symbol() != nil {
+		if d := p.declarationOf(al.Symbol()); d != nil && ast.IsTypeAliasDeclaration(d) && d.Type() != nil && ast.IsTypeReferenceNode(d.Type()) {
+			if s := t.Symbol(); s != nil && !m.isLib(s) {
+				if id := p.declarationOf(s); id != nil && ast.IsInterfaceDeclaration(id) && p.byFile[ast.GetSourceFileOfNode(id)] != nil {
+					aliasOfInterface = true
+				}
+			}
+		}
+	}
+	if al := t.Alias(); !aliasOfInterface && al != nil && al.Symbol() != nil && !m.isLib(al.Symbol()) {
 		if d := p.declarationOf(al.Symbol()); d != nil && ast.IsTypeAliasDeclaration(d) && p.byFile[ast.GetSourceFileOfNode(d)] != nil {
 			namedSym = al.Symbol()
 			generic = len(d.TypeParameters()) > 0
@@ -260,6 +320,11 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 		}
 	}
 
+	if namedSym != nil && interfaceFamilies {
+		if root := p.familyRoot(namedSym); root != namedSym {
+			return p.resolveStruct(p.c.GetDeclaredTypeOfSymbol(root), m)
+		}
+	}
 	if namedSym != nil {
 		if name, ok := p.structBySym[namedSym]; ok {
 			return name
@@ -284,6 +349,9 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 		p.structs[name] = st
 		p.structOrder = append(p.structOrder, name)
 		p.populateStruct(st, props, m)
+		if interfaceFamilies {
+			p.addFamilyFields(namedSym, st, m)
+		}
 		if !generic {
 			p.structTypes[name] = t
 			key := shapeKey(st.fields)
@@ -299,6 +367,12 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 	p.resolving[t] = true
 	defer delete(p.resolving, t)
 
+	if name := p.spreadCopyStruct(t, m); name != "" {
+		return name
+	}
+	if name := p.paramSuperStruct(t, props, m); name != "" {
+		return name
+	}
 	fields := p.buildFields(props, m)
 	key := shapeKey(fields)
 	if name := p.sharedShape(key, t); name != "" {
@@ -501,6 +575,10 @@ func (p *Plan) structConv(from, to *structInfo) string {
 				continue
 			}
 			val := "v." + ff.goName
+			if ff.keepsUndefined {
+				b.WriteString(fmt.Sprintf("\tif %s != nil {\n\t\tout.X_rest = rt.RestPut(out.X_rest, %q, %s)\n\t}\n", val, ff.tsName, val))
+				continue
+			}
 			if _, ok := isOptType(ff.typ); ok {
 				val += ".OptValue()"
 			}
@@ -738,7 +816,10 @@ func (p *Plan) EmitTypesFile() string {
 		optBuf := make([]byte, len(st.fields))
 		for i, f := range st.fields {
 			names = append(names, f.tsName)
-			if f.optional {
+			if f.optional && f.keepsUndefined {
+				optBuf[i] = '2'
+				hasOpt = true
+			} else if f.optional {
 				optBuf[i] = '1'
 				hasOpt = true
 			} else {
@@ -1405,7 +1486,7 @@ func (p *Plan) collectAccessorTargets() {
 		}
 		var accNames []string
 		for _, m := range lit.AsObjectLiteralExpression().Properties.Nodes {
-			if (ast.IsGetAccessorDeclaration(m) || ast.IsSetAccessorDeclaration(m)) && m.Name() != nil {
+			if (ast.IsGetAccessorDeclaration(m) || ast.IsSetAccessorDeclaration(m)) && m.Name() != nil && !ast.IsComputedPropertyName(m.Name()) {
 				accNames = append(accNames, m.Name().Text())
 			}
 		}
@@ -1541,4 +1622,504 @@ func hasNullMember(t *checker.Type) bool {
 		}
 	}
 	return false
+}
+
+// interfaceFamilies is Config.InterfaceFamilies for this run.
+var interfaceFamilies bool
+
+// familyRoot follows the extends clauses of program interface s to the
+// ancestor whose struct the whole family shares (the first base that is a
+// program interface, repeatedly), or s itself.
+func (p *Plan) familyRoot(s *ast.Symbol) *ast.Symbol {
+	if r, ok := p.familyRoots[s]; ok {
+		return r
+	}
+	p.familyRoots[s] = s // a cycle (invalid TS) stops here
+	root := s
+	d := p.declarationOf(s)
+	if d != nil && ast.IsInterfaceDeclaration(d) {
+		if hc := d.AsInterfaceDeclaration().HeritageClauses; hc != nil {
+		find:
+			for _, clause := range hc.Nodes {
+				for _, ht := range clause.AsHeritageClause().Types.Nodes {
+					base := p.c.GetSymbolAtLocation(ht.Expression())
+					if base != nil && base.Flags&ast.SymbolFlagsAlias != 0 {
+						base = p.c.GetAliasedSymbol(base)
+					}
+					bd := p.declarationOf(base)
+					if bd == nil || !ast.IsInterfaceDeclaration(bd) || p.byFile[ast.GetSourceFileOfNode(bd)] == nil {
+						continue
+					}
+					root = p.familyRoot(base)
+					break find
+				}
+			}
+		}
+	}
+	root = p.joinedFamilyRoot(root)
+	p.familyRoots[s] = root
+	return root
+}
+
+// interfaceBases are the program interfaces program interface s extends
+// (over all its declarations).
+func (p *Plan) interfaceBases(s *ast.Symbol) []*ast.Symbol {
+	var out []*ast.Symbol
+	for _, d := range s.Declarations {
+		if !ast.IsInterfaceDeclaration(d) || p.byFile[ast.GetSourceFileOfNode(d)] == nil {
+			continue
+		}
+		hc := d.AsInterfaceDeclaration().HeritageClauses
+		if hc == nil {
+			continue
+		}
+		for _, clause := range hc.Nodes {
+			for _, ht := range clause.AsHeritageClause().Types.Nodes {
+				base := p.c.GetSymbolAtLocation(ht.Expression())
+				if base != nil && base.Flags&ast.SymbolFlagsAlias != 0 {
+					base = p.c.GetAliasedSymbol(base)
+				}
+				bd := p.declarationOf(base)
+				if bd == nil || !ast.IsInterfaceDeclaration(bd) || p.byFile[ast.GetSourceFileOfNode(bd)] == nil {
+					continue
+				}
+				out = append(out, base)
+			}
+		}
+	}
+	return out
+}
+
+// joinedFamilyRoot maps the root of a first-base chain to the root of its
+// whole family: an interface extending two program interfaces with
+// different roots (SourceFile extends Declaration and PragmaContext) joins
+// their families, so a value of one can be cast to the other and stay the
+// same object. The family's struct is its earliest-declared root's.
+func (p *Plan) joinedFamilyRoot(root *ast.Symbol) *ast.Symbol {
+	if p.familyJoin == nil {
+		p.familyJoin = map[*ast.Symbol]*ast.Symbol{}
+		parent := map[*ast.Symbol]*ast.Symbol{}
+		var find func(x *ast.Symbol) *ast.Symbol
+		find = func(x *ast.Symbol) *ast.Symbol {
+			for parent[x] != nil && parent[x] != x {
+				x = parent[x]
+			}
+			return x
+		}
+		earlier := func(a, b *ast.Symbol) bool {
+			da, db := p.declarationOf(a), p.declarationOf(b)
+			fa, fb := ast.GetSourceFileOfNode(da).FileName(), ast.GetSourceFileOfNode(db).FileName()
+			if fa != fb {
+				return fa < fb
+			}
+			return da.Pos() < db.Pos()
+		}
+		union := func(a, b *ast.Symbol) {
+			ra, rb := find(a), find(b)
+			if ra == rb {
+				return
+			}
+			if earlier(rb, ra) {
+				ra, rb = rb, ra
+			}
+			parent[rb] = ra
+		}
+		chainRoot := func(s *ast.Symbol) *ast.Symbol {
+			// The first-base chain, as familyRoot follows it.
+			seen := map[*ast.Symbol]bool{}
+			for !seen[s] {
+				seen[s] = true
+				bases := p.interfaceBases(s)
+				if len(bases) == 0 {
+					break
+				}
+				s = bases[0]
+			}
+			return s
+		}
+		var visit func(n *ast.Node)
+		visit = func(n *ast.Node) {
+			if ast.IsInterfaceDeclaration(n) {
+				if sym := p.c.GetSymbolAtLocation(n.Name()); sym != nil {
+					if bases := p.interfaceBases(sym); len(bases) > 1 {
+						r0 := chainRoot(bases[0])
+						for _, b := range bases[1:] {
+							union(r0, chainRoot(b))
+						}
+					}
+				}
+				return
+			}
+			if ast.IsModuleDeclaration(n) || ast.IsModuleBlock(n) || ast.IsSourceFile(n) {
+				n.ForEachChild(func(c *ast.Node) bool { visit(c); return false })
+			}
+		}
+		for _, m := range p.Modules {
+			visit(m.File.AsNode())
+		}
+		for x := range parent {
+			p.familyJoin[x] = find(x)
+		}
+	}
+	if r, ok := p.familyJoin[root]; ok {
+		return r
+	}
+	return root
+}
+
+// spreadCopyStruct is the struct of the object literal { ...x, k: v } that
+// copies a value x of a named struct, overriding only members x's type
+// declares: x's struct, so the copy keeps every property x has (also
+// undeclared ones, in X_rest) and converts back to x's type as itself.
+func (p *Plan) spreadCopyStruct(t *checker.Type, m *typeMapper) string {
+	sym := t.Symbol()
+	if sym == nil || len(sym.Declarations) != 1 || !ast.IsObjectLiteralExpression(sym.Declarations[0]) {
+		return ""
+	}
+	propsList := sym.Declarations[0].AsObjectLiteralExpression().Properties.Nodes
+	if len(propsList) == 0 || !ast.IsSpreadAssignment(propsList[0]) {
+		return ""
+	}
+	srcT := p.c.GetNonNullableType(p.c.GetTypeAtLocation(propsList[0].Expression()))
+	src := m.goType(srcT)
+	if !strings.HasPrefix(src, "*") || p.structOf(src) == nil {
+		return ""
+	}
+	for _, q := range propsList[1:] {
+		if !(ast.IsPropertyAssignment(q) || ast.IsShorthandPropertyAssignment(q)) || q.Name() == nil || ast.IsComputedPropertyName(q.Name()) {
+			return ""
+		}
+		if p.c.GetPropertyOfType(srcT, propertyNameText(q.Name())) == nil {
+			return ""
+		}
+	}
+	if !p.c.IsTypeAssignableTo(t, srcT) {
+		return ""
+	}
+	return src[1:]
+}
+
+// paramSuperStruct is the struct of the one program interface that a
+// parameter's all-optional object type literal is a narrower view of: the
+// literal's members are members of the interface with the same types, and
+// the interface's other members are optional. Such a parameter is an options
+// or out object (errorOutput?: { errors?: Diagnostic[] }) that callers pass
+// their interface value to: one struct keeps it one object, so what the
+// callee writes into it reaches the caller, and no conversion copies it.
+func (p *Plan) paramSuperStruct(t *checker.Type, props []*ast.Symbol, m *typeMapper) string {
+	sym := t.Symbol()
+	if sym == nil || len(sym.Declarations) != 1 || !ast.IsTypeLiteralNode(sym.Declarations[0]) {
+		return ""
+	}
+	if par := sym.Declarations[0].Parent; par == nil || par.Kind != ast.KindParameter {
+		return ""
+	}
+	for _, prop := range props {
+		if prop.Flags&ast.SymbolFlagsOptional == 0 {
+			return ""
+		}
+	}
+	if !p.interfacesListed {
+		p.interfacesListed = true
+		for _, mod := range p.Modules {
+			var visit func(n *ast.Node) bool
+			visit = func(n *ast.Node) bool {
+				if ast.IsInterfaceDeclaration(n) && len(n.TypeParameters()) == 0 && n.Symbol() != nil {
+					if d := p.declarationOf(n.Symbol()); d == n {
+						p.programInterfaces = append(p.programInterfaces, n.Symbol())
+					}
+				}
+				n.ForEachChild(visit)
+				return false
+			}
+			mod.File.AsNode().ForEachChild(visit)
+		}
+	}
+	// Only an interface the parameter's file names is a candidate: callers
+	// there pass it, where an unrelated interface elsewhere that happens to
+	// fit is no evidence.
+	refs := p.typeRefsOf(ast.GetSourceFileOfNode(sym.Declarations[0]))
+	found := ""
+	for _, is := range p.programInterfaces {
+		if !refs[is.Name] {
+			continue
+		}
+		it := p.c.GetDeclaredTypeOfSymbol(is)
+		if it == nil || !p.coversOptionalView(it, props) {
+			continue
+		}
+		name := p.resolveStruct(it, m)
+		if name == "" {
+			continue
+		}
+		if found != "" && found != name {
+			return "" // more than one candidate: no choice is the right one
+		}
+		found = name
+	}
+	return found
+}
+
+// coversOptionalView reports whether interface type it declares every one
+// of props with the same type, and only optional members besides.
+func (p *Plan) coversOptionalView(it *checker.Type, props []*ast.Symbol) bool {
+	iprops := p.c.GetPropertiesOfType(it)
+	if len(iprops) < len(props) {
+		return false
+	}
+	want := map[string]*ast.Symbol{}
+	for _, q := range props {
+		want[q.Name] = q
+	}
+	matched := 0
+	for _, ip := range iprops {
+		q, ok := want[ip.Name]
+		if !ok {
+			if ip.Flags&ast.SymbolFlagsOptional == 0 {
+				return false
+			}
+			continue
+		}
+		a, b := p.c.GetTypeOfSymbol(q), p.c.GetTypeOfSymbol(ip)
+		if !p.c.IsTypeAssignableTo(a, b) || !p.c.IsTypeAssignableTo(b, a) {
+			return false
+		}
+		matched++
+	}
+	return matched == len(props)
+}
+
+// typeRefsOf is the set of type names file f declares as interfaces or
+// writes in type references.
+func (p *Plan) typeRefsOf(f *ast.SourceFile) map[string]bool {
+	if p.fileTypeRefs == nil {
+		p.fileTypeRefs = map[*ast.SourceFile]map[string]bool{}
+	}
+	if r, ok := p.fileTypeRefs[f]; ok {
+		return r
+	}
+	r := map[string]bool{}
+	var visit func(n *ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		switch {
+		case ast.IsInterfaceDeclaration(n):
+			r[n.Name().Text()] = true
+		case ast.IsTypeReferenceNode(n):
+			tn := n.AsTypeReferenceNode().TypeName
+			if ast.IsQualifiedName(tn) {
+				tn = tn.AsQualifiedName().Right
+			}
+			r[tn.Text()] = true
+		}
+		n.ForEachChild(visit)
+		return false
+	}
+	if f != nil {
+		f.AsNode().ForEachChild(visit)
+	}
+	p.fileTypeRefs[f] = r
+	return r
+}
+
+// addFamilyFields gives a family's shared struct a field for each property
+// the family's widely extended interfaces declare (Node's kind and parent
+// under a TextRange root): reading them is a field access instead of a
+// lookup in the undeclared-property bag. A property is hoisted when it is
+// declared by an interface at least two family members extend directly, its
+// name is not a brand (_x), and every family member that has it gives it the
+// same Go type. Not every object of the family has it, so it is optional.
+func (p *Plan) addFamilyFields(root *ast.Symbol, st *structInfo, m *typeMapper) {
+	if p.familyMembers == nil {
+		p.familyMembers = map[*ast.Symbol][]*ast.Symbol{}
+		seen := map[*ast.Symbol]bool{}
+		for _, mod := range p.Modules {
+			var visit func(n *ast.Node) bool
+			visit = func(n *ast.Node) bool {
+				if ast.IsInterfaceDeclaration(n) && n.Symbol() != nil {
+					if s := n.Symbol(); !seen[s] && p.declarationOf(s) == n {
+						seen[s] = true
+						r := p.familyRoot(s)
+						p.familyMembers[r] = append(p.familyMembers[r], s)
+					}
+				}
+				n.ForEachChild(visit)
+				return false
+			}
+			mod.File.AsNode().ForEachChild(visit)
+		}
+	}
+	members := p.familyMembers[root]
+	if len(members) < 3 {
+		return
+	}
+	extenders := map[*ast.Symbol]int{}
+	for _, s := range members {
+		bases := map[*ast.Symbol]bool{}
+		for _, b := range p.interfaceBases(s) {
+			bases[b] = true
+		}
+		for b := range bases {
+			extenders[b]++
+		}
+	}
+	var names []string
+	cand := map[string]bool{}
+	for _, s := range members {
+		if extenders[s] < 2 {
+			continue
+		}
+		for _, d := range s.Declarations {
+			if !ast.IsInterfaceDeclaration(d) {
+				continue
+			}
+			for _, mem := range d.Members() {
+				if !ast.IsPropertySignatureDeclaration(mem) || mem.Name() == nil || !ast.IsIdentifier(mem.Name()) {
+					continue
+				}
+				name := mem.Name().Text()
+				if strings.HasPrefix(name, "_") || st.fieldMap[name].goName != "" || cand[name] {
+					continue
+				}
+				cand[name] = true
+				names = append(names, name)
+			}
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	savedErase := m.eraseTypeParams
+	m.eraseTypeParams = true
+	defer func() { m.eraseTypeParams = savedErase }()
+	used := map[string]bool{}
+	for _, f := range st.fields {
+		used[f.goName] = true
+	}
+	for _, name := range names {
+		typ := ""
+		nullable := false
+		ok := true
+		for _, s := range members {
+			dt := p.c.GetDeclaredTypeOfSymbol(s)
+			if dt == nil {
+				continue
+			}
+			prop := p.c.GetPropertyOfType(dt, name)
+			if prop == nil {
+				continue
+			}
+			if prop.Flags&ast.SymbolFlagsMethod != 0 || m.isLib(prop) ||
+				(prop.ValueDeclaration != nil && prop.ValueDeclaration.Kind == ast.KindMethodSignature) {
+				ok = false
+				break
+			}
+			pt := p.c.GetTypeOfSymbol(prop)
+			ft := m.goType(pt)
+			if ft == "" {
+				ft = Dyn
+			}
+			nullable = nullable || hasNullMember(pt)
+			if inner, isOpt := isOptType(ft); isOpt {
+				ft = inner
+			}
+			if typ == "" {
+				typ = ft
+			} else if typ != ft {
+				// Members disagree on the Go type: a dynamic field.
+				typ = Dyn
+			}
+		}
+		if !ok || typ == "" {
+			continue
+		}
+		switch {
+		case typ == "float64" || typ == "string" || typ == "bool":
+			typ = "rt.Opt[" + typ + "]"
+		case strings.HasPrefix(typ, "*") && nullable:
+			typ = Dyn
+		case typ == Dyn || strings.HasPrefix(typ, "*") || strings.HasPrefix(typ, "func("):
+		default:
+			continue
+		}
+		gn := fieldGoName(name)
+		if p.Exported {
+			gn = GoExportName(gn)
+		}
+		if used[gn] {
+			continue
+		}
+		used[gn] = true
+		f := structField{tsName: name, goName: gn, typ: typ, optional: true, keepsUndefined: typ == Dyn}
+		st.fields = append(st.fields, f)
+		st.fieldMap[name] = f
+	}
+}
+
+// familyUnionStruct is the struct every non-nullish member of union t maps
+// to, when they are interfaces of one family; "" otherwise.
+func (p *Plan) familyUnionStruct(t *checker.Type, m *typeMapper) string {
+	name := ""
+	n := 0
+	for _, b := range t.Types() {
+		if b.Flags()&checker.TypeFlagsNullable != 0 {
+			continue
+		}
+		s := b.Symbol()
+		if s == nil || b.Flags()&checker.TypeFlagsObject == 0 {
+			return ""
+		}
+		d := p.declarationOf(s)
+		if d == nil || !ast.IsInterfaceDeclaration(d) || p.byFile[ast.GetSourceFileOfNode(d)] == nil {
+			return ""
+		}
+		st := p.resolveStruct(b, m)
+		if st == "" || (name != "" && st != name) {
+			return ""
+		}
+		name = st
+		n++
+	}
+	if n < 2 {
+		return ""
+	}
+	return name
+}
+
+// modifierView is T when t instantiates a type alias that only changes the
+// readonly modifier of its type parameter's properties
+// (type Mutable<T> = { -readonly [K in keyof T]: T[K] }), else nil.
+func (p *Plan) modifierView(t *checker.Type) *checker.Type {
+	al := t.Alias()
+	if al == nil || al.Symbol() == nil || len(al.TypeArguments()) != 1 || t.Flags()&checker.TypeFlagsObject == 0 {
+		return nil
+	}
+	d := p.declarationOf(al.Symbol())
+	if d == nil || !ast.IsTypeAliasDeclaration(d) || len(d.TypeParameters()) != 1 || d.Type() == nil || d.Type().Kind != ast.KindMappedType {
+		return nil
+	}
+	tp := d.TypeParameters()[0].Name().Text()
+	mt := d.Type().AsMappedTypeNode()
+	if mt.NameType != nil || mt.QuestionToken != nil || (mt.Members != nil && len(mt.Members.Nodes) > 0) || mt.Type == nil || mt.TypeParameter == nil {
+		return nil
+	}
+	k := mt.TypeParameter.Name().Text()
+	if k == tp {
+		return nil
+	}
+	isRef := func(n *ast.Node, name string) bool {
+		return n != nil && ast.IsTypeReferenceNode(n) && (n.AsTypeReferenceNode().TypeArguments == nil || len(n.AsTypeReferenceNode().TypeArguments.Nodes) == 0) &&
+			ast.IsIdentifier(n.AsTypeReferenceNode().TypeName) && n.AsTypeReferenceNode().TypeName.Text() == name
+	}
+	c := mt.TypeParameter.AsTypeParameterDeclaration().Constraint
+	if c == nil || c.Kind != ast.KindTypeOperator || c.AsTypeOperatorNode().Operator != ast.KindKeyOfKeyword || !isRef(c.AsTypeOperatorNode().Type, tp) {
+		return nil
+	}
+	if mt.Type.Kind != ast.KindIndexedAccessType {
+		return nil
+	}
+	ia := mt.Type.AsIndexedAccessTypeNode()
+	if !isRef(ia.ObjectType, tp) || !isRef(ia.IndexType, k) {
+		return nil
+	}
+	return al.TypeArguments()[0]
 }

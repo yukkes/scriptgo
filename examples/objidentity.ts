@@ -45,3 +45,41 @@ const isDeepEqual = (x: unknown, y: unknown): boolean => JSON.stringify(x) === J
 console.log(isDeepEqual(rec, [1, [2]]));
 const num = parseAny("2");
 console.log(num, JSON.stringify(num), isDeepEqual(num, 2));
+
+// An array passed through an erased generic helper that returns it unchanged
+// is still the same array.
+function sameMapAll<T, U = T>(array: readonly T[], f: (x: T) => U): T[] | U[] {
+    for (let i = 0; i < array.length; i++) {
+        const mapped = f(array[i]);
+        if (mapped !== array[i] as unknown) {
+            const result = array.slice(0, i) as (T | U)[];
+            result.push(mapped);
+            for (i++; i < array.length; i++) result.push(f(array[i]));
+            return result as U[];
+        }
+    }
+    return array as T[];
+}
+interface Cell { v: number }
+const cells: Cell[] = [{ v: 1 }, { v: 2 }];
+const kept = sameMapAll(cells, c => c) as Cell[];
+const bumped = sameMapAll(cells, c => c.v > 1 ? { v: 9 } : c) as Cell[];
+console.log("view-identity", kept === cells, bumped === cells, bumped[1].v);
+const rawCells: unknown[] = [cells[0], cells[1]];
+const asCells1 = rawCells as Cell[];
+const asCells2 = rawCells as Cell[];
+console.log("view-compare", asCells1 === asCells2, asCells1 === (rawCells as Cell[]), asCells1 === cells);
+
+// A generic helper that pushes into an array of a wider element type,
+// called with an optional parameter omitted, adds to the caller's array.
+function pushUnique<T>(array: T[], toAdd: T, same?: (a: T, b: T) => boolean): boolean {
+    for (const x of array) if (same ? same(x, toAdd) : x === toAdd) return false;
+    array.push(toAdd);
+    return true;
+}
+type Shape = Cell | string;
+const shapes: Shape[] = [];
+pushUnique(shapes, cells[0]);
+pushUnique(shapes, cells[0]);
+pushUnique(shapes, "s");
+console.log("push-into-wider", shapes.length);

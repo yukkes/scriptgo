@@ -59,33 +59,47 @@ type Plan struct {
 	structBySym     map[*ast.Symbol]string
 	structByShape   map[string]string
 	resolving       map[*checker.Type]bool
+	familyRoots     map[*ast.Symbol]*ast.Symbol
+	familyJoin      map[*ast.Symbol]*ast.Symbol
+	familyMembers   map[*ast.Symbol][]*ast.Symbol // chain root -> the family's shared root (nil until built)
+	argcFns         map[*ast.Node]bool
+	localRenames    map[*ast.Node]string
+	topRefs         map[*ast.Node]map[string]bool
 	anonSeq         int
 	// typeNames are the names of the program's named types (anonname.go).
-	typeNames     map[string]bool
-	unions        map[string]*unionInfo
-	unionOrder    []string
-	unionByKey    map[string]string
-	structUnions  map[string][]*unionInfo
-	convNames     map[string]string
-	convBodies    map[string]string
-	convPairs     map[string][2]*structInfo // struct->struct conversions, for sameLayout
-	convOrder     []string
-	litKeys       []string // object-literal key orders (litKeysVar)
-	classFields   map[string][]structField
-	classMethods  map[string][]classMethodInfo
-	classGetters  map[string][]structField
-	classSetters  map[string][]structField
-	dynClasses    map[string]bool
-	dynClassOrder []string
-	config        *Config
-	nodeDefaults  map[string]*BindingSpec
-	boundSyms     map[*ast.Symbol]*boundImportRef
-	boundTypes    map[*ast.Symbol]*boundClassInfo
-	boundBases    map[string]boundBaseRef // className -> embedded bound base
-	typesImports  map[string]string       // alias -> goPkgPath used in scriptgo_types.go
-	wsDirBindings  map[string]*BindingSpec
-	wsFileBindings map[*ast.SourceFile]*BindingSpec
-	wsDepInits     map[*Module][]wsDep
+	typeNames map[string]bool
+	// programInterfaces lists the non-generic interfaces the program declares
+	// (paramSuperStruct), built on first use.
+	programInterfaces []*ast.Symbol
+	interfacesListed  bool
+	fileTypeRefs      map[*ast.SourceFile]map[string]bool
+	unions            map[string]*unionInfo
+	unionOrder        []string
+	unionByKey        map[string]string
+	structUnions      map[string][]*unionInfo
+	convNames         map[string]string
+	convBodies        map[string]string
+	convPairs         map[string][2]*structInfo // struct->struct conversions, for sameLayout
+	convOrder         []string
+	adaptSeq          int                    // adapter cache variables (adaptCacheVar)
+	litSeq            int                    // object-literal key order variables (litKeysVar)
+	nsVars            map[*ast.Symbol]string // namespace object variables (namespaceVar)
+	litKeys           []string               // auxiliary package vars emitted in types file
+	classFields       map[string][]structField
+	classMethods      map[string][]classMethodInfo
+	classGetters      map[string][]structField
+	classSetters      map[string][]structField
+	dynClasses        map[string]bool
+	dynClassOrder     []string
+	config            *Config
+	nodeDefaults      map[string]*BindingSpec
+	boundSyms         map[*ast.Symbol]*boundImportRef
+	boundTypes        map[*ast.Symbol]*boundClassInfo
+	boundBases        map[string]boundBaseRef // className -> embedded bound base
+	typesImports      map[string]string       // alias -> goPkgPath used in scriptgo_types.go
+	wsDirBindings     map[string]*BindingSpec
+	wsFileBindings    map[*ast.SourceFile]*BindingSpec
+	wsDepInits        map[*Module][]wsDep
 	// ws links the plans of one workspace build: a type declared in another
 	// workspace package is represented the way its owning package represents
 	// it, so every package agrees on one Go type per TypeScript type.
@@ -126,6 +140,7 @@ func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		c:                c,
 		byFile:           map[*ast.SourceFile]*Module{},
 		names:            map[*ast.Node]string{},
+		familyRoots:      map[*ast.Symbol]*ast.Symbol{},
 		classes:          map[*ast.Node]string{},
 		base:             map[*ast.Node]*ast.Node{},
 		derived:          map[*ast.Node]bool{},
@@ -292,6 +307,7 @@ func (p *Plan) probeClassGenerics(n *ast.Node) bool {
 // default library, a declaration file, or a file under node_modules.
 func NewPlan(program *compiler.Program, c *checker.Checker) *Plan {
 	p := newEmptyPlan(program, c)
+	preserveConstEnums = program.Options().PreserveConstEnums.IsTrue()
 	stems := map[string]int{}
 	for _, sf := range program.GetSourceFiles() {
 		if sf.IsDeclarationFile || program.IsSourceFileDefaultLibrary(sf.Path()) || strings.Contains(sf.FileName(), "/node_modules/") {
@@ -391,7 +407,15 @@ func (p *Plan) varOverrideArity(decl *ast.Node, methodName string) (int, bool) {
 
 // extendsExpression is the expression after `extends`, or nil.
 func (p *Plan) extendsExpression(decl *ast.Node) *ast.Node {
-	clauses := decl.AsClassDeclaration().HeritageClauses
+	var clauses *ast.NodeList
+	switch decl.Kind {
+	case ast.KindClassDeclaration:
+		clauses = decl.AsClassDeclaration().HeritageClauses
+	case ast.KindClassExpression:
+		clauses = decl.AsClassExpression().HeritageClauses
+	default:
+		return nil
+	}
 	if clauses == nil {
 		return nil
 	}
@@ -468,37 +492,46 @@ func (p *Plan) assignNames() {
 		}
 		count[gn]++
 	}
-	for _, m := range p.Modules {
-		for _, s := range m.File.Statements.Nodes {
-			exp := ast.HasSyntacticModifier(s, ast.ModifierFlagsExport)
+	var addStmts func(m *Module, stmts []*ast.Node, prefix string, outerExp bool)
+	addStmts = func(m *Module, stmts []*ast.Node, prefix string, outerExp bool) {
+		for _, s := range stmts {
+			exp := outerExp && ast.HasSyntacticModifier(s, ast.ModifierFlagsExport)
 			switch {
+			case flatNamespace(s) && !namespaceMerged(s):
+				inner, pre := namespaceBody(s, prefix)
+				addStmts(m, inner, pre, exp)
 			case ast.IsFunctionDeclaration(s):
 				if s.Body() == nil {
 					continue
 				}
 				if s.Name() != nil {
-					add(s, s.Name().Text(), m, exp)
+					add(s, prefix+s.Name().Text(), m, exp)
 				} else if ast.HasSyntacticModifier(s, ast.ModifierFlagsDefault) {
-					add(s, "default", m, exp)
+					add(s, prefix+"default", m, exp)
 				}
 			case ast.IsClassDeclaration(s):
 				if s.Name() != nil {
-					add(s, s.Name().Text(), m, exp)
+					add(s, prefix+s.Name().Text(), m, exp)
 				} else if ast.HasSyntacticModifier(s, ast.ModifierFlagsDefault) {
-					add(s, "default", m, exp)
+					add(s, prefix+"default", m, exp)
 				}
 			case ast.IsVariableStatement(s):
 				for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
 					if ast.IsIdentifier(d.Name()) {
-						add(d, d.Name().Text(), m, exp)
+						add(d, prefix+d.Name().Text(), m, exp)
 						continue
 					}
-					forEachBinding(d.Name(), func(el *ast.Node) { add(el, el.Name().Text(), m, exp) })
+					forEachBinding(d.Name(), func(el *ast.Node) { add(el, prefix+el.Name().Text(), m, exp) })
 				}
 			case ast.IsExportAssignment(s) && !s.AsExportAssignment().IsExportEquals:
 				add(s, "default", m, true)
+			case emitsEnumObject(s) && p.firstEnumDeclaration(s) == s:
+				add(s, prefix+s.Name().Text(), m, exp)
 			}
 		}
+	}
+	for _, m := range p.Modules {
+		addStmts(m, m.File.Statements.Nodes, "", true)
 	}
 	for _, d := range decls {
 		name := GoName(d.name)
@@ -506,7 +539,9 @@ func (p *Plan) assignNames() {
 			name = GoExportName(d.name)
 		}
 		// A class takes two names, the struct and its constructor New<Name>.
-		if count[name] > 1 || (d.name == "default" && !p.Exported) {
+		// (a struct named for an interface may already hold the name:
+		// let SourceMapSource: new () => SourceMapSource)
+		if count[name] > 1 || (d.name == "default" && !p.Exported) || p.usedNames[name] {
 			name = d.m.Stem + "_" + d.name
 			if p.Exported && d.exported {
 				// Other packages must be able to name it.
@@ -529,6 +564,11 @@ func (p *Plan) declarationOf(s *ast.Symbol) *ast.Node {
 		return nil
 	}
 	if s.Flags&ast.SymbolFlagsAlias != 0 {
+		// A type-only import merged with a local value of the same name
+		// (import { Src }; let Src: new () => Src): the local value.
+		if vd := s.ValueDeclaration; vd != nil && !ast.IsAliasSymbolDeclaration(vd) {
+			return vd
+		}
 		if target := p.c.GetAliasedSymbol(s); target != nil {
 			s = target
 		}

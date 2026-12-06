@@ -201,3 +201,107 @@ console.log({ k: "\r" }, new Map([["\n", "\x00"]]), ["both ' \""]);
 	const cloned = structuredClone(cyclic);
 	console.log("clone-cycle", cloned !== cyclic, cloned.name, cloned.self === cloned);
 }
+
+// Map/Set forEach (live: entries added during the visit are seen), substr, Math constants.
+{
+	const m = new Map<string, number>([["a", 1], ["b", 2]]);
+	const seen: string[] = [];
+	m.forEach((v, k, map) => { seen.push(k + v); if (k === "a") map.set("c", 3); });
+	m.forEach((v) => seen.push("v" + v));
+	const s = new Set<number>([3, 1]);
+	s.forEach((v, v2, set) => seen.push(String(v + v2) + set.size));
+	console.log("forEach", seen.join(","));
+	const str = "héllo world";
+	console.log("substr", str.substr(1, 3), str.substr(-5), str.substr(4), JSON.stringify(str.substr(20, 2)), str.substr(-100, 2));
+	console.log("math-consts", Math.LN2.toFixed(6), Math.LOG10E.toFixed(6), Math.SQRT1_2.toFixed(6));
+}
+
+// Built-in methods read as values (feature tests like `if (s.repeat)`).
+{
+	const s = "ab";
+	const a = [3, 1, 2];
+	const rep = (s as any).repeat as (n: number) => string;
+	console.log("method-values", !!s.repeat, typeof s.repeat, !!a.fill, typeof a.fill, typeof rep);
+}
+
+// Intl.Collator: locale-aware ordering, numeric option.
+{
+	const cmp = new Intl.Collator(undefined, { usage: "sort", sensitivity: "variant", numeric: true }).compare;
+	const items = ["file10", "file2", "File1", "apple", "Banana", "éclair", "eclair"];
+	console.log("collator", [...items].sort(cmp).join(" "), cmp("a", "a"), cmp("a", "B") < 0);
+}
+
+// Date.now held as a function value.
+{
+	const now: () => number = Math.random() > 2 ? () => 0 : Date.now;
+	console.log("date-now-value", typeof now, now() > 1e12);
+}
+
+// A built-in prototype method held in a variable, called on an object.
+const hasOwn = Object.prototype.hasOwnProperty;
+const joinAll = Array.prototype.join;
+function hasKey(map: object, key: string): boolean { return hasOwn.call(map, key); }
+console.log("proto-method-value", hasKey({ a: 1 }, "a"), hasKey({ a: 1 }, "b"), joinAll.call([1, 2], "-"));
+
+// Arrays with added properties (a NodeArray-like list): keys, hasOwnProperty
+// and a typed view of the array keep them.
+interface NaNode { kind: number; pos: number }
+interface NaMapLike<T> { [index: string]: T }
+const hasOwnP = Object.prototype.hasOwnProperty;
+function naHasProperty(map: NaMapLike<any>, key: string): boolean { return hasOwnP.call(map, key); }
+interface NaNodeArray<T extends NaNode> extends ReadonlyArray<T> { pos: number; end: number }
+function naIsNodeArray<T extends NaNode>(array: readonly T[]): array is NaNodeArray<T> { return naHasProperty(array, "pos") && naHasProperty(array, "end"); }
+function naCast<T, U extends T>(value: T | undefined, test: (value: T) => value is U): U {
+	if (value !== undefined && test(value)) return value;
+	throw new Error("Invalid naCast");
+}
+function naCreateNodeArray<T extends NaNode>(elements: readonly T[]): NaNodeArray<T> {
+	const array = elements.slice() as unknown as NaNodeArray<T> & { pos: number; end: number };
+	(array as any).pos = -1;
+	(array as any).end = -1;
+	return array;
+}
+const naRules = { commaList: (nodes: readonly NaNode[]) => naCast(nodes, naIsNodeArray) };
+function naCallExpr(args: readonly NaNode[]) { return naRules.commaList(naCreateNodeArray(args)); }
+const naR = naCallExpr([{ kind: 1, pos: 0 }, { kind: 2, pos: 3 }]);
+const naA: any = [5, 6]; naA.pos = 1;
+console.log("array-expando", Object.keys(naA), Object.keys([7, 8]), hasOwnP.call(naA, "pos"), naHasProperty(naA, "pos"));
+
+// A Map typed with narrower values, seen through a wider Map type: the
+// same object.
+const narrowMap = new Map<string, string>([["es5", "lib.es5.d.ts"]]);
+interface OptionOfMap { type: Map<string, number | string> }
+const optOfMap: OptionOfMap = { type: narrowMap };
+function lookupOpt(o: { type: unknown }, k: string) { return (o as OptionOfMap).type.get(k); }
+optOfMap.type.set("es6", 6);
+console.log("map-view", lookupOpt(optOfMap, "es5"), narrowMap.get("es6" as string), (optOfMap.type as unknown) === narrowMap, narrowMap.size);
+
+// An undefined trailing argument to a built-in is an absent one.
+function pathFrom(parts: readonly string[], length?: number) { return parts[0] + parts.slice(1, length).join("/"); }
+function cut(s: string, end?: number) { return [s.slice(1, end), s.substring(1, end), s.substr(1, end), s.lastIndexOf("a", end)]; }
+console.log("opt-tail", pathFrom(["/", "a", "b", "c"]), pathFrom(["/", "a", "b", "c"], 2), JSON.stringify(cut("banana")), JSON.stringify(cut("banana", 3)));
+
+// Built-in static methods as values (apply/call, passed as callbacks).
+const charCodes = [72, 105];
+const fromCodes = String.fromCharCode;
+const maxOf = Math.max;
+console.log("lib-static-values", String.fromCharCode.apply(undefined, charCodes), Math.max.apply(null, [1, 5, 3]), maxOf(4, 2),
+	JSON.stringify([-3, 9, -1].map(Math.abs)), fromCodes(65, 66), Math.min.call(null, 7, 2));
+
+// String methods called on a dynamically typed value.
+const dynStr: any = "Hello, world";
+console.log("dyn-string-methods", dynStr.charCodeAt(1), dynStr.codePointAt(0), dynStr.at(-1), dynStr.padStart(14, "*"), dynStr.substring(7),
+	dynStr.lastIndexOf("o"), dynStr.startsWith("world", 7), dynStr.concat("!", 1), dynStr.repeat(2).length, dynStr.search(/w/));
+
+// An absent object passed where an object-or-array is accepted.
+interface Chain { text: string; next?: Chain[] }
+function chainOf(details: Chain | Chain[] | undefined, text: string): Chain {
+	return { text, next: details === undefined || Array.isArray(details) ? details : [details] };
+}
+let noChain: Chain | undefined;
+console.log("nil-array-of", JSON.stringify(chainOf(noChain, "a")), JSON.stringify(chainOf(chainOf(undefined, "b"), "c")));
+
+// A missing value asserted to be a string stays falsy.
+const looseOpts: { [k: string]: unknown } = {};
+function nsOr(ns: string) { return ns || "Default"; }
+console.log("asserted-missing", nsOr(looseOpts.ns as string));

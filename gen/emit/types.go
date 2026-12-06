@@ -26,9 +26,10 @@ func init() {
 // trailing underscore.
 func GoName(name string) string {
 	safe := strings.ReplaceAll(name, "$", "_S_")
-	if safe == "_" {
+	if strings.Trim(safe, "_") == "" && safe != "" {
 		// Go's blank identifier cannot be read; a JS variable named _ can.
-		return "__"
+		// (_ is __, __ is ___, ...: one more underscore keeps them apart.)
+		return safe + "_"
 	}
 	if goReserved[safe] {
 		return safe + "_"
@@ -46,6 +47,35 @@ type typeMapper struct {
 	onFetchUse      func()
 	eraseTypeParams bool
 	inScopeTP       map[string]bool
+	visiting        map[*checker.Type]bool
+}
+
+// enter marks t as being mapped by an anonymous-type branch (array, tuple,
+// function signature) and reports false when t is already on the stack:
+// such types can recurse without passing a named struct (type F = (x: F[]) =>
+// void), and resolveStruct, which breaks struct cycles, never sees them.
+func (m *typeMapper) enter(t *checker.Type) bool {
+	if m.visiting[t] {
+		return false
+	}
+	if m.visiting == nil {
+		m.visiting = make(map[*checker.Type]bool)
+	}
+	m.visiting[t] = true
+	return true
+}
+
+func (m *typeMapper) leave(t *checker.Type) { delete(m.visiting, t) }
+
+// named runs a resolver that produces a named Go type (struct, union). Those
+// break their own cycles, so a member may map an array or function type that
+// is already on the anonymous-type stack (Node { children: Node[] }): the
+// stack starts afresh inside.
+func (m *typeMapper) named(resolve func() string) string {
+	saved := m.visiting
+	m.visiting = nil
+	defer func() { m.visiting = saved }()
+	return resolve()
 }
 
 // isOptType reports whether t is "rt.Opt[T]" and returns T.
@@ -104,6 +134,23 @@ func (m *typeMapper) arrayElement(t *checker.Type) *checker.Type {
 		return m.c.GetStringType()
 	}
 	return nil
+}
+
+// arrayLikeMethod reports method as a member of t that comes from the
+// built-in Array or ReadonlyArray (t extends or unions arrays).
+func (m *typeMapper) arrayLikeMethod(t *checker.Type, method string) bool {
+	p := m.c.GetPropertyOfType(t, method)
+	if p == nil {
+		return false
+	}
+	for _, d := range p.Declarations {
+		if par := d.Parent; par != nil && ast.IsInterfaceDeclaration(par) {
+			if n := par.Name().Text(); (n == "Array" || n == "ReadonlyArray") && ast.GetSourceFileOfNode(par).IsDeclarationFile {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (m *typeMapper) mapTypes(t *checker.Type) (*checker.Type, *checker.Type) {
@@ -198,6 +245,19 @@ func (m *typeMapper) goType(t *checker.Type) string {
 	case t.Flags()&checker.TypeFlagsBigIntLike != 0:
 		return "*rt.BigInt"
 	}
+	if m.plan != nil && !m.plan.isAccessorTarget(t) {
+		if base := m.plan.modifierView(t); base != nil && base != t {
+			// { -readonly [K in keyof T]: T[K] } (Mutable<T>, Readonly<T>)
+			// has T's properties: T's struct.
+			if m.enter(t) {
+				bt := m.goType(base)
+				m.leave(t)
+				if strings.HasPrefix(bt, "*") && m.plan.structOf(bt) != nil {
+					return bt
+				}
+			}
+		}
+	}
 	if stripped, _ := m.withoutNullish(t); stripped != t {
 		hasNull := false
 		for _, p := range t.Types() {
@@ -229,13 +289,30 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		case allNum:
 			return "float64"
 		}
+		if m.plan != nil && interfaceFamilies {
+			// A union of interfaces of one family (Identifier | StringLiteral)
+			// is the family's one struct.
+			if st := m.named(func() string { return m.plan.familyUnionStruct(t, m) }); st != "" {
+				return "*" + st
+			}
+		}
 		if m.plan != nil {
-			if u := m.plan.resolveDiscriminatedUnion(t, m); u != "" {
+			if u := m.named(func() string { return m.plan.resolveDiscriminatedUnion(t, m) }); u != "" {
 				return u
 			}
 		}
 	}
 	if el := m.arrayElement(t); el != nil {
+		if !m.enter(t) {
+			return Dyn
+		}
+		defer m.leave(t)
+		if m.selfReferencingFunc(el) {
+			// An array of a function type that takes such arrays itself
+			// (type F = (stack: F[]) => number): dynamic everywhere, so F
+			// and F[] map the same however deep the mapping starts.
+			return "*rt.Array[" + Dyn + "]"
+		}
 		et := m.goType(el)
 		if et == "" {
 			et = "rt.Void"
@@ -243,6 +320,10 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		return "*rt.Array[" + et + "]"
 	}
 	if checker.IsTupleType(t) {
+		if !m.enter(t) {
+			return Dyn
+		}
+		defer m.leave(t)
 		// A tuple is an array: of its elements' Go type when they share one.
 		el := ""
 		for i, a := range m.c.GetTypeArguments(t) {
@@ -283,10 +364,11 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		return "*rt.Generator[" + inner + "]"
 	}
 	if el := m.setElement(t); el != nil {
-		return "*rt.OrderedSet[" + m.goType(el) + "]"
+		return "*rt.OrderedSet[" + orDyn(m.goType(el)) + "]"
 	}
 	if k, v := m.mapTypes(t); k != nil {
-		return "*rt.OrderedMap[" + m.goType(k) + ", " + m.goType(v) + "]"
+		// Map<never, never> (an always-empty map) holds dynamic values.
+		return "*rt.OrderedMap[" + orDyn(m.goType(k)) + ", " + orDyn(m.goType(v)) + "]"
 	}
 	if cls := m.className(t); cls != "" {
 		base := m.classType(t.Symbol())
@@ -307,7 +389,12 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			}
 			args := make([]string, len(tps))
 			for i, tp := range tps {
+				// The class's own type parameter, inside the class; elsewhere
+				// (typeof C) it is unbound: dynamic.
 				args[i] = GoName(tp.Name().Text())
+				if !m.inScopeTP[args[i]] {
+					args[i] = Dyn
+				}
 			}
 			return base + "[" + strings.Join(args, ", ") + "]"
 		}
@@ -479,6 +566,10 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		return Dyn
 	}
 	if len(sigs) == 1 && len(m.c.GetPropertiesOfType(t)) == 0 {
+		if !m.enter(t) {
+			return Dyn
+		}
+		defer m.leave(t)
 		sig := sigs[0]
 		savedErase := m.eraseTypeParams
 		if len(sig.TypeParameters()) > 0 {
@@ -523,7 +614,7 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		return Dyn
 	}
 	if m.plan != nil {
-		if st := m.plan.resolveStruct(t, m); st != "" {
+		if st := m.named(func() string { return m.plan.resolveStruct(t, m) }); st != "" {
 			return "*" + st
 		}
 	}
@@ -539,4 +630,61 @@ func declaresThis(c *checker.Checker, sig *checker.Signature) bool {
 	}
 	t := c.GetTypeOfSymbol(tp)
 	return t != nil && t.Flags()&checker.TypeFlagsVoid == 0
+}
+
+// selfReferencingFunc reports whether t is a function type whose parameter
+// or return types (through arrays, unions and other function types) contain
+// t itself.
+func (m *typeMapper) selfReferencingFunc(t *checker.Type) bool {
+	sigs := m.c.GetSignaturesOfType(t, checker.SignatureKindCall)
+	if len(sigs) == 0 || t.Flags()&checker.TypeFlagsObject == 0 {
+		return false
+	}
+	seen := map[*checker.Type]bool{}
+	var reaches func(x *checker.Type, depth int) bool
+	reaches = func(x *checker.Type, depth int) bool {
+		if x == nil || depth > 6 {
+			return false
+		}
+		if x == t {
+			return true
+		}
+		if seen[x] {
+			return false
+		}
+		seen[x] = true
+		if x.Flags()&checker.TypeFlagsUnion != 0 {
+			for _, u := range x.Types() {
+				if reaches(u, depth+1) {
+					return true
+				}
+			}
+			return false
+		}
+		if el := m.arrayElement(x); el != nil {
+			return reaches(el, depth+1)
+		}
+		if x.Flags()&checker.TypeFlagsObject == 0 {
+			return false
+		}
+		for _, sig := range m.c.GetSignaturesOfType(x, checker.SignatureKindCall) {
+			for _, p := range sig.Parameters() {
+				if reaches(m.c.GetTypeOfSymbol(p), depth+1) {
+					return true
+				}
+			}
+			if reaches(m.c.GetReturnTypeOfSignature(sig), depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, sig := range sigs {
+		for _, p := range sig.Parameters() {
+			if reaches(m.c.GetTypeOfSymbol(p), 0) {
+				return true
+			}
+		}
+	}
+	return false
 }

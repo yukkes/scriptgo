@@ -1,8 +1,12 @@
 package rt
 
 import (
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"unsafe"
 )
 
 // A JavaScript object lists its properties in insertion order. A generated
@@ -14,19 +18,41 @@ import (
 // InspectFields, which keys, entries, spread, JSON and inspection read,
 // lists the properties in that order.
 
+type keyEdge struct {
+	name string
+	next *Keys
+}
+
 // Keys is an immutable property order. Objects share one Keys until one of
-// them adds a property, which builds a new one.
-type Keys struct{ names []string }
+// them adds a property, which transitions along the FieldOrder's shared trie.
+type Keys struct {
+	names    []string
+	fresh    bool                      // the object is being constructed (KeyFresh): names grows in place
+	complete bool                      // names lists every own property of the object
+	decl     *FieldOrder               // owning FieldOrder for shared trie nodes (nil if unshared)
+	edges    atomic.Pointer[[]keyEdge] // lock-free child transitions by appended property name
+}
 
 // FieldOrder is the field order of a struct type. Generated code declares
 // it as static data (Names separated by NUL) and it is indexed on first use.
 type FieldOrder struct {
-	Names string
-	Opts  string // '1' at index i when declared field i is optional; "" if none
-	once  sync.Once
-	names []string
-	index map[string]int
+	Names     string
+	Opts      string // '1' at index i when declared field i is optional ('2': an rt.Value field whose undefined is present); "" if none
+	once      sync.Once
+	names     []string
+	index     map[string]int
+	numReq    int                       // count of non-hidden required declared fields
+	pres      atomic.Pointer[presTable] // field presence by offset (fieldpresence.go)
+	trieMu    sync.Mutex
+	trieRoot  Keys
+	trieNodes int
 }
+
+const (
+	keyTrieMaxDepth = 32
+	keyTrieMaxEdges = 32
+	keyTrieMaxNodes = 4096
+)
 
 // NewFieldOrder builds the field order of a struct type.
 func NewFieldOrder(names ...string) *FieldOrder {
@@ -41,7 +67,12 @@ func (f *FieldOrder) init() *FieldOrder {
 		f.index = make(map[string]int, len(f.names))
 		for i, n := range f.names {
 			f.index[n] = i
+			if !strings.HasPrefix(n, "\xfe") && !f.optional(i) {
+				f.numReq++
+			}
 		}
+		f.trieRoot.decl = f
+		f.trieRoot.complete = true
 	})
 	return f
 }
@@ -61,9 +92,20 @@ func (k *Keys) has(name string) bool {
 	return false
 }
 
-// normalKeys is names as a Keys, or nil when they are in field order (the
-// undeclared ones last), which needs no record.
-func normalKeys(names []string, decl *FieldOrder) *Keys {
+func (k *Keys) step(name string) *Keys {
+	ep := k.edges.Load()
+	if ep == nil {
+		return nil
+	}
+	for _, e := range *ep {
+		if e.name == name {
+			return e.next
+		}
+	}
+	return nil
+}
+
+func isFieldOrder(names []string, decl *FieldOrder) bool {
 	decl.init()
 	last := -1
 	for _, n := range names {
@@ -72,11 +114,93 @@ func normalKeys(names []string, decl *FieldOrder) *Keys {
 			i = len(decl.names)
 		}
 		if i < last {
-			return &Keys{names: append([]string(nil), names...)}
+			return false
 		}
 		last = i
 	}
-	return nil
+	return true
+}
+
+func hasAllRequired(names []string, decl *FieldOrder) bool {
+	decl.init()
+	if decl.numReq == 0 {
+		return true
+	}
+	reqSeen := 0
+	for _, n := range names {
+		if i, ok := decl.index[n]; ok && !strings.HasPrefix(n, "\xfe") && !decl.optional(i) {
+			reqSeen++
+		}
+	}
+	return reqSeen == decl.numReq
+}
+
+// addEdge returns the child Keys of parent with name appended, interning it in
+// decl's shared transition trie when within bounds.
+func (f *FieldOrder) addEdge(parent *Keys, name string) *Keys {
+	if next := parent.step(name); next != nil {
+		return next
+	}
+	if len(parent.names) >= keyTrieMaxDepth {
+		names := make([]string, len(parent.names)+1)
+		copy(names, parent.names)
+		names[len(parent.names)] = name
+		return &Keys{names: names, complete: parent.complete}
+	}
+	f.trieMu.Lock()
+	defer f.trieMu.Unlock()
+	if next := parent.step(name); next != nil {
+		return next
+	}
+	var oldEdges []keyEdge
+	if ep := parent.edges.Load(); ep != nil {
+		oldEdges = *ep
+	}
+	names := make([]string, len(parent.names)+1)
+	copy(names, parent.names)
+	names[len(parent.names)] = name
+	if len(oldEdges) >= keyTrieMaxEdges || f.trieNodes >= keyTrieMaxNodes {
+		return &Keys{names: names, complete: parent.complete}
+	}
+	child := &Keys{names: names, complete: parent.complete, decl: f}
+	f.trieNodes++
+	newEdges := make([]keyEdge, len(oldEdges)+1)
+	copy(newEdges, oldEdges)
+	newEdges[len(oldEdges)] = keyEdge{name: name, next: child}
+	parent.edges.Store(&newEdges)
+	return child
+}
+
+// internKeys returns a shared Keys for names (or nil if in field order).
+func (f *FieldOrder) internKeys(names []string, complete bool) *Keys {
+	if isFieldOrder(names, f) {
+		return nil
+	}
+	if !complete || len(names) > keyTrieMaxDepth {
+		return &Keys{names: append([]string(nil), names...), complete: complete}
+	}
+	cur := &f.trieRoot
+	for _, n := range names {
+		if cur.decl != f {
+			// Fell out of trie due to bounds: finish with unshared copy.
+			return &Keys{names: append([]string(nil), names...), complete: true}
+		}
+		if next := cur.step(n); next != nil {
+			cur = next
+		} else {
+			cur = f.addEdge(cur, n)
+		}
+	}
+	return cur
+}
+
+// normalKeys is names as a Keys, or nil when they are in field order (the
+// undeclared ones last), which needs no record.
+func normalKeys(names []string, decl *FieldOrder) *Keys {
+	if isFieldOrder(names, decl) {
+		return nil
+	}
+	return &Keys{names: append([]string(nil), names...)}
 }
 
 func presentKeys(s Value) []string {
@@ -85,10 +209,21 @@ func presentKeys(s Value) []string {
 		return names
 	}
 	if ord, ok := s.(Ordered); ok {
-		_, names, _ := structInspect(ord)
-		return names
+		return presentNamesInto(ord, nil)
 	}
 	return nil
+}
+
+func restHasDefined(rest *Object) bool {
+	if rest == nil || len(rest.keys) == 0 {
+		return false
+	}
+	for _, k := range rest.keys {
+		if rest.Get(k) != Undefined {
+			return true
+		}
+	}
+	return false
 }
 
 // KeyTouch is called before property name of s is assigned: a property the
@@ -97,17 +232,234 @@ func presentKeys(s Value) []string {
 //go:noinline
 func KeyTouch(s Ordered, name string) {
 	keys, decl := s.XKeys()
-	if *keys != nil && (*keys).has(name) {
-		return
+	if k := *keys; k != nil {
+		if k.has(name) {
+			return
+		}
+		if k.fresh {
+			k.names = append(k.names, name)
+			return
+		}
+		if k.complete {
+			if k.decl == decl {
+				if next := k.step(name); next != nil {
+					*keys = next
+					return
+				}
+				*keys = decl.addEdge(k, name)
+				return
+			}
+			var buf [64]string
+			names := append(append(buf[:0], k.names...), name)
+			*keys = decl.internKeys(names, true)
+			return
+		}
+	} else {
+		// Fast single-pass path when *keys == nil (object currently in field order).
+		decl.init()
+		idx, declared := decl.index[name]
+		if !declared {
+			// Undeclared properties live in X_rest after all declared fields.
+			return
+		}
+		pt, base := decl.fastPres(s)
+		if pt == nil {
+			if _, isIns := s.(Inspectable); !isIns {
+				rv := reflect.ValueOf(s)
+				if rv.IsValid() && rv.Kind() == reflect.Pointer && !rv.IsNil() {
+					tab := (*ifaceHeader)(unsafe.Pointer(&s)).tab
+					pt = presenceTable(decl, rv.Elem().Type(), tab)
+					base = rv.UnsafePointer()
+				}
+			}
+		}
+		if pt != nil {
+			if pt.present(base, s, decl, idx) {
+				runtime.KeepAlive(s)
+				return
+			}
+			n := len(decl.names)
+			firstAfter := -1
+			for i := idx + 1; i < n; i++ {
+				if pt.present(base, s, decl, i) {
+					firstAfter = i
+					break
+				}
+			}
+			rest := pt.rest(base)
+			if firstAfter < 0 && !restHasDefined(rest) {
+				runtime.KeepAlive(s)
+				return
+			}
+			var buf [64]string
+			ks := buf[:0]
+			for i := 0; i < idx; i++ {
+				if pt.present(base, s, decl, i) {
+					ks = append(ks, decl.names[i])
+				}
+			}
+			if firstAfter >= 0 {
+				ks = append(ks, decl.names[firstAfter])
+				for i := firstAfter + 1; i < n; i++ {
+					if pt.present(base, s, decl, i) {
+						ks = append(ks, decl.names[i])
+					}
+				}
+			}
+			runtime.KeepAlive(s)
+			if rest != nil {
+				for _, rk := range rest.keys {
+					if rest.Get(rk) != Undefined {
+						ks = append(ks, rk)
+					}
+				}
+			}
+			*keys = decl.internKeys(append(ks, name), true)
+			return
+		}
 	}
-	present := presentKeys(s)
+	var buf [64]string
+	present := presentNamesInto(s, buf[:0])
 	for _, p := range present {
 		if p == name {
 			return
 		}
 	}
-	names := make([]string, 0, len(present)+1)
-	*keys = normalKeys(append(append(names, present...), name), decl)
+	*keys = decl.internKeys(append(present, name), true)
+}
+
+// presentNamesInto appends the own property names of s in order to dst.
+func presentNamesInto(s Ordered, dst []string) []string {
+	keys, decl := s.XKeys()
+	decl.init()
+	pt, base := decl.fastPres(s)
+	if pt != nil {
+		ks := dst
+		for i := range len(decl.names) {
+			if pt.present(base, s, decl, i) {
+				ks = append(ks, decl.names[i])
+			}
+		}
+		rest := pt.rest(base)
+		runtime.KeepAlive(s)
+		if rest != nil {
+			for _, k := range rest.keys {
+				if rest.Get(k) != Undefined {
+					ks = append(ks, k)
+				}
+			}
+		}
+		if *keys == nil || len(ks) < 2 {
+			return ks
+		}
+		return orderNames(*keys, ks)
+	}
+	if ins, ok := s.(Inspectable); ok {
+		_, names, _ := ins.InspectFields()
+		return append(dst, names...)
+	}
+	rv := reflect.ValueOf(s)
+	if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {
+		return dst
+	}
+	sv := rv.Elem()
+	n := len(decl.names)
+	ks := dst
+	tab := (*ifaceHeader)(unsafe.Pointer(&s)).tab
+	pt = presenceTable(decl, sv.Type(), tab)
+	base = rv.UnsafePointer()
+	var rest *Object
+	if pt != nil {
+		for i := range n {
+			if pt.present(base, s, decl, i) {
+				ks = append(ks, decl.names[i])
+			}
+		}
+		rest = pt.rest(base)
+	} else {
+		for i := range n {
+			if fieldPresent(sv, decl, i) {
+				ks = append(ks, decl.names[i])
+			}
+		}
+		rest, _ = sv.Field(n).Interface().(*Object)
+	}
+	runtime.KeepAlive(s)
+	if rest != nil {
+		for _, k := range rest.keys {
+			if rest.Get(k) != Undefined {
+				ks = append(ks, k)
+			}
+		}
+	}
+	if *keys == nil || len(ks) < 2 {
+		return ks
+	}
+	return orderNames(*keys, ks)
+}
+
+// orderNames is OrderKeys over names only.
+func orderNames(keys *Keys, ks []string) []string {
+	if len(ks) > 16 {
+		return orderNamesMap(keys, ks)
+	}
+	out := make([]string, 0, len(ks))
+	var used [16]bool
+	for _, n := range keys.names {
+		for i, k := range ks {
+			if !used[i] && k == n {
+				used[i] = true
+				out = append(out, k)
+				break
+			}
+		}
+	}
+	for i, k := range ks {
+		if !used[i] {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func orderNamesMap(keys *Keys, ks []string) []string {
+	vs := make([]Value, len(ks))
+	out, _ := OrderKeys(keys, ks, vs)
+	return out
+}
+
+// fieldPresent reports whether declared field i of struct sv is an own
+// property, as structInspect decides it.
+func fieldPresent(sv reflect.Value, decl *FieldOrder, i int) bool {
+	name := decl.names[i]
+	if strings.HasPrefix(name, "\xfe") {
+		return false
+	}
+	if !decl.optional(i) {
+		return true
+	}
+	fv := fieldVal(sv, i)
+	if fv.Kind() == reflect.Struct && fv.Type().PkgPath() == "scriptgo/rt" && strings.HasPrefix(fv.Type().Name(), "Opt[") {
+		return fv.Field(1).Bool()
+	}
+	switch fv.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan, reflect.UnsafePointer:
+		return !fv.IsNil()
+	case reflect.Interface:
+		if fv.Type() == valueType {
+			if decl.Opts[i] == '2' {
+				return !fv.IsNil()
+			}
+			return !IsUndefined(fv.Interface())
+		}
+		return !fv.IsNil()
+	}
+	return true
+}
+
+// optional reports whether declared field i is optional.
+func (f *FieldOrder) optional(i int) bool {
+	return i < len(f.Opts) && (f.Opts[i] == '1' || f.Opts[i] == '2')
 }
 
 // KeyDelete is called when property name is deleted: added again, it goes
@@ -115,17 +467,32 @@ func KeyTouch(s Ordered, name string) {
 //
 //go:noinline
 func KeyDelete(s Ordered, name string) {
-	keys, _ := s.XKeys()
-	if *keys == nil || !(*keys).has(name) {
+	keys, decl := s.XKeys()
+	k := *keys
+	if k == nil || !k.has(name) {
 		return
 	}
-	names := make([]string, 0, len((*keys).names))
-	for _, n := range (*keys).names {
+	if k.fresh {
+		// Mutate in place while under construction so fresh stays true and
+		// the pooled Keys stays owned by s until KeyDone.
+		out := k.names[:0]
+		for _, n := range k.names {
+			if n != name {
+				out = append(out, n)
+			}
+		}
+		clear(k.names[len(out):])
+		k.names = out
+		return
+	}
+	var buf [64]string
+	names := buf[:0]
+	for _, n := range k.names {
 		if n != name {
 			names = append(names, n)
 		}
 	}
-	*keys = &Keys{names: names}
+	*keys = decl.internKeys(names, k.complete)
 }
 
 // keysOf lists the own properties of an object value in order.
@@ -158,7 +525,8 @@ func KeysFrom[T Ordered](s T, src Value) T {
 		}
 	}
 	keys, decl := s.XKeys()
-	*keys = normalKeys(keysOf(src), decl)
+	ks := keysOf(src)
+	*keys = decl.internKeys(ks, hasAllRequired(ks, decl))
 	return s
 }
 
@@ -202,7 +570,7 @@ func KeysSpread(s Ordered, before []string, src Value) {
 		}
 	}
 	keys, decl := s.XKeys()
-	*keys = normalKeys(names, decl)
+	*keys = decl.internKeys(names, hasAllRequired(names, decl))
 }
 
 // LitKeys is the key order of one object literal in the source, declared
@@ -297,7 +665,7 @@ func (l *KeyList) AddFrom(src Value) {
 //go:noinline
 func (l *KeyList) Apply(s Ordered) {
 	keys, decl := s.XKeys()
-	*keys = normalKeys(l.names, decl)
+	*keys = decl.internKeys(l.names, hasAllRequired(l.names, decl))
 }
 
 // InspectOf lists the own properties of any object value (InspectFields of
@@ -315,4 +683,31 @@ func InspectOf(v Value) (string, []string, []Value) {
 		vs[i] = GetProp(v, k)
 	}
 	return "", ks, vs
+}
+
+var freshKeyPool = sync.Pool{
+	New: func() any { return &Keys{names: make([]string, 0, 8)} },
+}
+
+// KeyFresh marks s, just allocated by new for a constructor function, as
+// having no properties yet: KeyTouch lists them in the order the
+// constructor assigns them, until KeyDone.
+func KeyFresh(s Ordered) {
+	keys, _ := s.XKeys()
+	k := freshKeyPool.Get().(*Keys)
+	k.names = k.names[:0]
+	k.fresh = true
+	*keys = k
+}
+
+// KeyDone ends the construction KeyFresh began.
+func KeyDone(s Ordered) {
+	keys, decl := s.XKeys()
+	if k := *keys; k != nil && k.fresh {
+		*keys = decl.internKeys(k.names, hasAllRequired(k.names, decl))
+		clear(k.names)
+		k.names = k.names[:0]
+		k.fresh = false
+		freshKeyPool.Put(k)
+	}
 }
