@@ -348,3 +348,15 @@ function mapWith(xs: (string | number)[]) {
 	return xs.map(norm);
 }
 console.log("overload-callback", mapWith(["a", 1, "b", 2]).join(","));
+
+// Overloaded local function whose overloads differ in arity from its implementation.
+function arityOverload(xs: number[]) {
+	function scale(x: number): number;
+	function scale(x: number, factor: number): number;
+	function scale(x: number, factor = 10): number {
+		return x * factor;
+	}
+	const fn: (x: number) => number = scale;
+	return xs.map(x => fn(x));
+}
+console.log("overload-arity", arityOverload([1, 2, 3]).join(","));

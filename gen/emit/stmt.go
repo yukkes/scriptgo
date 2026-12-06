@@ -1528,17 +1528,6 @@ func (e *Emitter) assignment(x *ast.Node) string {
 			}
 		}
 	}
-	if touch != "" && kind == ast.KindEqualsToken {
-		// A field whose undefined is an own property: an undefined value
-		// is stored as undefined, not as the absent nil.
-		obj := be.Left.Expression()
-		if st := e.plan.structOf(e.goTypeOf(obj)); st != nil {
-			if f, ok := st.fieldMap[be.Left.Name().Text()]; ok && f.keepsUndefined {
-				ox := e.expr(obj)
-				return touch + ox.c + "." + f.goName + " = rt.OrUndefined(" + e.coerce(e.expr(be.Right), Dyn, be.Right) + ")"
-			}
-		}
-	}
 	if touch != "" {
 		return touch + e.assignmentStore(x, be, kind)
 	}
@@ -1708,6 +1697,12 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 		}
 		if st := e.plan.structOf(obj.t); st != nil {
 			if f, ok := st.fieldMap[prop]; ok {
+				if f.keepsUndefined {
+					return e.storePropOnce(obj.c, func(o string) (string, string) {
+						ref := o + "." + f.goName
+						return ref + " = rt.OrUndefined(", ref
+					}, ")", e.withStoreT(f.typ, value))
+				}
 				return e.storePropOnce(obj.c, func(o string) (string, string) {
 					ref := o + "." + f.goName
 					return ref + " = ", ref

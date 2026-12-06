@@ -55,4 +55,5 @@ namespace Live {
 }
 const nsA = Live as any, nsB = Live as any;
 Live.bump();
-console.log("ns-object", nsA === nsB, nsA.count, nsA.label, Object.keys(nsA).join(","));
+nsA.count = 10;
+console.log("ns-object", nsA === nsB, nsA.count, nsB.count, Live.count, nsA.label, Object.keys(nsA).join(","));

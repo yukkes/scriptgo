@@ -60,7 +60,8 @@ type Plan struct {
 	structByShape   map[string]string
 	resolving       map[*checker.Type]bool
 	familyRoots     map[*ast.Symbol]*ast.Symbol
-	familyJoin      map[*ast.Symbol]*ast.Symbol // chain root -> the family's shared root (nil until built)
+	familyJoin      map[*ast.Symbol]*ast.Symbol
+	familyMembers   map[*ast.Symbol][]*ast.Symbol // chain root -> the family's shared root (nil until built)
 	argcFns         map[*ast.Node]bool
 	localRenames    map[*ast.Node]string
 	topRefs         map[*ast.Node]map[string]bool
@@ -81,8 +82,9 @@ type Plan struct {
 	convPairs         map[string][2]*structInfo // struct->struct conversions, for sameLayout
 	convOrder         []string
 	adaptSeq          int                    // adapter cache variables (adaptCacheVar)
+	litSeq            int                    // object-literal key order variables (litKeysVar)
 	nsVars            map[*ast.Symbol]string // namespace object variables (namespaceVar)
-	litKeys           []string               // object-literal key orders (litKeysVar)
+	litKeys           []string               // auxiliary package vars emitted in types file
 	classFields       map[string][]structField
 	classMethods      map[string][]classMethodInfo
 	classGetters      map[string][]structField

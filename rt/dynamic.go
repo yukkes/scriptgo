@@ -779,6 +779,7 @@ func GetProp(v Value, name string) Value {
 		if f, ok := structGetField(x, name); ok {
 			return f
 		}
+		return Undefined
 	case Fields:
 		if f, ok := x.GetField(name); ok {
 			return f
@@ -879,7 +880,10 @@ func HasProp(v Value, name string) bool {
 		}
 	case Ordered:
 		val, ok := structGetField(x, name)
-		if ok && IsUndefined(val) {
+		if !ok {
+			return false
+		}
+		if IsUndefined(val) {
 			for _, k := range presentKeys(x) {
 				if k == name {
 					return true
@@ -887,9 +891,7 @@ func HasProp(v Value, name string) bool {
 			}
 			return false
 		}
-		if ok {
-			return true
-		}
+		return true
 	case Fields:
 		val, ok := x.GetField(name)
 		if ok && IsUndefined(val) {

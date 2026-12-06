@@ -99,7 +99,7 @@ func Construct(ctor Value, args ...Value) Value {
 	if tf, ok := ctor.(ThisFunc); ok {
 		obj := NewObject()
 		pushNewTarget(obj)
-		defer popNewTarget()
+		defer popNewTarget(obj)
 		if r := tf(obj, args...); isConstructResult(r) {
 			return r
 		}
@@ -121,10 +121,16 @@ func pushNewTarget(o *Object) {
 	newTargets.Unlock()
 }
 
-func popNewTarget() {
+func popNewTarget(o *Object) {
 	newTargets.Lock()
-	newTargets.objs[len(newTargets.objs)-1] = nil
-	newTargets.objs = newTargets.objs[:len(newTargets.objs)-1]
+	for i := len(newTargets.objs) - 1; i >= 0; i-- {
+		if newTargets.objs[i] == o {
+			copy(newTargets.objs[i:], newTargets.objs[i+1:])
+			newTargets.objs[len(newTargets.objs)-1] = nil
+			newTargets.objs = newTargets.objs[:len(newTargets.objs)-1]
+			break
+		}
+	}
 	newTargets.Unlock()
 }
 

@@ -492,7 +492,8 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		}
 		if ast.IsFunctionDeclaration(d) {
 			t = e.m.goType(e.c.GetTypeOfSymbolAtLocation(s, n))
-			if impl := overloadImpl(s); impl != nil && !e.topLevel[s] {
+			if impl := overloadImpl(s); impl != nil && !e.topLevel[s] &&
+				!(n.Parent != nil && ast.IsCallExpression(n.Parent) && ast.SkipParentheses(n.Parent.Expression()) == n) {
 				// An overloaded local function is a Go variable of its
 				// implementation's signature, not of its first overload's.
 				savedErase := e.m.eraseTypeParams
@@ -501,8 +502,8 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 				}
 				sig := e.signature(impl)
 				e.m.eraseTypeParams = savedErase
-				if ft := "func(" + strings.Join(sig.types, ", ") + ")" + retSuffix(sig.ret); strings.HasPrefix(t, "func(") && len(funcParamTypes(t)) == len(sig.types) {
-					t = ft
+				if strings.HasPrefix(t, "func(") {
+					t = "func(" + strings.Join(sig.types, ", ") + ")" + retSuffix(sig.ret)
 				}
 			}
 		}
@@ -1048,6 +1049,12 @@ func (e *Emitter) namespaceObject(ns *ast.Node) string {
 	if mod == nil {
 		return "rt.Value(rt.NewObject())"
 	}
+	return e.namespaceValue(mod)
+}
+
+func (e *Emitter) namespaceValue(mod *ast.Symbol) string {
+	// A namespace is one object: built once per package on first use, with a
+	// per-file helper so repeated references do not duplicate the initializer.
 	if name, ok := e.nsObjs[mod]; ok {
 		return name + "()"
 	}
@@ -1056,23 +1063,23 @@ func (e *Emitter) namespaceObject(ns *ast.Node) string {
 	}
 	name := fmt.Sprintf("ns%d_%s", len(e.nsObjs)+1, e.module.InitFunc)
 	e.nsObjs[mod] = name
-	e.pkgLines = append(e.pkgLines, "var "+name+"_v rt.Value", "",
-		"func "+name+"() rt.Value {", "\tif "+name+"_v == nil {", "\t\t"+name+"_v = "+e.namespaceValue(mod), "\t}", "\treturn "+name+"_v", "}", "")
+	v := e.plan.namespaceVar(mod)
+	e.pkgLines = append(e.pkgLines,
+		"func "+name+"() rt.Value {",
+		"\treturn rt.OnceValue(&"+v+", func() rt.Value { return "+e.namespaceObjectValue(mod)+" })",
+		"}", "")
 	return name + "()"
-}
-
-func (e *Emitter) namespaceValue(mod *ast.Symbol) string {
-	// A namespace is one object: built once, on first use. Its variables
-	// are accessors (read live, as the namespace's members are), so an
-	// object built during initialization stays right.
-	v, _ := e.plan.namespaceVar(mod)
-	return "rt.OnceValue(&" + v + ", func() rt.Value { return " + e.namespaceObjectValue(mod) + " })"
 }
 
 func (e *Emitter) namespaceObjectValue(mod *ast.Symbol) string {
 	var accessors strings.Builder // the members, in order
 	h := e.plan.hooks()
-	for _, exp := range sourceOrderExports(e.c.GetExportsOfModule(mod)) {
+	isFlat := flatNamespaceOf(mod) != nil
+	exports := sortedExports(e.c.GetExportsOfModule(mod))
+	if isFlat {
+		exports = sourceOrderExports(e.c.GetExportsOfModule(mod))
+	}
+	for _, exp := range exports {
 		if code, ok := e.boundReexportValue(exp); ok {
 			fmt.Fprintf(&accessors, ".With(%q, %s)", exp.Name, code)
 			continue
@@ -1139,8 +1146,14 @@ func (e *Emitter) namespaceObjectValue(mod *ast.Symbol) string {
 			continue
 		}
 		code, ok := e.foreignValueOf(decl, "")
+		var localExpr expr
+		isLocal := false
 		if !ok {
-			code, ok = e.tryValueOf(decl.Name())
+			localExpr, ok = e.tryIdentExpr(decl.Name())
+			if ok {
+				code = e.coerce(localExpr, Dyn, decl.Name())
+				isLocal = true
+			}
 		}
 		if !ok {
 			continue
@@ -1159,6 +1172,13 @@ func (e *Emitter) namespaceObjectValue(mod *ast.Symbol) string {
 			}
 		}
 		if ast.IsVariableDeclaration(decl) {
+			if isFlat && isLocal && isGoIdent(localExpr.c) && localExpr.t != "" {
+				// A TS namespace object has plain writable data properties backed
+				// by the flattened Go variables.
+				set := "func(_v rt.Value) { " + localExpr.c + " = " + e.coerce(expr{c: "_v", t: Dyn}, localExpr.t, decl) + " }"
+				fmt.Fprintf(&accessors, ".DefineVar(%q, func() rt.Value { return %s }, %s)", exp.Name, code, set)
+				continue
+			}
 			fmt.Fprintf(&accessors, ".DefineAccessor(%q, func() rt.Value { return %s }, nil)", exp.Name, code)
 			continue
 		}
@@ -1167,18 +1187,17 @@ func (e *Emitter) namespaceObjectValue(mod *ast.Symbol) string {
 	return "rt.Value(rt.NewObject()" + accessors.String() + ")"
 }
 
-// tryValueOf is the declaration name n read as a dynamic value, or false
+// tryIdentExpr is the declaration name n as a typed Go expression, or false
 // when the converter cannot give it as one.
-func (e *Emitter) tryValueOf(n *ast.Node) (code string, ok bool) {
+func (e *Emitter) tryIdentExpr(n *ast.Node) (v expr, ok bool) {
 	saved := len(e.Unsupported)
 	defer func() {
 		if r := recover(); r != nil {
 			e.Unsupported = e.Unsupported[:saved]
-			code, ok = "", false
+			v, ok = expr{}, false
 		}
 	}()
-	v := e.identifier(n)
-	return e.coerce(v, Dyn, n), true
+	return e.identifier(n), true
 }
 
 // foreignValueOf is the value of a declaration of another workspace package
@@ -1285,7 +1304,7 @@ func (e *Emitter) thisFuncValue(n, d *ast.Node, name string) (expr, bool) {
 			alloc = "&" + thisT[1:] + "{}"
 			// The new object has no properties until the constructor
 			// assigns them: they are listed in the order it does.
-			construct = "rt.KeyFresh(self); " + call + "; rt.KeyDone(self)"
+			construct = "rt.KeyFresh(self); defer rt.KeyDone(self); " + call
 		}
 		conv := e.coerce(expr{c: "this", t: Dyn}, thisT, params[0])
 		body = "var self " + thisT + "; if rt.IsNewTarget(this) { self = " + e.coerce(expr{c: alloc, t: strings.TrimPrefix(alloc, "&")}, thisT, params[0]) + "; " + construct + "; return self }; self = " + conv + "; " + body
@@ -1348,26 +1367,6 @@ func overloadImpl(s *ast.Symbol) *ast.Node {
 	for _, d := range s.Declarations {
 		if ast.IsFunctionDeclaration(d) && d.Body() != nil {
 			return d
-		}
-	}
-	return nil
-}
-
-// funcParamTypes lists the parameter types of Go function type t.
-func funcParamTypes(t string) []string {
-	if !strings.HasPrefix(t, "func(") {
-		return nil
-	}
-	depth := 0
-	for i := len("func"); i < len(t); i++ {
-		switch t[i] {
-		case '(', '[', '{':
-			depth++
-		case ')', ']', '}':
-			depth--
-			if depth == 0 {
-				return splitParams(t[len("func("):i])
-			}
 		}
 	}
 	return nil

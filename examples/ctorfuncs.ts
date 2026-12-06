@@ -39,3 +39,26 @@ const r = new R(1);
 const w: Writable<Rec> = r;
 w.a = 7;
 console.log("ctor-order", JSON.stringify(r), Object.keys(r).join(","), r.a);
+
+// Clone, delete, and throw inside a constructor function.
+const leaked: Rec[] = [];
+function CtorEdge(this: Writable<Rec>, fail: boolean) {
+	this.b = 1;
+	const snap = { ...this };
+	delete this.b;
+	this.c = "x";
+	this.a = 9;
+	leaked.push(snap);
+	if (fail) {
+		leaked.push(this);
+		throw new Error("boom");
+	}
+	this.b = 3;
+}
+const RE = CtorEdge as any as new (fail: boolean) => Rec;
+const okObj = new RE(false);
+let threw = false;
+try { new RE(true); } catch { threw = true; }
+const escaped = leaked[leaked.length - 1] as Writable<Rec>;
+escaped.d = false;
+console.log("ctor-edge", Object.keys(okObj).join(","), threw, Object.keys(escaped).join(","));

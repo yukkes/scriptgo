@@ -635,8 +635,6 @@ func (e *Emitter) hasAsyncIterMethod(x *ast.Node) bool {
 	return false
 }
 
-// sortedExports orders a module's exports by name, as a module namespace
-// object lists its keys (and so the output does not vary between runs).
 // sourceOrderExports is exps in declaration order (a namespace object gets
 // its members in the order its body assigns them).
 func sourceOrderExports(exps []*ast.Symbol) []*ast.Symbol {
@@ -662,6 +660,8 @@ func sourceOrderExports(exps []*ast.Symbol) []*ast.Symbol {
 	return out
 }
 
+// sortedExports orders a module's exports by name, as a module namespace
+// object lists its keys (and so the output does not vary between runs).
 func sortedExports(exps []*ast.Symbol) []*ast.Symbol {
 	out := append([]*ast.Symbol(nil), exps...)
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

@@ -2,6 +2,7 @@ package rt
 
 import (
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,15 +58,23 @@ func (c *strInfo) units(s string) []uint16 {
 var strCache [16]atomic.Pointer[strInfo]
 var strCacheNext atomic.Uint32
 
-// Large strings (source texts) also stay in a bounded map: a program
-// working through many of them in turn would evict them from strCache and
-// rescan each one on every return.
-const strBigMin = 4096
+// Large strings (source texts) also stay in a bounded 2-generation map:
+// a program working through many of them in turn would evict them from
+// strCache and rescan each one on every return. On each GC cycle, cur shifts
+// to prev and unused entries from prev are dropped so long-running programs
+// (like a TUI) do not retain old strings or their backing buffers forever.
+const (
+	strBigMin      = 4096
+	strBigMaxEntry = 8 << 20
+	strBigMaxBytes = 32 << 20
+)
 
 var strBig struct {
 	sync.Mutex
-	m     map[strKey]*strInfo
-	bytes int // total length of the strings m holds (and keeps alive)
+	cur   map[strKey]*strInfo
+	prev  map[strKey]*strInfo
+	bytes int // total length of strings in cur
+	armed bool
 }
 
 type strKey struct {
@@ -73,16 +82,45 @@ type strKey struct {
 	n int
 }
 
+func armStrBigSweep() {
+	sentinel := new(byte)
+	runtime.AddCleanup(sentinel, func(struct{}) {
+		strBig.Lock()
+		strBig.prev = strBig.cur
+		strBig.cur = nil
+		strBig.bytes = 0
+		keep := len(strBig.prev) > 0
+		strBig.armed = keep
+		strBig.Unlock()
+		if keep {
+			armStrBigSweep()
+		}
+	}, struct{}{})
+}
+
 func strInfoOf(s string) *strInfo {
 	p := unsafe.StringData(s)
 	for i := range strCache {
-		if c := strCache[i].Load(); c != nil && c.p == p && c.n == len(s) {
+		if c := strCache[i].Load(); c != nil && c.n == len(s) && c.p == p {
 			return c
 		}
 	}
-	if len(s) >= strBigMin {
+	big := len(s) >= strBigMin && len(s) <= strBigMaxEntry
+	if big {
+		key := strKey{p, len(s)}
 		strBig.Lock()
-		c := strBig.m[strKey{p, len(s)}]
+		c := strBig.cur[key]
+		if c == nil && strBig.prev != nil {
+			if c = strBig.prev[key]; c != nil {
+				// Promote back to cur so active strings stay cached across GCs.
+				if strBig.cur == nil || len(strBig.cur) >= 512 || strBig.bytes+len(s) > strBigMaxBytes {
+					strBig.cur = map[strKey]*strInfo{}
+					strBig.bytes = 0
+				}
+				strBig.cur[key] = c
+				strBig.bytes += len(s)
+			}
+		}
 		strBig.Unlock()
 		if c != nil {
 			strCache[strCacheNext.Add(1)%uint32(len(strCache))].Store(c)
@@ -90,15 +128,25 @@ func strInfoOf(s string) *strInfo {
 		}
 	}
 	c := newStrInfo(s, p)
-	if len(s) >= strBigMin {
+	if big {
+		key := strKey{p, len(s)}
 		strBig.Lock()
-		if strBig.m == nil || len(strBig.m) >= 512 || strBig.bytes+len(s) > 64<<20 {
-			strBig.m = map[strKey]*strInfo{}
+		if strBig.cur == nil || len(strBig.cur) >= 512 || strBig.bytes+len(s) > strBigMaxBytes {
+			strBig.cur = map[strKey]*strInfo{}
 			strBig.bytes = 0
 		}
-		strBig.m[strKey{p, len(s)}] = c
-		strBig.bytes += len(s)
+		if _, existed := strBig.cur[key]; !existed {
+			strBig.cur[key] = c
+			strBig.bytes += len(s)
+		}
+		needArm := !strBig.armed
+		if needArm {
+			strBig.armed = true
+		}
 		strBig.Unlock()
+		if needArm {
+			armStrBigSweep()
+		}
 	}
 	strCache[strCacheNext.Add(1)%uint32(len(strCache))].Store(c)
 	return c

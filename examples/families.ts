@@ -33,3 +33,20 @@ const leaf: Leaf = { version: "v", kind: 1, text: "t" };
 const branch: Branch = { version: "v", kind: 2, items: [leaf] };
 leaf.parent = branch;
 console.log("family-union", describe(leaf), describe(branch), leaf.parent === branch, Object.keys(leaf).join(","));
+
+// Family members disagreeing on a shared base property's type (Opts=='2'),
+// plus primitive-as-HasLength conversion.
+interface ValHolder extends Item { payload?: string | number }
+interface StrItem extends ValHolder { kind: 3; payload: string }
+interface NumItem extends ValHolder { kind: 4; payload: number }
+function getItem(): ValHolder { return { version: "v", kind: 3 }; }
+const vh = getItem();
+const rawItem: any = { version: "v", kind: 3 };
+const fromDyn: ValHolder = rawItem;
+const beforeKeys = Object.keys(fromDyn).join(",");
+((): ValHolder => vh)().payload = undefined;
+const spreadVh: ValHolder = { ...vh };
+interface HasLength { length: number }
+const anyStr: any = "hello";
+const hl: HasLength = anyStr;
+console.log("family-opts2", beforeKeys, "payload" in fromDyn, "payload" in vh, "payload" in spreadVh, hl.length);

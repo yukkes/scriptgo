@@ -105,7 +105,8 @@ func (st *structInfo) noteAssign(name string) {
 // litKeysVar returns the package variable holding an object literal's key
 // order (rt.LitKeys), emitted with the types file.
 func (p *Plan) litKeysVar(keys []string) string {
-	name := fmt.Sprintf("xlit_%d", len(p.litKeys)-p.adaptSeq-len(p.nsVars))
+	name := fmt.Sprintf("xlit_%d", p.litSeq)
+	p.litSeq++
 	p.litKeys = append(p.litKeys, fmt.Sprintf("var %s = rt.LitKeys{Names: %s}\n", name, strconv.Quote(strings.Join(keys, "\x00"))))
 	return "&" + name
 }
@@ -121,10 +122,10 @@ func (p *Plan) adaptCacheVar() string {
 
 // namespaceVar returns the package variable holding namespace mod's object
 // (one object per namespace, built on first use), emitted with the types
-// file, and whether it is new.
-func (p *Plan) namespaceVar(mod *ast.Symbol) (string, bool) {
+// file.
+func (p *Plan) namespaceVar(mod *ast.Symbol) string {
 	if v, ok := p.nsVars[mod]; ok {
-		return v, false
+		return v
 	}
 	if p.nsVars == nil {
 		p.nsVars = map[*ast.Symbol]string{}
@@ -132,7 +133,7 @@ func (p *Plan) namespaceVar(mod *ast.Symbol) (string, bool) {
 	name := fmt.Sprintf("xns_%d", len(p.nsVars))
 	p.nsVars[mod] = name
 	p.litKeys = append(p.litKeys, fmt.Sprintf("var %s rt.Value\n", name))
-	return name, true
+	return name
 }
 
 // noteLiteralOrder records the key order of an object literal of st.
@@ -574,6 +575,10 @@ func (p *Plan) structConv(from, to *structInfo) string {
 				continue
 			}
 			val := "v." + ff.goName
+			if ff.keepsUndefined {
+				b.WriteString(fmt.Sprintf("\tif %s != nil {\n\t\tout.X_rest = rt.RestPut(out.X_rest, %q, %s)\n\t}\n", val, ff.tsName, val))
+				continue
+			}
 			if _, ok := isOptType(ff.typ); ok {
 				val += ".OptValue()"
 			}
@@ -1924,22 +1929,26 @@ func (p *Plan) typeRefsOf(f *ast.SourceFile) map[string]bool {
 // name is not a brand (_x), and every family member that has it gives it the
 // same Go type. Not every object of the family has it, so it is optional.
 func (p *Plan) addFamilyFields(root *ast.Symbol, st *structInfo, m *typeMapper) {
-	var members []*ast.Symbol
-	seen := map[*ast.Symbol]bool{}
-	for _, mod := range p.Modules {
-		var visit func(n *ast.Node) bool
-		visit = func(n *ast.Node) bool {
-			if ast.IsInterfaceDeclaration(n) && n.Symbol() != nil {
-				if s := n.Symbol(); !seen[s] && p.declarationOf(s) == n && p.familyRoot(s) == root {
-					seen[s] = true
-					members = append(members, s)
+	if p.familyMembers == nil {
+		p.familyMembers = map[*ast.Symbol][]*ast.Symbol{}
+		seen := map[*ast.Symbol]bool{}
+		for _, mod := range p.Modules {
+			var visit func(n *ast.Node) bool
+			visit = func(n *ast.Node) bool {
+				if ast.IsInterfaceDeclaration(n) && n.Symbol() != nil {
+					if s := n.Symbol(); !seen[s] && p.declarationOf(s) == n {
+						seen[s] = true
+						r := p.familyRoot(s)
+						p.familyMembers[r] = append(p.familyMembers[r], s)
+					}
 				}
+				n.ForEachChild(visit)
+				return false
 			}
-			n.ForEachChild(visit)
-			return false
+			mod.File.AsNode().ForEachChild(visit)
 		}
-		mod.File.AsNode().ForEachChild(visit)
 	}
+	members := p.familyMembers[root]
 	if len(members) < 3 {
 		return
 	}
@@ -1999,7 +2008,8 @@ func (p *Plan) addFamilyFields(root *ast.Symbol, st *structInfo, m *typeMapper) 
 			if prop == nil {
 				continue
 			}
-			if prop.Flags&ast.SymbolFlagsMethod != 0 || m.isLib(prop) {
+			if prop.Flags&ast.SymbolFlagsMethod != 0 || m.isLib(prop) ||
+				(prop.ValueDeclaration != nil && prop.ValueDeclaration.Kind == ast.KindMethodSignature) {
 				ok = false
 				break
 			}
@@ -2093,6 +2103,9 @@ func (p *Plan) modifierView(t *checker.Type) *checker.Type {
 		return nil
 	}
 	k := mt.TypeParameter.Name().Text()
+	if k == tp {
+		return nil
+	}
 	isRef := func(n *ast.Node, name string) bool {
 		return n != nil && ast.IsTypeReferenceNode(n) && (n.AsTypeReferenceNode().TypeArguments == nil || len(n.AsTypeReferenceNode().TypeArguments.Nodes) == 0) &&
 			ast.IsIdentifier(n.AsTypeReferenceNode().TypeName) && n.AsTypeReferenceNode().TypeName.Text() == name

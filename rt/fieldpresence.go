@@ -28,9 +28,13 @@ type presField struct {
 }
 
 type presTable struct {
-	typ    reflect.Type
-	fields []presField
+	typ     reflect.Type
+	fields  []presField
+	hasRest bool
+	restOff uintptr
 }
+
+var objectPtrType = reflect.TypeFor[*Object]()
 
 func presenceTable(decl *FieldOrder, st reflect.Type) *presTable {
 	if pt := decl.pres.Load(); pt != nil {
@@ -50,7 +54,7 @@ func presenceTable(decl *FieldOrder, st reflect.Type) *presTable {
 		case !decl.optional(i):
 		case f.Type == valueType && decl.Opts[i] == '2':
 			pf.kind = presValueSet
-		case f.Type.Kind() == reflect.Struct && strings.HasPrefix(f.Type.Name(), "Opt[") && f.Type.NumField() >= 2 && f.Type.Field(1).Type.Kind() == reflect.Bool:
+		case f.Type.Kind() == reflect.Struct && f.Type.PkgPath() == "scriptgo/rt" && strings.HasPrefix(f.Type.Name(), "Opt[") && f.Type.NumField() >= 2 && f.Type.Field(1).Type.Kind() == reflect.Bool:
 			pf.kind = presOptOk
 			pf.off += f.Type.Field(1).Offset
 		case f.Type.Kind() == reflect.Pointer || f.Type.Kind() == reflect.Map || f.Type.Kind() == reflect.Func || f.Type.Kind() == reflect.Chan || f.Type.Kind() == reflect.UnsafePointer:
@@ -66,8 +70,22 @@ func presenceTable(decl *FieldOrder, st reflect.Type) *presTable {
 		}
 		pt.fields[i] = pf
 	}
+	if n := len(decl.names); n < st.NumField() {
+		rf := st.Field(n)
+		if rf.Type == objectPtrType {
+			pt.hasRest = true
+			pt.restOff = rf.Offset
+		}
+	}
 	decl.pres.Store(pt)
 	return pt
+}
+
+func (pt *presTable) rest(base unsafe.Pointer) *Object {
+	if !pt.hasRest {
+		return nil
+	}
+	return *(**Object)(unsafe.Add(base, pt.restOff))
 }
 
 // present reports whether declared field i of the struct at base is an own
@@ -82,17 +100,16 @@ func (pt *presTable) present(base unsafe.Pointer, sv reflect.Value, decl *FieldO
 		return false
 	case presOptOk:
 		return *(*bool)(p)
-	case presWord:
-		return *(*unsafe.Pointer)(p) != nil
-	case presSlice:
-		return *(*unsafe.Pointer)(p) != nil // the data pointer
+	case presWord, presSlice, presIface:
+		// First word is the pointer, slice data pointer, or interface tab/type:
+		// zero iff nil. Reading as uintptr avoids interpreting an iface tab as
+		// an eface type or scanning a non-heap pointer.
+		return *(*uintptr)(p) != 0
 	case presValue:
 		v := *(*Value)(p)
 		return v != nil && !IsUndefined(v)
 	case presValueSet:
 		return *(*Value)(p) != nil
-	case presIface:
-		return *(*any)(p) != nil
 	}
 	return fieldPresent(sv, decl, i)
 }

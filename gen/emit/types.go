@@ -245,13 +245,16 @@ func (m *typeMapper) goType(t *checker.Type) string {
 	case t.Flags()&checker.TypeFlagsBigIntLike != 0:
 		return "*rt.BigInt"
 	}
-	if m.plan != nil {
-		if base := m.plan.modifierView(t); base != nil {
+	if m.plan != nil && !m.plan.isAccessorTarget(t) {
+		if base := m.plan.modifierView(t); base != nil && base != t {
 			// { -readonly [K in keyof T]: T[K] } (Mutable<T>, Readonly<T>)
 			// has T's properties: T's struct.
-			bt := m.goType(base)
-			if strings.HasPrefix(bt, "*") && m.plan.structOf(bt) != nil {
-				return bt
+			if m.enter(t) {
+				bt := m.goType(base)
+				m.leave(t)
+				if strings.HasPrefix(bt, "*") && m.plan.structOf(bt) != nil {
+					return bt
+				}
 			}
 		}
 	}

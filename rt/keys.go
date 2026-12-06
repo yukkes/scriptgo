@@ -2,10 +2,10 @@ package rt
 
 import (
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 )
 
 // A JavaScript object lists its properties in insertion order. A generated
@@ -71,6 +71,10 @@ func (k *Keys) has(name string) bool {
 // normalKeys is names as a Keys, or nil when they are in field order (the
 // undeclared ones last), which needs no record.
 func normalKeys(names []string, decl *FieldOrder) *Keys {
+	return normalKeysCopy(names, decl, true)
+}
+
+func normalKeysCopy(names []string, decl *FieldOrder, clone bool) *Keys {
 	decl.init()
 	last := -1
 	for _, n := range names {
@@ -79,7 +83,10 @@ func normalKeys(names []string, decl *FieldOrder) *Keys {
 			i = len(decl.names)
 		}
 		if i < last {
-			return &Keys{names: append([]string(nil), names...)}
+			if clone {
+				names = append([]string(nil), names...)
+			}
+			return &Keys{names: names}
 		}
 		last = i
 	}
@@ -120,8 +127,7 @@ func KeyTouch(s Ordered, name string) {
 			return
 		}
 	}
-	names := make([]string, 0, len(present)+1)
-	*keys = normalKeys(append(append(names, present...), name), decl)
+	*keys = normalKeysCopy(append(present, name), decl, false)
 }
 
 // presentNames is presentKeys without the values: the own property names of
@@ -140,13 +146,25 @@ func presentNames(s Ordered) []string {
 	n := len(decl.names)
 	ks := make([]string, 0, n+2)
 	pt := presenceTable(decl, sv.Type())
-	base := unsafe.Pointer(rv.Pointer())
-	for i := range n {
-		if pt != nil && pt.present(base, sv, decl, i) || pt == nil && fieldPresent(sv, decl, i) {
-			ks = append(ks, decl.names[i])
+	base := rv.UnsafePointer()
+	var rest *Object
+	if pt != nil {
+		for i := range n {
+			if pt.present(base, sv, decl, i) {
+				ks = append(ks, decl.names[i])
+			}
 		}
+		rest = pt.rest(base)
+	} else {
+		for i := range n {
+			if fieldPresent(sv, decl, i) {
+				ks = append(ks, decl.names[i])
+			}
+		}
+		rest, _ = sv.Field(n).Interface().(*Object)
 	}
-	if rest, _ := sv.Field(n).Interface().(*Object); rest != nil {
+	runtime.KeepAlive(s)
+	if rest != nil {
 		for _, k := range rest.keys {
 			if rest.Get(k) != Undefined {
 				ks = append(ks, k)
@@ -165,7 +183,7 @@ func orderNames(keys *Keys, ks []string) []string {
 		return orderNamesMap(keys, ks)
 	}
 	out := make([]string, 0, len(ks))
-	used := make([]bool, len(ks))
+	var used [16]bool
 	for _, n := range keys.names {
 		for i, k := range ks {
 			if !used[i] && k == n {
@@ -202,35 +220,41 @@ func keyTouchInOrder(s Ordered, decl *FieldOrder, name string) bool {
 		return false
 	}
 	decl.init()
-	sv := rv.Elem()
 	n := len(decl.names)
 	idx, declared := decl.index[name]
 	if !declared {
-		idx = n
+		// An undeclared property goes into the rest object, after every
+		// declared field, in the rest object's own order.
+		return true
 	}
-	if declared {
-		pt := presenceTable(decl, sv.Type())
-		base := unsafe.Pointer(rv.Pointer())
-		has := func(i int) bool {
-			if pt != nil {
-				return pt.present(base, sv, decl, i)
-			}
-			return fieldPresent(sv, decl, i)
-		}
-		if has(idx) {
+	sv := rv.Elem()
+	pt := presenceTable(decl, sv.Type())
+	if pt != nil {
+		base := rv.UnsafePointer()
+		if pt.present(base, sv, decl, idx) {
+			runtime.KeepAlive(s)
 			return true
 		}
 		for i := idx + 1; i < n; i++ {
-			if has(i) {
+			if pt.present(base, sv, decl, i) {
+				runtime.KeepAlive(s)
 				return false
 			}
 		}
-		rest, _ := sv.Field(n).Interface().(*Object)
+		rest := pt.rest(base)
+		runtime.KeepAlive(s)
 		return rest == nil || len(rest.keys) == 0
 	}
-	// An undeclared property goes into the rest object, after every
-	// declared field, in the rest object's own order.
-	return true
+	if fieldPresent(sv, decl, idx) {
+		return true
+	}
+	for i := idx + 1; i < n; i++ {
+		if fieldPresent(sv, decl, i) {
+			return false
+		}
+	}
+	rest, _ := sv.Field(n).Interface().(*Object)
+	return rest == nil || len(rest.keys) == 0
 }
 
 // fieldPresent reports whether declared field i of struct sv is an own
@@ -244,11 +268,11 @@ func fieldPresent(sv reflect.Value, decl *FieldOrder, i int) bool {
 		return true
 	}
 	fv := fieldVal(sv, i)
-	if fv.Kind() == reflect.Struct && strings.HasPrefix(fv.Type().Name(), "Opt[") {
+	if fv.Kind() == reflect.Struct && fv.Type().PkgPath() == "scriptgo/rt" && strings.HasPrefix(fv.Type().Name(), "Opt[") {
 		return fv.Field(1).Bool()
 	}
 	switch fv.Kind() {
-	case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Func:
+	case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan, reflect.UnsafePointer:
 		return !fv.IsNil()
 	case reflect.Interface:
 		if fv.Type() == valueType {
@@ -273,11 +297,25 @@ func (f *FieldOrder) optional(i int) bool {
 //go:noinline
 func KeyDelete(s Ordered, name string) {
 	keys, _ := s.XKeys()
-	if *keys == nil || !(*keys).has(name) {
+	k := *keys
+	if k == nil || !k.has(name) {
 		return
 	}
-	names := make([]string, 0, len((*keys).names))
-	for _, n := range (*keys).names {
+	if k.fresh {
+		// Mutate in place while under construction so fresh stays true and
+		// the pooled Keys stays owned by s until KeyDone.
+		out := k.names[:0]
+		for _, n := range k.names {
+			if n != name {
+				out = append(out, n)
+			}
+		}
+		clear(k.names[len(out):])
+		k.names = out
+		return
+	}
+	names := make([]string, 0, len(k.names))
+	for _, n := range k.names {
 		if n != name {
 			names = append(names, n)
 		}
@@ -474,12 +512,19 @@ func InspectOf(v Value) (string, []string, []Value) {
 	return "", ks, vs
 }
 
+var freshKeyPool = sync.Pool{
+	New: func() any { return &Keys{names: make([]string, 0, 8)} },
+}
+
 // KeyFresh marks s, just allocated by new for a constructor function, as
 // having no properties yet: KeyTouch lists them in the order the
 // constructor assigns them, until KeyDone.
 func KeyFresh(s Ordered) {
 	keys, _ := s.XKeys()
-	*keys = &Keys{fresh: true}
+	k := freshKeyPool.Get().(*Keys)
+	k.names = k.names[:0]
+	k.fresh = true
+	*keys = k
 }
 
 // KeyDone ends the construction KeyFresh began.
@@ -487,5 +532,9 @@ func KeyDone(s Ordered) {
 	keys, decl := s.XKeys()
 	if k := *keys; k != nil && k.fresh {
 		*keys = normalKeys(k.names, decl)
+		clear(k.names)
+		k.names = k.names[:0]
+		k.fresh = false
+		freshKeyPool.Put(k)
 	}
 }

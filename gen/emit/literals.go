@@ -413,7 +413,11 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 				rest = append(rest, strconv.Quote(name), e.coerce(val, Dyn, p))
 				continue
 			}
-			inits = append(inits, f.goName+": "+e.coerce(val, f.typ, p))
+			v := e.coerce(val, f.typ, p)
+			if f.keepsUndefined {
+				v = "rt.OrUndefined(" + v + ")"
+			}
+			inits = append(inits, f.goName+": "+v)
 		}
 		if len(rest) > 0 {
 			inits = append(inits, "X_rest: rt.NewObject("+strings.Join(rest, ", ")+")")
@@ -492,13 +496,21 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 			}
 		case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
 			if f, ok := st.fieldMap[p.Name().Text()]; ok {
-				stmts = append(stmts, kl+".Add("+strconv.Quote(f.tsName)+")", o+"."+f.goName+" = "+e.coerce(e.expr(p.Initializer()), f.typ, p.Initializer()))
+				v := e.coerce(e.expr(p.Initializer()), f.typ, p.Initializer())
+				if f.keepsUndefined {
+					v = "rt.OrUndefined(" + v + ")"
+				}
+				stmts = append(stmts, kl+".Add("+strconv.Quote(f.tsName)+")", o+"."+f.goName+" = "+v)
 			} else {
 				stmts = append(stmts, o+".X_rest = rt.RestPut("+o+".X_rest, "+strconv.Quote(p.Name().Text())+", "+e.coerce(e.expr(p.Initializer()), Dyn, p.Initializer())+")")
 			}
 		case ast.IsShorthandPropertyAssignment(p):
 			if f, ok := st.fieldMap[p.Name().Text()]; ok {
-				stmts = append(stmts, kl+".Add("+strconv.Quote(f.tsName)+")", o+"."+f.goName+" = "+e.coerce(e.identifier(p.Name()), f.typ, p))
+				v := e.coerce(e.identifier(p.Name()), f.typ, p)
+				if f.keepsUndefined {
+					v = "rt.OrUndefined(" + v + ")"
+				}
+				stmts = append(stmts, kl+".Add("+strconv.Quote(f.tsName)+")", o+"."+f.goName+" = "+v)
 			} else {
 				stmts = append(stmts, o+".X_rest = rt.RestPut("+o+".X_rest, "+strconv.Quote(p.Name().Text())+", "+e.coerce(e.identifier(p.Name()), Dyn, p)+")")
 			}
@@ -984,6 +996,9 @@ func presentCond(x string, f structField) string {
 		return x + " != nil"
 	}
 	if f.typ == Dyn {
+		if f.keepsUndefined {
+			return x + " != nil"
+		}
 		return "!rt.IsUndefined(" + x + ")"
 	}
 	return ""
