@@ -39,20 +39,53 @@ func noteArrayView(view, origin Value) {
 	v.byView[view] = origin
 }
 
-// arrayViewOf is the *Array[T] that src is a view of, when it still holds
-// the same elements as src (vals: src's elements as values, nil to read
-// them from src). A view is never handed out again for its original: two
-// holders would share one copy, and one's writes would show in the other's
-// but not in the original.
+// arrayViewOf is the *Array[T] that src is a view of (directly or through
+// other views), when it still holds the same elements as src (vals: src's
+// elements as values, nil to read them from src). A view is never handed
+// out again for its original: two holders would share one copy, and one's
+// writes would show in the other's but not in the original.
 func arrayViewOf[T any](src Value, vals []Value) (*Array[T], bool) {
-	o, ok := viewOriginOf(src).(*Array[T])
-	if !ok || o == nil {
-		return nil, false
+	for o := range viewAncestors(src, vals) {
+		if a, ok := o.(*Array[T]); ok && a != nil {
+			expandoAdopt(src, a)
+			return a, true
+		}
 	}
-	if !sameElements(o, src, vals) {
-		return nil, false
+	return nil, false
+}
+
+// viewAncestors yields the arrays src is a view of, nearest first, as long
+// as each still holds src's elements.
+func viewAncestors(src Value, vals []Value) func(func(Value) bool) {
+	return func(yield func(Value) bool) {
+		if vals == nil {
+			var ok bool
+			if vals, ok = asArrayValues(src); !ok {
+				return
+			}
+		}
+		x := src
+		for range 8 {
+			o := viewOriginOf(x)
+			if o == nil || !sameElements(o, nil, vals) {
+				return
+			}
+			if !yield(o) {
+				return
+			}
+			x = o
+		}
 	}
-	return o, true
+}
+
+// viewRoot is the array a is a view of through every view still holding
+// its elements, or a.
+func viewRoot(a Value) Value {
+	root := a
+	for o := range viewAncestors(a, nil) {
+		root = o
+	}
+	return root
 }
 
 // viewOriginOf is the array view was converted from, or nil.
@@ -93,22 +126,8 @@ func SameArray(a, b Value) bool {
 	if a == b {
 		return true
 	}
-	if isNilPointer(a) || isNilPointer(b) || a == nil || b == nil {
-		return isNilPointer(a) && isNilPointer(b)
+	if a == nil || b == nil || isNilPointer(a) || isNilPointer(b) {
+		return (a == nil || isNilPointer(a)) && (b == nil || isNilPointer(b))
 	}
-	oa, ob := viewOriginOf(a), viewOriginOf(b)
-	if oa == nil && ob == nil {
-		return false
-	}
-	ra, rb := a, b
-	if oa != nil {
-		ra = oa
-	}
-	if ob != nil {
-		rb = ob
-	}
-	if ra != rb {
-		return false
-	}
-	return (oa == nil || sameElements(a, oa, nil)) && (ob == nil || sameElements(b, ob, nil))
+	return viewRoot(a) == viewRoot(b)
 }

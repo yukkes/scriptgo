@@ -2298,6 +2298,20 @@ func (e *Emitter) explicitTypeArgs(resolved *checker.Signature, args []*ast.Node
 		return ""
 	}
 	tpNodes := fn.TypeParameters()
+	if _, ab := e.arrayArgBind(impl, args, n); ab != nil {
+		// The array arguments bind the type parameters (arrayArgBinding):
+		// the other arguments are converted to that instantiation, which
+		// Go does not infer from them.
+		var out []string
+		for _, tp := range tpNodes {
+			v := ab[GoName(tp.Name().Text())]
+			if v == "" {
+				v = Dyn
+			}
+			out = append(out, v)
+		}
+		return "[" + strings.Join(out, ", ") + "]"
+	}
 	tps := map[string]bool{}
 	for _, tp := range tpNodes {
 		tps[GoName(tp.Name().Text())] = true
@@ -2311,6 +2325,10 @@ func (e *Emitter) explicitTypeArgs(resolved *checker.Signature, args []*ast.Node
 	e.m.eraseTypeParams = false
 	pop := e.pushTypeParams(fn)
 	bind := map[string]string{}
+	inferFails := false
+	// (an overload's instantiation is not the implementation's: the call
+	// converts to the implementation's own, see overloadInstantiation)
+	noOverload := resolved.Declaration() == fn
 	for i, param := range impl.Parameters() {
 		decl := param.ValueDeclaration
 		if i >= len(args) || i >= len(rps) || decl == nil || !ast.IsParameterDeclaration(decl) {
@@ -2335,6 +2353,11 @@ func (e *Emitter) explicitTypeArgs(resolved *checker.Signature, args []*ast.Node
 		}
 		if it := callTypes[i]; it != "" && unifyGoTypes(generic, it, tps, trial) {
 			bind = trial
+			if at := e.m.goType(e.typeOf(args[i])); noOverload && at != it && at != "" && isTypeParamName(generic, tps) {
+				// The argument converts to the instantiation's type
+				// (*Cell to rt.Value), which Go does not infer from it.
+				inferFails = true
+			}
 		} else {
 			// Go infers from this argument as it can.
 			for tp := range tps {
@@ -2354,7 +2377,7 @@ func (e *Emitter) explicitTypeArgs(resolved *checker.Signature, args []*ast.Node
 			missing = true
 		}
 	}
-	if !missing {
+	if !missing && !inferFails {
 		return ""
 	}
 	var explicit []*ast.Node
@@ -2376,6 +2399,12 @@ func (e *Emitter) explicitTypeArgs(resolved *checker.Signature, args []*ast.Node
 	return "[" + strings.Join(out, ", ") + "]"
 }
 
+// isTypeParamName reports a Go parameter type that is one of the type
+// parameters tps itself (T, not *rt.Array[T]).
+func isTypeParamName(t string, tps map[string]bool) bool {
+	return tps[t]
+}
+
 // arrayArgBinding instantiates a Go generic callee from its array arguments
 // first: f<V>(map: V[][], value: V) called with an Identifier[][] and a
 // wider value has V = ModuleExportName in TypeScript, but passing the array
@@ -2387,12 +2416,31 @@ func (e *Emitter) explicitTypeArgs(resolved *checker.Signature, args []*ast.Node
 // every parameter given (an omitted one is typed with TypeScript's), and a
 // result that names no type parameter or is unused.
 func (e *Emitter) arrayArgBinding(sig *checker.Signature, args []*ast.Node, call *ast.Node) map[int]string {
+	out, _ := e.arrayArgBind(sig, args, call)
+	return out
+}
+
+// arrayArgBind is arrayArgBinding with the type parameter binding it uses.
+func (e *Emitter) arrayArgBind(sig *checker.Signature, args []*ast.Node, call *ast.Node) (map[int]string, map[string]string) {
 	fn := sig.Declaration()
 	if fn == nil || !ast.IsFunctionDeclaration(fn) || len(fn.TypeParameters()) == 0 || !e.keepsGoGenerics(fn) {
-		return nil
+		return nil, nil
 	}
-	if len(args) < len(sig.Parameters()) {
-		return nil
+	if sym := fn.Symbol(); sym != nil && len(sym.Declarations) > 1 {
+		// An overloaded function: the call's overload types its arguments,
+		// not the implementation's parameters (overloadInstantiation).
+		return nil, nil
+	}
+	for _, p := range sig.Parameters()[min(len(args), len(sig.Parameters())):] {
+		// An omitted argument is fine only for an optional parameter.
+		d := p.ValueDeclaration
+		if d == nil || !ast.IsParameterDeclaration(d) {
+			return nil, nil
+		}
+		pd := d.AsParameterDeclaration()
+		if pd.QuestionToken == nil && pd.Initializer == nil && pd.DotDotDotToken == nil {
+			return nil, nil
+		}
 	}
 	tps := map[string]bool{}
 	for _, tp := range fn.TypeParameters() {
@@ -2408,7 +2456,7 @@ func (e *Emitter) arrayArgBinding(sig *checker.Signature, args []*ast.Node, call
 	if resultUsed && mentionsAny(ret, tps) {
 		pop()
 		e.m.eraseTypeParams = savedErase
-		return nil
+		return nil, nil
 	}
 	for i, p := range params {
 		if d := p.ValueDeclaration; d != nil && ast.IsParameterDeclaration(d) && d.AsParameterDeclaration().DotDotDotToken == nil {
@@ -2417,6 +2465,17 @@ func (e *Emitter) arrayArgBinding(sig *checker.Signature, args []*ast.Node, call
 	}
 	pop()
 	e.m.eraseTypeParams = savedErase
+	for i := len(args); i < len(params); i++ {
+		hasDefault := false
+		if d := params[i].ValueDeclaration; d != nil && ast.IsParameterDeclaration(d) {
+			hasDefault = d.AsParameterDeclaration().Initializer != nil
+		}
+		if mentionsAny(generic[i], tps) && (hasDefault || generic[i] == "" || hasPrefix(generic[i], "rt.Opt[") || tps[generic[i]]) {
+			// An omitted argument's zero (rt.None[...]) is written for the
+			// resolved instantiation, not this one; nil fits any.
+			return nil, nil
+		}
+	}
 	bind := map[string]string{}
 	for i := range params {
 		if i >= len(args) || ast.IsSpreadElement(args[i]) || !hasPrefix(generic[i], "*rt.Array[") || !mentionsAny(generic[i], tps) {
@@ -2438,7 +2497,7 @@ func (e *Emitter) arrayArgBinding(sig *checker.Signature, args []*ast.Node, call
 		}
 	}
 	if len(bind) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := map[int]string{}
 	for i, g := range generic {
@@ -2447,9 +2506,9 @@ func (e *Emitter) arrayArgBinding(sig *checker.Signature, args []*ast.Node, call
 		}
 		t, ok := substGoTypeParams(g, fn, bind)
 		if !ok {
-			return nil // a type parameter the arrays do not bind
+			return nil, nil // a type parameter the arrays do not bind
 		}
 		out[i] = t
 	}
-	return out
+	return out, bind
 }

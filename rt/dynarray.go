@@ -157,6 +157,13 @@ func adoptArrayReflect(v Value, target reflect.Type) (reflect.Value, bool) {
 		return reflect.Value{}, false
 	}
 	items := IterValues(v)
+	// A view of an array of the target type is that array (array views).
+	for o := range viewAncestors(v, items) {
+		if reflect.TypeOf(o) == target {
+			expandoAdopt(v, o)
+			return reflect.ValueOf(o), true
+		}
+	}
 	out := reflect.New(target.Elem())
 	sliceField := out.Elem().Field(0)
 	sliceType := sliceField.Type()
@@ -167,6 +174,7 @@ func adoptArrayReflect(v Value, target reflect.Type) (reflect.Value, bool) {
 	}
 	sliceField.Set(sl)
 	expandoShare(v, out.Interface())
+	noteArrayView(out.Interface(), v)
 	return out, true
 }
 

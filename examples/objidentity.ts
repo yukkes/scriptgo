@@ -69,3 +69,17 @@ const rawCells: unknown[] = [cells[0], cells[1]];
 const asCells1 = rawCells as Cell[];
 const asCells2 = rawCells as Cell[];
 console.log("view-compare", asCells1 === asCells2, asCells1 === (rawCells as Cell[]), asCells1 === cells);
+
+// A generic helper that pushes into an array of a wider element type,
+// called with an optional parameter omitted, adds to the caller's array.
+function pushUnique<T>(array: T[], toAdd: T, same?: (a: T, b: T) => boolean): boolean {
+    for (const x of array) if (same ? same(x, toAdd) : x === toAdd) return false;
+    array.push(toAdd);
+    return true;
+}
+type Shape = Cell | string;
+const shapes: Shape[] = [];
+pushUnique(shapes, cells[0]);
+pushUnique(shapes, cells[0]);
+pushUnique(shapes, "s");
+console.log("push-into-wider", shapes.length);

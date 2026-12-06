@@ -107,6 +107,28 @@ func expandoShare(from, to Value) {
 	}
 }
 
+// expandoAdopt gives the original array of a view (array views) the
+// properties added to the view: the two are one array in JavaScript.
+func expandoAdopt(view, origin Value) {
+	vk, ok := expandoKey(view)
+	if !ok {
+		return
+	}
+	props, ok := expandoLoad(vk)
+	if !ok {
+		return
+	}
+	originKey, ok := expandoKey(origin)
+	if !ok {
+		return
+	}
+	if have := expandoStore(origin, originKey, props); have != props {
+		for _, k := range props.Keys().Items {
+			have.Put(k, props.Get(k))
+		}
+	}
+}
+
 // expandoKeys are the names of the properties added to v, in order.
 func expandoKeys(v Value) []string {
 	k, ok := expandoKey(v)
