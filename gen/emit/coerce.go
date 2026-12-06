@@ -613,10 +613,14 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 			callArgs = append(callArgs, e.coerce(expr{c: pName, t: tp}, fromP[i], n))
 		}
 	}
-	if !fromVariadic {
-		for i := len(toP); i < len(fromP); i++ {
-			callArgs = append(callArgs, zeroOf(fromP[i]))
-		}
+	// Parameters the target type does not pass get their undefined value
+	// (a rest parameter none).
+	nFixed := len(fromP)
+	if fromVariadic {
+		nFixed--
+	}
+	for i := len(toP); i < nFixed; i++ {
+		callArgs = append(callArgs, zeroOf(fromP[i]))
 	}
 	// Narrowing drops parameters the function declares; widening adds ones
 	// it does not. JS still passes a caller's extra arguments on, so a

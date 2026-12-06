@@ -2340,7 +2340,14 @@ func (e *Emitter) calleeIsFunctionDecl(callee *ast.Node, target expr) bool {
 		return false
 	}
 	d := e.plan.declarationOf(sym)
-	return d != nil && ast.IsFunctionDeclaration(d) && d.Body() != nil && e.plan.nameOf(d) == target.c
+	if d == nil || !ast.IsFunctionDeclaration(d) || d.Body() == nil {
+		return false
+	}
+	if e.plan.nameOf(d) == target.c {
+		return true
+	}
+	// A local overloaded function is called directly as its Go variable.
+	return !e.topLevel[sym] && overloadImpl(sym) == d && isGoIdent(target.c)
 }
 
 // overloadInstantiation: for a call of an overloaded Go generic function,
