@@ -149,7 +149,13 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 			if x.c == x.t+"{}" {
 				return "rt.Undefined"
 			}
+			if x.t == "rt.Opt[float64]" {
+				return "rt.OptNumValue(" + x.c + ")"
+			}
 			return x.c + ".OptValue()"
+		}
+		if x.t == "float64" && !isConstNumExpr(x.c) {
+			return "rt.BoxNum(" + x.c + ")"
 		}
 		if strings.HasPrefix(x.t, "*") && n != nil && nullNotUndefined(e.typeOf(n)) {
 			// T | null is a pointer, nil for null: as a dynamic value a nil
@@ -983,4 +989,26 @@ func (e *Emitter) genericFuncRef(x expr, n *ast.Node) *ast.Node {
 		return nil
 	}
 	return d
+}
+
+// isConstNumExpr reports whether c is a Go numeric constant expression (such as
+// "0", "42", "float64(1)"), which Go boxes statically without heap allocation.
+func isConstNumExpr(c string) bool {
+	if strings.HasPrefix(c, "float64(") && strings.HasSuffix(c, ")") {
+		c = c[len("float64(") : len(c)-1]
+	}
+	if strings.HasPrefix(c, "-") {
+		c = c[1:]
+	}
+	if len(c) == 0 || c[0] < '0' || c[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(c); i++ {
+		ch := c[i]
+		if (ch >= '0' && ch <= '9') || ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-' || ch == 'x' || ch == 'X' || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') {
+			continue
+		}
+		return false
+	}
+	return true
 }

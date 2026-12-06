@@ -1,6 +1,7 @@
 package rt
 
 import (
+	"math"
 	"reflect"
 	"runtime"
 	"strings"
@@ -251,5 +252,27 @@ func TestArrayIndexAndKeysTrie(t *testing.T) {
 	want := []string{"a", "dyn", "tag"}
 	if got := ObjectKeysAny(x1); !reflect.DeepEqual(got, want) {
 		t.Fatalf("ObjectKeysAny(x1) = %v, want %v", got, want)
+	}
+}
+
+func TestBoxNumAndFastIsNilPointer(t *testing.T) {
+	negZero := math.Copysign(0, -1)
+	if !math.Signbit(BoxNum(negZero).(float64)) {
+		t.Fatalf("BoxNum(-0.0) lost negative zero sign bit")
+	}
+	if math.Signbit(BoxNum(0).(float64)) {
+		t.Fatalf("BoxNum(+0.0) gained negative zero sign bit")
+	}
+	if BoxNum(-1).(float64) != -1 || BoxNum(42).(float64) != 42 || BoxNum(1024).(float64) != 1024 || BoxNum(1025.5).(float64) != 1025.5 {
+		t.Fatalf("BoxNum values mismatch")
+	}
+	var nilS *sampleStruct
+	nonNilS := &sampleStruct{}
+	if !isNilPointer(nilS) || isNilPointer(nonNilS) {
+		t.Fatalf("isNilPointer Ordered failed")
+	}
+	var nilA *Array[float64]
+	if !isNilPointer(nilA) || isNilPointer(NewArray[float64]()) {
+		t.Fatalf("isNilPointer goArray failed")
 	}
 }

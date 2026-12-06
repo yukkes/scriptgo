@@ -346,7 +346,7 @@ func StrCodePointAt(s string, i float64) Value {
 		if i < 0 || n >= len(s) {
 			return Undefined
 		}
-		return float64(s[n])
+		return BoxNum(float64(s[n]))
 	}
 	u := units(s)
 	n := 0
@@ -360,10 +360,10 @@ func StrCodePointAt(s string, i float64) Value {
 	if first >= 0xD800 && first <= 0xDBFF && n+1 < len(u) {
 		second := u[n+1]
 		if second >= 0xDC00 && second <= 0xDFFF {
-			return float64(utf16.DecodeRune(rune(first), rune(second)))
+			return BoxNum(float64(utf16.DecodeRune(rune(first), rune(second))))
 		}
 	}
-	return float64(first)
+	return BoxNum(float64(first))
 }
 
 // StrFromCharCode is String.fromCharCode.

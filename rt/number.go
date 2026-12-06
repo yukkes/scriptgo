@@ -325,6 +325,17 @@ func toLower(c rune) rune {
 }
 
 func isNilPointer(v Value) bool {
+	if v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case float64, string, bool, UndefinedType, NullType:
+		return false
+	case *Object:
+		return x == nil
+	case Ordered, goArray, mapCoreProvider, setCoreProvider:
+		return (*[2]uintptr)(unsafe.Pointer(&v))[1] == 0
+	}
 	r := reflect.ValueOf(v)
 	switch r.Kind() {
 	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func, reflect.Interface:

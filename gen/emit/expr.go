@@ -507,6 +507,9 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 				}
 			}
 		}
+		if ast.IsEnumDeclaration(d) {
+			t = Dyn
+		}
 		// A class used as a value (stored, passed): its constructor (or static spy object).
 		if ast.IsClassDeclaration(d) && e.plan.classes[d] != "" {
 			if len(e.plan.classTypeParams(d)) == 0 {

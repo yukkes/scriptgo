@@ -451,3 +451,26 @@ func OrUndefined(v Value) Value {
 	}
 	return v
 }
+
+const (
+	smallNumMin = -1
+	smallNumMax = 1024
+)
+
+var smallNums [smallNumMax - smallNumMin + 1]Value
+
+func init() {
+	for i := smallNumMin; i <= smallNumMax; i++ {
+		smallNums[i-smallNumMin] = float64(i)
+	}
+}
+
+// BoxNum boxes a float64 into a dynamic Value, reusing pre-boxed values for
+// small integers (-1..1024, excluding -0.0) to avoid heap allocations.
+func BoxNum(x float64) Value {
+	i := int(x)
+	if i >= smallNumMin && i <= smallNumMax && float64(i) == x && (i != 0 || !math.Signbit(x)) {
+		return smallNums[i-smallNumMin]
+	}
+	return x
+}

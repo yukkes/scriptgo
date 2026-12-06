@@ -604,7 +604,7 @@ func CallDynamic(fn Value, args ...Value) Value {
 		}
 		return f(a)
 	case func() float64:
-		return f()
+		return BoxNum(f())
 	case func() bool:
 		return f()
 	case func() string:
@@ -620,7 +620,7 @@ func CallDynamic(fn Value, args ...Value) Value {
 		if len(args) > 0 {
 			a = ToNumber(args[0])
 		}
-		return f(a)
+		return BoxNum(f(a))
 	}
 	if res, ok := callReflect(fn, args); ok {
 		return res
@@ -763,14 +763,14 @@ func GetProp(v Value, name string) Value {
 		}
 	case string:
 		if name == "length" {
-			return StrLen(x)
+			return BoxNum(StrLen(x))
 		}
 		if idx, ok := arrayIndex(name); ok && float64(idx) < StrLen(x) {
 			return StrCharAt(x, float64(idx))
 		}
 	case goArray:
 		if name == "length" {
-			return float64(arrayLenDyn(x))
+			return BoxNum(float64(arrayLenDyn(x)))
 		}
 		if idx, ok := arrayIndex(name); ok && int(idx) < arrayLenDyn(x) {
 			return arrayAtDyn(x, int(idx))

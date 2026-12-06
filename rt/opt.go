@@ -85,7 +85,18 @@ func (o Opt[T]) OptValue() Value {
 	if !o.Ok {
 		return Undefined
 	}
+	if f, ok := any(o.V).(float64); ok {
+		return BoxNum(f)
+	}
 	return o.V
+}
+
+// OptNumValue converts an Opt[float64] to a dynamic Value using BoxNum.
+func OptNumValue(o Opt[float64]) Value {
+	if !o.Ok {
+		return Undefined
+	}
+	return BoxNum(o.V)
 }
 
 // ToValue aliases OptValue for convenient conversion to dynamic Value.

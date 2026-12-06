@@ -52,6 +52,8 @@ func (e *Emitter) namespaceMember(n *ast.Node) (expr, bool) {
 	t := e.goTypeOf(n)
 	if member != nil && ast.IsVariableDeclaration(member) {
 		t = e.declaredType(member)
+	} else if member != nil && ast.IsEnumDeclaration(member) {
+		t = Dyn
 	}
 	return expr{c: name, t: t}, true
 }
