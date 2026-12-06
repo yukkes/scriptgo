@@ -801,11 +801,12 @@ func CallDynamic(fn Value, args ...Value) Value {
 		f(a)
 		return Undefined
 	}
+	if m, ok := fn.(interface{ Call(...Value) Value }); ok {
+		// (a callable object, such as a dynamic class: no reflection)
+		return m.Call(args...)
+	}
 	if res, ok := callReflect(fn, args); ok {
 		return res
-	}
-	if m, ok := fn.(interface{ Call(...Value) Value }); ok {
-		return m.Call(args...)
 	}
 	Throw(NewTypeError("value is not a function"))
 	return Undefined

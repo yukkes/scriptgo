@@ -18,6 +18,10 @@ import (
 
 var valueType = reflect.TypeOf((*Value)(nil)).Elem()
 
+var float64Type = reflect.TypeFor[float64]()
+
+var boolType = reflect.TypeFor[bool]()
+
 var optValuerType = reflect.TypeOf((*optValuer)(nil)).Elem()
 
 var bytesType = reflect.TypeOf((*Bytes)(nil))

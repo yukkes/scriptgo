@@ -126,7 +126,39 @@ func structGetField(s Ordered, name string) (Value, bool) {
 	decl.init()
 	sv := rv.Elem()
 	if i, ok := decl.index[name]; ok {
-		val := fieldVal(sv, i).Interface()
+		fv := fieldVal(sv, i)
+		switch fv.Kind() {
+		case reflect.Float64:
+			if fv.Type() == float64Type {
+				return BoxNum(fv.Float()), true
+			}
+		case reflect.Bool:
+			if fv.Type() == boolType {
+				return fv.Bool(), true
+			}
+		case reflect.Interface:
+			if fv.Type() == valueType {
+				return *(*Value)(unsafe.Pointer(fv.UnsafeAddr())), true
+			}
+		case reflect.Pointer:
+			return fv.Interface(), true
+		case reflect.Struct:
+			if ft := fv.Type(); ft.PkgPath() == "scriptgo/rt" && strings.HasPrefix(ft.Name(), "Opt[") {
+				// Opt[T].OptValue without boxing the Opt.
+				if !fv.Field(1).Bool() {
+					return Undefined, true
+				}
+				inner := fv.Field(0)
+				if inner.Type() == float64Type {
+					return BoxNum(inner.Float()), true
+				}
+				if inner.Type() == boolType {
+					return inner.Bool(), true
+				}
+				return inner.Interface(), true
+			}
+		}
+		val := fv.Interface()
 		if o, ok := val.(optValuer); ok {
 			val = o.OptValue()
 		}
@@ -153,7 +185,7 @@ func structSetField(s Ordered, name string, v Value) bool {
 		if decl.optional(i) && decl.Opts[i] == '2' && v == nil {
 			v = Undefined
 		}
-		fv.Set(convertForField(v, fv.Type()))
+		setFieldFromDyn(fv, v)
 		return true
 	}
 	KeyTouch(s, name)
@@ -162,6 +194,66 @@ func structSetField(s Ordered, name string, v Value) bool {
 	rest = RestPut(rest, name, v)
 	restField.Set(reflect.ValueOf(rest))
 	return true
+}
+
+// setFieldFromDyn stores v in the addressable field fv as convertForField
+// converts it, writing the common field kinds in place: no reflect.Value is
+// boxed for a number, string, boolean, optional or same-typed pointer.
+func setFieldFromDyn(fv reflect.Value, v Value) {
+	ft := fv.Type()
+	if ft == valueType {
+		*(*Value)(unsafe.Pointer(fv.UnsafeAddr())) = v
+		return
+	}
+	switch ft.Kind() {
+	case reflect.Float64:
+		fv.SetFloat(ToNumber(v))
+		return
+	case reflect.String:
+		fv.SetString(ToString(v))
+		return
+	case reflect.Bool:
+		fv.SetBool(Truthy(v))
+		return
+	case reflect.Pointer:
+		if IsNullish(v) {
+			fv.SetZero()
+			return
+		}
+		if rv := reflect.ValueOf(v); rv.Type() == ft {
+			fv.Set(rv)
+			return
+		}
+	case reflect.Struct:
+		if ft.PkgPath() == "scriptgo/rt" && strings.HasPrefix(ft.Name(), "Opt[") {
+			if IsNullish(v) {
+				fv.SetZero()
+				return
+			}
+			inner := fv.Field(0)
+			switch inner.Kind() {
+			case reflect.Float64:
+				if f, ok := v.(float64); ok {
+					inner.SetFloat(f)
+					fv.Field(1).SetBool(true)
+					return
+				}
+			case reflect.String:
+				if str, ok := v.(string); ok {
+					inner.SetString(str)
+					fv.Field(1).SetBool(true)
+					return
+				}
+			case reflect.Bool:
+				if b, ok := v.(bool); ok {
+					inner.SetBool(b)
+					fv.Field(1).SetBool(true)
+					return
+				}
+			}
+		}
+	}
+	fv.Set(convertForField(v, ft))
 }
 
 // convertForField converts a dynamic Value v to Go field type ft with the same
@@ -393,7 +485,7 @@ func structFromDynReflect(v Value, target reflect.Type) reflect.Value {
 		if decl.optional(i) && decl.Opts[i] == '2' && val == nil {
 			val = Undefined
 		}
-		fv.Set(convertForField(val, fv.Type()))
+		setFieldFromDyn(fv, val)
 	}
 	rest := UndeclaredProps(v, ord)
 	if rest != nil {
