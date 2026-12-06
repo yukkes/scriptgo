@@ -87,6 +87,9 @@ func toReflect(v Value, t reflect.Type) reflect.Value {
 			// An array of other elements: each converted.
 			return r
 		}
+		if strings.HasPrefix(t.Elem().Name(), "Record[") {
+			return recordFromDynReflect(v, t)
+		}
 		if _, ok := reflect.Zero(t).Interface().(Ordered); ok {
 			return structFromDynReflect(v, t)
 		}

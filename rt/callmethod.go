@@ -1,0 +1,270 @@
+package rt
+
+import "reflect"
+
+// Typed dynamic method call helpers. When a method is called on a dynamically
+// typed value (e.g. a TypeScript interface with methods, represented as *Object
+// holding typed Go closures), CallMethodN checks for the exact Go function type
+// on *Object and calls it directly without boxing arguments or going through
+// reflect.Value.Call. On any miss (non-*Object receiver, prototype method,
+// ThisFunc, different arity/signature, or missing property), it falls back to
+// CallMethod and converts the result to R.
+
+//go:noinline
+func callArg(a Value) Value {
+	if o, ok := a.(optValuer); ok {
+		return o.OptValue()
+	}
+	if f, ok := a.(float64); ok {
+		return BoxNum(f)
+	}
+	return a
+}
+
+func fromCallResult[R any](v Value) R {
+	if r, ok := v.(R); ok {
+		return r
+	}
+	return fromCallResultSlow[R](v)
+}
+
+//go:noinline
+func fromCallResultSlow[R any](v Value) R {
+	var zero R
+	t := reflect.TypeOf((*R)(nil)).Elem()
+	rv := toReflect(v, t)
+	if !rv.IsValid() {
+		return zero
+	}
+	if r, ok := rv.Interface().(R); ok {
+		return r
+	}
+	return zero
+}
+
+func CallMethod0[R any](v Value, name string) R {
+	if o, ok := v.(*Object); ok && o != nil {
+		if fn, ok := o.Get(name).(func() R); ok && fn != nil {
+			pendingThis = v
+			r := fn()
+			pendingThis = nil
+			return r
+		}
+	}
+	return fromCallResult[R](CallMethod(v, name))
+}
+
+func CallMethod1[A1, R any](v Value, name string, nArgs int, a1 A1) R {
+	if o, ok := v.(*Object); ok && o != nil {
+		if fn, ok := o.Get(name).(func(A1) R); ok && fn != nil {
+			pendingThis = v
+			r := fn(a1)
+			pendingThis = nil
+			return r
+		}
+	}
+	return callMethodFallback1[A1, R](v, name, nArgs, a1)
+}
+
+//go:noinline
+func callMethodFallback1[A1, R any](v Value, name string, nArgs int, a1 A1) R {
+	if nArgs == 0 {
+		return fromCallResult[R](CallMethod(v, name))
+	}
+	return fromCallResult[R](CallMethod(v, name, callArg(a1)))
+}
+
+func CallMethod2[A1, A2, R any](v Value, name string, nArgs int, a1 A1, a2 A2) R {
+	if o, ok := v.(*Object); ok && o != nil {
+		if fn, ok := o.Get(name).(func(A1, A2) R); ok && fn != nil {
+			pendingThis = v
+			r := fn(a1, a2)
+			pendingThis = nil
+			return r
+		}
+	}
+	return callMethodFallback2[A1, A2, R](v, name, nArgs, a1, a2)
+}
+
+//go:noinline
+func callMethodFallback2[A1, A2, R any](v Value, name string, nArgs int, a1 A1, a2 A2) R {
+	var buf [2]Value
+	if nArgs >= 1 {
+		buf[0] = callArg(a1)
+	}
+	if nArgs >= 2 {
+		buf[1] = callArg(a2)
+	}
+	return fromCallResult[R](CallMethod(v, name, buf[:nArgs]...))
+}
+
+func CallMethod3[A1, A2, A3, R any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3) R {
+	if o, ok := v.(*Object); ok && o != nil {
+		if fn, ok := o.Get(name).(func(A1, A2, A3) R); ok && fn != nil {
+			pendingThis = v
+			r := fn(a1, a2, a3)
+			pendingThis = nil
+			return r
+		}
+	}
+	return callMethodFallback3[A1, A2, A3, R](v, name, nArgs, a1, a2, a3)
+}
+
+//go:noinline
+func callMethodFallback3[A1, A2, A3, R any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3) R {
+	var buf [3]Value
+	if nArgs >= 1 {
+		buf[0] = callArg(a1)
+	}
+	if nArgs >= 2 {
+		buf[1] = callArg(a2)
+	}
+	if nArgs >= 3 {
+		buf[2] = callArg(a3)
+	}
+	return fromCallResult[R](CallMethod(v, name, buf[:nArgs]...))
+}
+
+func CallMethod4[A1, A2, A3, A4, R any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4) R {
+	if o, ok := v.(*Object); ok && o != nil {
+		if fn, ok := o.Get(name).(func(A1, A2, A3, A4) R); ok && fn != nil {
+			pendingThis = v
+			r := fn(a1, a2, a3, a4)
+			pendingThis = nil
+			return r
+		}
+	}
+	return callMethodFallback4[A1, A2, A3, A4, R](v, name, nArgs, a1, a2, a3, a4)
+}
+
+//go:noinline
+func callMethodFallback4[A1, A2, A3, A4, R any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4) R {
+	var buf [4]Value
+	if nArgs >= 1 {
+		buf[0] = callArg(a1)
+	}
+	if nArgs >= 2 {
+		buf[1] = callArg(a2)
+	}
+	if nArgs >= 3 {
+		buf[2] = callArg(a3)
+	}
+	if nArgs >= 4 {
+		buf[3] = callArg(a4)
+	}
+	return fromCallResult[R](CallMethod(v, name, buf[:nArgs]...))
+}
+
+func CallMethodVoid0(v Value, name string) {
+	if o, ok := v.(*Object); ok && o != nil {
+		if fn, ok := o.Get(name).(func()); ok && fn != nil {
+			pendingThis = v
+			fn()
+			pendingThis = nil
+			return
+		}
+	}
+	CallMethod(v, name)
+}
+
+func CallMethodVoid1[A1 any](v Value, name string, nArgs int, a1 A1) {
+	if o, ok := v.(*Object); ok && o != nil {
+		if fn, ok := o.Get(name).(func(A1)); ok && fn != nil {
+			pendingThis = v
+			fn(a1)
+			pendingThis = nil
+			return
+		}
+	}
+	callMethodVoidFallback1(v, name, nArgs, a1)
+}
+
+//go:noinline
+func callMethodVoidFallback1[A1 any](v Value, name string, nArgs int, a1 A1) {
+	if nArgs == 0 {
+		CallMethod(v, name)
+		return
+	}
+	CallMethod(v, name, callArg(a1))
+}
+
+func CallMethodVoid2[A1, A2 any](v Value, name string, nArgs int, a1 A1, a2 A2) {
+	if o, ok := v.(*Object); ok && o != nil {
+		if fn, ok := o.Get(name).(func(A1, A2)); ok && fn != nil {
+			pendingThis = v
+			fn(a1, a2)
+			pendingThis = nil
+			return
+		}
+	}
+	callMethodVoidFallback2(v, name, nArgs, a1, a2)
+}
+
+//go:noinline
+func callMethodVoidFallback2[A1, A2 any](v Value, name string, nArgs int, a1 A1, a2 A2) {
+	var buf [2]Value
+	if nArgs >= 1 {
+		buf[0] = callArg(a1)
+	}
+	if nArgs >= 2 {
+		buf[1] = callArg(a2)
+	}
+	CallMethod(v, name, buf[:nArgs]...)
+}
+
+func CallMethodVoid3[A1, A2, A3 any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3) {
+	if o, ok := v.(*Object); ok && o != nil {
+		if fn, ok := o.Get(name).(func(A1, A2, A3)); ok && fn != nil {
+			pendingThis = v
+			fn(a1, a2, a3)
+			pendingThis = nil
+			return
+		}
+	}
+	callMethodVoidFallback3(v, name, nArgs, a1, a2, a3)
+}
+
+//go:noinline
+func callMethodVoidFallback3[A1, A2, A3 any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3) {
+	var buf [3]Value
+	if nArgs >= 1 {
+		buf[0] = callArg(a1)
+	}
+	if nArgs >= 2 {
+		buf[1] = callArg(a2)
+	}
+	if nArgs >= 3 {
+		buf[2] = callArg(a3)
+	}
+	CallMethod(v, name, buf[:nArgs]...)
+}
+
+func CallMethodVoid4[A1, A2, A3, A4 any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4) {
+	if o, ok := v.(*Object); ok && o != nil {
+		if fn, ok := o.Get(name).(func(A1, A2, A3, A4)); ok && fn != nil {
+			pendingThis = v
+			fn(a1, a2, a3, a4)
+			pendingThis = nil
+			return
+		}
+	}
+	callMethodVoidFallback4(v, name, nArgs, a1, a2, a3, a4)
+}
+
+//go:noinline
+func callMethodVoidFallback4[A1, A2, A3, A4 any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4) {
+	var buf [4]Value
+	if nArgs >= 1 {
+		buf[0] = callArg(a1)
+	}
+	if nArgs >= 2 {
+		buf[1] = callArg(a2)
+	}
+	if nArgs >= 3 {
+		buf[2] = callArg(a3)
+	}
+	if nArgs >= 4 {
+		buf[3] = callArg(a4)
+	}
+	CallMethod(v, name, buf[:nArgs]...)
+}

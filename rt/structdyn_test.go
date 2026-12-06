@@ -427,3 +427,78 @@ func TestRegExpPositions(t *testing.T) {
 		t.Fatalf("nested StrReplaceReFunc = %q, want %q", nested, "aONEbTWO")
 	}
 }
+
+func TestTypedCallMethod(t *testing.T) {
+	// Direct fast-path typed calls on *Object (0..4 args and void).
+	o := NewObject(
+		"f0", func() float64 { return 7 },
+		"f1", func(a string) string { return a + "!" },
+		"f2", func(a float64, b Opt[bool]) float64 {
+			if b.Ok && b.V {
+				return a * 2
+			}
+			return a
+		},
+		"f3", func(a, b, c float64) float64 { return a + b + c },
+		"f4", func(a, b, c, d float64) float64 { return a + b + c + d },
+		"v0", func() {},
+		"nilFn", (func() float64)(nil),
+	)
+	if got := CallMethod0[float64](o, "f0"); got != 7 {
+		t.Fatalf("CallMethod0 = %v, want 7", got)
+	}
+	if got := CallMethod1[string, string](o, "f1", 1, "hi"); got != "hi!" {
+		t.Fatalf("CallMethod1 = %q, want hi!", got)
+	}
+	if got := CallMethod2[float64, Opt[bool], float64](o, "f2", 1, 5, None[bool]()); got != 5 {
+		t.Fatalf("CallMethod2 omitted opt = %v, want 5", got)
+	}
+	if got := CallMethod2[float64, Opt[bool], float64](o, "f2", 2, 5, Some(true)); got != 10 {
+		t.Fatalf("CallMethod2 present opt = %v, want 10", got)
+	}
+	if got := CallMethod3[float64, float64, float64, float64](o, "f3", 3, 1, 2, 3); got != 6 {
+		t.Fatalf("CallMethod3 = %v, want 6", got)
+	}
+	if got := CallMethod4[float64, float64, float64, float64, float64](o, "f4", 4, 1, 2, 3, 4); got != 10 {
+		t.Fatalf("CallMethod4 = %v, want 10", got)
+	}
+	CallMethodVoid0(o, "v0")
+
+	// Fallback: signature mismatch + primitive coercion + nArgs trimming.
+	var gotArgc int
+	o.Put("vararg", func(args ...Value) Value {
+		gotArgc = len(args)
+		return "42"
+	})
+	if got := CallMethod2[string, Opt[bool], float64](o, "vararg", 1, "x", None[bool]()); got != 42 || gotArgc != 1 {
+		t.Fatalf("fallback mismatch: got=%v argc=%d, want 42 / 1", got, gotArgc)
+	}
+
+	// Fallback: typed nil func must throw TypeError, not nil-deref panic.
+	var threw Value
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if th, ok := r.(*Thrown); ok {
+					threw = th.Value
+				}
+			}
+		}()
+		CallMethod0[float64](o, "nilFn")
+	}()
+	if threw == nil {
+		t.Fatalf("expected TypeError for nil typed func")
+	}
+
+	// Adapted ThisFunc receives receiver via pendingThis on typed fast path.
+	var tf ThisFunc = func(this Value, args ...Value) Value {
+		return this.(*Object).Get("tag")
+	}
+	o2 := NewObject("tag", "hello", "getTag", As[func() string](tf))
+	if got := CallMethod0[string](o2, "getTag"); got != "hello" {
+		t.Fatalf("adapted ThisFunc fast path = %q, want hello", got)
+	}
+	if pendingThis != nil {
+		t.Fatalf("pendingThis leaked: %v", pendingThis)
+	}
+}

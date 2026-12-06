@@ -555,6 +555,9 @@ func (e *Emitter) call(n *ast.Node) expr {
 		if e.m.className(e.objectType(object)) != "" {
 			obj := e.expr(object)
 			if obj.t == Dyn {
+				if typed, ok := e.typedDynMethodCall(obj, callee, method, args, n); ok {
+					return typed
+				}
 				return expr{c: "rt.CallMethod(" + obj.c + ", " + strconv.Quote(method) + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 			}
 			sig := e.c.GetResolvedSignature(n)
@@ -810,6 +813,9 @@ func (e *Emitter) call(n *ast.Node) expr {
 			return expr{c: obj.c + ".JSString()", t: "string"}
 		}
 		if obj.t == Dyn || e.plan.structOf(obj.t) != nil || hasPrefix(obj.t, "*rt.Array[") {
+			if typed, ok := e.typedDynMethodCall(obj, callee, method, args, n); ok {
+				return typed
+			}
 			// (a struct's undeclared member: one a sub-interface of its
 			// family adds, held dynamically)
 			return expr{c: "rt.CallMethod(" + obj.c + ", " + strconv.Quote(method) + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
@@ -1164,6 +1170,80 @@ func (e *Emitter) boundArguments(args []*ast.Node, sig *checker.Signature, n *as
 		e.fail(n, "call with omitted arguments")
 	}
 	return strings.Join(out, ", ")
+}
+
+// typedDynMethodCall emits rt.CallMethod0..4 / CallMethodVoid0..4 when a method
+// on a dynamic receiver has a single unambiguous Go function signature in TS,
+// allowing direct typed calls on *rt.Object without boxing or reflect.
+func (e *Emitter) typedDynMethodCall(obj expr, callee *ast.Node, method string, args []*ast.Node, n *ast.Node) (expr, bool) {
+	if obj.t != Dyn {
+		return expr{}, false
+	}
+	for _, a := range args {
+		if ast.IsSpreadElement(a) {
+			return expr{}, false
+		}
+	}
+	if sym := e.c.GetSymbolAtLocation(callee.Name()); e.isLib(sym) {
+		// Built-in library methods (Array/Map/Set/String/etc.) dispatch via
+		// rt.callDynMethod/strMethod rather than *rt.Object closures, and their
+		// lib.d.ts callback signatures carry extra parameters (index, array).
+		return expr{}, false
+	}
+	calleeT := e.typeOf(callee)
+	if calleeT == nil {
+		return expr{}, false
+	}
+	fnGoT := e.m.goType(calleeT)
+	if !strings.HasPrefix(fnGoT, "func(") {
+		return expr{}, false
+	}
+	paramTypes, retT, ok := parseGoFuncSig(fnGoT)
+	if !ok || len(paramTypes) > 4 || len(args) > len(paramTypes) {
+		return expr{}, false
+	}
+	for i, pt := range paramTypes {
+		if strings.HasPrefix(pt, "...") || pt == "" || pt == "rt.Void" {
+			return expr{}, false
+		}
+		if i >= len(args) {
+			if _, isOpt := isOptType(pt); !isOpt && pt != Dyn && !nilable(pt) && e.plan.unionOf(pt) == nil {
+				return expr{}, false
+			}
+		}
+	}
+	if retT == "rt.Void" || isClassInterface(retT) || e.isTypeParamName(retT) ||
+		hasPrefix(retT, "*rt.Generator[") || hasPrefix(retT, "*rt.AsyncGenerator[") ||
+		hasPrefix(retT, "*rt.Iter[") || hasPrefix(retT, "*rt.StreamReader[") {
+		return expr{}, false
+	}
+	for _, pt := range paramTypes {
+		if isClassPointer(pt) || isClassInterface(pt) {
+			e.plan.markDynClass(pt)
+		}
+	}
+	sig := e.c.GetResolvedSignature(n)
+	argStr := e.typedArguments(args, paramTypes, sig, n)
+	k := len(paramTypes)
+	if retT == "" {
+		if k == 0 {
+			return expr{c: "rt.CallMethodVoid0(" + obj.c + ", " + strconv.Quote(method) + ")", t: ""}, true
+		}
+		return expr{
+			c: "rt.CallMethodVoid" + strconv.Itoa(k) + "[" + strings.Join(paramTypes, ", ") + "](" +
+				obj.c + ", " + strconv.Quote(method) + ", " + strconv.Itoa(len(args)) + ", " + argStr + ")",
+			t: "",
+		}, true
+	}
+	if k == 0 {
+		return expr{c: "rt.CallMethod0[" + retT + "](" + obj.c + ", " + strconv.Quote(method) + ")", t: retT}, true
+	}
+	typeArgs := strings.Join(append(append([]string(nil), paramTypes...), retT), ", ")
+	return expr{
+		c: "rt.CallMethod" + strconv.Itoa(k) + "[" + typeArgs + "](" +
+			obj.c + ", " + strconv.Quote(method) + ", " + strconv.Itoa(len(args)) + ", " + argStr + ")",
+		t: retT,
+	}, true
 }
 
 // typedArguments emits call arguments coerced to explicit Go parameter types

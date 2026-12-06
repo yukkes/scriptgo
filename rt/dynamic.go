@@ -621,6 +621,185 @@ func CallDynamic(fn Value, args ...Value) Value {
 			a = ToNumber(args[0])
 		}
 		return BoxNum(f(a))
+	case func(Value, Value, Value) Value:
+		var a, b, c Value = Undefined, Undefined, Undefined
+		if len(args) > 0 {
+			a = args[0]
+		}
+		if len(args) > 1 {
+			b = args[1]
+		}
+		if len(args) > 2 {
+			c = args[2]
+		}
+		return f(a, b, c)
+	case func(Value, Value, Value):
+		var a, b, c Value = Undefined, Undefined, Undefined
+		if len(args) > 0 {
+			a = args[0]
+		}
+		if len(args) > 1 {
+			b = args[1]
+		}
+		if len(args) > 2 {
+			c = args[2]
+		}
+		f(a, b, c)
+		return Undefined
+	case func(Value, Value) bool:
+		var a, b Value = Undefined, Undefined
+		if len(args) > 0 {
+			a = args[0]
+		}
+		if len(args) > 1 {
+			b = args[1]
+		}
+		return f(a, b)
+	case func(Value, float64) Value:
+		var a Value = Undefined
+		var b float64
+		if len(args) > 0 {
+			a = args[0]
+		}
+		if len(args) > 1 {
+			b = ToNumber(args[1])
+		}
+		return f(a, b)
+	case func(Value, float64) bool:
+		var a Value = Undefined
+		var b float64
+		if len(args) > 0 {
+			a = args[0]
+		}
+		if len(args) > 1 {
+			b = ToNumber(args[1])
+		}
+		return f(a, b)
+	case func(Value, float64):
+		var a Value = Undefined
+		var b float64
+		if len(args) > 0 {
+			a = args[0]
+		}
+		if len(args) > 1 {
+			b = ToNumber(args[1])
+		}
+		f(a, b)
+		return Undefined
+	case func(Value) string:
+		var a Value = Undefined
+		if len(args) > 0 {
+			a = args[0]
+		}
+		return f(a)
+	case func(Value) float64:
+		var a Value = Undefined
+		if len(args) > 0 {
+			a = args[0]
+		}
+		return BoxNum(f(a))
+	case func(string):
+		var a string
+		if len(args) > 0 {
+			a = ToString(args[0])
+		}
+		f(a)
+		return Undefined
+	case func(string, string) string:
+		var a, b string
+		if len(args) > 0 {
+			a = ToString(args[0])
+		}
+		if len(args) > 1 {
+			b = ToString(args[1])
+		}
+		return f(a, b)
+	case func(string, string) bool:
+		var a, b string
+		if len(args) > 0 {
+			a = ToString(args[0])
+		}
+		if len(args) > 1 {
+			b = ToString(args[1])
+		}
+		return f(a, b)
+	case func(string, Value) Value:
+		var a string
+		var b Value = Undefined
+		if len(args) > 0 {
+			a = ToString(args[0])
+		}
+		if len(args) > 1 {
+			b = args[1]
+		}
+		return f(a, b)
+	case func(string, Value):
+		var a string
+		var b Value = Undefined
+		if len(args) > 0 {
+			a = ToString(args[0])
+		}
+		if len(args) > 1 {
+			b = args[1]
+		}
+		f(a, b)
+		return Undefined
+	case func(float64):
+		var a float64
+		if len(args) > 0 {
+			a = ToNumber(args[0])
+		}
+		f(a)
+		return Undefined
+	case func(float64) bool:
+		var a float64
+		if len(args) > 0 {
+			a = ToNumber(args[0])
+		}
+		return f(a)
+	case func(float64) string:
+		var a float64
+		if len(args) > 0 {
+			a = ToNumber(args[0])
+		}
+		return f(a)
+	case func(float64, float64) float64:
+		var a, b float64
+		if len(args) > 0 {
+			a = ToNumber(args[0])
+		}
+		if len(args) > 1 {
+			b = ToNumber(args[1])
+		}
+		return BoxNum(f(a, b))
+	case func(float64, float64) bool:
+		var a, b float64
+		if len(args) > 0 {
+			a = ToNumber(args[0])
+		}
+		if len(args) > 1 {
+			b = ToNumber(args[1])
+		}
+		return f(a, b)
+	case func(bool) Value:
+		var a bool
+		if len(args) > 0 {
+			a = Truthy(args[0])
+		}
+		return f(a)
+	case func(bool) bool:
+		var a bool
+		if len(args) > 0 {
+			a = Truthy(args[0])
+		}
+		return f(a)
+	case func(bool):
+		var a bool
+		if len(args) > 0 {
+			a = Truthy(args[0])
+		}
+		f(a)
+		return Undefined
 	}
 	if res, ok := callReflect(fn, args); ok {
 		return res
