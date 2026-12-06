@@ -482,7 +482,7 @@ func StrChars(s string) []string {
 
 // StringRaw is String.raw(template, ...substitutions).
 func StringRaw(raw *Array[string], vals ...Value) string {
-	if raw == nil || len(raw.Items) == 0 {
+	if raw == nil || len(raw.Dense()) == 0 {
 		return ""
 	}
 	var b strings.Builder

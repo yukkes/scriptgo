@@ -209,7 +209,7 @@ func YieldAll[T any](yield func(T), src any) {
 			yield(r.Value)
 		}
 	case *Array[T]:
-		for _, v := range s.Items {
+		for _, v := range s.Dense() {
 			yield(v)
 		}
 	default:
@@ -430,7 +430,7 @@ func AsyncYieldAll[T any](yield func(T), src any) {
 			yield(r.Value)
 		}
 	case *Array[T]:
-		for _, v := range s.Items {
+		for _, v := range s.Dense() {
 			yield(v)
 		}
 	default:

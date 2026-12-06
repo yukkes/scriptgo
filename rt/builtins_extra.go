@@ -626,6 +626,7 @@ func ArrayEntries[T any](a *Array[T]) *Iter[*Array[Value]] {
 	if a == nil {
 		return NewIter[*Array[Value]](nil)
 	}
+	a.dense()
 	out := make([]*Array[Value], len(a.Items))
 	for i, v := range a.Items {
 		out[i] = NewArray[Value](float64(i), v)
@@ -638,6 +639,7 @@ func ArrayFindLast[T any](a *Array[T], pred func(T, float64) bool) Value {
 	if a == nil {
 		return Undefined
 	}
+	a.dense()
 	for i := len(a.Items) - 1; i >= 0; i-- {
 		if pred(a.Items[i], float64(i)) {
 			return a.Items[i]
@@ -964,6 +966,7 @@ func NumberToLocaleString(n float64, args ...Value) string {
 
 // ArrayLastIndexOf implements Array.prototype.lastIndexOf(val, fromIndex?).
 func ArrayLastIndexOf[T any](a *Array[T], val T, from ...float64) float64 {
+	a.dense()
 	if a == nil || len(a.Items) == 0 {
 		return -1
 	}
@@ -1171,6 +1174,7 @@ func ArrayAt[T any](a *Array[T], idx float64) Value {
 	if a == nil {
 		return Undefined
 	}
+	a.dense()
 	i := int(idx)
 	if i < 0 {
 		i += len(a.Items)
@@ -1205,7 +1209,7 @@ func ArrayFlat[T any](a *Array[T], depth ...float64) *Array[Value] {
 		}
 	}
 	if a != nil {
-		flatten(ToValues(a.Items), d)
+		flatten(ToValues(a.Dense()), d)
 	}
 	return &Array[Value]{Items: out}
 }

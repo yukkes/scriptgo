@@ -37,7 +37,7 @@ func (e *Emitter) arrayLiteral(n *ast.Node) expr {
 		src := e.expr(x.Expression())
 		switch {
 		case src.t == t:
-			parts = append(parts, src.c+".Items")
+			parts = append(parts, src.c+".Dense()")
 		case src.t == "*rt.OrderedSet["+el+"]":
 			parts = append(parts, src.c+".Values()")
 		case src.t == "*rt.Iter["+el+"]":

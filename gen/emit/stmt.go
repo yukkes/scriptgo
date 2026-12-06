@@ -810,7 +810,7 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 		if hasPrefix(src.t, "*rt.Array[") {
 			el := src.t[len("*rt.Array[") : len(src.t)-1]
 			items, i := e.fresh("items"), e.fresh("i")
-			e.line("for %s, %s := %s, 0; %s < len(%s.Items); %s++ {", items, i, src.c, i, items, i)
+			e.line("for %s, %s := %s, 0; %s < len(%s.Dense()); %s++ {", items, i, src.c, i, items, i)
 			valExpr := items + ".Items[" + i + "]"
 			valType := el
 			if hasPrefix(el, "*rt.Promise[") {
@@ -935,24 +935,24 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 				t := e.goTypeOf(target)
 				name := GoName(target.Text())
 				if e.unused(target) {
-					e.line("for range %s.Items {", src.c)
+					e.line("for range %s.Dense() {", src.c)
 				} else if t != "" && t != elem {
 					v := e.fresh("v")
-					e.line("for _, %s := range %s.Items {", v, src.c)
+					e.line("for _, %s := range %s.Dense() {", v, src.c)
 					e.line("\tvar %s %s = %s", name, t, e.coerce(expr{c: v, t: elem}, t, target))
 				} else {
-					e.line("for _, %s := range %s.Items {", name, src.c)
+					e.line("for _, %s := range %s.Dense() {", name, src.c)
 				}
 			} else {
 				v := e.fresh("v")
-				e.line("for _, %s := range %s.Items {", v, src.c)
+				e.line("for _, %s := range %s.Dense() {", v, src.c)
 				e.indent++
 				e.destructure(target, expr{c: v, t: elem}, true)
 				e.indent--
 			}
 		} else {
 			items, i := e.fresh("items"), e.fresh("i")
-			e.line("for %s, %s := %s, 0; %s < len(%s.Items); %s++ {", items, i, src.c, i, items, i)
+			e.line("for %s, %s := %s, 0; %s < len(%s.Dense()); %s++ {", items, i, src.c, i, items, i)
 			if ast.IsIdentifier(target) {
 				t := e.goTypeOf(target)
 				if t != "" && t != elem {

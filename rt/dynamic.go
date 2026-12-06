@@ -1345,6 +1345,7 @@ func cloneValue(v Value, seen map[any]Value) Value {
 		if c, ok := seen[x]; ok {
 			return c
 		}
+		x.dense()
 		out := &Array[Value]{Items: make([]Value, len(x.Items))}
 		seen[x] = out
 		for i, it := range x.Items {
@@ -1355,17 +1356,17 @@ func cloneValue(v Value, seen map[any]Value) Value {
 		if x == nil {
 			return v
 		}
-		return &Array[float64]{Items: append([]float64(nil), x.Items...)}
+		return &Array[float64]{Items: append([]float64(nil), x.Dense()...)}
 	case *Array[string]:
 		if x == nil {
 			return v
 		}
-		return &Array[string]{Items: append([]string(nil), x.Items...)}
+		return &Array[string]{Items: append([]string(nil), x.Dense()...)}
 	case *Array[bool]:
 		if x == nil {
 			return v
 		}
-		return &Array[bool]{Items: append([]bool(nil), x.Items...)}
+		return &Array[bool]{Items: append([]bool(nil), x.Dense()...)}
 	case *Record[Value]:
 		if x == nil {
 			return v

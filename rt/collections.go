@@ -39,13 +39,113 @@ func ReadonlyArrayFromDyn(v Value) ReadonlyArray {
 
 // Array is a JavaScript array of T. Arrays are reference values, so generated
 // code always holds *Array[T].
+//
+// Items holds the elements. A sparse array (see sparseTail) keeps only its
+// dense prefix there: code outside the methods that handle the sparse form
+// reads the elements through Dense.
 type Array[T any] struct {
 	Items   []T
 	expando *Object
 	origin  Value // source array when this Array is a small converted view (len <= 64)
+	sparse  *sparseTail[T]
 }
 
+// sparseTail holds a sparse array's elements past its dense prefix Items, as
+// JavaScript engines keep an array written far past its end: a[100000] = x on
+// an empty array stores one element, not 100001. At, Set, Length and SetLength
+// read and write it in place; every other operation first makes the array
+// dense.
+type sparseTail[T any] struct {
+	m      map[int]T
+	length int // the array's length, > len(Items)
+}
+
+// sparseGap is how far past the end a write must land to make the array sparse
+// (V8 switches to dictionary elements past a similar gap).
+const sparseGap = 1024
+
 func (*Array[T]) isGoArray() {}
+
+// Dense returns the elements as one slice, making a sparse array dense first.
+// It is the way to read Items when the array may be sparse.
+func (a *Array[T]) Dense() []T {
+	if a.sparse != nil {
+		a.densify()
+	}
+	return a.Items
+}
+
+func (a *Array[T]) dense() {
+	if a != nil && a.sparse != nil {
+		a.densify()
+	}
+}
+
+func (a *Array[T]) ensureDense() { a.dense() }
+
+//go:noinline
+func (a *Array[T]) densify() {
+	s := a.sparse
+	a.sparse = nil
+	items := a.Items
+	n := len(items)
+	if cap(items) < s.length {
+		grown := make([]T, s.length)
+		copy(grown, items)
+		items = grown
+	} else {
+		items = items[:s.length]
+		clear(items[n:])
+	}
+	for k, v := range s.m {
+		items[k] = v
+	}
+	a.Items = items
+}
+
+//go:noinline
+func (a *Array[T]) setSparse(n int, v T) {
+	s := a.sparse
+	if s == nil {
+		s = &sparseTail[T]{m: map[int]T{}, length: len(a.Items)}
+		a.sparse = s
+	}
+	if n >= s.length {
+		s.length = n + 1
+	}
+	if n != len(a.Items) {
+		s.m[n] = v
+		// Mostly filled in: dense is smaller and faster.
+		if len(s.m) > 64 && len(s.m)*2 > s.length-len(a.Items) {
+			a.densify()
+		}
+		return
+	}
+	// Writing at the end of the prefix extends it, taking over what follows.
+	a.Items = append(a.Items, v)
+	for {
+		x, ok := s.m[len(a.Items)]
+		if !ok {
+			break
+		}
+		delete(s.m, len(a.Items))
+		a.Items = append(a.Items, x)
+	}
+	if len(a.Items) >= s.length {
+		a.Items = a.Items[:s.length]
+		a.sparse = nil
+	}
+}
+
+// sparseAt is a[n] for n past the dense prefix.
+func (a *Array[T]) sparseAt(n int) (T, bool) {
+	if a.sparse == nil {
+		var zero T
+		return zero, false
+	}
+	v, ok := a.sparse.m[n]
+	return v, ok
+}
 
 func (a *Array[T]) expandoSlot() **Object {
 	if a == nil {
@@ -62,7 +162,7 @@ func (a *Array[T]) viewOrigin() Value {
 }
 
 func (a *Array[T]) setViewOrigin(v Value) bool {
-	if a == nil || len(a.Items) > 64 {
+	if a == nil || a.sparse != nil || len(a.Items) > 64 {
 		return false
 	}
 	a.origin = v
@@ -73,6 +173,7 @@ func (a *Array[T]) viewLen() int {
 	if a == nil {
 		return 0
 	}
+	a.dense()
 	return len(a.Items)
 }
 
@@ -82,7 +183,12 @@ func NewArray[T any](items ...T) *Array[T] {
 }
 
 // Length is the length property.
-func (a *Array[T]) Length() float64 { return float64(len(a.Items)) }
+func (a *Array[T]) Length() float64 {
+	if a.sparse != nil {
+		return float64(a.sparse.length)
+	}
+	return float64(len(a.Items))
+}
 
 // SetLength truncates or extends the array to n elements (arr.length = n).
 func (a *Array[T]) SetLength(n float64) {
@@ -92,6 +198,20 @@ func (a *Array[T]) SetLength(n float64) {
 	}
 	if k <= len(a.Items) {
 		a.Items = a.Items[:k]
+		a.sparse = nil
+		return
+	}
+	if s := a.sparse; s != nil {
+		for i := range s.m {
+			if i >= k {
+				delete(s.m, i)
+			}
+		}
+		s.length = k
+		return
+	}
+	if k-len(a.Items) > sparseGap {
+		a.sparse = &sparseTail[T]{m: map[int]T{}, length: k}
 		return
 	}
 	for len(a.Items) < k {
@@ -104,9 +224,13 @@ func (a *Array[T]) SetLength(n float64) {
 // generator only allows where T has a nullish zero value.
 func (a *Array[T]) At(i float64) T {
 	n := int(i)
-	if float64(n) != i || n < 0 || n >= len(a.Items) {
+	if float64(n) != i || n < 0 {
 		var zero T
 		return zero
+	}
+	if n >= len(a.Items) {
+		v, _ := a.sparseAt(n)
+		return v
 	}
 	return a.Items[n]
 }
@@ -114,7 +238,13 @@ func (a *Array[T]) At(i float64) T {
 // AtValue reads a[i] as a dynamic Value, returning Undefined out of range.
 func (a *Array[T]) AtValue(i float64) Value {
 	n := int(i)
-	if float64(n) != i || n < 0 || n >= len(a.Items) {
+	if float64(n) != i || n < 0 {
+		return Undefined
+	}
+	if n >= len(a.Items) {
+		if v, ok := a.sparseAt(n); ok {
+			return v
+		}
 		return Undefined
 	}
 	return a.Items[n]
@@ -123,7 +253,13 @@ func (a *Array[T]) AtValue(i float64) Value {
 // AtOpt reads a[i] as T | undefined: undefined (None) out of range.
 func (a *Array[T]) AtOpt(i float64) Opt[T] {
 	n := int(i)
-	if float64(n) != i || n < 0 || n >= len(a.Items) {
+	if float64(n) != i || n < 0 {
+		return Opt[T]{}
+	}
+	if n >= len(a.Items) {
+		if v, ok := a.sparseAt(n); ok {
+			return Some(v)
+		}
 		return Opt[T]{}
 	}
 	return Some(a.Items[n])
@@ -132,6 +268,14 @@ func (a *Array[T]) AtOpt(i float64) Opt[T] {
 // Set writes a[i], growing the array as JavaScript does.
 func (a *Array[T]) Set(i float64, v T) {
 	n := int(i)
+	if n >= 0 && n < len(a.Items) {
+		a.Items[n] = v
+		return
+	}
+	if n >= 0 && (a.sparse != nil || n-len(a.Items) > sparseGap) {
+		a.setSparse(n, v)
+		return
+	}
 	for len(a.Items) <= n {
 		var zero T
 		a.Items = append(a.Items, zero)
@@ -141,12 +285,14 @@ func (a *Array[T]) Set(i float64, v T) {
 
 // Push appends values and returns the new length.
 func (a *Array[T]) Push(vs ...T) float64 {
+	a.dense()
 	a.Items = append(a.Items, vs...)
 	return a.Length()
 }
 
 // Pop removes the last element.
 func (a *Array[T]) Pop() T {
+	a.dense()
 	var zero T
 	if len(a.Items) == 0 {
 		return zero
@@ -158,6 +304,7 @@ func (a *Array[T]) Pop() T {
 
 // PopOpt is pop() of an array of a value type: None when empty.
 func (a *Array[T]) PopOpt() Opt[T] {
+	a.dense()
 	if len(a.Items) == 0 {
 		return Opt[T]{}
 	}
@@ -166,6 +313,7 @@ func (a *Array[T]) PopOpt() Opt[T] {
 
 // ShiftOpt is shift() of an array of a value type: None when empty.
 func (a *Array[T]) ShiftOpt() Opt[T] {
+	a.dense()
 	if len(a.Items) == 0 {
 		return Opt[T]{}
 	}
@@ -174,6 +322,7 @@ func (a *Array[T]) ShiftOpt() Opt[T] {
 
 // Shift removes the first element.
 func (a *Array[T]) Shift() T {
+	a.dense()
 	var zero T
 	if len(a.Items) == 0 {
 		return zero
@@ -185,6 +334,7 @@ func (a *Array[T]) Shift() T {
 
 // Unshift prepends values and returns the new length.
 func (a *Array[T]) Unshift(vs ...T) float64 {
+	a.dense()
 	if len(vs) > 0 {
 		a.Items = append(append([]T(nil), vs...), a.Items...)
 	}
@@ -193,6 +343,7 @@ func (a *Array[T]) Unshift(vs ...T) float64 {
 
 // Reverse reverses the array in place and returns it.
 func (a *Array[T]) Reverse() *Array[T] {
+	a.dense()
 	for i, j := 0, len(a.Items)-1; i < j; i, j = i+1, j-1 {
 		a.Items[i], a.Items[j] = a.Items[j], a.Items[i]
 	}
@@ -201,6 +352,7 @@ func (a *Array[T]) Reverse() *Array[T] {
 
 // Sort sorts the array stably in place and returns it.
 func (a *Array[T]) Sort(cmp ...func(T, T) float64) *Array[T] {
+	a.dense()
 	if len(cmp) > 0 && cmp[0] != nil {
 		f := cmp[0]
 		sort.SliceStable(a.Items, func(i, j int) bool {
@@ -226,6 +378,7 @@ func (a *Array[T]) SpliceVoid(start float64, hasCount bool, deleteCount float64,
 }
 
 func (a *Array[T]) splice(start float64, hasCount bool, deleteCount float64, keepRemoved bool, items []T) *Array[T] {
+	a.dense()
 	n := len(a.Items)
 	s := int(start)
 	if start < 0 {
@@ -336,6 +489,7 @@ func (a *Array[T]) splice(start float64, hasCount bool, deleteCount float64, kee
 
 // Find returns the first matching element, or undefined.
 func (a *Array[T]) Find(f func(T, float64) bool) Value {
+	a.dense()
 	for i, v := range a.Items {
 		if f(v, float64(i)) {
 			return v
@@ -346,6 +500,7 @@ func (a *Array[T]) Find(f func(T, float64) bool) Value {
 
 // FindIndex returns the index of the first matching element, or -1.
 func (a *Array[T]) FindIndex(f func(T, float64) bool) float64 {
+	a.dense()
 	for i, v := range a.Items {
 		if f(v, float64(i)) {
 			return float64(i)
@@ -356,6 +511,7 @@ func (a *Array[T]) FindIndex(f func(T, float64) bool) float64 {
 
 // FindLastIndex returns the index of the last matching element, or -1.
 func (a *Array[T]) FindLastIndex(f func(T, float64) bool) float64 {
+	a.dense()
 	for i := len(a.Items) - 1; i >= 0; i-- {
 		if f(a.Items[i], float64(i)) {
 			return float64(i)
@@ -366,6 +522,7 @@ func (a *Array[T]) FindLastIndex(f func(T, float64) bool) float64 {
 
 // Fill fills elements from start to end with v and returns the array.
 func (a *Array[T]) Fill(v T, bounds ...float64) *Array[T] {
+	a.dense()
 	start, end := sliceBounds(len(a.Items), bounds)
 	for i := start; i < end; i++ {
 		a.Items[i] = v
@@ -375,10 +532,11 @@ func (a *Array[T]) Fill(v T, bounds ...float64) *Array[T] {
 
 // FlatMap is Array.prototype.flatMap.
 func FlatMap[T, U any](a *Array[T], f func(T, float64) *Array[U]) *Array[U] {
+	a.dense()
 	out := []U{}
 	for i, v := range a.Items {
 		if sub := f(v, float64(i)); sub != nil {
-			out = append(out, sub.Items...)
+			out = append(out, sub.Dense()...)
 		}
 	}
 	return &Array[U]{Items: out}
@@ -413,6 +571,7 @@ func Map[T, U any](a *Array[T], f func(T, float64) U) *Array[U] {
 		// Converting an absent (undefined) array keeps it absent.
 		return nil
 	}
+	a.dense()
 	out := make([]U, len(a.Items))
 	for i, v := range a.Items {
 		out[i] = f(v, float64(i))
@@ -422,6 +581,7 @@ func Map[T, U any](a *Array[T], f func(T, float64) U) *Array[U] {
 
 // Filter is Array.prototype.filter.
 func (a *Array[T]) Filter(f func(T, float64) bool) *Array[T] {
+	a.dense()
 	out := []T{}
 	for i, v := range a.Items {
 		if f(v, float64(i)) {
@@ -433,6 +593,7 @@ func (a *Array[T]) Filter(f func(T, float64) bool) *Array[T] {
 
 // ForEach is Array.prototype.forEach.
 func (a *Array[T]) ForEach(f func(T, float64)) {
+	a.dense()
 	for i, v := range a.Items {
 		f(v, float64(i))
 	}
@@ -440,6 +601,7 @@ func (a *Array[T]) ForEach(f func(T, float64)) {
 
 // Some is Array.prototype.some.
 func (a *Array[T]) Some(f func(T, float64) bool) bool {
+	a.dense()
 	for i, v := range a.Items {
 		if f(v, float64(i)) {
 			return true
@@ -450,6 +612,7 @@ func (a *Array[T]) Some(f func(T, float64) bool) bool {
 
 // Every is Array.prototype.every.
 func (a *Array[T]) Every(f func(T, float64) bool) bool {
+	a.dense()
 	for i, v := range a.Items {
 		if !f(v, float64(i)) {
 			return false
@@ -460,6 +623,7 @@ func (a *Array[T]) Every(f func(T, float64) bool) bool {
 
 // Reduce is Array.prototype.reduce with an initial value.
 func Reduce[T, U any](a *Array[T], f func(U, T, float64) U, init U) U {
+	a.dense()
 	acc := init
 	for i, v := range a.Items {
 		acc = f(acc, v, float64(i))
@@ -469,6 +633,7 @@ func Reduce[T, U any](a *Array[T], f func(U, T, float64) U, init U) U {
 
 // Slice is Array.prototype.slice.
 func (a *Array[T]) Slice(args ...float64) *Array[T] {
+	a.dense()
 	start, end := sliceBounds(len(a.Items), args)
 	out := append([]T(nil), a.Items[start:end]...)
 	return &Array[T]{Items: out}
@@ -485,6 +650,7 @@ func (a *Array[T]) Join(sep ...string) string {
 
 // IndexOf is Array.prototype.indexOf.
 func (a *Array[T]) IndexOf(v T) float64 {
+	a.dense()
 	for i, x := range a.Items {
 		if StrictEquals(any(x), any(v)) {
 			return float64(i)
@@ -654,6 +820,9 @@ func (m *OrderedMap[K, V]) Entries(f func(K, V) bool) {
 // ArrayElem reads a[i] as JavaScript does where the program tests the result
 // for undefined: an index out of range yields undefined, not the zero value.
 func ArrayElem[T any](a *Array[T], i float64) Value {
+	if a.sparse != nil {
+		return a.AtValue(i)
+	}
 	n := int(i)
 	if float64(n) != i || n < 0 || n >= len(a.Items) {
 		return Undefined
@@ -852,7 +1021,7 @@ func (a *Array[T]) ItemsOrNil() []T {
 	if a == nil {
 		return nil
 	}
-	return a.Items
+	return a.Dense()
 }
 
 // ToValueArray converts *Array[T] to *Array[Value]; an undefined (nil) array
@@ -861,6 +1030,7 @@ func ToValueArray[T any](a *Array[T]) *Array[Value] {
 	if a == nil {
 		return nil
 	}
+	a.dense()
 	if a.origin != nil {
 		if v, ok := arrayViewOf[Value](a, nil); ok {
 			return v
@@ -901,6 +1071,7 @@ func FromValueArray[T any](a *Array[Value], conv func(Value) T) *Array[T] {
 	if a == nil {
 		return nil
 	}
+	a.dense()
 	if o, ok := arrayViewOf[T](a, a.Items); ok {
 		return o
 	}
@@ -951,6 +1122,7 @@ func (s *OrderedSet[T]) jsToStringTag() string  { return "Set" }
 
 // CopyWithin is Array.prototype.copyWithin(target, start, end?).
 func (a *Array[T]) CopyWithin(target, start float64, end ...float64) *Array[T] {
+	a.dense()
 	n := float64(len(a.Items))
 	rel := func(x float64) int {
 		if x != x {

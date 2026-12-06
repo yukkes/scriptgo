@@ -13,6 +13,7 @@ import (
 
 type goArray interface {
 	isGoArray()
+	ensureDense() // field 0 is read directly below: a sparse array goes dense first
 }
 
 var arrayMethods = map[string]bool{
@@ -25,13 +26,15 @@ var arrayMethods = map[string]bool{
 }
 
 func goArraySlice(v Value) (reflect.Value, bool) {
-	if _, ok := v.(goArray); !ok {
+	ga, ok := v.(goArray)
+	if !ok {
 		return reflect.Value{}, false
 	}
 	rv := reflect.ValueOf(v)
 	if !rv.IsValid() || rv.IsNil() {
 		return reflect.Value{}, false
 	}
+	ga.ensureDense()
 	return rv.Elem().Field(0), true
 }
 
@@ -41,6 +44,7 @@ func asArrayValues(v Value) ([]Value, bool) {
 		if a == nil {
 			return nil, true
 		}
+		a.dense()
 		if a.Items == nil {
 			return []Value{}, true // non-nil: see below
 		}
@@ -52,13 +56,15 @@ func asArrayValues(v Value) ([]Value, bool) {
 		}
 		return ma.Items, true
 	}
-	if _, ok := v.(goArray); !ok {
+	ga, ok := v.(goArray)
+	if !ok {
 		return nil, false
 	}
 	rv := reflect.ValueOf(v)
 	if !rv.IsValid() || rv.IsNil() {
 		return nil, true
 	}
+	ga.ensureDense()
 	s := rv.Elem().Field(0)
 	n := s.Len()
 	if n == 0 {
