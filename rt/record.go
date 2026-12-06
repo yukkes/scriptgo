@@ -1,9 +1,6 @@
 package rt
 
-import (
-	"sort"
-	"strconv"
-)
+import "sort"
 
 type recordCore struct {
 	m *orderedMapCore
@@ -214,11 +211,25 @@ func (r *Record[V]) SetField(name string, v Value) bool {
 }
 
 func arrayIndex(k string) (uint64, bool) {
-	if k == "" || (len(k) > 1 && k[0] == '0') {
+	if len(k) == 0 || len(k) > 10 {
 		return 0, false
 	}
-	n, err := strconv.ParseUint(k, 10, 32)
-	return n, err == nil && n < 1<<32-1
+	c0 := k[0]
+	if c0 < '0' || c0 > '9' {
+		return 0, false
+	}
+	if c0 == '0' {
+		return 0, len(k) == 1
+	}
+	var n uint64
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + uint64(c-'0')
+	}
+	return n, n < 1<<32-1
 }
 
 // keys lists the keys in JavaScript's property order.

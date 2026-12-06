@@ -138,19 +138,37 @@ func callReflect(fn Value, args []Value) (Value, bool) {
 	t := rv.Type()
 	n := t.NumIn()
 	var in []reflect.Value
-	for i := 0; i < n; i++ {
-		if t.IsVariadic() && i == n-1 {
-			el := t.In(i).Elem()
-			for j := i; j < len(args); j++ {
-				in = append(in, toReflect(args[j], el))
+	if t.IsVariadic() {
+		capN := n - 1
+		if len(args) > capN {
+			capN = len(args)
+		}
+		if capN > 0 {
+			in = make([]reflect.Value, 0, capN)
+		}
+		for i := 0; i < n; i++ {
+			if i == n-1 {
+				el := t.In(i).Elem()
+				for j := i; j < len(args); j++ {
+					in = append(in, toReflect(args[j], el))
+				}
+				break
 			}
-			break
+			var a Value = Undefined
+			if i < len(args) {
+				a = args[i]
+			}
+			in = append(in, toReflect(a, t.In(i)))
 		}
-		var a Value = Undefined
-		if i < len(args) {
-			a = args[i]
+	} else if n > 0 {
+		in = make([]reflect.Value, n)
+		for i := 0; i < n; i++ {
+			var a Value = Undefined
+			if i < len(args) {
+				a = args[i]
+			}
+			in[i] = toReflect(a, t.In(i))
 		}
-		in = append(in, toReflect(a, t.In(i)))
 	}
 	out := rv.Call(in)
 	if len(out) == 0 {

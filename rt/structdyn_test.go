@@ -208,3 +208,48 @@ func TestStrBigWeakCache(t *testing.T) {
 	runtime.GC()
 	runtime.GC()
 }
+
+func TestArrayIndexAndKeysTrie(t *testing.T) {
+	cases := []struct {
+		k    string
+		want uint64
+		ok   bool
+	}{
+		{"", 0, false},
+		{"0", 0, true},
+		{"00", 0, false},
+		{"01", 0, false},
+		{"42", 42, true},
+		{"4294967294", 4294967294, true},
+		{"4294967295", 0, false},
+		{"9999999999", 0, false},
+		{"10000000000", 0, false},
+		{"-1", 0, false},
+		{"pos", 0, false},
+		{"1a", 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := arrayIndex(tc.k)
+		if ok != tc.ok || (ok && got != tc.want) {
+			t.Fatalf("arrayIndex(%q) = (%d, %v), want (%d, %v)", tc.k, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	// Two structs building the same non-default property order must share one *Keys.
+	build := func() *opt2Struct {
+		x := &opt2Struct{A: "x"}
+		KeyTouch(x, "dyn")
+		x.Dyn = Undefined
+		KeyTouch(x, "tag")
+		x.Tag = &sampleImpl{}
+		return x
+	}
+	x1, x2 := build(), build()
+	if x1.X_keys == nil || x1.X_keys != x2.X_keys {
+		t.Fatalf("expected shared *Keys via trie, got %p vs %p", x1.X_keys, x2.X_keys)
+	}
+	want := []string{"a", "dyn", "tag"}
+	if got := ObjectKeysAny(x1); !reflect.DeepEqual(got, want) {
+		t.Fatalf("ObjectKeysAny(x1) = %v, want %v", got, want)
+	}
+}
