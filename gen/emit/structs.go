@@ -593,6 +593,39 @@ func (p *Plan) structConv(from, to *structInfo) string {
 	return fn
 }
 
+// structConvShallow returns a field-only projection converter from *from to *to
+// when every declared field of to exists on from and the target parameter only
+// reads declared fields (never X_rest, X_keys, mutation, or object identity).
+func (p *Plan) structConvShallow(from, to *structInfo) (string, bool) {
+	if len(from.fields) <= len(to.fields) {
+		return "", false
+	}
+	for _, tf := range to.fields {
+		if _, ok := from.fieldMap[tf.tsName]; !ok {
+			return "", false
+		}
+	}
+	key := from.name + "->shallow->" + to.name
+	if fn, ok := p.convNames[key]; ok {
+		return fn, true
+	}
+	fn := "conv_" + localIdent(from.name) + "_to_" + localIdent(to.name) + "_shallow"
+	p.convNames[key] = fn
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("func %s(v *%s) *%s {\n", fn, from.name, to.name))
+	b.WriteString("\tif v == nil {\n\t\treturn nil\n\t}\n")
+	b.WriteString(fmt.Sprintf("\treturn &%s{\n", to.name))
+	for _, tf := range to.fields {
+		ff := from.fieldMap[tf.tsName]
+		val := p.convertFieldExpr("v."+ff.goName, ff.typ, tf.typ)
+		b.WriteString(fmt.Sprintf("\t\t%s: %s,\n", tf.goName, val))
+	}
+	b.WriteString("\t}\n}\n")
+	p.convOrder = append(p.convOrder, key)
+	p.convBodies[key] = b.String()
+	return fn, true
+}
+
 // structFromDyn returns the expression converting a dynamic rt.Value to *to.
 func (p *Plan) structFromDyn(to *structInfo) string {
 	return "rt.AsStruct[*" + to.name + "]"

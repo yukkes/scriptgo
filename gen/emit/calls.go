@@ -1386,7 +1386,11 @@ func (e *Emitter) typedArguments(args []*ast.Node, paramTypes []string, sig *che
 					continue
 				}
 			}
-			out = append(out, e.argExpr(args[i], pt))
+			var pDecl *ast.Node
+			if i < len(sigParams) {
+				pDecl = sigParams[i].ValueDeclaration
+			}
+			out = append(out, e.argExprForParam(args[i], pt, pDecl))
 			continue
 		}
 		if inner, ok := isOptType(pt); ok {
@@ -1560,7 +1564,7 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 				// tells from omitted (nil).
 				out = append(out, "rt.Undefined")
 			} else {
-				out = append(out, e.argExpr(args[i], t))
+				out = append(out, e.argExprForParam(args[i], t, decl))
 			}
 			continue
 		}
@@ -1769,6 +1773,10 @@ func (p *Plan) callerSafeDefault(n *ast.Node) bool {
 // literal targeting a non-variadic Go function type, it emits the literal
 // directly with the target signature instead of wrapping it in adaptFunc.
 func (e *Emitter) argExpr(arg *ast.Node, want string) string {
+	return e.argExprForParam(arg, want, nil)
+}
+
+func (e *Emitter) argExprForParam(arg *ast.Node, want string, paramDecl *ast.Node) string {
 	inner := arg
 	for ast.IsParenthesizedExpression(inner) {
 		inner = inner.Expression()
@@ -1783,7 +1791,15 @@ func (e *Emitter) argExpr(arg *ast.Node, want string) string {
 			}
 		}
 	}
-	return e.coerce(e.expr(arg), want, arg)
+	x := e.expr(arg)
+	if paramDecl != nil && e.isDeclaredFieldsOnlyParam(paramDecl) {
+		if fromSt, toSt := e.plan.structOf(x.t), e.plan.structOf(want); fromSt != nil && toSt != nil && fromSt != toSt {
+			if fn, ok := e.plan.structConvShallow(fromSt, toSt); ok {
+				return fn + "(" + x.c + ")"
+			}
+		}
+	}
+	return e.coerce(x, want, arg)
 }
 
 func (e *Emitter) callback(arg *ast.Node, paramTypes []string, retType string) string {

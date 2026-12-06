@@ -122,10 +122,11 @@ type Plan struct {
 	// only its _test.go files declare, so other packages do not share them.
 	tests            bool
 	qualUnions       map[string]*unionInfo
-	keepGeneric      map[*ast.Node]bool
-	classKeepGeneric map[*ast.Node]bool
-	roArrayParam     map[*ast.Node]bool
-	fnUsedAsVal      map[*ast.Symbol]bool
+	keepGeneric        map[*ast.Node]bool
+	classKeepGeneric   map[*ast.Node]bool
+	roArrayParam       map[*ast.Node]bool
+	fieldsOnlyParam    map[*ast.Node]bool
+	fnUsedAsVal        map[*ast.Symbol]bool
 }
 
 // SetConfig attaches a scriptgo.json configuration to the plan and indexes
@@ -185,6 +186,7 @@ func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		keepGeneric:      map[*ast.Node]bool{},
 		classKeepGeneric: map[*ast.Node]bool{},
 		roArrayParam:     map[*ast.Node]bool{},
+		fieldsOnlyParam:  map[*ast.Node]bool{},
 	}
 }
 
