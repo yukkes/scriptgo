@@ -1,6 +1,7 @@
 package emit
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -243,7 +244,7 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 		}
 		if fromEl == Dyn {
 			if x.c != "nil" {
-				return "rt.Map(" + x.c + ", func(_e rt.Value, _ float64) " + toEl + " { return " + e.coerce(expr{c: "_e", t: Dyn}, toEl, n) + " })"
+				return "rt.FromValueArray(" + x.c + ", func(_e rt.Value) " + toEl + " { return " + e.coerce(expr{c: "_e", t: Dyn}, toEl, n) + " })"
 			}
 			return "rt.Map[rt.Value, " + toEl + "](" + x.c + ", func(_e rt.Value, _ float64) " + toEl + " { return " + e.coerce(expr{c: "_e", t: Dyn}, toEl, n) + " })"
 		}
@@ -631,8 +632,18 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 	if narrows {
 		adapter = "rt.NoteNarrowed(" + adapter + ", rt.Value(" + fnVar + "))"
 	}
-	return "func(" + fnVar + " " + x.t + ") " + want + " { if " + fnVar + " == nil { return nil }; return " + adapter + " }(" + x.c + ")", true
+	mk := "func(" + fnVar + " " + x.t + ") " + want + " { if " + fnVar + " == nil { return nil }; return " + adapter + " }"
+	if adaptCachable.MatchString(x.c) {
+		// A function named by a variable is adapted the same way each time:
+		// the site reuses its last adapter for the same function, so the
+		// adapted value stays one function value (=== holds across calls,
+		// as for keys compared by identity) and is not reallocated.
+		return "rt.Adapt(" + e.plan.adaptCacheVar() + ", " + x.c + ", " + mk + ")", true
+	}
+	return mk + "(" + x.c + ")", true
 }
+
+var adaptCachable = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$`)
 
 // canInferOptType reports whether Go infers type want from rt.Some(code) without
 // needing an explicit type argument.

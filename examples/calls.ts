@@ -321,3 +321,19 @@ const exportName: ExportName = { text: "C" };
 addSparse(bindings, 3, exportName as IdNode);
 addSparse<ExportName>(bindings, 3, { text: "D" });
 console.log("array-arg-binding", bindings.length, bindings[3]?.map(b => b.text).join(","));
+
+// A named function adapted to a wider callback type stays one function value
+// across calls, so keys compared by identity group as in JavaScript.
+function spanKeys(xs: number[], keyOf: (x: number) => (a: number[], b: boolean) => string): string[] {
+    const out: string[] = [];
+    let prev: unknown;
+    for (const x of xs) {
+        const k = keyOf(x);
+        out.push(k === prev ? "same" : "new");
+        prev = k;
+    }
+    return out;
+}
+function oddSpan(a: number[]) { return "odd" + a.length; }
+function evenSpan(a: number[], b: boolean) { return "even" + a.length + b; }
+console.log("adapt-identity", spanKeys([1, 3, 2, 4, 5], x => x % 2 ? oddSpan : evenSpan).join(","));

@@ -300,3 +300,8 @@ function chainOf(details: Chain | Chain[] | undefined, text: string): Chain {
 }
 let noChain: Chain | undefined;
 console.log("nil-array-of", JSON.stringify(chainOf(noChain, "a")), JSON.stringify(chainOf(chainOf(undefined, "b"), "c")));
+
+// A missing value asserted to be a string stays falsy.
+const looseOpts: { [k: string]: unknown } = {};
+function nsOr(ns: string) { return ns || "Default"; }
+console.log("asserted-missing", nsOr(looseOpts.ns as string));

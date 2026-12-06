@@ -74,6 +74,11 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 			// of the class made from it (rt.AsClass) unless it is one.
 			return expr{c: "rt.AsClass[" + want + ", *" + strings.TrimSuffix(want, "Like") + "](" + inner.c + ")", t: want}
 		}
+		if inner.t == Dyn && want == "string" && (ast.IsNonNullExpression(n) || ast.IsAsExpression(n) || ast.IsTypeAssertion(n)) {
+			// A value asserted to be a string that is missing stays falsy
+			// ("" where ToString would make it "undefined").
+			return expr{c: "rt.AsString(" + inner.c + ")", t: want}
+		}
 		if inner.t == Dyn && want != "" && want != Dyn {
 			return expr{c: e.coerce(inner, want, n), t: want}
 		}

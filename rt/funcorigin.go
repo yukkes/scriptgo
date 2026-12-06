@@ -94,3 +94,32 @@ func NarrowedOrigin(fn Value) (Value, bool) {
 	}
 	return nil, false
 }
+
+// AdaptCache is one adapter site's last adapter and the function it adapts.
+type AdaptCache struct{ last atomic.Pointer[adaptEntry] }
+
+type adaptEntry struct {
+	id uintptr
+	fn any // keeps the adapted function, so id is not reused while cached
+	f  any
+}
+
+// Adapt is mk(fn), reusing the adapter the site made last when fn is the
+// same function: a function adapted to another Go func type stays one
+// function value across conversions.
+func Adapt[F, G any](c *AdaptCache, fn F, mk func(F) G) G {
+	id := funcIdentity(any(fn))
+	if id == 0 {
+		return mk(fn)
+	}
+	if e := c.last.Load(); e != nil && e.id == id {
+		// A site in a generic function serves each instantiation: the
+		// cached adapter counts only when it has this one's type.
+		if g, ok := e.f.(G); ok {
+			return g
+		}
+	}
+	g := mk(fn)
+	c.last.Store(&adaptEntry{id, fn, g})
+	return g
+}

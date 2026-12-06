@@ -84,8 +84,17 @@ func (st *structInfo) noteAssign(name string) {
 // litKeysVar returns the package variable holding an object literal's key
 // order (rt.LitKeys), emitted with the types file.
 func (p *Plan) litKeysVar(keys []string) string {
-	name := fmt.Sprintf("xlit_%d", len(p.litKeys))
+	name := fmt.Sprintf("xlit_%d", len(p.litKeys)-p.adaptSeq)
 	p.litKeys = append(p.litKeys, fmt.Sprintf("var %s = rt.LitKeys{Names: %s}\n", name, strconv.Quote(strings.Join(keys, "\x00"))))
+	return "&" + name
+}
+
+// adaptCacheVar returns a new package variable caching one adapter site's
+// last adapter (rt.Adapt), emitted with the types file.
+func (p *Plan) adaptCacheVar() string {
+	name := fmt.Sprintf("xadapt_%d", p.adaptSeq)
+	p.adaptSeq++
+	p.litKeys = append(p.litKeys, fmt.Sprintf("var %s rt.AdaptCache\n", name))
 	return "&" + name
 }
 

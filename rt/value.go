@@ -245,6 +245,23 @@ func RelGt(a, b Value) bool { c, ok := relCmp(a, b); return ok && c > 0 }
 func RelGe(a, b Value) bool { c, ok := relCmp(a, b); return ok && c >= 0 }
 
 // ToString is the ToString abstract operation.
+// AsString is a dynamic value typed as a string held in a Go string. A
+// nullish value there (behind a non-null assertion or a loose type) becomes
+// "", which stays falsy as the value was, where ToString would make it the
+// truthy "undefined".
+func AsString(v Value) string {
+	switch x := unwrapOpt(v).(type) {
+	case string:
+		return x
+	case nil, UndefinedType, NullType:
+		return ""
+	}
+	if isNilPointer(v) {
+		return ""
+	}
+	return ToString(v)
+}
+
 func ToString(v Value) string {
 	v = unwrapOpt(v)
 	if isNilPointer(v) {
@@ -317,6 +334,12 @@ func StrictEquals(a, b Value) bool {
 	}
 	if a == b {
 		return true
+	}
+	// Copies of one array made by conversions (array views).
+	if _, ok := a.(goArray); ok {
+		if _, ok := b.(goArray); ok {
+			return SameArray(a, b)
+		}
 	}
 	// Views of one Map or Set as other instantiations (viewCollection).
 	if ma, ok := a.(mapCoreProvider); ok {

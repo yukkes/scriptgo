@@ -691,9 +691,32 @@ func ToValueArray[T any](a *Array[T]) *Array[Value] {
 	if a == nil {
 		return nil
 	}
-	out := NewArray[Value](ToValues(a.Items)...)
+	vals := ToValues(a.Items)
+	if v, ok := arrayViewOf[Value](a, vals); ok {
+		return v
+	}
+	out := NewArray[Value](vals...)
 	expandoShare(a, out)
+	noteArrayView(out, a)
 	return out
+}
+
+// FromValueArray converts a []Value array to element type T: the array it
+// is a view of when there is one (viewOrigin), else a converted copy.
+func FromValueArray[T any](a *Array[Value], conv func(Value) T) *Array[T] {
+	if a == nil {
+		return nil
+	}
+	if o, ok := arrayViewOf[T](a, a.Items); ok {
+		return o
+	}
+	out := make([]T, len(a.Items))
+	for i, v := range a.Items {
+		out[i] = conv(v)
+	}
+	res := &Array[T]{Items: out}
+	noteArrayView(res, a)
+	return res
 }
 
 // valueIter is a DynIter over a fixed list (a non-generic Iter, for
