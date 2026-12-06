@@ -314,11 +314,20 @@ func recordFromDynReflect(v Value, target reflect.Type) reflect.Value {
 
 // AsStruct converts a dynamic Value v into generated data struct *S (T),
 // matching the former per-struct as_S helper. All pointer types share one
-// GC shape in Go generics.
+// GC shape in Go generics. The fast path stays tiny so Go can inline it.
 func AsStruct[T Ordered](v Value) T {
 	if s, ok := v.(T); ok {
 		return s
 	}
+	if v == nil || v == Undefined || v == Null {
+		var zero T
+		return zero
+	}
+	return asStructSlow[T](v)
+}
+
+//go:noinline
+func asStructSlow[T Ordered](v Value) T {
 	var zero T
 	if IsNullish(v) {
 		return zero

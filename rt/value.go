@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/big"
 	"strings"
+	"unsafe"
 )
 
 // Value is a JavaScript value held without a static type. Its dynamic type is
@@ -47,35 +48,38 @@ func IsNullish(v Value) bool {
 		return false
 	case *Object:
 		return x == nil
-	}
-	v = unwrapOpt(v)
-	switch v.(type) {
-	case nil, UndefinedType, NullType:
-		return true
+	case Ordered, goArray, mapCoreProvider, setCoreProvider:
+		return (*ifaceHeader)(unsafe.Pointer(&v)).data == nil
+	case optValuer:
+		return IsNullish(x.OptValue())
 	}
 	return isNilPointer(v)
 }
 
 // Truthy is ToBoolean.
 func Truthy(v Value) bool {
-	v = unwrapOpt(v)
 	switch x := v.(type) {
 	case nil, UndefinedType, NullType:
 		return false
 	case bool:
 		return x
 	case float64:
-		return x != 0 && !math.IsNaN(x)
+		return x != 0 && x == x
 	case string:
 		return x != ""
+	case *Object:
+		return x != nil
+	case Ordered, goArray, mapCoreProvider, setCoreProvider:
+		return (*ifaceHeader)(unsafe.Pointer(&v)).data != nil
+	case optValuer:
+		return Truthy(x.OptValue())
 	}
 	return !isNilPointer(v)
 }
 
 // TypeOf is the typeof operator.
 func TypeOf(v Value) string {
-	v = unwrapOpt(v)
-	switch v.(type) {
+	switch x := v.(type) {
 	case nil, UndefinedType:
 		return "undefined"
 	case NullType:
@@ -92,6 +96,8 @@ func TypeOf(v Value) string {
 		return "bigint"
 	case Func:
 		return "function"
+	case optValuer:
+		return TypeOf(x.OptValue())
 	}
 	if isNilPointer(v) {
 		return "undefined"
@@ -107,8 +113,9 @@ func TypeOf(v Value) string {
 
 // ToNumber is the ToNumber abstract operation for the values this runtime holds.
 func ToNumber(v Value) float64 {
-	v = unwrapOpt(v)
 	switch x := v.(type) {
+	case float64:
+		return x
 	case nil, UndefinedType:
 		return math.NaN()
 	case NullType:
@@ -118,8 +125,6 @@ func ToNumber(v Value) float64 {
 			return 1
 		}
 		return 0
-	case float64:
-		return x
 	case string:
 		return StringToNumber(x)
 	case *Date:
@@ -130,6 +135,8 @@ func ToNumber(v Value) float64 {
 			return f
 		}
 		return 0
+	case optValuer:
+		return ToNumber(x.OptValue())
 	}
 	return math.NaN()
 }
@@ -397,10 +404,17 @@ func LooseEquals(a, b Value) bool {
 }
 
 func isUndefined(v Value) bool {
-	v = unwrapOpt(v)
-	switch v.(type) {
+	switch x := v.(type) {
 	case nil, UndefinedType:
 		return true
+	case NullType, string, float64, bool:
+		return false
+	case *Object:
+		return x == nil
+	case Ordered, goArray, mapCoreProvider, setCoreProvider:
+		return (*ifaceHeader)(unsafe.Pointer(&v)).data == nil
+	case optValuer:
+		return isUndefined(x.OptValue())
 	}
 	return isNilPointer(v)
 }
