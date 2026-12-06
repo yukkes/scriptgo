@@ -16,6 +16,9 @@ type recordCore struct {
 	// object used as Record<string, unknown> stays one object, so writes
 	// through either are seen by both (JavaScript has only the one).
 	obj *Object
+	// view, when set, is a non-*Object JS object (e.g. *Array[T] or Ordered
+	// struct) that a Record[Value] views without copying its properties.
+	view Value
 	// prim is the primitive (number, string, boolean) a record was
 	// converted from: a value typed as a record that is not an object at
 	// run time (`JSON.parse(text) as T`). It is seen as that value.
@@ -48,6 +51,12 @@ func (c *recordCore) identity() Value {
 	if c.obj != nil {
 		return c.obj
 	}
+	if c.view != nil {
+		if c.src != nil {
+			return c.src
+		}
+		return c.view
+	}
 	return c.src
 }
 
@@ -70,6 +79,7 @@ func asArrayView(v Value) Value {
 	r, ok := v.(interface {
 		arrayOrigin() bool
 		primOrigin() Value
+		viewTarget() Value
 		inspectRecord() ([]string, []Value)
 	})
 	if !ok {
@@ -81,8 +91,18 @@ func asArrayView(v Value) Value {
 	if !r.arrayOrigin() {
 		return v
 	}
+	if vt := r.viewTarget(); vt != nil {
+		return vt
+	}
 	_, vals := r.inspectRecord()
 	return &Array[Value]{Items: vals}
+}
+
+func (c *recordCore) viewTarget() Value {
+	if c == nil {
+		return nil
+	}
+	return c.view
 }
 
 func (c *recordCore) primOrigin() Value {
@@ -99,6 +119,104 @@ func (*Record[V]) viewObject(o *Object) Value {
 		return t
 	}
 	return nil
+}
+
+// viewAny is a Record[Value] viewing any non-primitive JS object (array,
+// struct, etc.) without copying its properties (nil for other element types V).
+func (*Record[V]) viewAny(v Value) Value {
+	switch v.(type) {
+	case float64, string, bool:
+		return nil
+	}
+	fromArr := IsArray(v)
+	var src Value
+	if id := ObjectIdentity(v); id != nil {
+		src = id
+	} else if !fromArr {
+		src = v
+	}
+	var r any = &Record[Value]{recordCore: recordCore{view: v, fromArray: fromArr, src: src}}
+	if t, ok := r.(*Record[V]); ok {
+		return t
+	}
+	return nil
+}
+
+// hasOwnPropView reports whether v has own property name without considering
+// prototype methods (hasDynMethod), matching own-property lookup on Record views.
+func hasOwnPropView(v Value, name string) bool {
+	switch x := v.(type) {
+	case *Object:
+		return x.Has(name)
+	case recordCoreProvider:
+		return x.recCore().has(name)
+	case *Error:
+		if name == "code" || name == "cause" {
+			if !IsUndefined(x.ownField(name)) {
+				return true
+			}
+			_, ok := x.extra[name]
+			return ok
+		}
+		if _, ok := x.GetField(name); ok {
+			return true
+		}
+		_, ok := expandoGet(v, name)
+		return ok
+	case *Bytes:
+		if idx, ok := arrayIndex(name); ok && int(idx) < len(x.Data) {
+			return true
+		}
+		_, ok := expandoGet(v, name)
+		return ok
+	case goArray:
+		if idx, ok := arrayIndex(name); ok && int(idx) < arrayLenDyn(x) {
+			return true
+		}
+		_, ok := expandoGet(v, name)
+		return ok
+	case *MatchArray:
+		if name == "index" || name == "input" || name == "groups" {
+			return true
+		}
+		if idx, ok := arrayIndex(name); ok && int(idx) < len(x.Items) {
+			return true
+		}
+		_, ok := expandoGet(v, name)
+		return ok
+	case Ordered:
+		val, ok := structGetField(x, name)
+		if !ok {
+			return false
+		}
+		if IsUndefined(val) {
+			for _, k := range presentKeys(x) {
+				if k == name {
+					return true
+				}
+			}
+			return false
+		}
+		return true
+	case Fields:
+		val, ok := x.GetField(name)
+		if ok && IsUndefined(val) {
+			if ins, isIns := v.(Inspectable); isIns {
+				for _, k := range presentKeys(ins) {
+					if k == name {
+						return true
+					}
+				}
+				return false
+			}
+		}
+		if !ok {
+			_, ok = expandoGet(v, name)
+		}
+		return ok
+	}
+	_, ok := expandoGet(v, name)
+	return ok
 }
 
 type recordView interface{ viewObject(o *Object) Value }
@@ -186,6 +304,13 @@ func (r *Record[V]) get(k string) V {
 		}
 		return As[V](v)
 	}
+	if r.view != nil {
+		v := GetProp(r.view, k)
+		if x, ok := v.(V); ok {
+			return x
+		}
+		return As[V](v)
+	}
 	if raw, ok := r.getOK(k); ok {
 		if x, ok := raw.(V); ok {
 			return x
@@ -209,6 +334,9 @@ func (r *Record[V]) get(k string) V {
 func (c *recordCore) has(k string) bool {
 	if c.obj != nil {
 		return c.obj.Has(k)
+	}
+	if c.view != nil {
+		return hasOwnPropView(c.view, k)
 	}
 	if c.index != nil {
 		_, ok := c.index[k]
@@ -251,6 +379,19 @@ func (r *Record[V]) Elem(k string) Value {
 		}
 		return v
 	}
+	if r.view != nil {
+		if !hasOwnPropView(r.view, k) {
+			return Undefined
+		}
+		v := GetProp(r.view, k)
+		if _, ok := v.(V); !ok {
+			v = any(As[V](v))
+		}
+		if o, ok := v.(optValuer); ok {
+			return o.OptValue()
+		}
+		return v
+	}
 	raw, ok := r.getOK(k)
 	if !ok {
 		return Undefined
@@ -273,6 +414,10 @@ func (r *Record[V]) Set(k string, v V) {
 		r.obj.Put(k, v)
 		return
 	}
+	if r.view != nil {
+		SetProp(r.view, k, v)
+		return
+	}
 	r.setKV(k, v)
 }
 
@@ -280,6 +425,9 @@ func (r *Record[V]) Set(k string, v V) {
 func (c *recordCore) Delete(k string) bool {
 	if c.obj != nil {
 		return c.obj.Delete(k)
+	}
+	if c.view != nil {
+		return DeleteProp(c.view, k)
 	}
 	c.deleteKey(k)
 	return true
@@ -295,6 +443,19 @@ func (r *Record[V]) GetField(name string) (Value, bool) {
 			return Undefined, false
 		}
 		v := r.obj.Get(name)
+		if _, ok := v.(V); !ok {
+			v = any(As[V](v))
+		}
+		if o, ok := v.(optValuer); ok {
+			return o.OptValue(), true
+		}
+		return v, true
+	}
+	if r.view != nil {
+		if !hasOwnPropView(r.view, name) {
+			return Undefined, false
+		}
+		v := GetProp(r.view, name)
 		if _, ok := v.(V); !ok {
 			v = any(As[V](v))
 		}
@@ -365,6 +526,8 @@ func (c *recordCore) keys() []string {
 		for _, k := range c.obj.keys {
 			add(k)
 		}
+	} else if c.view != nil {
+		return ObjectKeysAny(c.view)
 	} else if len(c.entries) > 0 {
 		rest = make([]string, 0, len(c.entries))
 		if !c.hasDeleted {

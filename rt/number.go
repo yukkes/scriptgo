@@ -339,7 +339,7 @@ func isNilPointer(v Value) bool {
 		return false
 	case *Object:
 		return x == nil
-	case Ordered, goArray, mapCoreProvider, setCoreProvider:
+	case Ordered, goArray, mapCoreProvider, setCoreProvider, recordCoreProvider, *RegExp, *Date, *Bytes, *Error, *Symbol, *Proto:
 		return (*[2]uintptr)(unsafe.Pointer(&v))[1] == 0
 	}
 	r := reflect.ValueOf(v)
