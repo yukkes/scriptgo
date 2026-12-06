@@ -880,6 +880,11 @@ func (e *Emitter) call(n *ast.Node) expr {
 				return expr{c: "rt.CallDynamic(" + target.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 			}
 			if fParams, fRet, ok := parseGoFuncSig(target.t); ok {
+				if inner, okAs := unwrapAsFunc(target.c, target.t); okAs {
+					if call, okCall := e.typedDynFuncCall(inner, fParams, fRet, args, sig, n); okCall {
+						return call
+					}
+				}
 				return expr{c: target.c + "(" + e.typedArguments(args, fParams, sig, n) + ")", t: fRet}
 			}
 		}
@@ -929,6 +934,11 @@ func (e *Emitter) call(n *ast.Node) expr {
 				return expr{c: "rt.CallDynamic(" + target.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 			}
 			if fParams, fRet, ok := parseGoFuncSig(target.t); ok {
+				if inner, okAs := unwrapAsFunc(target.c, target.t); okAs {
+					if call, okCall := e.typedDynFuncCall(inner, fParams, fRet, args, sig, n); okCall {
+						return call
+					}
+				}
 				return expr{c: target.c + "(" + e.typedArguments(args, fParams, sig, n) + ")", t: fRet}
 			}
 		}
@@ -1172,7 +1182,7 @@ func (e *Emitter) boundArguments(args []*ast.Node, sig *checker.Signature, n *as
 	return strings.Join(out, ", ")
 }
 
-// typedDynMethodCall emits rt.CallMethod0..4 / CallMethodVoid0..4 when a method
+// typedDynMethodCall emits rt.CallMethod0..7 / CallMethodVoid0..7 when a method
 // on a dynamic receiver has a single unambiguous Go function signature in TS,
 // allowing direct typed calls on *rt.Object without boxing or reflect.
 func (e *Emitter) typedDynMethodCall(obj expr, callee *ast.Node, method string, args []*ast.Node, n *ast.Node) (expr, bool) {
@@ -1199,7 +1209,7 @@ func (e *Emitter) typedDynMethodCall(obj expr, callee *ast.Node, method string, 
 		return expr{}, false
 	}
 	paramTypes, retT, ok := parseGoFuncSig(fnGoT)
-	if !ok || len(paramTypes) > 4 || len(args) > len(paramTypes) {
+	if !ok || len(paramTypes) > 7 || len(args) > len(paramTypes) {
 		return expr{}, false
 	}
 	for i, pt := range paramTypes {
@@ -1246,6 +1256,111 @@ func (e *Emitter) typedDynMethodCall(obj expr, callee *ast.Node, method string, 
 	}, true
 }
 
+// unwrapAsFunc extracts inner from "rt.As[<fnT>](<inner>)" when the outer
+// call wraps the entire expression.
+func unwrapAsFunc(c, fnT string) (string, bool) {
+	prefix := "rt.As[" + fnT + "]("
+	if !strings.HasPrefix(c, prefix) || !strings.HasSuffix(c, ")") {
+		return "", false
+	}
+	open := len(prefix) - 1
+	if matchingClose(c, open) != len(c)-1 {
+		return "", false
+	}
+	return c[len(prefix) : len(c)-1], true
+}
+
+// typedDynFuncCall emits rt.CallFunc0..4 / CallFuncVoid0..4 when a dynamic
+// function value is cast with rt.As[func(...)](inner) and immediately invoked,
+// avoiding reflect.MakeFunc wrapper allocation. When a parameter in the cast
+// is rt.Value (any) and the actual argument is already a concrete struct
+// pointer (e.g. forEachChildTable dispatch), we narrow the type argument to
+// match the stored Go function directly.
+func (e *Emitter) typedDynFuncCall(inner string, fParams []string, fRet string, args []*ast.Node, sig *checker.Signature, n *ast.Node) (expr, bool) {
+	if len(fParams) > 4 || len(args) > len(fParams) {
+		return expr{}, false
+	}
+	for i, pt := range fParams {
+		if strings.HasPrefix(pt, "...") || pt == "" || pt == "rt.Void" {
+			return expr{}, false
+		}
+		if i >= len(args) {
+			if _, isOpt := isOptType(pt); !isOpt && pt != Dyn && !nilable(pt) && e.plan.unionOf(pt) == nil {
+				return expr{}, false
+			}
+		}
+	}
+	if fRet == "rt.Void" || isClassInterface(fRet) || e.isTypeParamName(fRet) ||
+		hasPrefix(fRet, "*rt.Generator[") || hasPrefix(fRet, "*rt.AsyncGenerator[") ||
+		hasPrefix(fRet, "*rt.Iter[") || hasPrefix(fRet, "*rt.StreamReader[") {
+		return expr{}, false
+	}
+	paramTypes := append([]string(nil), fParams...)
+	var outArgs []string
+	var sigParams []*ast.Symbol
+	if sig != nil {
+		sigParams = sig.Parameters()
+	}
+	for i, pt := range paramTypes {
+		if isClassPointer(pt) || isClassInterface(pt) {
+			e.plan.markDynClass(pt)
+		}
+		if i < len(args) {
+			if pt == Dyn {
+				ax := e.expr(args[i])
+				if e.plan.structOf(ax.t) != nil {
+					paramTypes[i] = ax.t
+					outArgs = append(outArgs, ax.c)
+				} else {
+					outArgs = append(outArgs, e.coerce(ax, Dyn, args[i]))
+				}
+				continue
+			}
+			if isUndefinedLiteral(args[i]) {
+				if el, ok := isOptType(pt); ok {
+					outArgs = append(outArgs, "rt.None["+el+"]()")
+					continue
+				}
+			}
+			outArgs = append(outArgs, e.argExpr(args[i], pt))
+			continue
+		}
+		if el, ok := isOptType(pt); ok {
+			outArgs = append(outArgs, "rt.None["+el+"]()")
+			continue
+		}
+		if i < len(sigParams) && sigParams[i].ValueDeclaration != nil && ast.IsParameterDeclaration(sigParams[i].ValueDeclaration) {
+			pd := sigParams[i].ValueDeclaration.AsParameterDeclaration()
+			if pd.Initializer != nil && e.callerSafe(pd.Initializer) {
+				outArgs = append(outArgs, e.coerce(e.expr(pd.Initializer), pt, pd.Initializer))
+				continue
+			}
+		}
+		outArgs = append(outArgs, zeroOf(pt))
+	}
+	k := len(paramTypes)
+	argStr := strings.Join(outArgs, ", ")
+	if fRet == "" {
+		if k == 0 {
+			return expr{c: "rt.CallFuncVoid0(" + inner + ")", t: ""}, true
+		}
+		return expr{
+			c: "rt.CallFuncVoid" + strconv.Itoa(k) + "[" + strings.Join(paramTypes, ", ") + "](" +
+				inner + ", " + strconv.Itoa(len(args)) + ", " + argStr + ")",
+			t: "",
+		}, true
+	}
+	if k == 0 {
+		return expr{c: "rt.CallFunc0[" + fRet + "](" + inner + ")", t: fRet}, true
+	}
+	typeArgs := strings.Join(append(append([]string(nil), paramTypes...), fRet), ", ")
+	return expr{
+		c: "rt.CallFunc" + strconv.Itoa(k) + "[" + typeArgs + "](" +
+			inner + ", " + strconv.Itoa(len(args)) + ", " + argStr + ")",
+		t: fRet,
+	}, true
+}
+
 // typedArguments emits call arguments coerced to explicit Go parameter types
 // (used for function values and type-erased generic methods so the argument
 // types match the Go declaration verbatim).
@@ -1271,7 +1386,11 @@ func (e *Emitter) typedArguments(args []*ast.Node, paramTypes []string, sig *che
 					continue
 				}
 			}
-			out = append(out, e.argExpr(args[i], pt))
+			var pDecl *ast.Node
+			if i < len(sigParams) {
+				pDecl = sigParams[i].ValueDeclaration
+			}
+			out = append(out, e.argExprForParam(args[i], pt, pDecl))
 			continue
 		}
 		if inner, ok := isOptType(pt); ok {
@@ -1378,7 +1497,9 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 		}
 		pd := decl.AsParameterDeclaration()
 		t := e.m.goType(e.c.GetTypeOfSymbol(param))
-		if it, ok := inst[i]; ok {
+		if e.isReadonlyArrayParam(decl) {
+			t = ReadonlyArrayType
+		} else if it, ok := inst[i]; ok {
 			t = it
 		} else if gt, ok := e.goGenericParamFixed(decl); ok && pd.DotDotDotToken == nil {
 			// A Go generic callee's parameter whose Go type does not use its
@@ -1443,7 +1564,7 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 				// tells from omitted (nil).
 				out = append(out, "rt.Undefined")
 			} else {
-				out = append(out, e.argExpr(args[i], t))
+				out = append(out, e.argExprForParam(args[i], t, decl))
 			}
 			continue
 		}
@@ -1652,6 +1773,10 @@ func (p *Plan) callerSafeDefault(n *ast.Node) bool {
 // literal targeting a non-variadic Go function type, it emits the literal
 // directly with the target signature instead of wrapping it in adaptFunc.
 func (e *Emitter) argExpr(arg *ast.Node, want string) string {
+	return e.argExprForParam(arg, want, nil)
+}
+
+func (e *Emitter) argExprForParam(arg *ast.Node, want string, paramDecl *ast.Node) string {
 	inner := arg
 	for ast.IsParenthesizedExpression(inner) {
 		inner = inner.Expression()
@@ -1666,7 +1791,15 @@ func (e *Emitter) argExpr(arg *ast.Node, want string) string {
 			}
 		}
 	}
-	return e.coerce(e.expr(arg), want, arg)
+	x := e.expr(arg)
+	if paramDecl != nil && e.isDeclaredFieldsOnlyParam(paramDecl) {
+		if fromSt, toSt := e.plan.structOf(x.t), e.plan.structOf(want); fromSt != nil && toSt != nil && fromSt != toSt {
+			if fn, ok := e.plan.structConvShallow(fromSt, toSt); ok {
+				return fn + "(" + x.c + ")"
+			}
+		}
+	}
+	return e.coerce(x, want, arg)
 }
 
 func (e *Emitter) callback(arg *ast.Node, paramTypes []string, retType string) string {
@@ -2207,7 +2340,14 @@ func (e *Emitter) calleeIsFunctionDecl(callee *ast.Node, target expr) bool {
 		return false
 	}
 	d := e.plan.declarationOf(sym)
-	return d != nil && ast.IsFunctionDeclaration(d) && d.Body() != nil && e.plan.nameOf(d) == target.c
+	if d == nil || !ast.IsFunctionDeclaration(d) || d.Body() == nil {
+		return false
+	}
+	if e.plan.nameOf(d) == target.c {
+		return true
+	}
+	// A local overloaded function is called directly as its Go variable.
+	return !e.topLevel[sym] && overloadImpl(sym) == d && isGoIdent(target.c)
 }
 
 // overloadInstantiation: for a call of an overloaded Go generic function,

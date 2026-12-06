@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"runtime/debug"
 	"strings"
+	"sync"
+	"unsafe"
 )
 
 // Calling Go functions of any signature with dynamic arguments. Generated
@@ -16,7 +18,18 @@ import (
 
 var valueType = reflect.TypeOf((*Value)(nil)).Elem()
 
+var float64Type = reflect.TypeFor[float64]()
+
+var boolType = reflect.TypeFor[bool]()
+
+var optValuerType = reflect.TypeOf((*optValuer)(nil)).Elem()
+
 var bytesType = reflect.TypeOf((*Bytes)(nil))
+
+var undefReflectVal = func() reflect.Value {
+	var u Value = Undefined
+	return reflect.ValueOf(&u).Elem()
+}()
 
 // fromReflect converts a Go result back to a dynamic value.
 func fromReflect(r reflect.Value) Value {
@@ -111,8 +124,107 @@ func toReflect(v Value, t reflect.Type) reflect.Value {
 	return reflect.Zero(t)
 }
 
+// 2-way set-associative cache for adaptFunc keyed by (fnType, fnData, target).
+// Keeping fnHold strongly referenced while an entry resides in the cache
+// guarantees GC cannot free and reuse fnData for a different closure.
+const adaptCacheBuckets = 256
+
+type adaptCacheEntry struct {
+	fnTyp   uintptr
+	fnData  unsafe.Pointer
+	target  reflect.Type
+	fnHold  Value
+	adapted reflect.Value
+	iface   any
+}
+
+type adaptCacheBucket struct {
+	ways [2]adaptCacheEntry
+	next uint8
+}
+
+var (
+	adaptCacheMu sync.Mutex
+	adaptCache   [adaptCacheBuckets]adaptCacheBucket
+)
+
+const (
+	adaptParamDirect uint8 = iota
+	adaptParamDirectVal
+	adaptParamAssign
+	adaptParamUnboxVal
+	adaptParamFull
+	adaptParamUndef
+)
+
+const (
+	adaptRetVoid uint8 = iota
+	adaptRetZero
+	adaptRetDirect
+	adaptRetDirectVal
+	adaptRetAssign
+	adaptRetFull
+)
+
+func adaptFuncCached(fn Value, t reflect.Type) (reflect.Value, any) {
+	rv := reflect.ValueOf(fn)
+	if rv.Kind() != reflect.Func || rv.IsNil() {
+		v := buildAdaptFunc(fn, rv, t)
+		return v, v.Interface()
+	}
+	ef := *(*ifaceHeader)(unsafe.Pointer(&fn))
+	tf := *(*ifaceHeader)(unsafe.Pointer(&t))
+	h := ef.tab ^ uintptr(ef.data) ^ uintptr(tf.data)
+	idx := (h ^ (h >> 16) ^ (h >> 8)) & (adaptCacheBuckets - 1)
+
+	adaptCacheMu.Lock()
+	b := &adaptCache[idx]
+	if b.ways[0].fnData == ef.data && b.ways[0].fnTyp == ef.tab && b.ways[0].target == t {
+		av, iv := b.ways[0].adapted, b.ways[0].iface
+		b.next = 1
+		adaptCacheMu.Unlock()
+		return av, iv
+	}
+	if b.ways[1].fnData == ef.data && b.ways[1].fnTyp == ef.tab && b.ways[1].target == t {
+		av, iv := b.ways[1].adapted, b.ways[1].iface
+		b.next = 0
+		adaptCacheMu.Unlock()
+		return av, iv
+	}
+	adaptCacheMu.Unlock()
+
+	av := buildAdaptFunc(fn, rv, t)
+	iv := av.Interface()
+
+	adaptCacheMu.Lock()
+	b = &adaptCache[idx]
+	slot := b.next & 1
+	b.ways[slot] = adaptCacheEntry{
+		fnTyp:   ef.tab,
+		fnData:  ef.data,
+		target:  t,
+		fnHold:  fn,
+		adapted: av,
+		iface:   iv,
+	}
+	b.next = slot ^ 1
+	adaptCacheMu.Unlock()
+	return av, iv
+}
+
 // adaptFunc wraps a function value as a Go function of type t.
 func adaptFunc(fn Value, t reflect.Type) reflect.Value {
+	av, _ := adaptFuncCached(fn, t)
+	return av
+}
+
+func buildAdaptFunc(fn Value, rv reflect.Value, t reflect.Type) reflect.Value {
+	if _, isThis := fn.(ThisFunc); !isThis && rv.Kind() == reflect.Func && !rv.IsNil() {
+		srcType := rv.Type()
+		if !srcType.IsVariadic() && !t.IsVariadic() {
+			return buildDirectAdaptFunc(rv, srcType, t)
+		}
+	}
 	return reflect.MakeFunc(t, func(in []reflect.Value) []reflect.Value {
 		var args []Value
 		for i, a := range in {
@@ -132,6 +244,130 @@ func adaptFunc(fn Value, t reflect.Type) reflect.Value {
 	})
 }
 
+// buildDirectAdaptFunc adapts a concrete non-variadic Go func directly to
+// target signature t via a single rv.Call, avoiding the fromReflect ->
+// CallDynamic -> callReflect -> toReflect round-trip.
+func buildDirectAdaptFunc(rv reflect.Value, srcType, t reflect.Type) reflect.Value {
+	srcN := srcType.NumIn()
+	dstN := t.NumIn()
+	kinds := make([]uint8, srcN)
+	srcIns := make([]reflect.Type, srcN)
+	var undefs []reflect.Value
+	for i := 0; i < srcN; i++ {
+		st := srcType.In(i)
+		srcIns[i] = st
+		if i >= dstN {
+			kinds[i] = adaptParamUndef
+			if undefs == nil {
+				undefs = make([]reflect.Value, srcN)
+			}
+			undefs[i] = toReflect(Undefined, st)
+			continue
+		}
+		dt := t.In(i)
+		switch {
+		case dt == st:
+			if dt == valueType {
+				kinds[i] = adaptParamDirectVal
+			} else {
+				kinds[i] = adaptParamDirect
+			}
+		case dt == valueType:
+			kinds[i] = adaptParamUnboxVal
+		case dt.AssignableTo(st) && !dt.Implements(optValuerType):
+			kinds[i] = adaptParamAssign
+		default:
+			kinds[i] = adaptParamFull
+		}
+	}
+
+	var retKind uint8
+	var dstOutT reflect.Type
+	var zeroOut []reflect.Value
+	switch {
+	case t.NumOut() == 0:
+		retKind = adaptRetVoid
+	case srcType.NumOut() == 0:
+		retKind = adaptRetZero
+		zeroOut = []reflect.Value{toReflect(Undefined, t.Out(0))}
+	default:
+		so := srcType.Out(0)
+		do := t.Out(0)
+		dstOutT = do
+		switch {
+		case so == do:
+			if so == valueType {
+				retKind = adaptRetDirectVal
+			} else {
+				retKind = adaptRetDirect
+			}
+		case so != valueType && !so.Implements(optValuerType) && so.AssignableTo(do):
+			retKind = adaptRetAssign
+		default:
+			retKind = adaptRetFull
+		}
+	}
+
+	return reflect.MakeFunc(t, func(in []reflect.Value) []reflect.Value {
+		var callIn []reflect.Value
+		if srcN > 0 {
+			var buf [8]reflect.Value
+			if srcN <= len(buf) {
+				callIn = buf[:srcN]
+			} else {
+				callIn = make([]reflect.Value, srcN)
+			}
+			for i := 0; i < srcN; i++ {
+				switch kinds[i] {
+				case adaptParamDirect:
+					callIn[i] = in[i]
+				case adaptParamDirectVal:
+					if in[i].IsNil() {
+						callIn[i] = undefReflectVal
+					} else {
+						callIn[i] = in[i]
+					}
+				case adaptParamAssign:
+					callIn[i] = in[i].Convert(srcIns[i])
+				case adaptParamUnboxVal:
+					if !in[i].IsNil() {
+						el := in[i].Elem()
+						if el.Type().AssignableTo(srcIns[i]) {
+							callIn[i] = el.Convert(srcIns[i])
+							continue
+						}
+					}
+					callIn[i] = toReflect(fromReflect(in[i]), srcIns[i])
+				case adaptParamUndef:
+					callIn[i] = undefs[i]
+				default:
+					callIn[i] = toReflect(fromReflect(in[i]), srcIns[i])
+				}
+			}
+		}
+		out := rv.Call(callIn)
+		switch retKind {
+		case adaptRetVoid:
+			return nil
+		case adaptRetZero:
+			return zeroOut
+		case adaptRetDirect:
+			return out
+		case adaptRetDirectVal:
+			if out[0].IsNil() {
+				out[0] = undefReflectVal
+			}
+			return out
+		case adaptRetAssign:
+			out[0] = out[0].Convert(dstOutT)
+			return out
+		default:
+			out[0] = toReflect(fromReflect(out[0]), dstOutT)
+			return out
+		}
+	})
+}
+
 // callReflect calls any Go function value with dynamic arguments.
 func callReflect(fn Value, args []Value) (Value, bool) {
 	rv := reflect.ValueOf(fn)
@@ -140,6 +376,7 @@ func callReflect(fn Value, args []Value) (Value, bool) {
 	}
 	t := rv.Type()
 	n := t.NumIn()
+	var inBuf [8]reflect.Value
 	var in []reflect.Value
 	if t.IsVariadic() {
 		capN := n - 1
@@ -147,7 +384,11 @@ func callReflect(fn Value, args []Value) (Value, bool) {
 			capN = len(args)
 		}
 		if capN > 0 {
-			in = make([]reflect.Value, 0, capN)
+			if capN <= len(inBuf) {
+				in = inBuf[:0]
+			} else {
+				in = make([]reflect.Value, 0, capN)
+			}
 		}
 		for i := 0; i < n; i++ {
 			if i == n-1 {
@@ -164,7 +405,11 @@ func callReflect(fn Value, args []Value) (Value, bool) {
 			in = append(in, toReflect(a, t.In(i)))
 		}
 	} else if n > 0 {
-		in = make([]reflect.Value, n)
+		if n <= len(inBuf) {
+			in = inBuf[:n]
+		} else {
+			in = make([]reflect.Value, n)
+		}
 		for i := 0; i < n; i++ {
 			var a Value = Undefined
 			if i < len(args) {
@@ -306,7 +551,7 @@ func asValueReflect(v Value, target reflect.Type) reflect.Value {
 // adaptFuncNoted is adaptFunc as an interface value, noting a callable
 // object's Go func (FuncOrigin).
 func adaptFuncNoted(v Value, t reflect.Type) any {
-	out := adaptFunc(v, t).Interface()
+	_, out := adaptFuncCached(v, t)
 	if _, ok := v.(Callable); ok && reflect.ValueOf(v).Kind() != reflect.Func {
 		noteFuncOrigin(out, v)
 	}

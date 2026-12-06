@@ -659,6 +659,9 @@ func RecordFromDyn[V any](v Value, conv func(Value) V) *Record[V] {
 			return r
 		}
 	}
+	if r, ok := (*Record[V])(nil).viewAny(v).(*Record[V]); ok {
+		return r
+	}
 	out := NewRecord[V](nil, nil)
 	for _, k := range ObjectKeysAny(v) {
 		out.Set(k, conv(GetProp(v, k)))

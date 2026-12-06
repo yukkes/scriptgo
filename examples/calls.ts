@@ -360,3 +360,25 @@ function arityOverload(xs: number[]) {
 	return xs.map(x => fn(x));
 }
 console.log("overload-arity", arityOverload([1, 2, 3]).join(","));
+
+// Overloaded local functions called by name (direct Go calls), and one
+// with optional and rest parameters passed as a one-parameter callback.
+interface MergeSym { name: string; mergeId?: number }
+function mergedLookup(syms: MergeSym[]) {
+	const merged: MergeSym[] = [{ name: "zero" }, { name: "merged-one" }];
+	function getMerged(s: MergeSym): MergeSym;
+	function getMerged(s: MergeSym | undefined): MergeSym | undefined;
+	function getMerged(s: MergeSym | undefined): MergeSym | undefined {
+		return s && s.mergeId ? merged[s.mergeId] : s;
+	}
+	function describe(s: MergeSym, prefix?: string, ...tags: string[]): string {
+		return (prefix ?? "") + s.name + (tags.length ? "#" + tags.join("#") : "");
+	}
+	function mapSyms(f: (s: MergeSym) => string): string[] {
+		return syms.map(s => f(getMerged(s)));
+	}
+	const viaCallback = mapSyms(describe);
+	const direct = syms.map(s => describe(getMerged(s), ">", "t"));
+	return viaCallback.concat(direct, [String(getMerged(undefined))]);
+}
+console.log("overload-local-direct", mergedLookup([{ name: "a" }, { name: "b", mergeId: 1 }]).join(","));

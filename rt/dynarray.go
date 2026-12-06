@@ -37,6 +37,15 @@ func goArraySlice(v Value) (reflect.Value, bool) {
 
 //go:noinline
 func asArrayValues(v Value) ([]Value, bool) {
+	if a, ok := v.(*Array[Value]); ok {
+		if a == nil {
+			return nil, true
+		}
+		if a.Items == nil {
+			return []Value{}, true // non-nil: see below
+		}
+		return a.Items, true
+	}
 	if ma, ok := v.(*MatchArray); ok {
 		if ma == nil {
 			return nil, true
@@ -52,6 +61,12 @@ func asArrayValues(v Value) ([]Value, bool) {
 	}
 	s := rv.Elem().Field(0)
 	n := s.Len()
+	if n == 0 {
+		// Non-nil: vals == nil means "a nil array" (AsArray) or "not read
+		// yet" (arrayViewOf, sameElements); an empty array's views would
+		// lose their identity. A zero-length slice does not allocate.
+		return []Value{}, true
+	}
 	out := make([]Value, n)
 	for i := 0; i < n; i++ {
 		out[i] = s.Index(i).Interface()
@@ -61,6 +76,12 @@ func asArrayValues(v Value) ([]Value, bool) {
 
 //go:noinline
 func arrayLenDyn(v Value) int {
+	if ra, ok := v.(ReadonlyArray); ok {
+		if isNilPointer(v) {
+			return 0
+		}
+		return int(ra.Length())
+	}
 	if ma, ok := v.(*MatchArray); ok {
 		if ma == nil {
 			return 0
@@ -76,6 +97,12 @@ func arrayLenDyn(v Value) int {
 
 //go:noinline
 func arrayAtDyn(v Value, i int) Value {
+	if ra, ok := v.(ReadonlyArray); ok {
+		if isNilPointer(v) {
+			return Undefined
+		}
+		return ra.AtValue(float64(i))
+	}
 	if ma, ok := v.(*MatchArray); ok {
 		if ma == nil || i < 0 || i >= len(ma.Items) {
 			return Undefined

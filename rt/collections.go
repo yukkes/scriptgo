@@ -7,6 +7,36 @@ import (
 	"unsafe"
 )
 
+// ReadonlyArray is a zero-copy read-only view over any *Array[T].
+type ReadonlyArray interface {
+	Length() float64
+	AtValue(i float64) Value
+}
+
+// AsReadonlyArray wraps a typed *Array[T] as a ReadonlyArray, returning a true
+// nil interface when a == nil so callers can test `arr != nil` directly.
+func AsReadonlyArray[T any](a *Array[T]) ReadonlyArray {
+	if a == nil {
+		return nil
+	}
+	return a
+}
+
+// ReadonlyArrayFromDyn converts a dynamic Value to a ReadonlyArray without
+// copying when v is already any *Array[T].
+func ReadonlyArrayFromDyn(v Value) ReadonlyArray {
+	if v == nil || v == Undefined || v == Null || isNilPointer(v) {
+		return nil
+	}
+	if ra, ok := v.(ReadonlyArray); ok {
+		return ra
+	}
+	if vals, ok := asArrayValues(v); ok {
+		return &Array[Value]{Items: vals}
+	}
+	return &Array[Value]{Items: []Value{v}}
+}
+
 // Array is a JavaScript array of T. Arrays are reference values, so generated
 // code always holds *Array[T].
 type Array[T any] struct {
@@ -77,6 +107,15 @@ func (a *Array[T]) At(i float64) T {
 	if float64(n) != i || n < 0 || n >= len(a.Items) {
 		var zero T
 		return zero
+	}
+	return a.Items[n]
+}
+
+// AtValue reads a[i] as a dynamic Value, returning Undefined out of range.
+func (a *Array[T]) AtValue(i float64) Value {
+	n := int(i)
+	if float64(n) != i || n < 0 || n >= len(a.Items) {
+		return Undefined
 	}
 	return a.Items[n]
 }
@@ -178,6 +217,15 @@ func (a *Array[T]) Sort(cmp ...func(T, T) float64) *Array[T] {
 // Splice removes deleteCount elements starting at start, inserts items, and
 // returns the removed elements.
 func (a *Array[T]) Splice(start float64, hasCount bool, deleteCount float64, items ...T) *Array[T] {
+	return a.splice(start, hasCount, deleteCount, true, items)
+}
+
+// SpliceVoid is Splice when the returned array of removed elements is unused.
+func (a *Array[T]) SpliceVoid(start float64, hasCount bool, deleteCount float64, items ...T) {
+	a.splice(start, hasCount, deleteCount, false, items)
+}
+
+func (a *Array[T]) splice(start float64, hasCount bool, deleteCount float64, keepRemoved bool, items []T) *Array[T] {
 	n := len(a.Items)
 	s := int(start)
 	if start < 0 {
@@ -199,12 +247,90 @@ func (a *Array[T]) Splice(start float64, hasCount bool, deleteCount float64, ite
 			dc = n - s
 		}
 	}
-	removed := append([]T(nil), a.Items[s:s+dc]...)
-	next := make([]T, 0, n-dc+len(items))
-	next = append(next, a.Items[:s]...)
-	next = append(next, items...)
-	next = append(next, a.Items[s+dc:]...)
-	a.Items = next
+	var removed []T
+	if keepRemoved && dc > 0 {
+		removed = append([]T(nil), a.Items[s:s+dc]...)
+	}
+	m := len(items)
+	newLen := n - dc + m
+	if m == 0 {
+		if dc > 0 {
+			copy(a.Items[s:], a.Items[s+dc:])
+			clear(a.Items[newLen:n])
+			a.Items = a.Items[:newLen]
+		}
+	} else if m == 1 {
+		v0 := items[0]
+		switch {
+		case dc == 1:
+			a.Items[s] = v0
+		case dc > 1:
+			copy(a.Items[s+1:], a.Items[s+dc:])
+			a.Items[s] = v0
+			clear(a.Items[newLen:n])
+			a.Items = a.Items[:newLen]
+		default: // dc == 0: pure 1-element insertion
+			if newLen <= cap(a.Items) {
+				a.Items = a.Items[:newLen]
+				copy(a.Items[s+1:], a.Items[s:n])
+				a.Items[s] = v0
+			} else {
+				newCap := cap(a.Items) * 2
+				if newCap < 4 {
+					newCap = 4
+				}
+				if newCap < newLen {
+					newCap = newLen
+				}
+				next := make([]T, newLen, newCap)
+				copy(next, a.Items[:s])
+				next[s] = v0
+				copy(next[s+1:], a.Items[s:])
+				a.Items = next
+			}
+		}
+	} else {
+		// m > 1: check whether items aliases a.Items before mutating in place.
+		aliases := false
+		if cap(a.Items) > 0 {
+			var elem T
+			if sz := unsafe.Sizeof(elem); sz > 0 {
+				aStart := uintptr(unsafe.Pointer(unsafe.SliceData(a.Items)))
+				aEnd := aStart + uintptr(cap(a.Items))*sz
+				iStart := uintptr(unsafe.Pointer(unsafe.SliceData(items)))
+				aliases = iStart >= aStart && iStart < aEnd
+			}
+		}
+		if aliases || newLen > cap(a.Items) {
+			newCap := newLen
+			if newLen > cap(a.Items) {
+				if doubled := cap(a.Items) * 2; doubled > newCap {
+					newCap = doubled
+				}
+				if newCap < 4 {
+					newCap = 4
+				}
+			}
+			next := make([]T, newLen, newCap)
+			copy(next, a.Items[:s])
+			copy(next[s:], items)
+			copy(next[s+m:], a.Items[s+dc:])
+			a.Items = next
+		} else {
+			if m > dc {
+				a.Items = a.Items[:newLen]
+				copy(a.Items[s+m:], a.Items[s+dc:n])
+			} else if m < dc {
+				copy(a.Items[s+m:], a.Items[s+dc:])
+				clear(a.Items[newLen:n])
+				a.Items = a.Items[:newLen]
+			}
+			copy(a.Items[s:], items)
+		}
+	}
+	if !keepRemoved {
+		return nil
+	}
 	return &Array[T]{Items: removed}
 }
 
@@ -681,7 +807,11 @@ func (m *OrderedMap[K, V]) ValuesIter() *Iter[V] { return &Iter[V]{Items: m.Valu
 func (m *OrderedMap[K, V]) Clone() *OrderedMap[K, V] {
 	out := NewMap[K, V]()
 	if m.size > mapSmallCap {
-		out.index = make(map[any]int, m.size)
+		if m.strIndex != nil {
+			out.strIndex = make(map[string]int, m.size)
+		} else {
+			out.index = make(map[any]int, m.size)
+		}
 		out.entries = make([]mapEntry, 0, m.size)
 	}
 	for i := range m.entries {

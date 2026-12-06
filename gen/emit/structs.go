@@ -42,6 +42,8 @@ type structInfo struct {
 	// src is the owner package's struct when this is another workspace
 	// package's struct seen from here (foreignStruct): its field order.
 	src *structInfo
+	// keyTouchConst maps TS field name -> Go const name for rt.KeyTouchAt.
+	keyTouchConst map[string]string
 }
 
 // finalFields is the field layout the struct is declared with, once all code
@@ -591,6 +593,39 @@ func (p *Plan) structConv(from, to *structInfo) string {
 	return fn
 }
 
+// structConvShallow returns a field-only projection converter from *from to *to
+// when every declared field of to exists on from and the target parameter only
+// reads declared fields (never X_rest, X_keys, mutation, or object identity).
+func (p *Plan) structConvShallow(from, to *structInfo) (string, bool) {
+	if len(from.fields) <= len(to.fields) {
+		return "", false
+	}
+	for _, tf := range to.fields {
+		if _, ok := from.fieldMap[tf.tsName]; !ok {
+			return "", false
+		}
+	}
+	key := from.name + "->shallow->" + to.name
+	if fn, ok := p.convNames[key]; ok {
+		return fn, true
+	}
+	fn := "conv_" + localIdent(from.name) + "_to_" + localIdent(to.name) + "_shallow"
+	p.convNames[key] = fn
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("func %s(v *%s) *%s {\n", fn, from.name, to.name))
+	b.WriteString("\tif v == nil {\n\t\treturn nil\n\t}\n")
+	b.WriteString(fmt.Sprintf("\treturn &%s{\n", to.name))
+	for _, tf := range to.fields {
+		ff := from.fieldMap[tf.tsName]
+		val := p.convertFieldExpr("v."+ff.goName, ff.typ, tf.typ)
+		b.WriteString(fmt.Sprintf("\t\t%s: %s,\n", tf.goName, val))
+	}
+	b.WriteString("\t}\n}\n")
+	p.convOrder = append(p.convOrder, key)
+	p.convBodies[key] = b.String()
+	return fn, true
+}
+
 // structFromDyn returns the expression converting a dynamic rt.Value to *to.
 func (p *Plan) structFromDyn(to *structInfo) string {
 	return "rt.AsStruct[*" + to.name + "]"
@@ -835,6 +870,15 @@ func (p *Plan) EmitTypesFile() string {
 			b.WriteString(fmt.Sprintf("var %s = rt.FieldOrder{Names: %s}\n\n", orderVar, strconv.Quote(strings.Join(names, "\x00"))))
 		}
 		b.WriteString(fmt.Sprintf("func (s *%s) XKeys() (**rt.Keys, *rt.FieldOrder) { return &s.X_keys, &%s }\n\n", st.name, orderVar))
+		if len(st.keyTouchConst) > 0 {
+			b.WriteString("const (\n")
+			for i, f := range st.fields {
+				if cName, ok := st.keyTouchConst[f.tsName]; ok {
+					b.WriteString(fmt.Sprintf("\t%s = %d\n", cName, i))
+				}
+			}
+			b.WriteString(")\n\n")
+		}
 
 		// Union interface markers if this struct is a variant of any union.
 		emittedTags := map[string]bool{}

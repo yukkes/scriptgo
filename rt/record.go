@@ -2,15 +2,23 @@ package rt
 
 import "sort"
 
+const recSmallCap = 6
+
+type recEntry struct {
+	k string
+	v Value
+}
+
 type recordCore struct {
-	m *orderedMapCore
+	index   map[string]int // nil while len(entries) <= recSmallCap (linear scan)
+	entries []recEntry
 	// obj, when set, is the plain object this record views: a dynamic
 	// object used as Record<string, unknown> stays one object, so writes
 	// through either are seen by both (JavaScript has only the one).
 	obj *Object
-	// fromArray marks a record converted from an array (a value typed
-	// Record | null that is an array at run time): Array.isArray holds.
-	fromArray bool
+	// view, when set, is a non-*Object JS object (e.g. *Array[T] or Ordered
+	// struct) that a Record[Value] views without copying its properties.
+	view Value
 	// prim is the primitive (number, string, boolean) a record was
 	// converted from: a value typed as a record that is not an object at
 	// run time (`JSON.parse(text) as T`). It is seen as that value.
@@ -18,6 +26,10 @@ type recordCore struct {
 	// src is the object (a struct) this record was copied from: the same
 	// object in JavaScript, so === and Set/Map keys compare it.
 	src Value
+	// fromArray marks a record converted from an array (a value typed
+	// Record | null that is an array at run time): Array.isArray holds.
+	fromArray  bool
+	hasDeleted bool
 }
 
 type recordCoreProvider interface {
@@ -38,6 +50,12 @@ type Record[V any] struct {
 func (c *recordCore) identity() Value {
 	if c.obj != nil {
 		return c.obj
+	}
+	if c.view != nil {
+		if c.src != nil {
+			return c.src
+		}
+		return c.view
 	}
 	return c.src
 }
@@ -61,6 +79,7 @@ func asArrayView(v Value) Value {
 	r, ok := v.(interface {
 		arrayOrigin() bool
 		primOrigin() Value
+		viewTarget() Value
 		inspectRecord() ([]string, []Value)
 	})
 	if !ok {
@@ -72,8 +91,18 @@ func asArrayView(v Value) Value {
 	if !r.arrayOrigin() {
 		return v
 	}
+	if vt := r.viewTarget(); vt != nil {
+		return vt
+	}
 	_, vals := r.inspectRecord()
 	return &Array[Value]{Items: vals}
+}
+
+func (c *recordCore) viewTarget() Value {
+	if c == nil {
+		return nil
+	}
+	return c.view
 }
 
 func (c *recordCore) primOrigin() Value {
@@ -92,7 +121,180 @@ func (*Record[V]) viewObject(o *Object) Value {
 	return nil
 }
 
+// viewAny is a Record[Value] viewing any non-primitive JS object (array,
+// struct, etc.) without copying its properties (nil for other element types V).
+func (*Record[V]) viewAny(v Value) Value {
+	switch v.(type) {
+	case float64, string, bool:
+		return nil
+	}
+	fromArr := IsArray(v)
+	var src Value
+	if id := ObjectIdentity(v); id != nil {
+		src = id
+	} else if !fromArr {
+		src = v
+	}
+	var r any = &Record[Value]{recordCore: recordCore{view: v, fromArray: fromArr, src: src}}
+	if t, ok := r.(*Record[V]); ok {
+		return t
+	}
+	return nil
+}
+
+// hasOwnPropView reports whether v has own property name without considering
+// prototype methods (hasDynMethod), matching own-property lookup on Record views.
+func hasOwnPropView(v Value, name string) bool {
+	switch x := v.(type) {
+	case *Object:
+		return x.Has(name)
+	case recordCoreProvider:
+		return x.recCore().has(name)
+	case *Error:
+		if name == "code" || name == "cause" {
+			if !IsUndefined(x.ownField(name)) {
+				return true
+			}
+			_, ok := x.extra[name]
+			return ok
+		}
+		if _, ok := x.GetField(name); ok {
+			return true
+		}
+		_, ok := expandoGet(v, name)
+		return ok
+	case *Bytes:
+		if idx, ok := arrayIndex(name); ok && int(idx) < len(x.Data) {
+			return true
+		}
+		_, ok := expandoGet(v, name)
+		return ok
+	case goArray:
+		if idx, ok := arrayIndex(name); ok && int(idx) < arrayLenDyn(x) {
+			return true
+		}
+		_, ok := expandoGet(v, name)
+		return ok
+	case *MatchArray:
+		if name == "index" || name == "input" || name == "groups" {
+			return true
+		}
+		if idx, ok := arrayIndex(name); ok && int(idx) < len(x.Items) {
+			return true
+		}
+		_, ok := expandoGet(v, name)
+		return ok
+	case Ordered:
+		val, ok := structGetField(x, name)
+		if !ok {
+			return false
+		}
+		if IsUndefined(val) {
+			for _, k := range presentKeys(x) {
+				if k == name {
+					return true
+				}
+			}
+			return false
+		}
+		return true
+	case Fields:
+		val, ok := x.GetField(name)
+		if ok && IsUndefined(val) {
+			if ins, isIns := v.(Inspectable); isIns {
+				for _, k := range presentKeys(ins) {
+					if k == name {
+						return true
+					}
+				}
+				return false
+			}
+		}
+		if !ok {
+			_, ok = expandoGet(v, name)
+		}
+		return ok
+	}
+	_, ok := expandoGet(v, name)
+	return ok
+}
+
 type recordView interface{ viewObject(o *Object) Value }
+
+func (c *recordCore) findSmall(k string) int {
+	for i := range c.entries {
+		if c.entries[i].k == k {
+			return i
+		}
+	}
+	return -1
+}
+
+func (c *recordCore) promote() {
+	if c.index != nil {
+		return
+	}
+	idx := make(map[string]int, len(c.entries)+4)
+	for i := range c.entries {
+		idx[c.entries[i].k] = i
+	}
+	c.index = idx
+}
+
+func (c *recordCore) getOK(k string) (Value, bool) {
+	if c.index != nil {
+		if i, ok := c.index[k]; ok {
+			return c.entries[i].v, true
+		}
+		return nil, false
+	}
+	if i := c.findSmall(k); i >= 0 {
+		return c.entries[i].v, true
+	}
+	return nil, false
+}
+
+func (c *recordCore) setKV(k string, v Value) {
+	if c.index != nil {
+		if i, ok := c.index[k]; ok {
+			c.entries[i].v = v
+			return
+		}
+		c.index[k] = len(c.entries)
+		c.entries = append(c.entries, recEntry{k: k, v: v})
+		return
+	}
+	if i := c.findSmall(k); i >= 0 {
+		c.entries[i].v = v
+		return
+	}
+	if len(c.entries) == recSmallCap {
+		c.promote()
+		c.index[k] = len(c.entries)
+		c.entries = append(c.entries, recEntry{k: k, v: v})
+		return
+	}
+	c.entries = append(c.entries, recEntry{k: k, v: v})
+}
+
+func (c *recordCore) deleteKey(k string) {
+	if c.index != nil {
+		i, ok := c.index[k]
+		if !ok {
+			return
+		}
+		delete(c.index, k)
+		c.entries[i] = recEntry{}
+		c.hasDeleted = true
+		return
+	}
+	if i := c.findSmall(k); i >= 0 {
+		copy(c.entries[i:], c.entries[i+1:])
+		last := len(c.entries) - 1
+		c.entries[last] = recEntry{}
+		c.entries = c.entries[:last]
+	}
+}
 
 func (r *Record[V]) get(k string) V {
 	if r.obj != nil {
@@ -102,27 +304,28 @@ func (r *Record[V]) get(k string) V {
 		}
 		return As[V](v)
 	}
-	if r.m == nil || !r.m.hasKey(k) {
-		// A member the source holds without listing it (a class
-		// prototype's methods are not enumerable).
-		if f, ok := r.src.(*Proto); ok {
-			if v, ok := f.GetField(k); ok {
-				if x, ok := v.(V); ok {
-					return x
-				}
-				return As[V](v)
-			}
+	if r.view != nil {
+		v := GetProp(r.view, k)
+		if x, ok := v.(V); ok {
+			return x
 		}
-		if r.m == nil {
-			var zero V
-			return zero
-		}
+		return As[V](v)
 	}
-	if raw, ok := r.m.getOK(k); ok {
+	if raw, ok := r.getOK(k); ok {
 		if x, ok := raw.(V); ok {
 			return x
 		}
 		return As[V](raw)
+	}
+	// A member the source holds without listing it (a class
+	// prototype's methods are not enumerable).
+	if f, ok := r.src.(*Proto); ok {
+		if v, ok := f.GetField(k); ok {
+			if x, ok := v.(V); ok {
+				return x
+			}
+			return As[V](v)
+		}
 	}
 	var zero V
 	return zero
@@ -132,7 +335,14 @@ func (c *recordCore) has(k string) bool {
 	if c.obj != nil {
 		return c.obj.Has(k)
 	}
-	return c.m != nil && c.m.hasKey(k)
+	if c.view != nil {
+		return hasOwnPropView(c.view, k)
+	}
+	if c.index != nil {
+		_, ok := c.index[k]
+		return ok
+	}
+	return c.findSmall(k) >= 0
 }
 
 // NewRecord builds a record from an object literal's keys and values.
@@ -140,15 +350,15 @@ func NewRecord[V any](keys []string, values []V) *Record[V] {
 	if len(keys) == 0 {
 		return &Record[V]{}
 	}
-	m := &orderedMapCore{}
-	if len(keys) > mapSmallCap {
-		m.index = make(map[any]int, len(keys))
-		m.entries = make([]mapEntry, 0, len(keys))
+	r := &Record[V]{}
+	r.entries = make([]recEntry, 0, len(keys))
+	if len(keys) > recSmallCap {
+		r.index = make(map[string]int, len(keys))
 	}
 	for i, k := range keys {
-		m.setKV(k, values[i])
+		r.setKV(k, values[i])
 	}
-	return &Record[V]{recordCore: recordCore{m: m}}
+	return r
 }
 
 // Get reads r[k]; a missing key yields the zero value of V.
@@ -156,14 +366,43 @@ func (r *Record[V]) Get(k string) V { return r.get(k) }
 
 // Elem reads r[k] where the program tests the result for undefined.
 func (r *Record[V]) Elem(k string) Value {
-	if !r.has(k) {
+	if r.obj != nil {
+		if !r.obj.Has(k) {
+			return Undefined
+		}
+		v := r.obj.Get(k)
+		if _, ok := v.(V); !ok {
+			v = any(As[V](v))
+		}
+		if o, ok := v.(optValuer); ok {
+			return o.OptValue()
+		}
+		return v
+	}
+	if r.view != nil {
+		if !hasOwnPropView(r.view, k) {
+			return Undefined
+		}
+		v := GetProp(r.view, k)
+		if _, ok := v.(V); !ok {
+			v = any(As[V](v))
+		}
+		if o, ok := v.(optValuer); ok {
+			return o.OptValue()
+		}
+		return v
+	}
+	raw, ok := r.getOK(k)
+	if !ok {
 		return Undefined
 	}
-	v := any(r.get(k))
-	if o, ok := v.(optValuer); ok {
+	if _, ok := raw.(V); !ok {
+		raw = any(As[V](raw))
+	}
+	if o, ok := raw.(optValuer); ok {
 		return o.OptValue()
 	}
-	return v
+	return raw
 }
 
 // Has is the in operator.
@@ -175,10 +414,11 @@ func (r *Record[V]) Set(k string, v V) {
 		r.obj.Put(k, v)
 		return
 	}
-	if r.m == nil {
-		r.m = &orderedMapCore{}
+	if r.view != nil {
+		SetProp(r.view, k, v)
+		return
 	}
-	r.m.setKV(k, v)
+	r.setKV(k, v)
 }
 
 // Delete is the delete operator.
@@ -186,22 +426,55 @@ func (c *recordCore) Delete(k string) bool {
 	if c.obj != nil {
 		return c.obj.Delete(k)
 	}
-	if c.m != nil {
-		c.m.deleteKey(k)
+	if c.view != nil {
+		return DeleteProp(c.view, k)
 	}
+	c.deleteKey(k)
 	return true
 }
 
 // GetField implements Fields so rt.GetProp reads entries from a typed Record.
 func (r *Record[V]) GetField(name string) (Value, bool) {
-	if r == nil || !r.has(name) {
+	if r == nil {
 		return Undefined, false
 	}
-	v := any(r.get(name))
-	if o, ok := v.(optValuer); ok {
+	if r.obj != nil {
+		if !r.obj.Has(name) {
+			return Undefined, false
+		}
+		v := r.obj.Get(name)
+		if _, ok := v.(V); !ok {
+			v = any(As[V](v))
+		}
+		if o, ok := v.(optValuer); ok {
+			return o.OptValue(), true
+		}
+		return v, true
+	}
+	if r.view != nil {
+		if !hasOwnPropView(r.view, name) {
+			return Undefined, false
+		}
+		v := GetProp(r.view, name)
+		if _, ok := v.(V); !ok {
+			v = any(As[V](v))
+		}
+		if o, ok := v.(optValuer); ok {
+			return o.OptValue(), true
+		}
+		return v, true
+	}
+	raw, ok := r.getOK(name)
+	if !ok {
+		return Undefined, false
+	}
+	if _, ok := raw.(V); !ok {
+		raw = any(As[V](raw))
+	}
+	if o, ok := raw.(optValuer); ok {
 		return o.OptValue(), true
 	}
-	return v, true
+	return raw, true
 }
 
 // SetField implements Fields so rt.SetProp writes entries into a typed Record.
@@ -249,18 +522,29 @@ func (c *recordCore) keys() []string {
 		}
 	}
 	if c.obj != nil {
+		rest = make([]string, 0, len(c.obj.keys))
 		for _, k := range c.obj.keys {
 			add(k)
 		}
-	} else if c.m != nil {
-		for i := range c.m.entries {
-			ek := c.m.entries[i].k
-			if ek != deletedMapKey {
-				if ks, ok := ek.(string); ok {
-					add(ks)
+	} else if c.view != nil {
+		return ObjectKeysAny(c.view)
+	} else if len(c.entries) > 0 {
+		rest = make([]string, 0, len(c.entries))
+		if !c.hasDeleted {
+			for i := range c.entries {
+				add(c.entries[i].k)
+			}
+		} else {
+			for i := range c.entries {
+				k := c.entries[i].k
+				if idx, ok := c.index[k]; ok && idx == i {
+					add(k)
 				}
 			}
 		}
+	}
+	if len(ints) == 0 {
+		return rest
 	}
 	sort.Slice(ints, func(i, j int) bool {
 		a, _ := arrayIndex(ints[i])

@@ -886,10 +886,489 @@ func (e *Emitter) signature(n *ast.Node) signature {
 
 // paramType is the Go type of a parameter declaration.
 func (e *Emitter) paramType(p *ast.Node) string {
+	if e.isReadonlyArrayParam(p) {
+		return ReadonlyArrayType
+	}
 	if t := e.goTypeOf(p.Name()); t != "" {
 		return t
 	}
 	return Dyn
+}
+
+// isReadonlyArrayParam reports whether parameter p of a function declaration
+// can take rt.ReadonlyArray instead of *rt.Array[rt.Value], avoiding
+// rt.ToValueArray copies at call sites while preserving exact semantics.
+func (e *Emitter) isReadonlyArrayParam(p *ast.Node) bool {
+	if p == nil || !ast.IsParameterDeclaration(p) || !ast.IsIdentifier(p.Name()) {
+		return false
+	}
+	if v, ok := e.plan.roArrayParam[p]; ok {
+		return v
+	}
+	// Mark false before computing to break any re-entrancy via keepsGoGenerics.
+	e.plan.roArrayParam[p] = false
+	res := e.computeReadonlyArrayParam(p)
+	e.plan.roArrayParam[p] = res
+	return res
+}
+
+func (e *Emitter) hasReadonlyArrayParam(fn *ast.Node) bool {
+	if fn == nil || !ast.IsFunctionDeclaration(fn) || fn.Body() == nil {
+		return false
+	}
+	for _, p := range fn.Parameters() {
+		if e.isReadonlyArrayParam(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Plan) isFnUsedAsValue(sym *ast.Symbol) bool {
+	if sym == nil {
+		return true
+	}
+	if p.fnUsedAsVal == nil {
+		p.fnUsedAsVal = map[*ast.Symbol]bool{}
+		var walk func(x *ast.Node) bool
+		walk = func(x *ast.Node) bool {
+			if ast.IsIdentifier(x) {
+				par := x.Parent
+				if par == nil {
+					return false
+				}
+				switch {
+				case ast.IsFunctionDeclaration(par) && par.Name() == x:
+					return false
+				case ast.IsParameterDeclaration(par) && par.Name() == x:
+					return false
+				case ast.IsVariableDeclaration(par) && par.Name() == x:
+					return false
+				case ast.IsPropertyAssignment(par) && par.Name() == x:
+					return false
+				case ast.IsBindingElement(par) && par.PropertyName() == x:
+					return false
+				case ast.IsTypeNode(par) || ast.IsTypeReferenceNode(par) || ast.IsImportSpecifier(par) || ast.IsImportClause(par) || ast.IsNamespaceImport(par):
+					return false
+				}
+				// Direct call target: foo(...) or ns.foo(...)
+				cur := x
+				pnode := par
+				for pnode != nil && ast.IsParenthesizedExpression(pnode) {
+					cur = pnode
+					pnode = pnode.Parent
+				}
+				if pnode != nil && ast.IsCallExpression(pnode) && pnode.Expression() == cur {
+					return false
+				}
+				if ast.IsPropertyAccessExpression(par) && par.Name() == x {
+					pa := par
+					p2 := pa.Parent
+					for p2 != nil && ast.IsParenthesizedExpression(p2) {
+						pa = p2
+						p2 = p2.Parent
+					}
+					if p2 != nil && ast.IsCallExpression(p2) && p2.Expression() == pa {
+						return false
+					}
+				}
+				s := p.c.GetSymbolAtLocation(x)
+				if s == nil {
+					return false
+				}
+				if s.Flags&ast.SymbolFlagsAlias != 0 {
+					if a := p.c.GetAliasedSymbol(s); a != nil {
+						s = a
+					}
+				}
+				if s.Flags&ast.SymbolFlagsFunction != 0 {
+					p.fnUsedAsVal[s] = true
+				}
+				return false
+			}
+			return x.ForEachChild(walk)
+		}
+		for _, sf := range p.program.GetSourceFiles() {
+			if sf.IsDeclarationFile {
+				continue
+			}
+			walk(sf.AsNode())
+		}
+	}
+	return p.fnUsedAsVal[sym]
+}
+
+func (e *Emitter) computeReadonlyArrayParam(p *ast.Node) bool {
+	pd := p.AsParameterDeclaration()
+	if pd.DotDotDotToken != nil || pd.Initializer != nil {
+		return false
+	}
+	if _, ov := e.paramTypeOverride[p]; ov {
+		return false
+	}
+	fn := p.Parent
+	if fn == nil || !ast.IsFunctionDeclaration(fn) || fn.Body() == nil || fn.Name() == nil {
+		return false
+	}
+	sf := ast.GetSourceFileOfNode(fn)
+	if sf == nil || sf.IsDeclarationFile {
+		return false
+	}
+	if fnSym := e.c.GetSymbolAtLocation(fn.Name()); fnSym == nil || e.plan.isFnUsedAsValue(fnSym) {
+		return false
+	}
+	if len(fn.TypeParameters()) > 0 && e.keepsGoGenerics(fn) {
+		return false
+	}
+	savedErase := e.m.eraseTypeParams
+	if len(fn.TypeParameters()) > 0 {
+		e.m.eraseTypeParams = true
+	}
+	baseT := e.goTypeOf(p.Name())
+	e.m.eraseTypeParams = savedErase
+	if baseT != "*rt.Array[rt.Value]" {
+		return false
+	}
+	pSym := e.c.GetSymbolAtLocation(p.Name())
+	if pSym == nil {
+		return false
+	}
+
+	isWrittenTarget := func(node *ast.Node) bool {
+		par := node.Parent
+		for par != nil && (ast.IsParenthesizedExpression(par) || par.Kind == ast.KindNonNullExpression) {
+			node = par
+			par = par.Parent
+		}
+		if par == nil {
+			return false
+		}
+		if ast.IsBinaryExpression(par) && ast.IsAssignmentOperator(par.AsBinaryExpression().OperatorToken.Kind) && par.AsBinaryExpression().Left == node {
+			return true
+		}
+		if ast.IsPrefixUnaryExpression(par) {
+			op := par.AsPrefixUnaryExpression().Operator
+			if op == ast.KindPlusPlusToken || op == ast.KindMinusMinusToken {
+				return true
+			}
+		}
+		if ast.IsPostfixUnaryExpression(par) {
+			return true
+		}
+		if par.Kind == ast.KindDeleteExpression {
+			return true
+		}
+		if ast.IsForInOrOfStatement(par) && par.AsForInOrOfStatement().Initializer == node {
+			return true
+		}
+		return false
+	}
+
+	inBoolContext := func(node *ast.Node) bool {
+		for node != nil && node.Parent != nil {
+			par := node.Parent
+			switch {
+			case ast.IsParenthesizedExpression(par) || par.Kind == ast.KindNonNullExpression:
+				node = par
+				continue
+			case ast.IsPrefixUnaryExpression(par) && par.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken:
+				return true
+			case ast.IsIfStatement(par) && par.AsIfStatement().Expression == node:
+				return true
+			case ast.IsConditionalExpression(par) && par.AsConditionalExpression().Condition == node:
+				return true
+			case (par.Kind == ast.KindWhileStatement || par.Kind == ast.KindDoStatement) && par.Expression() == node:
+				return true
+			case ast.IsForStatement(par) && par.AsForStatement().Condition == node:
+				return true
+			case ast.IsBinaryExpression(par):
+				op := par.AsBinaryExpression().OperatorToken.Kind
+				if op == ast.KindAmpersandAmpersandToken || op == ast.KindBarBarToken {
+					node = par
+					continue
+				}
+				return false
+			default:
+				return false
+			}
+		}
+		return false
+	}
+
+	isNullishLit := func(x *ast.Node) bool {
+		x = ast.SkipParentheses(x)
+		return x.Kind == ast.KindNullKeyword || (ast.IsIdentifier(x) && x.Text() == "undefined")
+	}
+
+	ok := true
+	used := false
+	var walk func(x *ast.Node) bool
+	walk = func(x *ast.Node) bool {
+		if !ok {
+			return true
+		}
+		if ast.IsIdentifier(x) {
+			par := x.Parent
+			if par != nil {
+				if ast.IsPropertyAccessExpression(par) && par.Name() == x {
+					return false
+				}
+				if ast.IsPropertyAssignment(par) && par.Name() == x {
+					return false
+				}
+				if ast.IsBindingElement(par) && par.PropertyName() == x {
+					return false
+				}
+				if ast.IsTypeNode(par) || ast.IsTypeReferenceNode(par) {
+					return false
+				}
+			}
+			if e.c.GetSymbolAtLocation(x) == pSym {
+				used = true
+				cur := x
+				pnode := cur.Parent
+				for pnode != nil && (ast.IsParenthesizedExpression(pnode) || pnode.Kind == ast.KindNonNullExpression) {
+					cur = pnode
+					pnode = pnode.Parent
+				}
+				if pnode == nil {
+					ok = false
+					return true
+				}
+				switch {
+				case ast.IsPropertyAccessExpression(pnode) && pnode.Expression() == cur && pnode.Name().Text() == "length" && !isWrittenTarget(pnode):
+					return false
+				case ast.IsElementAccessExpression(pnode) && pnode.Expression() == cur && !isWrittenTarget(pnode):
+					return false
+				case ast.IsIfStatement(pnode) && pnode.AsIfStatement().Expression == cur:
+					return false
+				case ast.IsConditionalExpression(pnode) && pnode.AsConditionalExpression().Condition == cur:
+					return false
+				case (pnode.Kind == ast.KindWhileStatement || pnode.Kind == ast.KindDoStatement) && pnode.Expression() == cur:
+					return false
+				case ast.IsForStatement(pnode) && pnode.AsForStatement().Condition == cur:
+					return false
+				case ast.IsPrefixUnaryExpression(pnode) && pnode.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken:
+					return false
+				case ast.IsBinaryExpression(pnode):
+					be := pnode.AsBinaryExpression()
+					op := be.OperatorToken.Kind
+					if (op == ast.KindAmpersandAmpersandToken || op == ast.KindBarBarToken) && be.Left == cur && inBoolContext(pnode) {
+						return false
+					}
+					if op == ast.KindEqualsEqualsEqualsToken || op == ast.KindExclamationEqualsEqualsToken ||
+						op == ast.KindEqualsEqualsToken || op == ast.KindExclamationEqualsToken {
+						other := be.Right
+						if be.Right == cur {
+							other = be.Left
+						}
+						if isNullishLit(other) {
+							return false
+						}
+					}
+					ok = false
+					return true
+				default:
+					ok = false
+					return true
+				}
+			}
+			return false
+		}
+		return x.ForEachChild(walk)
+	}
+	walk(fn.Body())
+	return ok && used
+}
+
+// isDeclaredFieldsOnlyParam reports whether parameter p of a function
+// declaration is a generated struct pointer whose body only reads its declared
+// fields (and nullish/truthiness checks), never observing X_rest, X_keys,
+// mutation, or object identity. Callers passing a larger struct can then use a
+// shallow field-only projection (structConvShallow) instead of copying all
+// extra fields into X_rest.
+func (e *Emitter) isDeclaredFieldsOnlyParam(p *ast.Node) bool {
+	if p == nil || !ast.IsParameterDeclaration(p) || !ast.IsIdentifier(p.Name()) {
+		return false
+	}
+	if v, ok := e.plan.fieldsOnlyParam[p]; ok {
+		return v
+	}
+	e.plan.fieldsOnlyParam[p] = false
+	res := e.computeDeclaredFieldsOnlyParam(p)
+	e.plan.fieldsOnlyParam[p] = res
+	return res
+}
+
+func (e *Emitter) computeDeclaredFieldsOnlyParam(p *ast.Node) bool {
+	pd := p.AsParameterDeclaration()
+	if pd.DotDotDotToken != nil || pd.Initializer != nil {
+		return false
+	}
+	fn := p.Parent
+	if fn == nil || !ast.IsFunctionDeclaration(fn) || fn.Body() == nil {
+		return false
+	}
+	sf := ast.GetSourceFileOfNode(fn)
+	if sf == nil || sf.IsDeclarationFile {
+		return false
+	}
+	st := e.plan.structOf(e.goTypeOf(p.Name()))
+	if st == nil {
+		return false
+	}
+	pSym := e.c.GetSymbolAtLocation(p.Name())
+	if pSym == nil {
+		return false
+	}
+
+	isWrittenTarget := func(node *ast.Node) bool {
+		par := node.Parent
+		for par != nil && (ast.IsParenthesizedExpression(par) || par.Kind == ast.KindNonNullExpression) {
+			node = par
+			par = par.Parent
+		}
+		if par == nil {
+			return false
+		}
+		if ast.IsBinaryExpression(par) && ast.IsAssignmentOperator(par.AsBinaryExpression().OperatorToken.Kind) && par.AsBinaryExpression().Left == node {
+			return true
+		}
+		if ast.IsPrefixUnaryExpression(par) {
+			op := par.AsPrefixUnaryExpression().Operator
+			if op == ast.KindPlusPlusToken || op == ast.KindMinusMinusToken {
+				return true
+			}
+		}
+		if ast.IsPostfixUnaryExpression(par) {
+			return true
+		}
+		if par.Kind == ast.KindDeleteExpression {
+			return true
+		}
+		if ast.IsForInOrOfStatement(par) && par.AsForInOrOfStatement().Initializer == node {
+			return true
+		}
+		return false
+	}
+
+	inBoolContext := func(node *ast.Node) bool {
+		for node != nil && node.Parent != nil {
+			par := node.Parent
+			switch {
+			case ast.IsParenthesizedExpression(par) || par.Kind == ast.KindNonNullExpression:
+				node = par
+				continue
+			case ast.IsPrefixUnaryExpression(par) && par.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken:
+				return true
+			case ast.IsIfStatement(par) && par.AsIfStatement().Expression == node:
+				return true
+			case ast.IsConditionalExpression(par) && par.AsConditionalExpression().Condition == node:
+				return true
+			case (par.Kind == ast.KindWhileStatement || par.Kind == ast.KindDoStatement) && par.Expression() == node:
+				return true
+			case ast.IsForStatement(par) && par.AsForStatement().Condition == node:
+				return true
+			case ast.IsBinaryExpression(par):
+				op := par.AsBinaryExpression().OperatorToken.Kind
+				if op == ast.KindAmpersandAmpersandToken || op == ast.KindBarBarToken {
+					node = par
+					continue
+				}
+				return false
+			default:
+				return false
+			}
+		}
+		return false
+	}
+
+	isNullishLit := func(x *ast.Node) bool {
+		x = ast.SkipParentheses(x)
+		return x.Kind == ast.KindNullKeyword || (ast.IsIdentifier(x) && x.Text() == "undefined")
+	}
+
+	ok := true
+	used := false
+	var walk func(x *ast.Node) bool
+	walk = func(x *ast.Node) bool {
+		if !ok {
+			return true
+		}
+		if ast.IsIdentifier(x) {
+			par := x.Parent
+			if par != nil {
+				if ast.IsPropertyAccessExpression(par) && par.Name() == x {
+					return false
+				}
+				if ast.IsPropertyAssignment(par) && par.Name() == x {
+					return false
+				}
+				if ast.IsBindingElement(par) && par.PropertyName() == x {
+					return false
+				}
+				if ast.IsTypeNode(par) || ast.IsTypeReferenceNode(par) {
+					return false
+				}
+			}
+			if e.c.GetSymbolAtLocation(x) == pSym {
+				used = true
+				cur := x
+				pnode := cur.Parent
+				for pnode != nil && (ast.IsParenthesizedExpression(pnode) || pnode.Kind == ast.KindNonNullExpression) {
+					cur = pnode
+					pnode = pnode.Parent
+				}
+				if pnode == nil {
+					ok = false
+					return true
+				}
+				switch {
+				case ast.IsPropertyAccessExpression(pnode) && pnode.Expression() == cur:
+					if _, declared := st.fieldMap[pnode.Name().Text()]; !declared || isWrittenTarget(pnode) {
+						ok = false
+						return true
+					}
+					return false
+				case ast.IsIfStatement(pnode) && pnode.AsIfStatement().Expression == cur:
+					return false
+				case ast.IsConditionalExpression(pnode) && pnode.AsConditionalExpression().Condition == cur:
+					return false
+				case (pnode.Kind == ast.KindWhileStatement || pnode.Kind == ast.KindDoStatement) && pnode.Expression() == cur:
+					return false
+				case ast.IsForStatement(pnode) && pnode.AsForStatement().Condition == cur:
+					return false
+				case ast.IsPrefixUnaryExpression(pnode) && pnode.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken:
+					return false
+				case ast.IsBinaryExpression(pnode):
+					be := pnode.AsBinaryExpression()
+					op := be.OperatorToken.Kind
+					if (op == ast.KindAmpersandAmpersandToken || op == ast.KindBarBarToken) && be.Left == cur && inBoolContext(pnode) {
+						return false
+					}
+					if op == ast.KindEqualsEqualsEqualsToken || op == ast.KindExclamationEqualsEqualsToken ||
+						op == ast.KindEqualsEqualsToken || op == ast.KindExclamationEqualsToken {
+						other := be.Right
+						if be.Right == cur {
+							other = be.Left
+						}
+						if isNullishLit(other) {
+							return false
+						}
+					}
+					ok = false
+					return true
+				default:
+					ok = false
+					return true
+				}
+			}
+			return false
+		}
+		return x.ForEachChild(walk)
+	}
+	walk(fn.Body())
+	return ok && used
 }
 
 func retSuffix(ret string) string {

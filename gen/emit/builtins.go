@@ -1147,17 +1147,27 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			}
 			return expr{c: arr + ".Sort(" + e.callback(args[0], []string{elem, elem}, "float64") + ")", t: result}, true
 		case "splice":
+			voidStmt := n.Parent != nil && ast.IsExpressionStatement(n.Parent)
 			if len(args) == 0 {
+				if voidStmt {
+					return expr{c: "_ = " + arr, t: ""}, true
+				}
 				return expr{c: "rt.NewArray[" + elem + "]()", t: result}, true
 			}
+			method := ".Splice("
+			resT := result
+			if voidStmt {
+				method = ".SpliceVoid("
+				resT = ""
+			}
 			if len(args) == 1 {
-				return expr{c: arr + ".Splice(" + numArg(0) + ", false, 0)", t: result}, true
+				return expr{c: arr + method + numArg(0) + ", false, 0)", t: resT}, true
 			}
 			rest := ""
 			if len(args) > 2 {
 				rest = ", " + e.variadicArgs(args[2:], elem, n)
 			}
-			return expr{c: arr + ".Splice(" + numArg(0) + ", true, " + numArg(1) + rest + ")", t: result}, true
+			return expr{c: arr + method + numArg(0) + ", true, " + numArg(1) + rest + ")", t: resT}, true
 		case "concat":
 			parts := []string{arr + ".Items"}
 			for _, a := range args {

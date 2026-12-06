@@ -421,7 +421,7 @@ func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) s
 			// (a type parameter's values are not Go-comparable: rt.StrictEquals)
 			// (records compare through rt.StrictEquals: two records made
 			// from one object are that object)
-			if hasPrefix(left.t, "*rt.Array[") && left.c != "nil" && right.c != "nil" {
+			if (hasPrefix(left.t, "*rt.Array[") || left.t == ReadonlyArrayType) && left.c != "nil" && right.c != "nil" {
 				// Copies of one array made by element-type conversions
 				// are that array (rt.SameArray).
 				return bang + "rt.SameArray(" + left.c + ", " + right.c + ")"

@@ -55,6 +55,7 @@ func (c *strInfo) units(s string) []uint16 {
 	return u
 }
 
+var strCacheLast atomic.Pointer[strInfo]
 var strCache [16]atomic.Pointer[strInfo]
 var strCacheNext atomic.Uint32
 
@@ -100,8 +101,12 @@ func armStrBigSweep() {
 
 func strInfoOf(s string) *strInfo {
 	p := unsafe.StringData(s)
+	if c := strCacheLast.Load(); c != nil && c.n == len(s) && c.p == p {
+		return c
+	}
 	for i := range strCache {
 		if c := strCache[i].Load(); c != nil && c.n == len(s) && c.p == p {
+			strCacheLast.Store(c)
 			return c
 		}
 	}
@@ -124,6 +129,7 @@ func strInfoOf(s string) *strInfo {
 		strBig.Unlock()
 		if c != nil {
 			strCache[strCacheNext.Add(1)%uint32(len(strCache))].Store(c)
+			strCacheLast.Store(c)
 			return c
 		}
 	}
@@ -149,6 +155,7 @@ func strInfoOf(s string) *strInfo {
 		}
 	}
 	strCache[strCacheNext.Add(1)%uint32(len(strCache))].Store(c)
+	strCacheLast.Store(c)
 	return c
 }
 
