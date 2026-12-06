@@ -100,10 +100,16 @@ func parseNumberLiteral(t string) float64 {
 }
 
 // ToInt32 is the ToInt32 abstract operation, used by the bitwise operators.
+// The common 32-bit range stays tiny so Go inlines it at bitwise ops.
 func ToInt32(x float64) int32 {
 	if x >= math.MinInt32 && x <= math.MaxInt32 {
 		return int32(x) // truncates toward zero, as ToInt32 does
 	}
+	return toInt32Slow(x)
+}
+
+//go:noinline
+func toInt32Slow(x float64) int32 {
 	if math.IsNaN(x) || math.IsInf(x, 0) {
 		return 0
 	}

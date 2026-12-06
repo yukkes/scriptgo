@@ -502,3 +502,97 @@ func TestTypedCallMethod(t *testing.T) {
 		t.Fatalf("pendingThis leaked: %v", pendingThis)
 	}
 }
+
+func TestSmallOrderedMapAndPromotion(t *testing.T) {
+	m := NewMap[Value, float64]()
+	if m.index != nil {
+		t.Fatalf("expected lazy nil index on new Map")
+	}
+	m.Set("a", 1)
+	m.Set(math.NaN(), 2)
+	m.Set(-0.0, 3)
+	if m.index != nil {
+		t.Fatalf("expected inline mode for 3 entries")
+	}
+	if m.Get("a") != 1 || m.Get(math.NaN()) != 2 || m.Get(0.0) != 3 || !m.Has(0.0) {
+		t.Fatalf("small Map lookup mismatch")
+	}
+	// Delete and re-insert must move key to end.
+	if !m.Delete("a") || m.Has("a") || m.Size() != 2 {
+		t.Fatalf("small Map delete failed")
+	}
+	m.Set("a", 10)
+	// Trigger promotion past mapSmallCap (4 entries including tombstone).
+	m.Set("b", 4)
+	m.Set("c", 5)
+	if m.index == nil {
+		t.Fatalf("expected map promotion past mapSmallCap")
+	}
+	var gotKeys []Value
+	var gotVals []float64
+	m.Entries(func(k Value, v float64) bool {
+		gotKeys = append(gotKeys, k)
+		gotVals = append(gotVals, v)
+		return true
+	})
+	if len(gotVals) != 5 || gotVals[0] != 2 || gotVals[1] != 3 || gotVals[2] != 10 || gotVals[3] != 4 || gotVals[4] != 5 {
+		t.Fatalf("post-promote order mismatch: keys=%v vals=%v", gotKeys, gotVals)
+	}
+	m.Clear()
+	if m.Size() != 0 || m.index != nil || m.Has("a") {
+		t.Fatalf("Clear did not reset to empty small state")
+	}
+}
+
+func TestArrayDirectExpando(t *testing.T) {
+	a := NewArray("x", "y")
+	if _, ok := expandoGet(a, "pos"); ok {
+		t.Fatalf("unexpected expando on fresh array")
+	}
+	SetProp(a, "pos", float64(12))
+	if a.expando == nil || GetProp(a, "pos") != float64(12) {
+		t.Fatalf("Array direct expando failed: %v", GetProp(a, "pos"))
+	}
+	v := ToValueArray(a)
+	if GetProp(v, "pos") != float64(12) {
+		t.Fatalf("ToValueArray did not share expando")
+	}
+	SetProp(v, "end", float64(34))
+	if GetProp(a, "end") != float64(34) {
+		t.Fatalf("shared expando write not visible on origin")
+	}
+	if ks := expandoKeys(a); !reflect.DeepEqual(ks, []string{"pos", "end"}) {
+		t.Fatalf("expandoKeys = %v, want [pos end]", ks)
+	}
+}
+
+func TestAnchoredLiteralPrefixAndToInt32(t *testing.T) {
+	if p := anchoredLiteralPrefix("^#!([^\\r\\n]*)", ""); p != "#!" {
+		t.Fatalf("prefix(^#!) = %q, want #!", p)
+	}
+	if p := anchoredLiteralPrefix("^foo|bar", ""); p != "" {
+		t.Fatalf("prefix(^foo|bar) = %q, want empty", p)
+	}
+	if p := anchoredLiteralPrefix("^ab?", ""); p != "a" {
+		t.Fatalf("prefix(^ab?) = %q, want a", p)
+	}
+	if p := anchoredLiteralPrefix("^a*", ""); p != "" {
+		t.Fatalf("prefix(^a*) = %q, want empty", p)
+	}
+	if p := anchoredLiteralPrefix("^abc", "i"); p != "" {
+		t.Fatalf("prefix(^abc/i) = %q, want empty", p)
+	}
+	if p := anchoredLiteralPrefix("^abc", "m"); p != "" {
+		t.Fatalf("prefix(^abc/m) = %q, want empty", p)
+	}
+	re := NewRegExp("^#!([^\\r\\n]*)")
+	if re.Exec("const x = 1;") != Null {
+		t.Fatalf("expected Null for non-shebang")
+	}
+	if m, ok := re.Exec("#!/usr/bin/env node\nconst x = 1;").(*MatchArray); !ok || m.Items[0] != "#!/usr/bin/env node" {
+		t.Fatalf("shebang match failed: %#v", m)
+	}
+	if ToInt32(42.9) != 42 || ToInt32(-42.9) != -42 || ToInt32(math.NaN()) != 0 || ToInt32(math.Inf(1)) != 0 || ToInt32(4294967297) != 1 {
+		t.Fatalf("ToInt32 edge cases failed")
+	}
+}

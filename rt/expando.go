@@ -62,8 +62,22 @@ func expandoStore(v Value, k uintptr, props *Object) *Object {
 	return props
 }
 
+// expandoHolder is implemented by types that embed an expando *Object pointer
+// directly (such as *Array[T]), avoiding sync.Map lookups, weak pointers, and
+// cleanup finalizers on the common path.
+type expandoHolder interface {
+	expandoSlot() **Object
+}
+
 // expandoGet is the added property name of v.
 func expandoGet(v Value, name string) (Value, bool) {
+	if h, ok := v.(expandoHolder); ok {
+		p := h.expandoSlot()
+		if p == nil || *p == nil || !(*p).Has(name) {
+			return nil, false
+		}
+		return (*p).Get(name), true
+	}
 	k, ok := expandoKey(v)
 	if !ok {
 		return nil, false
@@ -78,6 +92,17 @@ func expandoGet(v Value, name string) (Value, bool) {
 // expandoSet adds or replaces the property name of v; false when v cannot
 // hold one (not a pointer).
 func expandoSet(v Value, name string, value Value) bool {
+	if h, ok := v.(expandoHolder); ok {
+		p := h.expandoSlot()
+		if p == nil {
+			return false
+		}
+		if *p == nil {
+			*p = NewObject()
+		}
+		(*p).Put(name, value)
+		return true
+	}
 	k, ok := expandoKey(v)
 	if !ok {
 		return false
@@ -94,12 +119,27 @@ func expandoSet(v Value, name string, value Value) bool {
 // bag, so a write through either is seen by both): to is a converted copy
 // of from, as an array viewed with another element type.
 func expandoShare(from, to Value) {
-	fk, ok := expandoKey(from)
-	if !ok {
-		return
+	var o *Object
+	if fh, ok := from.(expandoHolder); ok {
+		p := fh.expandoSlot()
+		if p == nil || *p == nil {
+			return
+		}
+		o = *p
+	} else {
+		fk, ok := expandoKey(from)
+		if !ok {
+			return
+		}
+		o, ok = expandoLoad(fk)
+		if !ok {
+			return
+		}
 	}
-	o, ok := expandoLoad(fk)
-	if !ok {
+	if th, ok := to.(expandoHolder); ok {
+		if p := th.expandoSlot(); p != nil && *p == nil {
+			*p = o
+		}
 		return
 	}
 	if tk, ok := expandoKey(to); ok {
@@ -110,12 +150,35 @@ func expandoShare(from, to Value) {
 // expandoAdopt gives the original array of a view (array views) the
 // properties added to the view: the two are one array in JavaScript.
 func expandoAdopt(view, origin Value) {
-	vk, ok := expandoKey(view)
-	if !ok {
-		return
+	var props *Object
+	if vh, ok := view.(expandoHolder); ok {
+		p := vh.expandoSlot()
+		if p == nil || *p == nil {
+			return
+		}
+		props = *p
+	} else {
+		vk, ok := expandoKey(view)
+		if !ok {
+			return
+		}
+		props, ok = expandoLoad(vk)
+		if !ok {
+			return
+		}
 	}
-	props, ok := expandoLoad(vk)
-	if !ok {
+	if oh, ok := origin.(expandoHolder); ok {
+		p := oh.expandoSlot()
+		if p == nil {
+			return
+		}
+		if *p == nil {
+			*p = props
+		} else if *p != props {
+			for _, k := range props.keys {
+				(*p).Put(k, props.Get(k))
+			}
+		}
 		return
 	}
 	originKey, ok := expandoKey(origin)
@@ -123,7 +186,7 @@ func expandoAdopt(view, origin Value) {
 		return
 	}
 	if have := expandoStore(origin, originKey, props); have != props {
-		for _, k := range props.Keys().Items {
+		for _, k := range props.keys {
 			have.Put(k, props.Get(k))
 		}
 	}
@@ -131,6 +194,13 @@ func expandoAdopt(view, origin Value) {
 
 // expandoKeys are the names of the properties added to v, in order.
 func expandoKeys(v Value) []string {
+	if h, ok := v.(expandoHolder); ok {
+		p := h.expandoSlot()
+		if p == nil || *p == nil {
+			return nil
+		}
+		return append([]string(nil), (*p).keys...)
+	}
 	k, ok := expandoKey(v)
 	if !ok {
 		return nil
@@ -139,5 +209,5 @@ func expandoKeys(v Value) []string {
 	if !ok {
 		return nil
 	}
-	return o.Keys().Items
+	return append([]string(nil), o.keys...)
 }

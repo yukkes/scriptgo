@@ -16,12 +16,22 @@ func argOr(args []Value, i int) Value {
 	return Undefined
 }
 
+const mapSmallCap = 4
+
+type deletedMapKeyType struct{}
+
+var deletedMapKey Value = deletedMapKeyType{}
+
+type mapEntry struct {
+	k Value // original key, or deletedMapKey when tombstoned
+	v Value
+}
+
 type orderedMapCore struct {
-	index map[any]int
-	keys  []Value
-	vals  []Value
-	live  []bool
-	size  int
+	index   map[any]int
+	entries []mapEntry
+	size    int
+	inline  [mapSmallCap]mapEntry
 }
 
 type mapCoreProvider interface {
@@ -32,9 +42,49 @@ func (c *orderedMapCore) mapCore() *orderedMapCore { return c }
 
 func (c *orderedMapCore) Size() float64 { return float64(c.size) }
 
+func (c *orderedMapCore) findSmall(k Value) int {
+	if len(c.entries) == 0 {
+		return -1
+	}
+	if ks, ok := k.(string); ok {
+		for i := range c.entries {
+			if s, ok := c.entries[i].k.(string); ok && s == ks {
+				return i
+			}
+		}
+		return -1
+	}
+	mk := mapKey(k)
+	for i := range c.entries {
+		ek := c.entries[i].k
+		if ek != deletedMapKey && mapKey(ek) == mk {
+			return i
+		}
+	}
+	return -1
+}
+
+func (c *orderedMapCore) promote() {
+	if c.index != nil {
+		return
+	}
+	n := len(c.entries)
+	idx := make(map[any]int, n+4)
+	es := make([]mapEntry, n, n+4)
+	copy(es, c.entries)
+	for i := range es {
+		if es[i].k != deletedMapKey {
+			idx[mapKey(es[i].k)] = i
+		}
+	}
+	clear(c.inline[:])
+	c.entries = es
+	c.index = idx
+}
+
 func (c *orderedMapCore) hasKey(k Value) bool {
 	if c.index == nil {
-		return false
+		return c.findSmall(k) >= 0
 	}
 	_, ok := c.index[mapKey(k)]
 	return ok
@@ -42,10 +92,13 @@ func (c *orderedMapCore) hasKey(k Value) bool {
 
 func (c *orderedMapCore) getOK(k Value) (Value, bool) {
 	if c.index == nil {
+		if i := c.findSmall(k); i >= 0 {
+			return c.entries[i].v, true
+		}
 		return nil, false
 	}
 	if i, ok := c.index[mapKey(k)]; ok {
-		return c.vals[i], true
+		return c.entries[i].v, true
 	}
 	return nil, false
 }
@@ -59,23 +112,40 @@ func (c *orderedMapCore) getValue(k Value) Value {
 
 func (c *orderedMapCore) setKV(k Value, v Value) {
 	if c.index == nil {
-		c.index = map[any]int{}
+		if i := c.findSmall(k); i >= 0 {
+			c.entries[i].v = v
+			return
+		}
+		if len(c.entries) < mapSmallCap {
+			if c.entries == nil {
+				c.entries = c.inline[:0]
+			}
+			c.entries = append(c.entries, mapEntry{k: k, v: v})
+			c.size++
+			return
+		}
+		c.promote()
 	}
 	mk := mapKey(k)
 	if i, ok := c.index[mk]; ok {
-		c.vals[i] = v
+		c.entries[i].v = v
 		return
 	}
-	c.index[mk] = len(c.keys)
-	c.keys = append(c.keys, k)
-	c.vals = append(c.vals, v)
-	c.live = append(c.live, true)
+	c.index[mk] = len(c.entries)
+	c.entries = append(c.entries, mapEntry{k: k, v: v})
 	c.size++
 }
 
 func (c *orderedMapCore) deleteKey(k Value) bool {
 	if c.index == nil {
-		return false
+		i := c.findSmall(k)
+		if i < 0 {
+			return false
+		}
+		c.entries[i].k = deletedMapKey
+		c.entries[i].v = nil
+		c.size--
+		return true
 	}
 	mk := mapKey(k)
 	i, ok := c.index[mk]
@@ -83,22 +153,26 @@ func (c *orderedMapCore) deleteKey(k Value) bool {
 		return false
 	}
 	delete(c.index, mk)
-	c.live[i] = false
-	c.vals[i] = nil
+	c.entries[i].k = deletedMapKey
+	c.entries[i].v = nil
 	c.size--
 	return true
 }
 
 func (c *orderedMapCore) Clear() {
-	*c = orderedMapCore{index: map[any]int{}}
+	*c = orderedMapCore{}
 }
 
 func (c *orderedMapCore) inspectEntries() ([]Value, []Value) {
-	var ks, vs []Value
-	for i := 0; i < len(c.keys); i++ {
-		if c.live[i] {
-			ks = append(ks, c.keys[i])
-			vs = append(vs, c.vals[i])
+	if c.size == 0 {
+		return nil, nil
+	}
+	ks := make([]Value, 0, c.size)
+	vs := make([]Value, 0, c.size)
+	for i := range c.entries {
+		if c.entries[i].k != deletedMapKey {
+			ks = append(ks, c.entries[i].k)
+			vs = append(vs, c.entries[i].v)
 		}
 	}
 	return ks, vs
@@ -106,19 +180,25 @@ func (c *orderedMapCore) inspectEntries() ([]Value, []Value) {
 
 func (c *orderedMapCore) EntriesIter() *Iter[*Array[Value]] {
 	var out []*Array[Value]
-	for i := 0; i < len(c.keys); i++ {
-		if c.live[i] {
-			out = append(out, NewArray[Value](c.keys[i], c.vals[i]))
+	if c.size > 0 {
+		out = make([]*Array[Value], 0, c.size)
+		for i := range c.entries {
+			if c.entries[i].k != deletedMapKey {
+				out = append(out, NewArray[Value](c.entries[i].k, c.entries[i].v))
+			}
 		}
 	}
 	return &Iter[*Array[Value]]{Items: out}
 }
 
 func (c *orderedMapCore) iterValuesDyn() []Value {
-	var out []Value
-	for i := 0; i < len(c.keys); i++ {
-		if c.live[i] {
-			out = append(out, NewArray[Value](c.keys[i], c.vals[i]))
+	if c.size == 0 {
+		return nil
+	}
+	out := make([]Value, 0, c.size)
+	for i := range c.entries {
+		if c.entries[i].k != deletedMapKey {
+			out = append(out, NewArray[Value](c.entries[i].k, c.entries[i].v))
 		}
 	}
 	return out
@@ -163,9 +243,9 @@ func mapCallMethod(outer Value, c *orderedMapCore, name string, args []Value) (V
 		return c.EntriesIter(), true
 	case "forEach":
 		fn := argOr(args, 0)
-		for i := 0; i < len(c.keys); i++ {
-			if c.live[i] {
-				CallDynamic(fn, c.vals[i], c.keys[i], outer)
+		for i := 0; i < len(c.entries); i++ {
+			if c.entries[i].k != deletedMapKey {
+				CallDynamic(fn, c.entries[i].v, c.entries[i].k, outer)
 			}
 		}
 		return Undefined, true

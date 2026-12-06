@@ -137,11 +137,18 @@ func (c *recordCore) has(k string) bool {
 
 // NewRecord builds a record from an object literal's keys and values.
 func NewRecord[V any](keys []string, values []V) *Record[V] {
-	r := &Record[V]{recordCore: recordCore{m: &orderedMapCore{index: map[any]int{}}}}
-	for i, k := range keys {
-		r.m.setKV(k, values[i])
+	if len(keys) == 0 {
+		return &Record[V]{}
 	}
-	return r
+	m := &orderedMapCore{}
+	if len(keys) > mapSmallCap {
+		m.index = make(map[any]int, len(keys))
+		m.entries = make([]mapEntry, 0, len(keys))
+	}
+	for i, k := range keys {
+		m.setKV(k, values[i])
+	}
+	return &Record[V]{recordCore: recordCore{m: m}}
 }
 
 // Get reads r[k]; a missing key yields the zero value of V.
@@ -169,8 +176,7 @@ func (r *Record[V]) Set(k string, v V) {
 		return
 	}
 	if r.m == nil {
-		// A zero Record (reflect.New in reshape).
-		r.m = &orderedMapCore{index: map[any]int{}}
+		r.m = &orderedMapCore{}
 	}
 	r.m.setKV(k, v)
 }
@@ -247,9 +253,10 @@ func (c *recordCore) keys() []string {
 			add(k)
 		}
 	} else if c.m != nil {
-		for i := 0; i < len(c.m.keys); i++ {
-			if c.m.live[i] {
-				if ks, ok := c.m.keys[i].(string); ok {
+		for i := range c.m.entries {
+			ek := c.m.entries[i].k
+			if ek != deletedMapKey {
+				if ks, ok := ek.(string); ok {
 					add(ks)
 				}
 			}

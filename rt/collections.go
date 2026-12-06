@@ -10,10 +10,18 @@ import (
 // Array is a JavaScript array of T. Arrays are reference values, so generated
 // code always holds *Array[T].
 type Array[T any] struct {
-	Items []T
+	Items   []T
+	expando *Object
 }
 
 func (*Array[T]) isGoArray() {}
+
+func (a *Array[T]) expandoSlot() **Object {
+	if a == nil {
+		return nil
+	}
+	return &a.expando
+}
 
 // NewArray builds an array from its elements.
 func NewArray[T any](items ...T) *Array[T] {
@@ -389,6 +397,8 @@ func mapKey(k any) any {
 		return k
 	case string, bool, int:
 		return k
+	case *Object, Ordered, goArray, mapCoreProvider, setCoreProvider, *Error, *RegExp, *Date:
+		return k
 	case *BigInt:
 		if x != nil {
 			return bigKey(x.V.String())
@@ -414,7 +424,7 @@ type OrderedMap[K any, V any] struct {
 
 // NewMap builds an empty Map.
 func NewMap[K any, V any]() *OrderedMap[K, V] {
-	return &OrderedMap[K, V]{orderedMapCore: orderedMapCore{index: map[any]int{}}}
+	return &OrderedMap[K, V]{}
 }
 
 // Get is Map.prototype.get; a missing key yields the zero value.
@@ -468,21 +478,23 @@ func (m *OrderedMap[K, V]) Delete(k K) bool {
 // Entries visits the live entries in insertion order, including entries added
 // during the visit, as a for-of over a Map does.
 func (m *OrderedMap[K, V]) Entries(f func(K, V) bool) {
-	for i := 0; i < len(m.keys); i++ {
-		if !m.live[i] {
+	for i := 0; i < len(m.entries); i++ {
+		ek := m.entries[i].k
+		if ek == deletedMapKey {
 			continue
 		}
 		var k K
-		if kv, ok := m.keys[i].(K); ok {
+		if kv, ok := ek.(K); ok {
 			k = kv
 		} else {
-			k = As[K](m.keys[i])
+			k = As[K](ek)
 		}
+		ev := m.entries[i].v
 		var v V
-		if vv, ok := m.vals[i].(V); ok {
+		if vv, ok := ev.(V); ok {
 			v = vv
 		} else {
-			v = As[V](m.vals[i])
+			v = As[V](ev)
 		}
 		if !f(k, v) {
 			return
@@ -507,7 +519,7 @@ type OrderedSet[T any] struct {
 
 // NewSet builds a Set from initial values.
 func NewSet[T any](values ...T) *OrderedSet[T] {
-	s := &OrderedSet[T]{orderedSetCore: orderedSetCore{m: orderedMapCore{index: map[any]int{}}}}
+	s := &OrderedSet[T]{}
 	for _, v := range values {
 		s.m.setKV(v, struct{}{})
 	}
@@ -529,15 +541,16 @@ func (s *OrderedSet[T]) Delete(v T) bool { return s.m.deleteKey(v) }
 // All iterates the values in insertion order, as for-of over a Set does.
 func (s *OrderedSet[T]) All() func(yield func(T) bool) {
 	return func(yield func(T) bool) {
-		for i := 0; i < len(s.m.keys); i++ {
-			if !s.m.live[i] {
+		for i := 0; i < len(s.m.entries); i++ {
+			ek := s.m.entries[i].k
+			if ek == deletedMapKey {
 				continue
 			}
 			var k T
-			if kv, ok := s.m.keys[i].(T); ok {
+			if kv, ok := ek.(T); ok {
 				k = kv
 			} else {
-				k = As[T](s.m.keys[i])
+				k = As[T](ek)
 			}
 			if !yield(k) {
 				return
@@ -644,9 +657,13 @@ func (m *OrderedMap[K, V]) KeysIter() *Iter[K]   { return &Iter[K]{Items: m.Keys
 func (m *OrderedMap[K, V]) ValuesIter() *Iter[V] { return &Iter[V]{Items: m.ValuesArray().Items} }
 func (m *OrderedMap[K, V]) Clone() *OrderedMap[K, V] {
 	out := NewMap[K, V]()
-	for i := 0; i < len(m.keys); i++ {
-		if m.live[i] {
-			out.orderedMapCore.setKV(m.keys[i], m.vals[i])
+	if m.size > mapSmallCap {
+		out.index = make(map[any]int, m.size)
+		out.entries = make([]mapEntry, 0, m.size)
+	}
+	for i := range m.entries {
+		if m.entries[i].k != deletedMapKey {
+			out.orderedMapCore.setKV(m.entries[i].k, m.entries[i].v)
 		}
 	}
 	return out
@@ -695,8 +712,7 @@ func ToValueArray[T any](a *Array[T]) *Array[Value] {
 	if v, ok := arrayViewOf[Value](a, vals); ok {
 		return v
 	}
-	out := NewArray[Value](vals...)
-	expandoShare(a, out)
+	out := &Array[Value]{Items: vals, expando: a.expando}
 	noteArrayView(out, a)
 	return out
 }
