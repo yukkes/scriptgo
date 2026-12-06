@@ -29,9 +29,11 @@ type keyEdge struct {
 type Keys struct {
 	names       []string
 	fresh       bool                      // the object is being constructed (KeyFresh): names grows in place
+	inOrder     bool                      // while fresh: all touched keys so far are in field order
 	complete    bool                      // names lists every own property of the object
+	lastIdx     int                       // while fresh: highest field index touched so far
 	decl        *FieldOrder               // owning FieldOrder for shared trie nodes (nil if unshared)
-	presentMask [4]uint64                 // bit i set when declared field i (<256) is in names (shared trie nodes)
+	presentMask [4]uint64                 // bit i set when declared field i (<256) is in names (shared trie & fresh nodes)
 	edges       atomic.Pointer[[]keyEdge] // lock-free child transitions by appended property name
 }
 
@@ -262,6 +264,33 @@ func restHasDefined(rest *Object) bool {
 func KeyTouchAt(s Ordered, idx int) {
 	keys, decl := s.XKeys()
 	if k := *keys; k != nil {
+		if k.fresh {
+			if idx >= 0 && idx < 256 {
+				word := idx >> 6
+				bit := uint64(1) << (uint(idx) & 63)
+				if (k.presentMask[word] & bit) != 0 {
+					return
+				}
+				k.presentMask[word] |= bit
+			} else {
+				if decl.names == nil {
+					decl.init()
+				}
+				if k.has(decl.names[idx]) {
+					return
+				}
+			}
+			if idx < k.lastIdx {
+				k.inOrder = false
+			} else {
+				k.lastIdx = idx
+			}
+			if decl.names == nil {
+				decl.init()
+			}
+			k.names = append(k.names, decl.names[idx])
+			return
+		}
 		if k.decl == decl {
 			if idx >= 0 && idx < 256 {
 				if (k.presentMask[idx>>6] & (1 << (uint(idx) & 63))) != 0 {
@@ -310,6 +339,20 @@ func keyTouchWithKeys(keys **Keys, decl *FieldOrder, s Ordered, k *Keys, name st
 		return
 	}
 	if k.fresh {
+		decl.init()
+		idx, ok := decl.index[name]
+		if ok {
+			if idx < 256 {
+				k.presentMask[idx>>6] |= 1 << (uint(idx) & 63)
+			}
+		} else {
+			idx = len(decl.names)
+		}
+		if idx < k.lastIdx {
+			k.inOrder = false
+		} else {
+			k.lastIdx = idx
+		}
 		k.names = append(k.names, name)
 		return
 	}
@@ -774,6 +817,9 @@ func KeyFresh(s Ordered) {
 	k := freshKeyPool.Get().(*Keys)
 	k.names = k.names[:0]
 	k.fresh = true
+	k.inOrder = true
+	k.lastIdx = -1
+	k.presentMask = [4]uint64{}
 	*keys = k
 }
 
@@ -781,7 +827,11 @@ func KeyFresh(s Ordered) {
 func KeyDone(s Ordered) {
 	keys, decl := s.XKeys()
 	if k := *keys; k != nil && k.fresh {
-		*keys = decl.internKeys(k.names, hasAllRequired(k.names, decl))
+		if k.inOrder {
+			*keys = nil
+		} else {
+			*keys = decl.internKeys(k.names, hasAllRequired(k.names, decl))
+		}
 		clear(k.names)
 		k.names = k.names[:0]
 		k.fresh = false
