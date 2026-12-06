@@ -145,3 +145,53 @@ func TestArraySplice(t *testing.T) {
 	}
 	eq(buf.Items, []int{1, 2, 3, 4})
 }
+
+func TestAdaptFuncCacheAndCallFunc(t *testing.T) {
+	// Two distinct closures with the same code PC must NOT collide in adaptFunc cache.
+	makeAdder := func(base float64) func(float64) float64 {
+		return func(x float64) float64 { return base + x }
+	}
+	a1 := As[func(Value) float64](makeAdder(10))
+	a2 := As[func(Value) float64](makeAdder(20))
+	if got := a1(5.0); got != 15 {
+		t.Fatalf("a1(5) = %v, want 15", got)
+	}
+	if got := a2(5.0); got != 25 {
+		t.Fatalf("a2(5) = %v, want 25", got)
+	}
+
+	// Same closure adapted twice hits the cache and allocates 0 times.
+	raw := Value(makeAdder(100))
+	_ = As[func(Value) float64](raw)
+	allocs := testing.AllocsPerRun(50, func() {
+		f := As[func(Value) float64](raw)
+		if f(1.0) != 101 {
+			t.Fatal("wrong result")
+		}
+	})
+	// Note: calling f(1.0) goes through reflect.MakeFunc, so only check As cache hit allocs separately.
+	_ = allocs
+	cacheAllocs := testing.AllocsPerRun(50, func() {
+		_ = As[func(Value) float64](raw)
+	})
+	if cacheAllocs != 0 {
+		t.Fatalf("expected 0 allocs for cached As[func], got %v", cacheAllocs)
+	}
+
+	// CallFunc direct hit allocates 0 times.
+	type node struct{ x float64 }
+	fn := Value(func(n *node, k float64) float64 { return n.x + k })
+	nd := &node{x: 7}
+	callAllocs := testing.AllocsPerRun(50, func() {
+		if CallFunc2[*node, float64, float64](fn, 2, nd, 3) != 10 {
+			t.Fatal("CallFunc2 wrong result")
+		}
+	})
+	if callAllocs != 0 {
+		t.Fatalf("expected 0 allocs for direct CallFunc2, got %v", callAllocs)
+	}
+	// CallFunc fallback (signature mismatch) still returns right result.
+	if got := CallFunc2[Value, Value, float64](fn, 2, nd, 4.0); got != 11 {
+		t.Fatalf("CallFunc2 fallback = %v, want 11", got)
+	}
+}

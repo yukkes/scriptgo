@@ -880,6 +880,11 @@ func (e *Emitter) call(n *ast.Node) expr {
 				return expr{c: "rt.CallDynamic(" + target.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 			}
 			if fParams, fRet, ok := parseGoFuncSig(target.t); ok {
+				if inner, okAs := unwrapAsFunc(target.c, target.t); okAs {
+					if call, okCall := e.typedDynFuncCall(inner, fParams, fRet, args, sig, n); okCall {
+						return call
+					}
+				}
 				return expr{c: target.c + "(" + e.typedArguments(args, fParams, sig, n) + ")", t: fRet}
 			}
 		}
@@ -929,6 +934,11 @@ func (e *Emitter) call(n *ast.Node) expr {
 				return expr{c: "rt.CallDynamic(" + target.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 			}
 			if fParams, fRet, ok := parseGoFuncSig(target.t); ok {
+				if inner, okAs := unwrapAsFunc(target.c, target.t); okAs {
+					if call, okCall := e.typedDynFuncCall(inner, fParams, fRet, args, sig, n); okCall {
+						return call
+					}
+				}
 				return expr{c: target.c + "(" + e.typedArguments(args, fParams, sig, n) + ")", t: fRet}
 			}
 		}
@@ -1243,6 +1253,111 @@ func (e *Emitter) typedDynMethodCall(obj expr, callee *ast.Node, method string, 
 		c: "rt.CallMethod" + strconv.Itoa(k) + "[" + typeArgs + "](" +
 			obj.c + ", " + strconv.Quote(method) + ", " + strconv.Itoa(len(args)) + ", " + argStr + ")",
 		t: retT,
+	}, true
+}
+
+// unwrapAsFunc extracts inner from "rt.As[<fnT>](<inner>)" when the outer
+// call wraps the entire expression.
+func unwrapAsFunc(c, fnT string) (string, bool) {
+	prefix := "rt.As[" + fnT + "]("
+	if !strings.HasPrefix(c, prefix) || !strings.HasSuffix(c, ")") {
+		return "", false
+	}
+	open := len(prefix) - 1
+	if matchingClose(c, open) != len(c)-1 {
+		return "", false
+	}
+	return c[len(prefix) : len(c)-1], true
+}
+
+// typedDynFuncCall emits rt.CallFunc0..4 / CallFuncVoid0..4 when a dynamic
+// function value is cast with rt.As[func(...)](inner) and immediately invoked,
+// avoiding reflect.MakeFunc wrapper allocation. When a parameter in the cast
+// is rt.Value (any) and the actual argument is already a concrete struct
+// pointer (e.g. forEachChildTable dispatch), we narrow the type argument to
+// match the stored Go function directly.
+func (e *Emitter) typedDynFuncCall(inner string, fParams []string, fRet string, args []*ast.Node, sig *checker.Signature, n *ast.Node) (expr, bool) {
+	if len(fParams) > 4 || len(args) > len(fParams) {
+		return expr{}, false
+	}
+	for i, pt := range fParams {
+		if strings.HasPrefix(pt, "...") || pt == "" || pt == "rt.Void" {
+			return expr{}, false
+		}
+		if i >= len(args) {
+			if _, isOpt := isOptType(pt); !isOpt && pt != Dyn && !nilable(pt) && e.plan.unionOf(pt) == nil {
+				return expr{}, false
+			}
+		}
+	}
+	if fRet == "rt.Void" || isClassInterface(fRet) || e.isTypeParamName(fRet) ||
+		hasPrefix(fRet, "*rt.Generator[") || hasPrefix(fRet, "*rt.AsyncGenerator[") ||
+		hasPrefix(fRet, "*rt.Iter[") || hasPrefix(fRet, "*rt.StreamReader[") {
+		return expr{}, false
+	}
+	paramTypes := append([]string(nil), fParams...)
+	var outArgs []string
+	var sigParams []*ast.Symbol
+	if sig != nil {
+		sigParams = sig.Parameters()
+	}
+	for i, pt := range paramTypes {
+		if isClassPointer(pt) || isClassInterface(pt) {
+			e.plan.markDynClass(pt)
+		}
+		if i < len(args) {
+			if pt == Dyn {
+				ax := e.expr(args[i])
+				if e.plan.structOf(ax.t) != nil {
+					paramTypes[i] = ax.t
+					outArgs = append(outArgs, ax.c)
+				} else {
+					outArgs = append(outArgs, e.coerce(ax, Dyn, args[i]))
+				}
+				continue
+			}
+			if isUndefinedLiteral(args[i]) {
+				if el, ok := isOptType(pt); ok {
+					outArgs = append(outArgs, "rt.None["+el+"]()")
+					continue
+				}
+			}
+			outArgs = append(outArgs, e.argExpr(args[i], pt))
+			continue
+		}
+		if el, ok := isOptType(pt); ok {
+			outArgs = append(outArgs, "rt.None["+el+"]()")
+			continue
+		}
+		if i < len(sigParams) && sigParams[i].ValueDeclaration != nil && ast.IsParameterDeclaration(sigParams[i].ValueDeclaration) {
+			pd := sigParams[i].ValueDeclaration.AsParameterDeclaration()
+			if pd.Initializer != nil && e.callerSafe(pd.Initializer) {
+				outArgs = append(outArgs, e.coerce(e.expr(pd.Initializer), pt, pd.Initializer))
+				continue
+			}
+		}
+		outArgs = append(outArgs, zeroOf(pt))
+	}
+	k := len(paramTypes)
+	argStr := strings.Join(outArgs, ", ")
+	if fRet == "" {
+		if k == 0 {
+			return expr{c: "rt.CallFuncVoid0(" + inner + ")", t: ""}, true
+		}
+		return expr{
+			c: "rt.CallFuncVoid" + strconv.Itoa(k) + "[" + strings.Join(paramTypes, ", ") + "](" +
+				inner + ", " + strconv.Itoa(len(args)) + ", " + argStr + ")",
+			t: "",
+		}, true
+	}
+	if k == 0 {
+		return expr{c: "rt.CallFunc0[" + fRet + "](" + inner + ")", t: fRet}, true
+	}
+	typeArgs := strings.Join(append(append([]string(nil), paramTypes...), fRet), ", ")
+	return expr{
+		c: "rt.CallFunc" + strconv.Itoa(k) + "[" + typeArgs + "](" +
+			inner + ", " + strconv.Itoa(len(args)) + ", " + argStr + ")",
+		t: fRet,
 	}, true
 }
 
