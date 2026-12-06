@@ -16,6 +16,10 @@ type structField struct {
 	goName   string
 	typ      string
 	optional bool
+	// keepsUndefined: an rt.Value field whose undefined value is still an
+	// own property (only nil is absent), as for a property a constructor
+	// sets to undefined.
+	keepsUndefined bool
 }
 
 type structInfo struct {
@@ -32,6 +36,9 @@ type structInfo struct {
 	// them are first emitted: properties added later go after the
 	// literal's, in the order the code adds them.
 	lateOrder []string
+	// ctorOrder lists the fields constructor functions assign to this, in
+	// order; they come before lateOrder.
+	ctorOrder []string
 	// src is the owner package's struct when this is another workspace
 	// package's struct seen from here (foreignStruct): its field order.
 	src *structInfo
@@ -68,6 +75,20 @@ func sameLayout(a, b *structInfo) bool {
 	return true
 }
 
+// noteCtorAssign records an assignment to field name of a constructor
+// function's this.
+func (st *structInfo) noteCtorAssign(name string) {
+	if _, ok := st.fieldMap[name]; !ok {
+		return
+	}
+	for _, k := range st.ctorOrder {
+		if k == name {
+			return
+		}
+	}
+	st.ctorOrder = append(st.ctorOrder, name)
+}
+
 // noteAssign records an assignment to field name of an existing object.
 func (st *structInfo) noteAssign(name string) {
 	if _, ok := st.fieldMap[name]; !ok {
@@ -84,7 +105,7 @@ func (st *structInfo) noteAssign(name string) {
 // litKeysVar returns the package variable holding an object literal's key
 // order (rt.LitKeys), emitted with the types file.
 func (p *Plan) litKeysVar(keys []string) string {
-	name := fmt.Sprintf("xlit_%d", len(p.litKeys)-p.adaptSeq)
+	name := fmt.Sprintf("xlit_%d", len(p.litKeys)-p.adaptSeq-len(p.nsVars))
 	p.litKeys = append(p.litKeys, fmt.Sprintf("var %s = rt.LitKeys{Names: %s}\n", name, strconv.Quote(strings.Join(keys, "\x00"))))
 	return "&" + name
 }
@@ -96,6 +117,22 @@ func (p *Plan) adaptCacheVar() string {
 	p.adaptSeq++
 	p.litKeys = append(p.litKeys, fmt.Sprintf("var %s rt.AdaptCache\n", name))
 	return "&" + name
+}
+
+// namespaceVar returns the package variable holding namespace mod's object
+// (one object per namespace, built on first use), emitted with the types
+// file, and whether it is new.
+func (p *Plan) namespaceVar(mod *ast.Symbol) (string, bool) {
+	if v, ok := p.nsVars[mod]; ok {
+		return v, false
+	}
+	if p.nsVars == nil {
+		p.nsVars = map[*ast.Symbol]string{}
+	}
+	name := fmt.Sprintf("xns_%d", len(p.nsVars))
+	p.nsVars[mod] = name
+	p.litKeys = append(p.litKeys, fmt.Sprintf("var %s rt.Value\n", name))
+	return name, true
 }
 
 // noteLiteralOrder records the key order of an object literal of st.
@@ -119,12 +156,12 @@ func (st *structInfo) noteLiteralOrder(keys []string) {
 // orderedFields is st.fields in literal order, the fields no literal sets
 // after them in declaration order.
 func (st *structInfo) orderedFields() []structField {
-	if len(st.litOrder) == 0 && len(st.lateOrder) == 0 {
+	if len(st.litOrder) == 0 && len(st.lateOrder) == 0 && len(st.ctorOrder) == 0 {
 		return st.fields
 	}
 	out := make([]structField, 0, len(st.fields))
 	seen := map[string]bool{}
-	for _, k := range append(append([]string(nil), st.litOrder...), st.lateOrder...) {
+	for _, k := range append(append(append([]string(nil), st.litOrder...), st.ctorOrder...), st.lateOrder...) {
 		if seen[k] {
 			continue
 		}
@@ -311,6 +348,9 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 		p.structs[name] = st
 		p.structOrder = append(p.structOrder, name)
 		p.populateStruct(st, props, m)
+		if interfaceFamilies {
+			p.addFamilyFields(namedSym, st, m)
+		}
 		if !generic {
 			p.structTypes[name] = t
 			key := shapeKey(st.fields)
@@ -771,7 +811,10 @@ func (p *Plan) EmitTypesFile() string {
 		optBuf := make([]byte, len(st.fields))
 		for i, f := range st.fields {
 			names = append(names, f.tsName)
-			if f.optional {
+			if f.optional && f.keepsUndefined {
+				optBuf[i] = '2'
+				hasOpt = true
+			} else if f.optional {
 				optBuf[i] = '1'
 				hasOpt = true
 			} else {
@@ -1871,4 +1914,199 @@ func (p *Plan) typeRefsOf(f *ast.SourceFile) map[string]bool {
 	}
 	p.fileTypeRefs[f] = r
 	return r
+}
+
+// addFamilyFields gives a family's shared struct a field for each property
+// the family's widely extended interfaces declare (Node's kind and parent
+// under a TextRange root): reading them is a field access instead of a
+// lookup in the undeclared-property bag. A property is hoisted when it is
+// declared by an interface at least two family members extend directly, its
+// name is not a brand (_x), and every family member that has it gives it the
+// same Go type. Not every object of the family has it, so it is optional.
+func (p *Plan) addFamilyFields(root *ast.Symbol, st *structInfo, m *typeMapper) {
+	var members []*ast.Symbol
+	seen := map[*ast.Symbol]bool{}
+	for _, mod := range p.Modules {
+		var visit func(n *ast.Node) bool
+		visit = func(n *ast.Node) bool {
+			if ast.IsInterfaceDeclaration(n) && n.Symbol() != nil {
+				if s := n.Symbol(); !seen[s] && p.declarationOf(s) == n && p.familyRoot(s) == root {
+					seen[s] = true
+					members = append(members, s)
+				}
+			}
+			n.ForEachChild(visit)
+			return false
+		}
+		mod.File.AsNode().ForEachChild(visit)
+	}
+	if len(members) < 3 {
+		return
+	}
+	extenders := map[*ast.Symbol]int{}
+	for _, s := range members {
+		bases := map[*ast.Symbol]bool{}
+		for _, b := range p.interfaceBases(s) {
+			bases[b] = true
+		}
+		for b := range bases {
+			extenders[b]++
+		}
+	}
+	var names []string
+	cand := map[string]bool{}
+	for _, s := range members {
+		if extenders[s] < 2 {
+			continue
+		}
+		for _, d := range s.Declarations {
+			if !ast.IsInterfaceDeclaration(d) {
+				continue
+			}
+			for _, mem := range d.Members() {
+				if !ast.IsPropertySignatureDeclaration(mem) || mem.Name() == nil || !ast.IsIdentifier(mem.Name()) {
+					continue
+				}
+				name := mem.Name().Text()
+				if strings.HasPrefix(name, "_") || st.fieldMap[name].goName != "" || cand[name] {
+					continue
+				}
+				cand[name] = true
+				names = append(names, name)
+			}
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	savedErase := m.eraseTypeParams
+	m.eraseTypeParams = true
+	defer func() { m.eraseTypeParams = savedErase }()
+	used := map[string]bool{}
+	for _, f := range st.fields {
+		used[f.goName] = true
+	}
+	for _, name := range names {
+		typ := ""
+		nullable := false
+		ok := true
+		for _, s := range members {
+			dt := p.c.GetDeclaredTypeOfSymbol(s)
+			if dt == nil {
+				continue
+			}
+			prop := p.c.GetPropertyOfType(dt, name)
+			if prop == nil {
+				continue
+			}
+			if prop.Flags&ast.SymbolFlagsMethod != 0 || m.isLib(prop) {
+				ok = false
+				break
+			}
+			pt := p.c.GetTypeOfSymbol(prop)
+			ft := m.goType(pt)
+			if ft == "" {
+				ft = Dyn
+			}
+			nullable = nullable || hasNullMember(pt)
+			if inner, isOpt := isOptType(ft); isOpt {
+				ft = inner
+			}
+			if typ == "" {
+				typ = ft
+			} else if typ != ft {
+				// Members disagree on the Go type: a dynamic field.
+				typ = Dyn
+			}
+		}
+		if !ok || typ == "" {
+			continue
+		}
+		switch {
+		case typ == "float64" || typ == "string" || typ == "bool":
+			typ = "rt.Opt[" + typ + "]"
+		case strings.HasPrefix(typ, "*") && nullable:
+			typ = Dyn
+		case typ == Dyn || strings.HasPrefix(typ, "*") || strings.HasPrefix(typ, "func("):
+		default:
+			continue
+		}
+		gn := fieldGoName(name)
+		if p.Exported {
+			gn = GoExportName(gn)
+		}
+		if used[gn] {
+			continue
+		}
+		used[gn] = true
+		f := structField{tsName: name, goName: gn, typ: typ, optional: true, keepsUndefined: typ == Dyn}
+		st.fields = append(st.fields, f)
+		st.fieldMap[name] = f
+	}
+}
+
+// familyUnionStruct is the struct every non-nullish member of union t maps
+// to, when they are interfaces of one family; "" otherwise.
+func (p *Plan) familyUnionStruct(t *checker.Type, m *typeMapper) string {
+	name := ""
+	n := 0
+	for _, b := range t.Types() {
+		if b.Flags()&checker.TypeFlagsNullable != 0 {
+			continue
+		}
+		s := b.Symbol()
+		if s == nil || b.Flags()&checker.TypeFlagsObject == 0 {
+			return ""
+		}
+		d := p.declarationOf(s)
+		if d == nil || !ast.IsInterfaceDeclaration(d) || p.byFile[ast.GetSourceFileOfNode(d)] == nil {
+			return ""
+		}
+		st := p.resolveStruct(b, m)
+		if st == "" || (name != "" && st != name) {
+			return ""
+		}
+		name = st
+		n++
+	}
+	if n < 2 {
+		return ""
+	}
+	return name
+}
+
+// modifierView is T when t instantiates a type alias that only changes the
+// readonly modifier of its type parameter's properties
+// (type Mutable<T> = { -readonly [K in keyof T]: T[K] }), else nil.
+func (p *Plan) modifierView(t *checker.Type) *checker.Type {
+	al := t.Alias()
+	if al == nil || al.Symbol() == nil || len(al.TypeArguments()) != 1 || t.Flags()&checker.TypeFlagsObject == 0 {
+		return nil
+	}
+	d := p.declarationOf(al.Symbol())
+	if d == nil || !ast.IsTypeAliasDeclaration(d) || len(d.TypeParameters()) != 1 || d.Type() == nil || d.Type().Kind != ast.KindMappedType {
+		return nil
+	}
+	tp := d.TypeParameters()[0].Name().Text()
+	mt := d.Type().AsMappedTypeNode()
+	if mt.NameType != nil || mt.QuestionToken != nil || (mt.Members != nil && len(mt.Members.Nodes) > 0) || mt.Type == nil || mt.TypeParameter == nil {
+		return nil
+	}
+	k := mt.TypeParameter.Name().Text()
+	isRef := func(n *ast.Node, name string) bool {
+		return n != nil && ast.IsTypeReferenceNode(n) && (n.AsTypeReferenceNode().TypeArguments == nil || len(n.AsTypeReferenceNode().TypeArguments.Nodes) == 0) &&
+			ast.IsIdentifier(n.AsTypeReferenceNode().TypeName) && n.AsTypeReferenceNode().TypeName.Text() == name
+	}
+	c := mt.TypeParameter.AsTypeParameterDeclaration().Constraint
+	if c == nil || c.Kind != ast.KindTypeOperator || c.AsTypeOperatorNode().Operator != ast.KindKeyOfKeyword || !isRef(c.AsTypeOperatorNode().Type, tp) {
+		return nil
+	}
+	if mt.Type.Kind != ast.KindIndexedAccessType {
+		return nil
+	}
+	ia := mt.Type.AsIndexedAccessTypeNode()
+	if !isRef(ia.ObjectType, tp) || !isRef(ia.IndexType, k) {
+		return nil
+	}
+	return al.TypeArguments()[0]
 }

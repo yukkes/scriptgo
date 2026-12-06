@@ -337,3 +337,14 @@ function spanKeys(xs: number[], keyOf: (x: number) => (a: number[], b: boolean) 
 function oddSpan(a: number[]) { return "odd" + a.length; }
 function evenSpan(a: number[], b: boolean) { return "even" + a.length + b; }
 console.log("adapt-identity", spanKeys([1, 3, 2, 4, 5], x => x % 2 ? oddSpan : evenSpan).join(","));
+
+// An overloaded local function passed as a callback: its implementation's
+// signature, whatever its first overload says.
+function mapWith(xs: (string | number)[]) {
+	function norm<T extends string | number>(x: T): T;
+	function norm(x: string | number): string | number {
+		return typeof x === "string" ? x.toUpperCase() : x * 2;
+	}
+	return xs.map(norm);
+}
+console.log("overload-callback", mapWith(["a", 1, "b", 2]).join(","));

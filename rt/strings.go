@@ -3,6 +3,7 @@ package rt
 import (
 	"math"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"unicode"
 	"unicode/utf16"
@@ -39,11 +40,38 @@ type strInfo struct {
 	p     *byte
 	n     int
 	ascii bool
-	u     []uint16 // UTF-16 units of a non-ASCII string, built on demand
+	n16   int                      // length in UTF-16 units
+	u     atomic.Pointer[[]uint16] // UTF-16 units of a non-ASCII string, built on demand
 }
 
-var strCache [4]atomic.Pointer[strInfo]
+// units is the string's UTF-16 units, built on first use.
+func (c *strInfo) units(s string) []uint16 {
+	if u := c.u.Load(); u != nil {
+		return *u
+	}
+	u := unitsOf(s)
+	c.u.Store(&u)
+	return u
+}
+
+var strCache [16]atomic.Pointer[strInfo]
 var strCacheNext atomic.Uint32
+
+// Large strings (source texts) also stay in a bounded map: a program
+// working through many of them in turn would evict them from strCache and
+// rescan each one on every return.
+const strBigMin = 4096
+
+var strBig struct {
+	sync.Mutex
+	m     map[strKey]*strInfo
+	bytes int // total length of the strings m holds (and keeps alive)
+}
+
+type strKey struct {
+	p *byte
+	n int
+}
 
 func strInfoOf(s string) *strInfo {
 	p := unsafe.StringData(s)
@@ -52,40 +80,67 @@ func strInfoOf(s string) *strInfo {
 			return c
 		}
 	}
-	c := &strInfo{p: p, n: len(s), ascii: scanASCII(s)}
-	if !c.ascii {
-		c.u = unitsOf(s)
+	if len(s) >= strBigMin {
+		strBig.Lock()
+		c := strBig.m[strKey{p, len(s)}]
+		strBig.Unlock()
+		if c != nil {
+			strCache[strCacheNext.Add(1)%uint32(len(strCache))].Store(c)
+			return c
+		}
+	}
+	c := newStrInfo(s, p)
+	if len(s) >= strBigMin {
+		strBig.Lock()
+		if strBig.m == nil || len(strBig.m) >= 512 || strBig.bytes+len(s) > 64<<20 {
+			strBig.m = map[strKey]*strInfo{}
+			strBig.bytes = 0
+		}
+		strBig.m[strKey{p, len(s)}] = c
+		strBig.bytes += len(s)
+		strBig.Unlock()
 	}
 	strCache[strCacheNext.Add(1)%uint32(len(strCache))].Store(c)
 	return c
 }
 
-// StrLen is the length property of a string.
-func StrLen(s string) float64 {
-	if len(s) >= strCacheMin {
-		// A long string's units are cached: no rescan per read.
-		if c := strInfoOf(s); c.ascii {
-			return float64(len(s))
-		} else {
-			return float64(len(c.u))
-		}
+func newStrInfo(s string, p *byte) *strInfo {
+	c := &strInfo{p: p, n: len(s), ascii: scanASCII(s)}
+	if c.ascii {
+		c.n16 = len(s)
+	} else {
+		c.n16 = unitCount(s)
 	}
-	if scanASCII(s) {
-		return float64(len(s))
-	}
+	return c
+}
+
+// unitCount is the length of s in UTF-16 units.
+func unitCount(s string) int {
 	n := 0
 	for i := 0; i < len(s); {
 		u, size := unitLen(s[i:])
 		n += u
 		i += size
 	}
-	return float64(n)
+	return n
+}
+
+// StrLen is the length property of a string.
+func StrLen(s string) float64 {
+	if len(s) >= strCacheMin {
+		// A long string's units are cached: no rescan per read.
+		return float64(strInfoOf(s).n16)
+	}
+	if scanASCII(s) {
+		return float64(len(s))
+	}
+	return float64(unitCount(s))
 }
 
 func units(s string) []uint16 {
 	if len(s) >= strCacheMin {
-		if c := strInfoOf(s); c.u != nil {
-			return c.u
+		if c := strInfoOf(s); !c.ascii {
+			return c.units(s)
 		}
 	}
 	return unitsOf(s)

@@ -23,3 +23,19 @@ const T = allocator.getTagged();
 const t = new T("hi");
 a.x += 10;
 console.log(a.x, a.y, b.x, b.y, t.tag, t.x, a !== b, JSON.stringify(a));
+
+// A constructor function assigns properties in its own order, whatever
+// order the interface declares them in.
+interface Rec { readonly a: number; b?: number; c?: string; d?: boolean }
+type Writable<T> = { -readonly [K in keyof T]: T[K] };
+function RecCtor(this: Writable<Rec>, a: number) {
+	this.d = true;
+	this.a = a;
+	this.c = "c";
+	this.b = 2;
+}
+const R = RecCtor as any as new (a: number) => Rec;
+const r = new R(1);
+const w: Writable<Rec> = r;
+w.a = 7;
+console.log("ctor-order", JSON.stringify(r), Object.keys(r).join(","), r.a);

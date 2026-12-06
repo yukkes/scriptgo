@@ -4,6 +4,7 @@ package rt
 
 import (
 	"os"
+	"runtime"
 	"runtime/pprof"
 )
 
@@ -23,6 +24,24 @@ func init() {
 	}
 	AtExit(func() {
 		pprof.StopCPUProfile()
+		_ = f.Close()
+	})
+}
+
+// SCRIPTGO_MEMPROFILE=<file> records the allocations of the run (written at
+// exit; read with go tool pprof -sample_index=alloc_space).
+func init() {
+	path := os.Getenv("SCRIPTGO_MEMPROFILE")
+	if path == "" {
+		return
+	}
+	runtime.MemProfileRate = 64 << 10
+	AtExit(func() {
+		f, err := os.Create(path)
+		if err != nil {
+			return
+		}
+		_ = pprof.Lookup("allocs").WriteTo(f, 0)
 		_ = f.Close()
 	})
 }

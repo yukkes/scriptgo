@@ -508,3 +508,10 @@ func quoteInspect(x string) string {
 	b.WriteByte(quote)
 	return b.String()
 }
+
+// With sets property k to v and returns o (for building an object in one
+// expression).
+func (o *Object) With(k string, v Value) *Object {
+	o.Put(k, v)
+	return o
+}

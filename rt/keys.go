@@ -1,8 +1,11 @@
 package rt
 
 import (
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"unsafe"
 )
 
 // A JavaScript object lists its properties in insertion order. A generated
@@ -16,16 +19,20 @@ import (
 
 // Keys is an immutable property order. Objects share one Keys until one of
 // them adds a property, which builds a new one.
-type Keys struct{ names []string }
+type Keys struct {
+	names []string
+	fresh bool // the object is being constructed (KeyFresh): names grows in place
+}
 
 // FieldOrder is the field order of a struct type. Generated code declares
 // it as static data (Names separated by NUL) and it is indexed on first use.
 type FieldOrder struct {
 	Names string
-	Opts  string // '1' at index i when declared field i is optional; "" if none
+	Opts  string // '1' at index i when declared field i is optional ('2': an rt.Value field whose undefined is present); "" if none
 	once  sync.Once
 	names []string
 	index map[string]int
+	pres  atomic.Pointer[presTable] // field presence by offset (fieldpresence.go)
 }
 
 // NewFieldOrder builds the field order of a struct type.
@@ -100,7 +107,14 @@ func KeyTouch(s Ordered, name string) {
 	if *keys != nil && (*keys).has(name) {
 		return
 	}
-	present := presentKeys(s)
+	if k := *keys; k != nil && k.fresh {
+		k.names = append(k.names, name)
+		return
+	}
+	if *keys == nil && keyTouchInOrder(s, decl, name) {
+		return
+	}
+	present := presentNames(s)
 	for _, p := range present {
 		if p == name {
 			return
@@ -108,6 +122,149 @@ func KeyTouch(s Ordered, name string) {
 	}
 	names := make([]string, 0, len(present)+1)
 	*keys = normalKeys(append(append(names, present...), name), decl)
+}
+
+// presentNames is presentKeys without the values: the own property names of
+// s in order.
+func presentNames(s Ordered) []string {
+	if _, ok := s.(Inspectable); ok {
+		return presentKeys(s)
+	}
+	rv := reflect.ValueOf(s)
+	if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {
+		return presentKeys(s)
+	}
+	keys, decl := s.XKeys()
+	decl.init()
+	sv := rv.Elem()
+	n := len(decl.names)
+	ks := make([]string, 0, n+2)
+	pt := presenceTable(decl, sv.Type())
+	base := unsafe.Pointer(rv.Pointer())
+	for i := range n {
+		if pt != nil && pt.present(base, sv, decl, i) || pt == nil && fieldPresent(sv, decl, i) {
+			ks = append(ks, decl.names[i])
+		}
+	}
+	if rest, _ := sv.Field(n).Interface().(*Object); rest != nil {
+		for _, k := range rest.keys {
+			if rest.Get(k) != Undefined {
+				ks = append(ks, k)
+			}
+		}
+	}
+	if *keys == nil || len(ks) < 2 {
+		return ks
+	}
+	return orderNames(*keys, ks)
+}
+
+// orderNames is OrderKeys over names only.
+func orderNames(keys *Keys, ks []string) []string {
+	if len(ks) > 16 {
+		return orderNamesMap(keys, ks)
+	}
+	out := make([]string, 0, len(ks))
+	used := make([]bool, len(ks))
+	for _, n := range keys.names {
+		for i, k := range ks {
+			if !used[i] && k == n {
+				used[i] = true
+				out = append(out, k)
+				break
+			}
+		}
+	}
+	for i, k := range ks {
+		if !used[i] {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func orderNamesMap(keys *Keys, ks []string) []string {
+	vs := make([]Value, len(ks))
+	out, _ := OrderKeys(keys, ks, vs)
+	return out
+}
+
+// keyTouchInOrder reports whether s, whose properties are in field order,
+// stays in field order with name added: name is present already, or no
+// property after name's position (declared fields, then undeclared ones) is
+// present. It reads presence only, without collecting values.
+func keyTouchInOrder(s Ordered, decl *FieldOrder, name string) bool {
+	if _, ok := s.(Inspectable); ok {
+		return false
+	}
+	rv := reflect.ValueOf(s)
+	if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {
+		return false
+	}
+	decl.init()
+	sv := rv.Elem()
+	n := len(decl.names)
+	idx, declared := decl.index[name]
+	if !declared {
+		idx = n
+	}
+	if declared {
+		pt := presenceTable(decl, sv.Type())
+		base := unsafe.Pointer(rv.Pointer())
+		has := func(i int) bool {
+			if pt != nil {
+				return pt.present(base, sv, decl, i)
+			}
+			return fieldPresent(sv, decl, i)
+		}
+		if has(idx) {
+			return true
+		}
+		for i := idx + 1; i < n; i++ {
+			if has(i) {
+				return false
+			}
+		}
+		rest, _ := sv.Field(n).Interface().(*Object)
+		return rest == nil || len(rest.keys) == 0
+	}
+	// An undeclared property goes into the rest object, after every
+	// declared field, in the rest object's own order.
+	return true
+}
+
+// fieldPresent reports whether declared field i of struct sv is an own
+// property, as structInspect decides it.
+func fieldPresent(sv reflect.Value, decl *FieldOrder, i int) bool {
+	name := decl.names[i]
+	if strings.HasPrefix(name, "\xfe") {
+		return false
+	}
+	if !decl.optional(i) {
+		return true
+	}
+	fv := fieldVal(sv, i)
+	if fv.Kind() == reflect.Struct && strings.HasPrefix(fv.Type().Name(), "Opt[") {
+		return fv.Field(1).Bool()
+	}
+	switch fv.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Func:
+		return !fv.IsNil()
+	case reflect.Interface:
+		if fv.Type() == valueType {
+			if decl.Opts[i] == '2' {
+				return !fv.IsNil()
+			}
+			return !IsUndefined(fv.Interface())
+		}
+		return !fv.IsNil()
+	}
+	return true
+}
+
+// optional reports whether declared field i is optional.
+func (f *FieldOrder) optional(i int) bool {
+	return i < len(f.Opts) && (f.Opts[i] == '1' || f.Opts[i] == '2')
 }
 
 // KeyDelete is called when property name is deleted: added again, it goes
@@ -315,4 +472,20 @@ func InspectOf(v Value) (string, []string, []Value) {
 		vs[i] = GetProp(v, k)
 	}
 	return "", ks, vs
+}
+
+// KeyFresh marks s, just allocated by new for a constructor function, as
+// having no properties yet: KeyTouch lists them in the order the
+// constructor assigns them, until KeyDone.
+func KeyFresh(s Ordered) {
+	keys, _ := s.XKeys()
+	*keys = &Keys{fresh: true}
+}
+
+// KeyDone ends the construction KeyFresh began.
+func KeyDone(s Ordered) {
+	keys, decl := s.XKeys()
+	if k := *keys; k != nil && k.fresh {
+		*keys = normalKeys(k.names, decl)
+	}
 }

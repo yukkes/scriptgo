@@ -98,8 +98,8 @@ func IncIndex(obj, key Value, delta float64, post bool) float64 {
 func Construct(ctor Value, args ...Value) Value {
 	if tf, ok := ctor.(ThisFunc); ok {
 		obj := NewObject()
-		newTargets.Store(obj, true)
-		defer newTargets.Delete(obj)
+		pushNewTarget(obj)
+		defer popNewTarget()
 		if r := tf(obj, args...); isConstructResult(r) {
 			return r
 		}
@@ -108,7 +108,25 @@ func Construct(ctor Value, args ...Value) Value {
 	return CallDynamic(ctor, args...)
 }
 
-var newTargets sync.Map // *Object -> true while new is constructing it
+// newTargets are the objects new is constructing, innermost last: a
+// constructor runs synchronously, so they nest.
+var newTargets struct {
+	sync.Mutex
+	objs []*Object
+}
+
+func pushNewTarget(o *Object) {
+	newTargets.Lock()
+	newTargets.objs = append(newTargets.objs, o)
+	newTargets.Unlock()
+}
+
+func popNewTarget() {
+	newTargets.Lock()
+	newTargets.objs[len(newTargets.objs)-1] = nil
+	newTargets.objs = newTargets.objs[:len(newTargets.objs)-1]
+	newTargets.Unlock()
+}
 
 // IsNewTarget reports whether this is the object new is constructing: a
 // function whose this has a Go struct type allocates that struct instead
@@ -118,8 +136,14 @@ func IsNewTarget(this Value) bool {
 	if !ok {
 		return false
 	}
-	_, ok = newTargets.Load(o)
-	return ok
+	newTargets.Lock()
+	defer newTargets.Unlock()
+	for i := len(newTargets.objs) - 1; i >= 0; i-- {
+		if newTargets.objs[i] == o {
+			return true
+		}
+	}
+	return false
 }
 
 func isConstructResult(v Value) bool {

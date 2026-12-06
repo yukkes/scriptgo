@@ -45,3 +45,14 @@ namespace Destr {
 	export function both() { return first + ":" + second; }
 }
 console.log("ns-destructure", Destr.both());
+
+// A namespace used as a value is one object: the same on every read, with
+// its members read live.
+namespace Live {
+	export let count = 0;
+	export const label = "live";
+	export function bump() { return ++count; }
+}
+const nsA = Live as any, nsB = Live as any;
+Live.bump();
+console.log("ns-object", nsA === nsB, nsA.count, nsA.label, Object.keys(nsA).join(","));

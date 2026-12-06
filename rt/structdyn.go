@@ -65,7 +65,7 @@ func structInspect(s Ordered) (string, []string, []Value) {
 			continue
 		}
 		fv := fieldVal(sv, i)
-		opt := i < len(decl.Opts) && decl.Opts[i] == '1'
+		opt := decl.optional(i)
 		if opt {
 			if fv.Kind() == reflect.Struct && strings.HasPrefix(fv.Type().Name(), "Opt[") {
 				if fv.Field(1).Bool() {
@@ -84,7 +84,12 @@ func structInspect(s Ordered) (string, []string, []Value) {
 			case reflect.Interface:
 				if fv.Type() == valueType {
 					v := fv.Interface()
-					if !IsUndefined(v) {
+					if decl.Opts[i] == '2' {
+						if v != nil {
+							ks = append(ks, name)
+							vs = append(vs, v)
+						}
+					} else if !IsUndefined(v) {
 						ks = append(ks, name)
 						vs = append(vs, v)
 					}
@@ -136,7 +141,7 @@ func structSetField(s Ordered, name string, v Value) bool {
 	decl.init()
 	sv := rv.Elem()
 	if i, ok := decl.index[name]; ok {
-		if i < len(decl.Opts) && decl.Opts[i] == '1' {
+		if decl.optional(i) {
 			KeyTouch(s, name)
 		}
 		fv := fieldVal(sv, i)
@@ -315,6 +320,13 @@ func AsStruct[T Ordered](v Value) T {
 
 //go:noinline
 func structFromDynReflect(v Value, target reflect.Type) reflect.Value {
+	switch v.(type) {
+	case bool, float64, string, *BigInt:
+		// A primitive asserted to an object type (false as Node, the
+		// "no result" of a parse attempt) is no object: nil, which tests
+		// false as false does.
+		return reflect.Zero(target)
+	}
 	if IsNullish(v) {
 		return reflect.Zero(target)
 	}

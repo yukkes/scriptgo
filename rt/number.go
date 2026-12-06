@@ -101,6 +101,9 @@ func parseNumberLiteral(t string) float64 {
 
 // ToInt32 is the ToInt32 abstract operation, used by the bitwise operators.
 func ToInt32(x float64) int32 {
+	if x >= math.MinInt32 && x <= math.MaxInt32 {
+		return int32(x) // truncates toward zero, as ToInt32 does
+	}
 	if math.IsNaN(x) || math.IsInf(x, 0) {
 		return 0
 	}

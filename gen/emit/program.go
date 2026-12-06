@@ -80,8 +80,9 @@ type Plan struct {
 	convBodies        map[string]string
 	convPairs         map[string][2]*structInfo // struct->struct conversions, for sameLayout
 	convOrder         []string
-	adaptSeq          int      // adapter cache variables (adaptCacheVar)
-	litKeys           []string // object-literal key orders (litKeysVar)
+	adaptSeq          int                    // adapter cache variables (adaptCacheVar)
+	nsVars            map[*ast.Symbol]string // namespace object variables (namespaceVar)
+	litKeys           []string               // object-literal key orders (litKeysVar)
 	classFields       map[string][]structField
 	classMethods      map[string][]classMethodInfo
 	classGetters      map[string][]structField

@@ -434,3 +434,20 @@ func NilAsNull(v Value) Value {
 	}
 	return v
 }
+
+// OnceValue is *slot, set by mk on first use (a namespace's one object).
+func OnceValue(slot *Value, mk func() Value) Value {
+	if *slot == nil {
+		*slot = mk()
+	}
+	return *slot
+}
+
+// OrUndefined is v, or undefined for a nil v (a value stored where nil means
+// absent and undefined means present).
+func OrUndefined(v Value) Value {
+	if v == nil {
+		return Undefined
+	}
+	return v
+}

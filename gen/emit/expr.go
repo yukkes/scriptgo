@@ -492,6 +492,19 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		}
 		if ast.IsFunctionDeclaration(d) {
 			t = e.m.goType(e.c.GetTypeOfSymbolAtLocation(s, n))
+			if impl := overloadImpl(s); impl != nil && !e.topLevel[s] {
+				// An overloaded local function is a Go variable of its
+				// implementation's signature, not of its first overload's.
+				savedErase := e.m.eraseTypeParams
+				if len(impl.TypeParameters()) > 0 {
+					e.m.eraseTypeParams = true
+				}
+				sig := e.signature(impl)
+				e.m.eraseTypeParams = savedErase
+				if ft := "func(" + strings.Join(sig.types, ", ") + ")" + retSuffix(sig.ret); strings.HasPrefix(t, "func(") && len(funcParamTypes(t)) == len(sig.types) {
+					t = ft
+				}
+			}
 		}
 		// A class used as a value (stored, passed): its constructor (or static spy object).
 		if ast.IsClassDeclaration(d) && e.plan.classes[d] != "" {
@@ -845,7 +858,11 @@ func (e *Emitter) deleteExpr(n *ast.Node) expr {
 		}
 		if st := e.plan.structOf(obj.t); st != nil {
 			if f, ok := st.fieldMap[target.Name().Text()]; ok {
-				return expr{c: "func() bool { o := " + obj.c + "; o." + f.goName + " = " + zeroOf(f.typ) + "; rt.KeyDelete(o, " + key + "); return true }()", t: "bool"}
+				zero := zeroOf(f.typ)
+				if f.keepsUndefined {
+					zero = "nil"
+				}
+				return expr{c: "func() bool { o := " + obj.c + "; o." + f.goName + " = " + zero + "; rt.KeyDelete(o, " + key + "); return true }()", t: "bool"}
 			}
 		}
 		return expr{c: "rt.DeleteProp(" + obj.c + ", " + key + ")", t: "bool"}
@@ -1045,12 +1062,19 @@ func (e *Emitter) namespaceObject(ns *ast.Node) string {
 }
 
 func (e *Emitter) namespaceValue(mod *ast.Symbol) string {
-	var pairs []string
-	var accessors strings.Builder
+	// A namespace is one object: built once, on first use. Its variables
+	// are accessors (read live, as the namespace's members are), so an
+	// object built during initialization stays right.
+	v, _ := e.plan.namespaceVar(mod)
+	return "rt.OnceValue(&" + v + ", func() rt.Value { return " + e.namespaceObjectValue(mod) + " })"
+}
+
+func (e *Emitter) namespaceObjectValue(mod *ast.Symbol) string {
+	var accessors strings.Builder // the members, in order
 	h := e.plan.hooks()
-	for _, exp := range sortedExports(e.c.GetExportsOfModule(mod)) {
+	for _, exp := range sourceOrderExports(e.c.GetExportsOfModule(mod)) {
 		if code, ok := e.boundReexportValue(exp); ok {
-			pairs = append(pairs, strconv.Quote(exp.Name), code)
+			fmt.Fprintf(&accessors, ".With(%q, %s)", exp.Name, code)
 			continue
 		}
 		target := exp
@@ -1106,12 +1130,12 @@ func (e *Emitter) namespaceValue(mod *ast.Symbol) string {
 			if !ok {
 				continue
 			}
-			pairs = append(pairs, strconv.Quote(exp.Name), code)
+			fmt.Fprintf(&accessors, ".With(%q, %s)", exp.Name, code)
 			continue
 		}
 		if decl.Kind == ast.KindModuleDeclaration && flatNamespaceOf(target) != nil {
 			// A flattened namespace: an object of its exports.
-			pairs = append(pairs, strconv.Quote(exp.Name), e.namespaceValue(target))
+			fmt.Fprintf(&accessors, ".With(%q, %s)", exp.Name, e.namespaceValue(target))
 			continue
 		}
 		code, ok := e.foreignValueOf(decl, "")
@@ -1134,13 +1158,13 @@ func (e *Emitter) namespaceValue(mod *ast.Symbol) string {
 				owner.markDynClass("*" + cls)
 			}
 		}
-		if ast.IsVariableDeclaration(decl) && decl.Parent != nil && decl.Parent.Flags&ast.NodeFlagsConst == 0 {
+		if ast.IsVariableDeclaration(decl) {
 			fmt.Fprintf(&accessors, ".DefineAccessor(%q, func() rt.Value { return %s }, nil)", exp.Name, code)
 			continue
 		}
-		pairs = append(pairs, strconv.Quote(exp.Name), code)
+		fmt.Fprintf(&accessors, ".With(%q, %s)", exp.Name, code)
 	}
-	return "rt.Value(rt.NewObject(" + strings.Join(pairs, ", ") + ")" + accessors.String() + ")"
+	return "rt.Value(rt.NewObject()" + accessors.String() + ")"
 }
 
 // tryValueOf is the declaration name n read as a dynamic value, or false
@@ -1256,11 +1280,15 @@ func (e *Emitter) thisFuncValue(n, d *ast.Node, name string) (expr, bool) {
 	if self == "self" {
 		// this has a Go type: new allocates it; a call converts this to it.
 		alloc := "rt.NewObject()"
+		construct := call
 		if strings.HasPrefix(thisT, "*") && e.plan.structOf(thisT) != nil {
 			alloc = "&" + thisT[1:] + "{}"
+			// The new object has no properties until the constructor
+			// assigns them: they are listed in the order it does.
+			construct = "rt.KeyFresh(self); " + call + "; rt.KeyDone(self)"
 		}
 		conv := e.coerce(expr{c: "this", t: Dyn}, thisT, params[0])
-		body = "var self " + thisT + "; if rt.IsNewTarget(this) { self = " + e.coerce(expr{c: alloc, t: strings.TrimPrefix(alloc, "&")}, thisT, params[0]) + "; " + call + "; return self }; self = " + conv + "; " + body
+		body = "var self " + thisT + "; if rt.IsNewTarget(this) { self = " + e.coerce(expr{c: alloc, t: strings.TrimPrefix(alloc, "&")}, thisT, params[0]) + "; " + construct + "; return self }; self = " + conv + "; " + body
 	}
 	return expr{c: "rt.Value(rt.ThisFunc(func(this rt.Value, args ...rt.Value) rt.Value { " + body + " }))", t: Dyn}, true
 }
@@ -1309,4 +1337,38 @@ func (e *Emitter) optParamFuncType(d *ast.Node) (string, bool) {
 	}
 	sig := e.signature(d)
 	return "func(" + strings.Join(sig.types, ", ") + ")" + retSuffix(sig.ret), true
+}
+
+// overloadImpl is the implementation (the declaration with a body) of an
+// overloaded function, or nil when s is not overloaded.
+func overloadImpl(s *ast.Symbol) *ast.Node {
+	if s == nil || len(s.Declarations) < 2 {
+		return nil
+	}
+	for _, d := range s.Declarations {
+		if ast.IsFunctionDeclaration(d) && d.Body() != nil {
+			return d
+		}
+	}
+	return nil
+}
+
+// funcParamTypes lists the parameter types of Go function type t.
+func funcParamTypes(t string) []string {
+	if !strings.HasPrefix(t, "func(") {
+		return nil
+	}
+	depth := 0
+	for i := len("func"); i < len(t); i++ {
+		switch t[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+			if depth == 0 {
+				return splitParams(t[len("func("):i])
+			}
+		}
+	}
+	return nil
 }

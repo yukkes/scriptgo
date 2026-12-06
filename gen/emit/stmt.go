@@ -1510,14 +1510,32 @@ func (e *Emitter) assignment(x *ast.Node) string {
 		obj := be.Left.Expression()
 		if st := e.plan.structOf(e.goTypeOf(obj)); st != nil {
 			name := be.Left.Name().Text()
+			ctorThis := obj.Kind == ast.KindThisKeyword && inPlainFunction(x)
+			if ctorThis {
+				// A constructor function's this.x = ...: the order every
+				// object it builds gets its properties in.
+				st.noteCtorAssign(name)
+			}
 			st.noteAssign(name)
 			// Adding an optional property puts it after those the object
 			// has (rt/keys.go). The object is read twice, so only a plain
-			// reference.
-			if f, ok := st.fieldMap[name]; ok && f.optional && isPlainRef(obj) {
+			// reference. A constructor function's this records required
+			// properties too: new builds it from no properties.
+			if f, ok := st.fieldMap[name]; ok && (f.optional || ctorThis) && isPlainRef(obj) {
 				if ox := e.expr(obj); ox.t == "*"+st.name {
 					touch = "rt.KeyTouch(" + ox.c + ", " + strconv.Quote(name) + "); "
 				}
+			}
+		}
+	}
+	if touch != "" && kind == ast.KindEqualsToken {
+		// A field whose undefined is an own property: an undefined value
+		// is stored as undefined, not as the absent nil.
+		obj := be.Left.Expression()
+		if st := e.plan.structOf(e.goTypeOf(obj)); st != nil {
+			if f, ok := st.fieldMap[be.Left.Name().Text()]; ok && f.keepsUndefined {
+				ox := e.expr(obj)
+				return touch + ox.c + "." + f.goName + " = rt.OrUndefined(" + e.coerce(e.expr(be.Right), Dyn, be.Right) + ")"
 			}
 		}
 	}
@@ -2428,3 +2446,21 @@ func (e *Emitter) topNamesReferenced(container *ast.Node) map[string]bool {
 
 // goStringLits matches Go string literals (to look for identifiers outside them).
 var goStringLits = regexp.MustCompile("\"(?:[^\"\\\\]|\\\\.)*\"|`[^`]*`")
+
+// inPlainFunction reports whether n is in a function declaration or
+// expression (not an arrow function, method or class member), where this is
+// the function's own receiver.
+func inPlainFunction(n *ast.Node) bool {
+	for p := n.Parent; p != nil; p = p.Parent {
+		switch p.Kind {
+		case ast.KindArrowFunction:
+			continue
+		case ast.KindFunctionDeclaration, ast.KindFunctionExpression:
+			return true
+		case ast.KindMethodDeclaration, ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor,
+			ast.KindClassDeclaration, ast.KindClassExpression, ast.KindPropertyDeclaration, ast.KindClassStaticBlockDeclaration, ast.KindSourceFile:
+			return false
+		}
+	}
+	return false
+}

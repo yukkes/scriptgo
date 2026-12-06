@@ -245,6 +245,16 @@ func (m *typeMapper) goType(t *checker.Type) string {
 	case t.Flags()&checker.TypeFlagsBigIntLike != 0:
 		return "*rt.BigInt"
 	}
+	if m.plan != nil {
+		if base := m.plan.modifierView(t); base != nil {
+			// { -readonly [K in keyof T]: T[K] } (Mutable<T>, Readonly<T>)
+			// has T's properties: T's struct.
+			bt := m.goType(base)
+			if strings.HasPrefix(bt, "*") && m.plan.structOf(bt) != nil {
+				return bt
+			}
+		}
+	}
 	if stripped, _ := m.withoutNullish(t); stripped != t {
 		hasNull := false
 		for _, p := range t.Types() {
@@ -275,6 +285,13 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			return "string"
 		case allNum:
 			return "float64"
+		}
+		if m.plan != nil && interfaceFamilies {
+			// A union of interfaces of one family (Identifier | StringLiteral)
+			// is the family's one struct.
+			if st := m.named(func() string { return m.plan.familyUnionStruct(t, m) }); st != "" {
+				return "*" + st
+			}
 		}
 		if m.plan != nil {
 			if u := m.named(func() string { return m.plan.resolveDiscriminatedUnion(t, m) }); u != "" {

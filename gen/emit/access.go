@@ -637,6 +637,31 @@ func (e *Emitter) hasAsyncIterMethod(x *ast.Node) bool {
 
 // sortedExports orders a module's exports by name, as a module namespace
 // object lists its keys (and so the output does not vary between runs).
+// sourceOrderExports is exps in declaration order (a namespace object gets
+// its members in the order its body assigns them).
+func sourceOrderExports(exps []*ast.Symbol) []*ast.Symbol {
+	out := append([]*ast.Symbol(nil), exps...)
+	pos := func(s *ast.Symbol) (string, int) {
+		d := s.ValueDeclaration
+		if d == nil && len(s.Declarations) > 0 {
+			d = s.Declarations[0]
+		}
+		if d == nil {
+			return "", 0
+		}
+		return ast.GetSourceFileOfNode(d).FileName(), d.Pos()
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		fi, pi := pos(out[i])
+		fj, pj := pos(out[j])
+		if fi != fj {
+			return fi < fj
+		}
+		return pi < pj
+	})
+	return out
+}
+
 func sortedExports(exps []*ast.Symbol) []*ast.Symbol {
 	out := append([]*ast.Symbol(nil), exps...)
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

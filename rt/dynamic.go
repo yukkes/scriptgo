@@ -603,6 +603,24 @@ func CallDynamic(fn Value, args ...Value) Value {
 			a = ToNumber(args[0])
 		}
 		return f(a)
+	case func() float64:
+		return f()
+	case func() bool:
+		return f()
+	case func() string:
+		return f()
+	case func(Value) bool:
+		var a Value = Undefined
+		if len(args) > 0 {
+			a = args[0]
+		}
+		return f(a)
+	case func(float64) float64:
+		var a float64
+		if len(args) > 0 {
+			a = ToNumber(args[0])
+		}
+		return f(a)
 	}
 	if res, ok := callReflect(fn, args); ok {
 		return res
