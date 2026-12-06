@@ -28,10 +28,11 @@ type mapEntry struct {
 }
 
 type orderedMapCore struct {
-	index   map[any]int
-	entries []mapEntry
-	size    int
-	inline  [mapSmallCap]mapEntry
+	strIndex map[string]int // fast path when all keys are strings (98%+ of JS Maps)
+	index    map[any]int    // general key index when any non-string key is inserted
+	entries  []mapEntry
+	size     int
+	inline   [mapSmallCap]mapEntry
 }
 
 type mapCoreProvider interface {
@@ -64,25 +65,64 @@ func (c *orderedMapCore) findSmall(k Value) int {
 	return -1
 }
 
-func (c *orderedMapCore) promote() {
-	if c.index != nil {
+func (c *orderedMapCore) promote(allStrings bool) {
+	if c.strIndex != nil || c.index != nil {
 		return
 	}
 	n := len(c.entries)
-	idx := make(map[any]int, n+4)
 	es := make([]mapEntry, n, n+4)
 	copy(es, c.entries)
+	clear(c.inline[:])
+	c.entries = es
+	if allStrings {
+		for i := range es {
+			if es[i].k != deletedMapKey {
+				if _, ok := es[i].k.(string); !ok {
+					allStrings = false
+					break
+				}
+			}
+		}
+	}
+	if allStrings {
+		idx := make(map[string]int, n+4)
+		for i := range es {
+			if es[i].k != deletedMapKey {
+				idx[es[i].k.(string)] = i
+			}
+		}
+		c.strIndex = idx
+		return
+	}
+	idx := make(map[any]int, n+4)
 	for i := range es {
 		if es[i].k != deletedMapKey {
 			idx[mapKey(es[i].k)] = i
 		}
 	}
-	clear(c.inline[:])
-	c.entries = es
+	c.index = idx
+}
+
+func (c *orderedMapCore) promoteToAny() {
+	if c.index != nil {
+		return
+	}
+	idx := make(map[any]int, len(c.strIndex)+4)
+	for k, i := range c.strIndex {
+		idx[k] = i
+	}
+	c.strIndex = nil
 	c.index = idx
 }
 
 func (c *orderedMapCore) hasKey(k Value) bool {
+	if c.strIndex != nil {
+		if ks, ok := k.(string); ok {
+			_, found := c.strIndex[ks]
+			return found
+		}
+		return false
+	}
 	if c.index == nil {
 		return c.findSmall(k) >= 0
 	}
@@ -91,6 +131,14 @@ func (c *orderedMapCore) hasKey(k Value) bool {
 }
 
 func (c *orderedMapCore) getOK(k Value) (Value, bool) {
+	if c.strIndex != nil {
+		if ks, ok := k.(string); ok {
+			if i, found := c.strIndex[ks]; found {
+				return c.entries[i].v, true
+			}
+		}
+		return nil, false
+	}
 	if c.index == nil {
 		if i := c.findSmall(k); i >= 0 {
 			return c.entries[i].v, true
@@ -111,7 +159,19 @@ func (c *orderedMapCore) getValue(k Value) Value {
 }
 
 func (c *orderedMapCore) setKV(k Value, v Value) {
-	if c.index == nil {
+	if c.strIndex != nil {
+		if ks, ok := k.(string); ok {
+			if i, found := c.strIndex[ks]; found {
+				c.entries[i].v = v
+				return
+			}
+			c.strIndex[ks] = len(c.entries)
+			c.entries = append(c.entries, mapEntry{k: k, v: v})
+			c.size++
+			return
+		}
+		c.promoteToAny()
+	} else if c.index == nil {
 		if i := c.findSmall(k); i >= 0 {
 			c.entries[i].v = v
 			return
@@ -124,7 +184,15 @@ func (c *orderedMapCore) setKV(k Value, v Value) {
 			c.size++
 			return
 		}
-		c.promote()
+		_, isStr := k.(string)
+		c.promote(isStr)
+		if c.strIndex != nil {
+			ks := k.(string)
+			c.strIndex[ks] = len(c.entries)
+			c.entries = append(c.entries, mapEntry{k: k, v: v})
+			c.size++
+			return
+		}
 	}
 	mk := mapKey(k)
 	if i, ok := c.index[mk]; ok {
@@ -137,6 +205,21 @@ func (c *orderedMapCore) setKV(k Value, v Value) {
 }
 
 func (c *orderedMapCore) deleteKey(k Value) bool {
+	if c.strIndex != nil {
+		ks, ok := k.(string)
+		if !ok {
+			return false
+		}
+		i, found := c.strIndex[ks]
+		if !found {
+			return false
+		}
+		delete(c.strIndex, ks)
+		c.entries[i].k = deletedMapKey
+		c.entries[i].v = nil
+		c.size--
+		return true
+	}
 	if c.index == nil {
 		i := c.findSmall(k)
 		if i < 0 {

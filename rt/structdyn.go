@@ -294,9 +294,15 @@ func recordFromDynReflect(v Value, target reflect.Type) reflect.Value {
 	}
 	out := reflect.New(target.Elem())
 	core := out.Interface().(recordCoreProvider).recCore()
-	core.m = &orderedMapCore{index: map[any]int{}}
-	for _, k := range ObjectKeysAny(v) {
-		core.m.setKV(k, convertForField(GetProp(v, k), valType).Interface())
+	ks := ObjectKeysAny(v)
+	if len(ks) > 0 {
+		core.entries = make([]recEntry, 0, len(ks))
+		if len(ks) > recSmallCap {
+			core.index = make(map[string]int, len(ks))
+		}
+		for _, k := range ks {
+			core.setKV(k, convertForField(GetProp(v, k), valType).Interface())
+		}
 	}
 	switch v.(type) {
 	case float64, string, bool:

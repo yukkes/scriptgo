@@ -539,8 +539,74 @@ func TestSmallOrderedMapAndPromotion(t *testing.T) {
 		t.Fatalf("post-promote order mismatch: keys=%v vals=%v", gotKeys, gotVals)
 	}
 	m.Clear()
-	if m.Size() != 0 || m.index != nil || m.Has("a") {
+	if m.Size() != 0 || m.index != nil || m.strIndex != nil || m.Has("a") {
 		t.Fatalf("Clear did not reset to empty small state")
+	}
+
+	// String-only Map promotes to strIndex and can later promoteToAny on non-string key.
+	sm := NewMap[Value, float64]()
+	for i, k := range []string{"k1", "k2", "k3", "k4", "k5"} {
+		sm.Set(k, float64(i+1))
+	}
+	if sm.strIndex == nil || sm.index != nil {
+		t.Fatalf("expected strIndex promotion for string-only Map")
+	}
+	if sm.Get("k3") != 3 || !sm.Has("k5") || sm.Has(99.0) {
+		t.Fatalf("strIndex Map lookup mismatch")
+	}
+	if !sm.Delete("k2") || sm.Has("k2") || sm.Size() != 4 {
+		t.Fatalf("strIndex Map delete failed")
+	}
+	// Inserting non-string key promotes cleanly to index.
+	sm.Set(42.0, 42)
+	if sm.index == nil || sm.strIndex != nil || sm.Get("k5") != 5 || sm.Get(42.0) != 42 || sm.Has("k2") {
+		t.Fatalf("promoteToAny failed")
+	}
+}
+
+func TestRecordDedicatedCore(t *testing.T) {
+	r := NewRecord[float64](nil, nil)
+	r.Set("b", 2)
+	r.Set("", 0)
+	r.Set("10", 10)
+	r.Set("2", 20)
+	if r.index != nil {
+		t.Fatalf("expected small mode for 4 keys")
+	}
+	if !r.Has("") || r.Get("") != 0 || r.Elem("") != 0.0 || r.Elem("missing") != Undefined {
+		t.Fatalf("small Record lookup mismatch")
+	}
+	// Delete empty key in small mode
+	r.Delete("")
+	if r.Has("") {
+		t.Fatalf("expected empty key deleted in small mode")
+	}
+	// Promote past recSmallCap (6)
+	for i, k := range []string{"", "c", "d", "e", "f", "g"} {
+		r.Set(k, float64(i+100))
+	}
+	if r.index == nil {
+		t.Fatalf("expected Record promotion past recSmallCap")
+	}
+	// Delete and re-insert empty string key in map mode
+	r.Delete("")
+	if r.Has("") || r.Elem("") != Undefined {
+		t.Fatalf("expected empty key deleted in map mode")
+	}
+	r.Set("", 999)
+	if !r.Has("") || r.Get("") != 999 {
+		t.Fatalf("expected empty key re-inserted in map mode")
+	}
+	// Check JS property order: integer keys ascending ("2", "10"), then others in insertion order ("b", "c", "d", "e", "f", "g", "")
+	want := []string{"2", "10", "b", "c", "d", "e", "f", "g", ""}
+	got := r.Keys().Items
+	if len(got) != len(want) {
+		t.Fatalf("keys = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("keys[%d] = %q, want %q (all: %v)", i, got[i], want[i], got)
+		}
 	}
 }
 

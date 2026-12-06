@@ -65,7 +65,13 @@ func (o *Object) SymSet(s *Symbol, v Value) {
 // NewObject builds an object from alternating keys and values.
 func NewObject(kv ...Value) *Object {
 	o := &Object{}
-	o.keys = o.inK[:0]
+	nPairs := len(kv) / 2
+	if nPairs > objSmallCap {
+		o.props = make(map[string]Value, nPairs)
+		o.keys = make([]string, 0, nPairs)
+	} else {
+		o.keys = o.inK[:0]
+	}
 	for i := 0; i+1 < len(kv); i += 2 {
 		if k, ok := kv[i].(string); ok {
 			o.Put(k, kv[i+1])

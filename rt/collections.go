@@ -807,7 +807,11 @@ func (m *OrderedMap[K, V]) ValuesIter() *Iter[V] { return &Iter[V]{Items: m.Valu
 func (m *OrderedMap[K, V]) Clone() *OrderedMap[K, V] {
 	out := NewMap[K, V]()
 	if m.size > mapSmallCap {
-		out.index = make(map[any]int, m.size)
+		if m.strIndex != nil {
+			out.strIndex = make(map[string]int, m.size)
+		} else {
+			out.index = make(map[any]int, m.size)
+		}
 		out.entries = make([]mapEntry, 0, m.size)
 	}
 	for i := range m.entries {
