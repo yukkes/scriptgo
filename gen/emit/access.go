@@ -488,6 +488,11 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 		return expr{c: obj.c + ".AtValue(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: Dyn}
 	case hasPrefix(obj.t, "*rt.Array[") && e.inChain[n]:
 		// The end of an optional chain yields undefined past the array's end.
+		// Pointer elements read as nil there, which is undefined already:
+		// the chain goes on typed.
+		if el := obj.t[len("*rt.Array[") : len(obj.t)-1]; hasPrefix(el, "*") {
+			return expr{c: obj.c + ".At(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: el}
+		}
 		return expr{c: "rt.ArrayElem(" + obj.c + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: Dyn}
 	case hasPrefix(obj.t, "*rt.Array["):
 		el := obj.t[len("*rt.Array[") : len(obj.t)-1]

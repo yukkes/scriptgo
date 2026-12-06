@@ -839,6 +839,11 @@ func (e *Emitter) maybeMissing(n *ast.Node) expr {
 		obj := e.expr(x.Expression())
 		arg := x.AsElementAccessExpression().ArgumentExpression
 		if hasPrefix(obj.t, "*rt.Array[") {
+			if el := obj.t[len("*rt.Array[") : len(obj.t)-1]; hasPrefix(el, "*") {
+				// Pointer elements read as nil past the end: undefined
+				// already, and the value keeps its type.
+				return expr{c: obj.c + ".At(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: el}
+			}
 			return expr{c: "rt.ArrayElem(" + obj.c + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: Dyn}
 		}
 		if obj.t == "string" {
