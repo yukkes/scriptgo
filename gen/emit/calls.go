@@ -1493,7 +1493,9 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 		}
 		pd := decl.AsParameterDeclaration()
 		t := e.m.goType(e.c.GetTypeOfSymbol(param))
-		if it, ok := inst[i]; ok {
+		if e.isReadonlyArrayParam(decl) {
+			t = ReadonlyArrayType
+		} else if it, ok := inst[i]; ok {
 			t = it
 		} else if gt, ok := e.goGenericParamFixed(decl); ok && pd.DotDotDotToken == nil {
 			// A Go generic callee's parameter whose Go type does not use its

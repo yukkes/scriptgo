@@ -11,8 +11,10 @@ import (
 
 func hasPrefix(s, p string) bool { return strings.HasPrefix(s, p) }
 
+const ReadonlyArrayType = "rt.ReadonlyArray"
+
 func nilable(t string) bool {
-	return hasPrefix(t, "*") || hasPrefix(t, "func(") || isClassInterface(t)
+	return hasPrefix(t, "*") || hasPrefix(t, "func(") || isClassInterface(t) || t == ReadonlyArrayType
 }
 
 // isClassInterface reports whether t is the interface of a class in a
@@ -241,6 +243,30 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 	}
 	if fromSt, toSt := e.plan.structOf(x.t), e.plan.structOf(want); fromSt != nil && toSt != nil {
 		return e.plan.structConv(fromSt, toSt) + "(" + x.c + ")"
+	}
+	if want == ReadonlyArrayType {
+		if x.t == ReadonlyArrayType {
+			return x.c
+		}
+		if x.c == "nil" || isUndefinedLiteral(n) {
+			return "nil"
+		}
+		if hasPrefix(x.t, "*rt.Array[") {
+			return "rt.AsReadonlyArray(" + x.c + ")"
+		}
+		if x.t == Dyn {
+			return "rt.ReadonlyArrayFromDyn(" + x.c + ")"
+		}
+		return "rt.ReadonlyArrayFromDyn(" + e.coerce(x, Dyn, n) + ")"
+	}
+	if x.t == ReadonlyArrayType {
+		if want == "bool" {
+			return e.truthy(x, n)
+		}
+		if want == Dyn {
+			return x.c
+		}
+		return e.coerce(expr{c: "rt.Value(" + x.c + ")", t: Dyn}, want, n)
 	}
 	if hasPrefix(x.t, "*rt.Array[") && hasPrefix(want, "*rt.Array[") {
 		fromEl := x.t[len("*rt.Array[") : len(x.t)-1]

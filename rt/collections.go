@@ -7,6 +7,36 @@ import (
 	"unsafe"
 )
 
+// ReadonlyArray is a zero-copy read-only view over any *Array[T].
+type ReadonlyArray interface {
+	Length() float64
+	AtValue(i float64) Value
+}
+
+// AsReadonlyArray wraps a typed *Array[T] as a ReadonlyArray, returning a true
+// nil interface when a == nil so callers can test `arr != nil` directly.
+func AsReadonlyArray[T any](a *Array[T]) ReadonlyArray {
+	if a == nil {
+		return nil
+	}
+	return a
+}
+
+// ReadonlyArrayFromDyn converts a dynamic Value to a ReadonlyArray without
+// copying when v is already any *Array[T].
+func ReadonlyArrayFromDyn(v Value) ReadonlyArray {
+	if v == nil || v == Undefined || v == Null || isNilPointer(v) {
+		return nil
+	}
+	if ra, ok := v.(ReadonlyArray); ok {
+		return ra
+	}
+	if vals, ok := asArrayValues(v); ok {
+		return &Array[Value]{Items: vals}
+	}
+	return &Array[Value]{Items: []Value{v}}
+}
+
 // Array is a JavaScript array of T. Arrays are reference values, so generated
 // code always holds *Array[T].
 type Array[T any] struct {
@@ -77,6 +107,15 @@ func (a *Array[T]) At(i float64) T {
 	if float64(n) != i || n < 0 || n >= len(a.Items) {
 		var zero T
 		return zero
+	}
+	return a.Items[n]
+}
+
+// AtValue reads a[i] as a dynamic Value, returning Undefined out of range.
+func (a *Array[T]) AtValue(i float64) Value {
+	n := int(i)
+	if float64(n) != i || n < 0 || n >= len(a.Items) {
+		return Undefined
 	}
 	return a.Items[n]
 }

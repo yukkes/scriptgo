@@ -453,6 +453,9 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		if (ast.IsVariableDeclaration(d) || ast.IsParameterDeclaration(d) || ast.IsBindingElement(d)) && ast.IsIdentifier(d.Name()) {
 			// The Go variable keeps its declared type; narrowing does not change it.
 			declT := e.m.goType(e.c.GetTypeAtLocation(d.Name()))
+			if ast.IsParameterDeclaration(d) && e.isReadonlyArrayParam(d) {
+				declT = ReadonlyArrayType
+			}
 			if ov, ok := e.paramTypeOverride[d]; ok {
 				declT = ov
 			}
@@ -492,10 +495,20 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 		}
 		if ast.IsFunctionDeclaration(d) {
 			t = e.m.goType(e.c.GetTypeOfSymbolAtLocation(s, n))
-			if impl := overloadImpl(s); impl != nil && !e.topLevel[s] &&
-				!(n.Parent != nil && ast.IsCallExpression(n.Parent) && ast.SkipParentheses(n.Parent.Expression()) == n) {
+			isCallTarget := n.Parent != nil && ast.IsCallExpression(n.Parent) && ast.SkipParentheses(n.Parent.Expression()) == n
+			if impl := overloadImpl(s); impl != nil && !e.topLevel[s] && !isCallTarget {
 				// An overloaded local function is a Go variable of its
 				// implementation's signature, not of its first overload's.
+				savedErase := e.m.eraseTypeParams
+				if len(impl.TypeParameters()) > 0 {
+					e.m.eraseTypeParams = true
+				}
+				sig := e.signature(impl)
+				e.m.eraseTypeParams = savedErase
+				if strings.HasPrefix(t, "func(") {
+					t = "func(" + strings.Join(sig.types, ", ") + ")" + retSuffix(sig.ret)
+				}
+			} else if impl := e.implOrDecl(d); impl != nil && !isCallTarget && e.hasReadonlyArrayParam(impl) {
 				savedErase := e.m.eraseTypeParams
 				if len(impl.TypeParameters()) > 0 {
 					e.m.eraseTypeParams = true

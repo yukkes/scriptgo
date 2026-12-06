@@ -299,7 +299,7 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	case name == "length" && hasPrefix(obj.t, "func("):
 		// A function's length: its declared parameter count.
 		return expr{c: "rt.FuncLength(" + obj.c + ")", t: "float64"}
-	case name == "length" && hasPrefix(obj.t, "*rt.Array["):
+	case name == "length" && (hasPrefix(obj.t, "*rt.Array[") || obj.t == ReadonlyArrayType):
 		return expr{c: obj.c + ".Length()", t: "float64"}
 	case name == "size" && (hasPrefix(obj.t, "*rt.OrderedMap[") || hasPrefix(obj.t, "*rt.OrderedSet[")):
 		return expr{c: obj.c + ".Size()", t: "float64"}
@@ -484,6 +484,8 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 	switch {
 	case obj.t == "*rt.Bytes" || obj.t == "*rt.Float32Array" || obj.t == "*rt.Int32Array" || obj.t == "*rt.Uint16Array":
 		return expr{c: obj.c + ".At(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: "float64"}
+	case obj.t == ReadonlyArrayType:
+		return expr{c: obj.c + ".AtValue(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: Dyn}
 	case hasPrefix(obj.t, "*rt.Array[") && e.inChain[n]:
 		// The end of an optional chain yields undefined past the array's end.
 		return expr{c: "rt.ArrayElem(" + obj.c + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: Dyn}
