@@ -1523,7 +1523,19 @@ func (e *Emitter) assignment(x *ast.Node) string {
 			// properties too: new builds it from no properties.
 			if f, ok := st.fieldMap[name]; ok && (f.optional || ctorThis) && isPlainRef(obj) {
 				if ox := e.expr(obj); ox.t == "*"+st.name {
-					touch = "rt.KeyTouch(" + ox.c + ", " + strconv.Quote(name) + "); "
+					if st.src == nil && !strings.Contains(st.name, ".") {
+						if st.keyTouchConst == nil {
+							st.keyTouchConst = map[string]string{}
+						}
+						cName, ok := st.keyTouchConst[name]
+						if !ok {
+							cName = "xk_" + localIdent(st.name) + "_" + f.goName
+							st.keyTouchConst[name] = cName
+						}
+						touch = "rt.KeyTouchAt(" + ox.c + ", " + cName + "); "
+					} else {
+						touch = "rt.KeyTouch(" + ox.c + ", " + strconv.Quote(name) + "); "
+					}
 				}
 			}
 		}

@@ -20,32 +20,35 @@ import (
 
 type keyEdge struct {
 	name string
+	idx  int // declared field index, or -1 for undeclared property
 	next *Keys
 }
 
 // Keys is an immutable property order. Objects share one Keys until one of
 // them adds a property, which transitions along the FieldOrder's shared trie.
 type Keys struct {
-	names    []string
-	fresh    bool                      // the object is being constructed (KeyFresh): names grows in place
-	complete bool                      // names lists every own property of the object
-	decl     *FieldOrder               // owning FieldOrder for shared trie nodes (nil if unshared)
-	edges    atomic.Pointer[[]keyEdge] // lock-free child transitions by appended property name
+	names       []string
+	fresh       bool                      // the object is being constructed (KeyFresh): names grows in place
+	complete    bool                      // names lists every own property of the object
+	decl        *FieldOrder               // owning FieldOrder for shared trie nodes (nil if unshared)
+	presentMask [4]uint64                 // bit i set when declared field i (<256) is in names (shared trie nodes)
+	edges       atomic.Pointer[[]keyEdge] // lock-free child transitions by appended property name
 }
 
 // FieldOrder is the field order of a struct type. Generated code declares
 // it as static data (Names separated by NUL) and it is indexed on first use.
 type FieldOrder struct {
-	Names     string
-	Opts      string // '1' at index i when declared field i is optional ('2': an rt.Value field whose undefined is present); "" if none
-	once      sync.Once
-	names     []string
-	index     map[string]int
-	numReq    int                       // count of non-hidden required declared fields
-	pres      atomic.Pointer[presTable] // field presence by offset (fieldpresence.go)
-	trieMu    sync.Mutex
-	trieRoot  Keys
-	trieNodes int
+	Names      string
+	Opts       string // '1' at index i when declared field i is optional ('2': an rt.Value field whose undefined is present); "" if none
+	once       sync.Once
+	names      []string
+	index      map[string]int
+	numReq     int                       // count of non-hidden required declared fields
+	lastReqIdx int                       // highest index of a non-hidden required field, or -1
+	pres       atomic.Pointer[presTable] // field presence by offset (fieldpresence.go)
+	trieMu     sync.Mutex
+	trieRoot   Keys
+	trieNodes  int
 }
 
 const (
@@ -65,10 +68,12 @@ func (f *FieldOrder) init() *FieldOrder {
 			f.names = strings.Split(f.Names, "\x00")
 		}
 		f.index = make(map[string]int, len(f.names))
+		f.lastReqIdx = -1
 		for i, n := range f.names {
 			f.index[n] = i
 			if !strings.HasPrefix(n, "\xfe") && !f.optional(i) {
 				f.numReq++
+				f.lastReqIdx = i
 			}
 		}
 		f.trieRoot.decl = f
@@ -99,6 +104,19 @@ func (k *Keys) step(name string) *Keys {
 	}
 	for _, e := range *ep {
 		if e.name == name {
+			return e.next
+		}
+	}
+	return nil
+}
+
+func (k *Keys) stepIdx(idx int) *Keys {
+	ep := k.edges.Load()
+	if ep == nil {
+		return nil
+	}
+	for _, e := range *ep {
+		if e.idx == idx {
 			return e.next
 		}
 	}
@@ -162,11 +180,18 @@ func (f *FieldOrder) addEdge(parent *Keys, name string) *Keys {
 	if len(oldEdges) >= keyTrieMaxEdges || f.trieNodes >= keyTrieMaxNodes {
 		return &Keys{names: names, complete: parent.complete}
 	}
-	child := &Keys{names: names, complete: parent.complete, decl: f}
+	child := &Keys{names: names, complete: parent.complete, decl: f, presentMask: parent.presentMask}
+	idx := -1
+	if di, ok := f.index[name]; ok {
+		idx = di
+		if di < 256 {
+			child.presentMask[di>>6] |= 1 << (uint(di) & 63)
+		}
+	}
 	f.trieNodes++
 	newEdges := make([]keyEdge, len(oldEdges)+1)
 	copy(newEdges, oldEdges)
-	newEdges[len(oldEdges)] = keyEdge{name: name, next: child}
+	newEdges[len(oldEdges)] = keyEdge{name: name, idx: idx, next: child}
 	parent.edges.Store(&newEdges)
 	return child
 }
@@ -176,6 +201,10 @@ func (f *FieldOrder) internKeys(names []string, complete bool) *Keys {
 	if isFieldOrder(names, f) {
 		return nil
 	}
+	return f.internKeysUnordered(names, complete)
+}
+
+func (f *FieldOrder) internKeysUnordered(names []string, complete bool) *Keys {
 	if !complete || len(names) > keyTrieMaxDepth {
 		return &Keys{names: append([]string(nil), names...), complete: complete}
 	}
@@ -226,6 +255,37 @@ func restHasDefined(rest *Object) bool {
 	return false
 }
 
+// KeyTouchAt is KeyTouch when the caller knows the declared field index in
+// s's FieldOrder, avoiding string map lookup on every assignment.
+//
+//go:noinline
+func KeyTouchAt(s Ordered, idx int) {
+	keys, decl := s.XKeys()
+	if k := *keys; k != nil {
+		if k.decl == decl {
+			if idx >= 0 && idx < 256 {
+				if (k.presentMask[idx>>6] & (1 << (uint(idx) & 63))) != 0 {
+					return
+				}
+			} else if k.has(decl.names[idx]) {
+				return
+			}
+			if k.complete {
+				if next := k.stepIdx(idx); next != nil {
+					*keys = next
+					return
+				}
+				*keys = decl.addEdge(k, decl.names[idx])
+				return
+			}
+		}
+		decl.init()
+		keyTouchWithKeys(keys, decl, s, k, decl.names[idx])
+		return
+	}
+	keyTouchNilAt(keys, decl, s, idx)
+}
+
 // KeyTouch is called before property name of s is assigned: a property the
 // object does not have yet goes after all those it has.
 //
@@ -233,91 +293,108 @@ func restHasDefined(rest *Object) bool {
 func KeyTouch(s Ordered, name string) {
 	keys, decl := s.XKeys()
 	if k := *keys; k != nil {
-		if k.has(name) {
-			return
-		}
-		if k.fresh {
-			k.names = append(k.names, name)
-			return
-		}
-		if k.complete {
-			if k.decl == decl {
-				if next := k.step(name); next != nil {
-					*keys = next
-					return
-				}
-				*keys = decl.addEdge(k, name)
+		keyTouchWithKeys(keys, decl, s, k, name)
+		return
+	}
+	decl.init()
+	idx, declared := decl.index[name]
+	if !declared {
+		// Undeclared properties live in X_rest after all declared fields.
+		return
+	}
+	keyTouchNilAt(keys, decl, s, idx)
+}
+
+func keyTouchWithKeys(keys **Keys, decl *FieldOrder, s Ordered, k *Keys, name string) {
+	if k.has(name) {
+		return
+	}
+	if k.fresh {
+		k.names = append(k.names, name)
+		return
+	}
+	if k.complete {
+		if k.decl == decl {
+			if next := k.step(name); next != nil {
+				*keys = next
 				return
 			}
-			var buf [64]string
-			names := append(append(buf[:0], k.names...), name)
-			*keys = decl.internKeys(names, true)
+			*keys = decl.addEdge(k, name)
 			return
 		}
-	} else {
-		// Fast single-pass path when *keys == nil (object currently in field order).
+		var buf [64]string
+		names := append(append(buf[:0], k.names...), name)
+		*keys = decl.internKeys(names, true)
+		return
+	}
+	var buf [64]string
+	present := presentNamesInto(s, buf[:0])
+	for _, p := range present {
+		if p == name {
+			return
+		}
+	}
+	*keys = decl.internKeys(append(present, name), true)
+}
+
+func keyTouchNilAt(keys **Keys, decl *FieldOrder, s Ordered, idx int) {
+	pt, base := decl.fastPres(s)
+	if pt == nil {
 		decl.init()
-		idx, declared := decl.index[name]
-		if !declared {
-			// Undeclared properties live in X_rest after all declared fields.
+		if _, isIns := s.(Inspectable); !isIns {
+			rv := reflect.ValueOf(s)
+			if rv.IsValid() && rv.Kind() == reflect.Pointer && !rv.IsNil() {
+				tab := (*ifaceHeader)(unsafe.Pointer(&s)).tab
+				pt = presenceTable(decl, rv.Elem().Type(), tab)
+				base = rv.UnsafePointer()
+			}
+		}
+	}
+	if pt != nil {
+		if pt.present(base, s, decl, idx) {
+			runtime.KeepAlive(s)
 			return
 		}
-		pt, base := decl.fastPres(s)
-		if pt == nil {
-			if _, isIns := s.(Inspectable); !isIns {
-				rv := reflect.ValueOf(s)
-				if rv.IsValid() && rv.Kind() == reflect.Pointer && !rv.IsNil() {
-					tab := (*ifaceHeader)(unsafe.Pointer(&s)).tab
-					pt = presenceTable(decl, rv.Elem().Type(), tab)
-					base = rv.UnsafePointer()
-				}
+		n := len(decl.names)
+		firstAfter := -1
+		if idx < decl.lastReqIdx {
+			// A required declared field exists after idx, so this assignment
+			// is guaranteed to break field order; skip scanning for firstAfter.
+			firstAfter = idx + 1
+		} else {
+			firstAfter = pt.firstPresentAfter(base, s, decl, idx+1)
+		}
+		rest := pt.rest(base)
+		if firstAfter < 0 && !restHasDefined(rest) {
+			runtime.KeepAlive(s)
+			return
+		}
+		var buf [64]string
+		ks := buf[:0]
+		for i := 0; i < idx; i++ {
+			if pt.present(base, s, decl, i) {
+				ks = append(ks, decl.names[i])
 			}
 		}
-		if pt != nil {
-			if pt.present(base, s, decl, idx) {
-				runtime.KeepAlive(s)
-				return
-			}
-			n := len(decl.names)
-			firstAfter := -1
-			for i := idx + 1; i < n; i++ {
-				if pt.present(base, s, decl, i) {
-					firstAfter = i
-					break
-				}
-			}
-			rest := pt.rest(base)
-			if firstAfter < 0 && !restHasDefined(rest) {
-				runtime.KeepAlive(s)
-				return
-			}
-			var buf [64]string
-			ks := buf[:0]
-			for i := 0; i < idx; i++ {
+		if firstAfter >= 0 {
+			for i := firstAfter; i < n; i++ {
 				if pt.present(base, s, decl, i) {
 					ks = append(ks, decl.names[i])
 				}
 			}
-			if firstAfter >= 0 {
-				ks = append(ks, decl.names[firstAfter])
-				for i := firstAfter + 1; i < n; i++ {
-					if pt.present(base, s, decl, i) {
-						ks = append(ks, decl.names[i])
-					}
-				}
-			}
-			runtime.KeepAlive(s)
-			if rest != nil {
-				for _, rk := range rest.keys {
-					if rest.Get(rk) != Undefined {
-						ks = append(ks, rk)
-					}
-				}
-			}
-			*keys = decl.internKeys(append(ks, name), true)
-			return
 		}
+		runtime.KeepAlive(s)
+		if rest != nil {
+			for _, rk := range rest.keys {
+				if rest.Get(rk) != Undefined {
+					ks = append(ks, rk)
+				}
+			}
+		}
+		*keys = decl.internKeysUnordered(append(ks, decl.names[idx]), true)
+		return
 	}
+	name := decl.names[idx]
 	var buf [64]string
 	present := presentNamesInto(s, buf[:0])
 	for _, p := range present {

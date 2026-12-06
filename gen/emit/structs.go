@@ -42,6 +42,8 @@ type structInfo struct {
 	// src is the owner package's struct when this is another workspace
 	// package's struct seen from here (foreignStruct): its field order.
 	src *structInfo
+	// keyTouchConst maps TS field name -> Go const name for rt.KeyTouchAt.
+	keyTouchConst map[string]string
 }
 
 // finalFields is the field layout the struct is declared with, once all code
@@ -835,6 +837,15 @@ func (p *Plan) EmitTypesFile() string {
 			b.WriteString(fmt.Sprintf("var %s = rt.FieldOrder{Names: %s}\n\n", orderVar, strconv.Quote(strings.Join(names, "\x00"))))
 		}
 		b.WriteString(fmt.Sprintf("func (s *%s) XKeys() (**rt.Keys, *rt.FieldOrder) { return &s.X_keys, &%s }\n\n", st.name, orderVar))
+		if len(st.keyTouchConst) > 0 {
+			b.WriteString("const (\n")
+			for i, f := range st.fields {
+				if cName, ok := st.keyTouchConst[f.tsName]; ok {
+					b.WriteString(fmt.Sprintf("\t%s = %d\n", cName, i))
+				}
+			}
+			b.WriteString(")\n\n")
+		}
 
 		// Union interface markers if this struct is a variant of any union.
 		emittedTags := map[string]bool{}

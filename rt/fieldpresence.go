@@ -14,11 +14,8 @@ const (
 	presAlways  uint8 = iota // a required field: always an own property
 	presNever                // a hidden field ("\xfe" name)
 	presOptOk                // rt.Opt[T]: its Ok flag
-	presWord                 // pointer, map, func, chan: non-nil
-	presSlice                // slice: non-nil data
+	presWord                 // pointer, map, func, chan, slice, non-Value iface, or presValueSet: first word != 0
 	presValue                // rt.Value: not nil nor undefined
-	presValueSet             // rt.Value whose undefined is present: not nil
-	presIface                // other interface: non-nil
 	presReflect              // anything else: ask reflect
 )
 
@@ -73,18 +70,16 @@ func presenceTable(decl *FieldOrder, st reflect.Type, tab uintptr) *presTable {
 			pf.kind = presNever
 		case !decl.optional(i):
 		case f.Type == valueType && decl.Opts[i] == '2':
-			pf.kind = presValueSet
+			pf.kind = presWord
 		case f.Type.Kind() == reflect.Struct && f.Type.PkgPath() == "scriptgo/rt" && strings.HasPrefix(f.Type.Name(), "Opt[") && f.Type.NumField() >= 2 && f.Type.Field(1).Type.Kind() == reflect.Bool:
 			pf.kind = presOptOk
 			pf.off += f.Type.Field(1).Offset
-		case f.Type.Kind() == reflect.Pointer || f.Type.Kind() == reflect.Map || f.Type.Kind() == reflect.Func || f.Type.Kind() == reflect.Chan || f.Type.Kind() == reflect.UnsafePointer:
+		case f.Type.Kind() == reflect.Pointer || f.Type.Kind() == reflect.Map || f.Type.Kind() == reflect.Func || f.Type.Kind() == reflect.Chan || f.Type.Kind() == reflect.UnsafePointer || f.Type.Kind() == reflect.Slice:
 			pf.kind = presWord
-		case f.Type.Kind() == reflect.Slice:
-			pf.kind = presSlice
 		case f.Type == valueType:
 			pf.kind = presValue
 		case f.Type.Kind() == reflect.Interface:
-			pf.kind = presIface
+			pf.kind = presWord
 		case f.Type.Kind() == reflect.Struct:
 			pf.kind = presReflect
 		}
@@ -114,17 +109,17 @@ func (pt *presTable) present(base unsafe.Pointer, s Ordered, decl *FieldOrder, i
 	pf := pt.fields[i]
 	p := unsafe.Add(base, pf.off)
 	switch pf.kind {
-	case presAlways:
-		return true
-	case presNever:
-		return false
-	case presOptOk:
-		return *(*bool)(p)
-	case presWord, presSlice, presIface, presValueSet:
+	case presWord:
 		// First word is the pointer, slice data pointer, or interface tab/type:
 		// zero iff nil. Reading as uintptr avoids interpreting an iface tab as
 		// an eface type or scanning a non-heap pointer.
 		return *(*uintptr)(p) != 0
+	case presOptOk:
+		return *(*bool)(p)
+	case presAlways:
+		return true
+	case presNever:
+		return false
 	case presValue:
 		if *(*uintptr)(p) == 0 {
 			return false
@@ -133,4 +128,38 @@ func (pt *presTable) present(base unsafe.Pointer, s Ordered, decl *FieldOrder, i
 		return v != Undefined && !isUndefined(v)
 	}
 	return fieldPresent(reflect.ValueOf(s).Elem(), decl, i)
+}
+
+// firstPresentAfter returns the lowest index >= start that is present, or -1.
+func (pt *presTable) firstPresentAfter(base unsafe.Pointer, s Ordered, decl *FieldOrder, start int) int {
+	fields := pt.fields
+	for i := start; i < len(fields); i++ {
+		pf := fields[i]
+		switch pf.kind {
+		case presWord:
+			if *(*uintptr)(unsafe.Add(base, pf.off)) != 0 {
+				return i
+			}
+		case presOptOk:
+			if *(*bool)(unsafe.Add(base, pf.off)) {
+				return i
+			}
+		case presAlways:
+			return i
+		case presNever:
+		case presValue:
+			p := unsafe.Add(base, pf.off)
+			if *(*uintptr)(p) != 0 {
+				v := *(*Value)(p)
+				if v != Undefined && !isUndefined(v) {
+					return i
+				}
+			}
+		default:
+			if fieldPresent(reflect.ValueOf(s).Elem(), decl, i) {
+				return i
+			}
+		}
+	}
+	return -1
 }
