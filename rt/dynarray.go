@@ -158,7 +158,10 @@ func adoptArrayReflect(v Value, target reflect.Type) (reflect.Value, bool) {
 	}
 	items := IterValues(v)
 	// A view of an array of the target type is that array (array views).
-	for o := range viewAncestors(v, items) {
+	for o, step := viewOriginOf(v), 0; o != nil && step < 8; o, step = viewOriginOf(o), step+1 {
+		if !sameElements(o, nil, items) {
+			break
+		}
 		if reflect.TypeOf(o) == target {
 			expandoAdopt(v, o)
 			return reflect.ValueOf(o), true

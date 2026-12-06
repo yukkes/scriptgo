@@ -20,9 +20,18 @@ var arrayViews struct {
 
 type arrayViewPair struct{ view, origin Value }
 
+type arrayViewOrigin interface {
+	viewOrigin() Value
+	setViewOrigin(Value) bool
+	viewLen() int
+}
+
 // noteArrayView records view as a converted copy of the array origin.
 func noteArrayView(view, origin Value) {
 	if view == nil || origin == nil || isNilPointer(origin) {
+		return
+	}
+	if av, ok := view.(arrayViewOrigin); ok && av.setViewOrigin(origin) {
 		return
 	}
 	v := &arrayViews
@@ -45,51 +54,62 @@ func noteArrayView(view, origin Value) {
 // out again for its original: two holders would share one copy, and one's
 // writes would show in the other's but not in the original.
 func arrayViewOf[T any](src Value, vals []Value) (*Array[T], bool) {
-	for o := range viewAncestors(src, vals) {
+	o := viewOriginOf(src)
+	if o == nil {
+		return nil, false
+	}
+	if vals == nil {
+		var ok bool
+		if vals, ok = asArrayValues(src); !ok {
+			return nil, false
+		}
+	}
+	for range 8 {
+		if o == nil || !sameElements(o, nil, vals) {
+			return nil, false
+		}
 		if a, ok := o.(*Array[T]); ok && a != nil {
 			expandoAdopt(src, a)
 			return a, true
 		}
+		o = viewOriginOf(o)
 	}
 	return nil, false
-}
-
-// viewAncestors yields the arrays src is a view of, nearest first, as long
-// as each still holds src's elements.
-func viewAncestors(src Value, vals []Value) func(func(Value) bool) {
-	return func(yield func(Value) bool) {
-		if vals == nil {
-			var ok bool
-			if vals, ok = asArrayValues(src); !ok {
-				return
-			}
-		}
-		x := src
-		for range 8 {
-			o := viewOriginOf(x)
-			if o == nil || !sameElements(o, nil, vals) {
-				return
-			}
-			if !yield(o) {
-				return
-			}
-			x = o
-		}
-	}
 }
 
 // viewRoot is the array a is a view of through every view still holding
 // its elements, or a.
 func viewRoot(a Value) Value {
+	o := viewOriginOf(a)
+	if o == nil {
+		return a
+	}
+	vals, ok := asArrayValues(a)
+	if !ok {
+		return a
+	}
 	root := a
-	for o := range viewAncestors(a, nil) {
+	for range 8 {
+		if o == nil || !sameElements(o, nil, vals) {
+			break
+		}
 		root = o
+		o = viewOriginOf(o)
 	}
 	return root
 }
 
 // viewOriginOf is the array view was converted from, or nil.
 func viewOriginOf(view Value) Value {
+	if av, ok := view.(arrayViewOrigin); ok {
+		if o := av.viewOrigin(); o != nil {
+			return o
+		}
+		// Small arrays always store origin directly; only large arrays use the ring.
+		if av.viewLen() <= 64 {
+			return nil
+		}
+	}
 	v := &arrayViews
 	v.Lock()
 	defer v.Unlock()

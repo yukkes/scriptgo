@@ -12,6 +12,7 @@ import (
 type Array[T any] struct {
 	Items   []T
 	expando *Object
+	origin  Value // source array when this Array is a small converted view (len <= 64)
 }
 
 func (*Array[T]) isGoArray() {}
@@ -21,6 +22,28 @@ func (a *Array[T]) expandoSlot() **Object {
 		return nil
 	}
 	return &a.expando
+}
+
+func (a *Array[T]) viewOrigin() Value {
+	if a == nil {
+		return nil
+	}
+	return a.origin
+}
+
+func (a *Array[T]) setViewOrigin(v Value) bool {
+	if a == nil || len(a.Items) > 64 {
+		return false
+	}
+	a.origin = v
+	return true
+}
+
+func (a *Array[T]) viewLen() int {
+	if a == nil {
+		return 0
+	}
+	return len(a.Items)
 }
 
 // NewArray builds an array from its elements.
@@ -708,12 +731,37 @@ func ToValueArray[T any](a *Array[T]) *Array[Value] {
 	if a == nil {
 		return nil
 	}
-	vals := ToValues(a.Items)
-	if v, ok := arrayViewOf[Value](a, vals); ok {
-		return v
+	if a.origin != nil {
+		if v, ok := arrayViewOf[Value](a, nil); ok {
+			return v
+		}
+	} else if len(a.Items) > 64 {
+		if v, ok := arrayViewOf[Value](a, nil); ok {
+			return v
+		}
 	}
+	n := len(a.Items)
+	if n == 0 {
+		return &Array[Value]{expando: a.expando, origin: a}
+	}
+	if n == 1 {
+		var box struct {
+			arr  Array[Value]
+			elem [1]Value
+		}
+		box.elem[0] = a.Items[0]
+		box.arr.Items = box.elem[:]
+		box.arr.expando = a.expando
+		box.arr.origin = a
+		return &box.arr
+	}
+	vals := ToValues(a.Items)
 	out := &Array[Value]{Items: vals, expando: a.expando}
-	noteArrayView(out, a)
+	if n <= 64 {
+		out.origin = a
+	} else {
+		noteArrayView(out, a)
+	}
 	return out
 }
 

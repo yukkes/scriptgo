@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 )
 
 // A JavaScript object lists its properties in insertion order. A generated
@@ -208,10 +209,21 @@ func presentKeys(s Value) []string {
 		return names
 	}
 	if ord, ok := s.(Ordered); ok {
-		_, names, _ := structInspect(ord)
-		return names
+		return presentNamesInto(ord, nil)
 	}
 	return nil
+}
+
+func restHasDefined(rest *Object) bool {
+	if rest == nil || len(rest.keys) == 0 {
+		return false
+	}
+	for _, k := range rest.keys {
+		if rest.Get(k) != Undefined {
+			return true
+		}
+	}
+	return false
 }
 
 // KeyTouch is called before property name of s is assigned: a property the
@@ -242,9 +254,69 @@ func KeyTouch(s Ordered, name string) {
 			*keys = decl.internKeys(names, true)
 			return
 		}
-	}
-	if *keys == nil && keyTouchInOrder(s, decl, name) {
-		return
+	} else {
+		// Fast single-pass path when *keys == nil (object currently in field order).
+		decl.init()
+		idx, declared := decl.index[name]
+		if !declared {
+			// Undeclared properties live in X_rest after all declared fields.
+			return
+		}
+		pt, base := decl.fastPres(s)
+		if pt == nil {
+			if _, isIns := s.(Inspectable); !isIns {
+				rv := reflect.ValueOf(s)
+				if rv.IsValid() && rv.Kind() == reflect.Pointer && !rv.IsNil() {
+					tab := (*ifaceHeader)(unsafe.Pointer(&s)).tab
+					pt = presenceTable(decl, rv.Elem().Type(), tab)
+					base = rv.UnsafePointer()
+				}
+			}
+		}
+		if pt != nil {
+			if pt.present(base, s, decl, idx) {
+				runtime.KeepAlive(s)
+				return
+			}
+			n := len(decl.names)
+			firstAfter := -1
+			for i := idx + 1; i < n; i++ {
+				if pt.present(base, s, decl, i) {
+					firstAfter = i
+					break
+				}
+			}
+			rest := pt.rest(base)
+			if firstAfter < 0 && !restHasDefined(rest) {
+				runtime.KeepAlive(s)
+				return
+			}
+			var buf [64]string
+			ks := buf[:0]
+			for i := 0; i < idx; i++ {
+				if pt.present(base, s, decl, i) {
+					ks = append(ks, decl.names[i])
+				}
+			}
+			if firstAfter >= 0 {
+				ks = append(ks, decl.names[firstAfter])
+				for i := firstAfter + 1; i < n; i++ {
+					if pt.present(base, s, decl, i) {
+						ks = append(ks, decl.names[i])
+					}
+				}
+			}
+			runtime.KeepAlive(s)
+			if rest != nil {
+				for _, rk := range rest.keys {
+					if rest.Get(rk) != Undefined {
+						ks = append(ks, rk)
+					}
+				}
+			}
+			*keys = decl.internKeys(append(ks, name), true)
+			return
+		}
 	}
 	var buf [64]string
 	present := presentNamesInto(s, buf[:0])
@@ -258,24 +330,48 @@ func KeyTouch(s Ordered, name string) {
 
 // presentNamesInto appends the own property names of s in order to dst.
 func presentNamesInto(s Ordered, dst []string) []string {
-	if _, ok := s.(Inspectable); ok {
-		return append(dst, presentKeys(s)...)
+	keys, decl := s.XKeys()
+	decl.init()
+	pt, base := decl.fastPres(s)
+	if pt != nil {
+		ks := dst
+		for i := range len(decl.names) {
+			if pt.present(base, s, decl, i) {
+				ks = append(ks, decl.names[i])
+			}
+		}
+		rest := pt.rest(base)
+		runtime.KeepAlive(s)
+		if rest != nil {
+			for _, k := range rest.keys {
+				if rest.Get(k) != Undefined {
+					ks = append(ks, k)
+				}
+			}
+		}
+		if *keys == nil || len(ks) < 2 {
+			return ks
+		}
+		return orderNames(*keys, ks)
+	}
+	if ins, ok := s.(Inspectable); ok {
+		_, names, _ := ins.InspectFields()
+		return append(dst, names...)
 	}
 	rv := reflect.ValueOf(s)
 	if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {
-		return append(dst, presentKeys(s)...)
+		return dst
 	}
-	keys, decl := s.XKeys()
-	decl.init()
 	sv := rv.Elem()
 	n := len(decl.names)
 	ks := dst
-	pt := presenceTable(decl, sv.Type())
-	base := rv.UnsafePointer()
+	tab := (*ifaceHeader)(unsafe.Pointer(&s)).tab
+	pt = presenceTable(decl, sv.Type(), tab)
+	base = rv.UnsafePointer()
 	var rest *Object
 	if pt != nil {
 		for i := range n {
-			if pt.present(base, sv, decl, i) {
+			if pt.present(base, s, decl, i) {
 				ks = append(ks, decl.names[i])
 			}
 		}
@@ -330,56 +426,6 @@ func orderNamesMap(keys *Keys, ks []string) []string {
 	vs := make([]Value, len(ks))
 	out, _ := OrderKeys(keys, ks, vs)
 	return out
-}
-
-// keyTouchInOrder reports whether s, whose properties are in field order,
-// stays in field order with name added: name is present already, or no
-// property after name's position (declared fields, then undeclared ones) is
-// present. It reads presence only, without collecting values.
-func keyTouchInOrder(s Ordered, decl *FieldOrder, name string) bool {
-	if _, ok := s.(Inspectable); ok {
-		return false
-	}
-	rv := reflect.ValueOf(s)
-	if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {
-		return false
-	}
-	decl.init()
-	n := len(decl.names)
-	idx, declared := decl.index[name]
-	if !declared {
-		// An undeclared property goes into the rest object, after every
-		// declared field, in the rest object's own order.
-		return true
-	}
-	sv := rv.Elem()
-	pt := presenceTable(decl, sv.Type())
-	if pt != nil {
-		base := rv.UnsafePointer()
-		if pt.present(base, sv, decl, idx) {
-			runtime.KeepAlive(s)
-			return true
-		}
-		for i := idx + 1; i < n; i++ {
-			if pt.present(base, sv, decl, i) {
-				runtime.KeepAlive(s)
-				return false
-			}
-		}
-		rest := pt.rest(base)
-		runtime.KeepAlive(s)
-		return rest == nil || len(rest.keys) == 0
-	}
-	if fieldPresent(sv, decl, idx) {
-		return true
-	}
-	for i := idx + 1; i < n; i++ {
-		if fieldPresent(sv, decl, i) {
-			return false
-		}
-	}
-	rest, _ := sv.Field(n).Interface().(*Object)
-	return rest == nil || len(rest.keys) == 0
 }
 
 // fieldPresent reports whether declared field i of struct sv is an own
