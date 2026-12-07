@@ -1,6 +1,9 @@
 package rt
 
-import "reflect"
+import (
+	"iter"
+	"reflect"
+)
 
 type genStop struct{}
 
@@ -43,14 +46,16 @@ func (r *GenResult[T]) InspectFields() (string, []string, []Value) {
 	return "", []string{"value", "done"}, []Value{v, r.Done}
 }
 
-// Generator is a JavaScript synchronous Generator<T> run cooperatively on a
-// goroutine without splitting the generator function into a state machine.
+// Generator is a JavaScript synchronous Generator<T> run as a coroutine,
+// without splitting the generator function into a state machine.
 type Generator[T any] struct {
 	body    func(yield func(T))
 	started bool
 	done    bool
-	cmd     chan genCmd
-	res     chan genEvent[T]
+	// next and stop resume and end the body, run as a coroutine (iter.Pull):
+	// each yield switches to the caller and back without the scheduler.
+	next func() (T, bool)
+	stop func()
 	// src, when set, is another iterator this generator stands for (a Map's
 	// keys() typed as an IterableIterator): Next pulls from it directly.
 	src func() (Value, bool)
@@ -91,12 +96,6 @@ func generatorOf(v Value, target reflect.Type) (reflect.Value, bool) {
 	return g, true
 }
 
-type genEvent[T any] struct {
-	val    T
-	done   bool
-	thrown *Thrown
-}
-
 // NewGenerator constructs a lazy synchronous generator.
 func NewGenerator[T any](body func(yield func(T))) *Generator[T] {
 	return &Generator[T]{body: body}
@@ -104,36 +103,22 @@ func NewGenerator[T any](body func(yield func(T))) *Generator[T] {
 
 func (g *Generator[T]) start() {
 	g.started = true
-	g.cmd = make(chan genCmd)
-	g.res = make(chan genEvent[T])
-	go func() {
+	g.next, g.stop = iter.Pull(func(yield func(T) bool) {
 		defer func() {
 			if r := recover(); r != nil {
 				if _, ok := r.(genStop); ok {
-					g.res <- genEvent[T]{done: true}
-					return
-				}
-				if t, ok := r.(*Thrown); ok {
-					g.res <- genEvent[T]{done: true, thrown: t}
+					// Close ended the body at a yield (its finally blocks ran).
 					return
 				}
 				panic(r)
 			}
-			g.res <- genEvent[T]{done: true}
 		}()
-		c := <-g.cmd
-		if c == genCmdClose {
-			return
-		}
-		yield := func(v T) {
-			g.res <- genEvent[T]{val: v}
-			next := <-g.cmd
-			if next == genCmdClose {
+		g.body(func(v T) {
+			if !yield(v) {
 				panic(genStop{})
 			}
-		}
-		g.body(yield)
-	}()
+		})
+	})
 }
 
 // Next advances the generator to the next yield or return.
@@ -152,15 +137,15 @@ func (g *Generator[T]) Next() *GenResult[T] {
 	if !g.started {
 		g.start()
 	}
-	g.cmd <- genCmdNext
-	ev := <-g.res
-	if ev.done {
-		g.done = true
+	// A throw in the body reaches the caller from next: the generator is
+	// done then too.
+	g.done = true
+	v, ok := g.next()
+	if !ok {
+		return &GenResult[T]{Done: true}
 	}
-	if ev.thrown != nil {
-		panic(ev.thrown)
-	}
-	return &GenResult[T]{Value: ev.val, Done: ev.done}
+	g.done = false
+	return &GenResult[T]{Value: v}
 }
 
 // Close terminates an active generator early, running its finally blocks.
@@ -172,11 +157,7 @@ func (g *Generator[T]) Close() {
 	if !g.started || g.src != nil {
 		return
 	}
-	g.cmd <- genCmdClose
-	ev := <-g.res
-	if ev.thrown != nil {
-		panic(ev.thrown)
-	}
+	g.stop()
 }
 
 // ToArray drains the generator into a *Array[T] (for spread and Array.from).
