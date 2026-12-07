@@ -1625,9 +1625,9 @@ func (e *Emitter) variadicArgs(args []*ast.Node, el string, n *ast.Node) string 
 		src := e.expr(a.Expression())
 		switch {
 		case src.t == "*rt.Array["+el+"]":
-			return src.c + ".Items"
+			return src.c + ".Dense()"
 		case el == Dyn && hasPrefix(src.t, "*rt.Array["):
-			return "rt.ToValues(" + src.c + ".Items)"
+			return "rt.ToValues(" + src.c + ".Dense())"
 		case src.t == "*rt.OrderedSet["+el+"]":
 			return src.c + ".Values()"
 		case el == Dyn && hasPrefix(src.t, "*rt.OrderedSet["):

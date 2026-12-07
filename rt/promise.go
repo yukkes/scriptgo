@@ -400,7 +400,7 @@ func PromiseReject[T any](reason Value) *Promise[T] {
 // PromiseAll is Promise.all(promises).
 func PromiseAll[T any](ps *Array[*Promise[T]]) *Promise[*Array[T]] {
 	out := NewPromise[*Array[T]]()
-	n := len(ps.Items)
+	n := len(ps.Dense())
 	if n == 0 {
 		out.Resolve(NewArray[T]())
 		return out
@@ -432,7 +432,7 @@ func PromiseAll[T any](ps *Array[*Promise[T]]) *Promise[*Array[T]] {
 // PromiseRace is Promise.race(promises).
 func PromiseRace[T any](ps *Array[*Promise[T]]) *Promise[T] {
 	out := NewPromise[T]()
-	for _, p := range ps.Items {
+	for _, p := range ps.Dense() {
 		pr := p
 		pr.handled = true
 		pr.onSettled(func() {
@@ -452,7 +452,7 @@ func PromiseRace[T any](ps *Array[*Promise[T]]) *Promise[T] {
 // PromiseAllSettled is Promise.allSettled(promises).
 func PromiseAllSettled[T any](ps *Array[*Promise[T]]) *Promise[*Array[Value]] {
 	out := NewPromise[*Array[Value]]()
-	n := len(ps.Items)
+	n := len(ps.Dense())
 	if n == 0 {
 		out.Resolve(NewArray[Value]())
 		return out

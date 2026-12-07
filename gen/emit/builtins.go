@@ -1169,11 +1169,11 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 			}
 			return expr{c: arr + method + numArg(0) + ", true, " + numArg(1) + rest + ")", t: resT}, true
 		case "concat":
-			parts := []string{arr + ".Items"}
+			parts := []string{arr + ".Dense()"}
 			for _, a := range args {
 				ax := e.expr(a)
 				if ax.t == "*rt.Array["+elem+"]" {
-					parts = append(parts, ax.c+".Items")
+					parts = append(parts, ax.c+".Dense()")
 				} else {
 					parts = append(parts, "[]"+elem+"{"+e.coerce(ax, elem, a)+"}")
 				}

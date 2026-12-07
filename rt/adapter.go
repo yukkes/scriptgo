@@ -29,7 +29,7 @@ func ToSlice[T any](a *Array[T]) []T {
 	if a == nil {
 		return nil
 	}
-	return a.Items
+	return a.Dense()
 }
 
 // ArgAt is args[i], or undefined past the end: how a JS function sees a

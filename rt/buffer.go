@@ -60,6 +60,7 @@ func NewUint8Array(arg ...Value) *Bytes {
 		}
 		return &Bytes{Data: append([]byte(nil), x.Data[start:end]...)}
 	case *Array[float64]:
+		x.dense()
 		out := make([]byte, len(x.Items))
 		for i, v := range x.Items {
 			out[i] = byte(ToInt32(v))
@@ -88,6 +89,7 @@ func BufferFrom(src Value, encoding ...string) *Bytes {
 	case *Bytes:
 		return &Bytes{Data: append([]byte(nil), x.Data...), IsBuffer: true}
 	case *Array[float64]:
+		x.dense()
 		out := make([]byte, len(x.Items))
 		for i, v := range x.Items {
 			out[i] = byte(ToInt32(v))
@@ -173,7 +175,7 @@ func BufferAlloc(size float64, fill ...Value) *Bytes {
 // BufferConcat is Buffer.concat(list, totalLength?).
 func BufferConcat(list *Array[*Bytes], totalLength ...float64) *Bytes {
 	total := 0
-	for _, b := range list.Items {
+	for _, b := range list.Dense() {
 		if b != nil {
 			total += len(b.Data)
 		}
