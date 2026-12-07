@@ -64,6 +64,7 @@ type Plan struct {
 	familyMembers   map[*ast.Symbol][]*ast.Symbol // chain root -> the family's shared root (nil until built)
 	argcFns         map[*ast.Node]bool
 	localRenames    map[*ast.Node]string
+	localFuncEnvs   map[*ast.Node]string // see localFuncEnvName
 	topRefs         map[*ast.Node]map[string]bool
 	anonSeq         int
 	// typeNames are the names of the program's named types (anonname.go).

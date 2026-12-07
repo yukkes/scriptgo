@@ -382,3 +382,66 @@ function mergedLookup(syms: MergeSym[]) {
 	return viaCallback.concat(direct, [String(getMerged(undefined))]);
 }
 console.log("overload-local-direct", mergedLookup([{ name: "a" }, { name: "b", mergeId: 1 }]).join(","));
+
+// Values of a generic function type and of an overloaded function type are
+// held dynamically; calls through them assert the stored function's erased
+// (widest) signature, and still work when it is some other function.
+type Step = <T>(stack: T[], index: number, label: string, steps: Step[], log: string[]) => number;
+function stepDown<T>(stack: T[], index: number, label: string, steps: Step[], log: string[]): number {
+	log.push(label + ":" + String(stack[index]) + "/" + steps.length);
+	return index - 1;
+}
+function stepByTwo<T>(stack: T[], index: number, label: string, steps: Step[], log: string[]): number {
+	log.push(label + "!" + String(stack[index]));
+	return index - 2;
+}
+function runSteps(): string {
+	const steps: Step[] = [stepDown, stepByTwo, (_s, i, l, _sc, log) => { log.push("arrow-" + l); return i - 1; }];
+	const log: string[] = [];
+	const stack = ["a", "b", "c", "d", "e"];
+	let i = stack.length - 1;
+	let k = 0;
+	while (i >= 0) {
+		i = steps[k % steps.length](stack, i, "s" + k, steps, log);
+		k++;
+	}
+	return log.join(" ");
+}
+console.log("generic-fn-values", runSteps());
+
+interface Maker {
+	make(text: string): string;
+	make(text: string, times?: number, upper?: boolean): string;
+}
+function makeImpl(text: string, times?: number, upper?: boolean): string {
+	const s = text.repeat(times ?? 1);
+	return upper ? s.toUpperCase() : s;
+}
+function useMakers(): string {
+	const makers: Maker[] = [{ make: makeImpl }, { make: (t: string) => "[" + t + "]" }];
+	const out: string[] = [];
+	for (const m of makers) {
+		const make = m.make;
+		out.push(make("ab"), make("x", 3), make("y", 2, true));
+	}
+	return out.join(",");
+}
+console.log("overloaded-fn-values", useMakers());
+
+// Local functions of one block share a struct: each run of the block (each
+// loop iteration, each call) still gets its own functions and captures.
+function localFuncEnv(): string {
+	const made: (() => string)[] = [];
+	const same: boolean[] = [];
+	for (let i = 0; i < 3; i++) {
+		function isEven(n: number): boolean { return n === 0 ? true : isOdd(n - 1); }
+		function isOdd(n: number): boolean { return n === 0 ? false : isEven(n - 1); }
+		function show(): string { return i + (isEven(i) ? "e" : "o") + label(); }
+		function label(): string { return "#" + made.length; }
+		made.push(show);
+		same.push(made[made.length - 1] === show);
+	}
+	const shown = made.map(f => f());
+	return shown.join(",") + " " + same.join(",") + " " + String(made[0] === made[1]);
+}
+console.log("local-func-env", localFuncEnv());

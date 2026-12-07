@@ -672,3 +672,196 @@ func callFuncVoidFallback4[A1, A2, A3, A4 any](fn Value, nArgs int, a1 A1, a2 A2
 	}
 	CallDynamic(fn, buf[:nArgs]...)
 }
+
+// CallFunc5..7 and CallFuncVoid5..7: as CallFunc4, for longer signatures
+// (a value of a generic function type called with its type parameters
+// erased).
+
+func CallFunc5[A1, A2, A3, A4, A5, R any](fn Value, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5) R {
+	if f, ok := fn.(func(A1, A2, A3, A4, A5) R); ok && f != nil {
+		return f(a1, a2, a3, a4, a5)
+	}
+	return callFuncFallback5[A1, A2, A3, A4, A5, R](fn, nArgs, a1, a2, a3, a4, a5)
+}
+
+//go:noinline
+func callFuncFallback5[A1, A2, A3, A4, A5, R any](fn Value, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5) R {
+	var buf [5]Value
+	if nArgs >= 1 {
+		buf[0] = callArg(a1)
+	}
+	if nArgs >= 2 {
+		buf[1] = callArg(a2)
+	}
+	if nArgs >= 3 {
+		buf[2] = callArg(a3)
+	}
+	if nArgs >= 4 {
+		buf[3] = callArg(a4)
+	}
+	if nArgs >= 5 {
+		buf[4] = callArg(a5)
+	}
+	return fromCallResult[R](CallDynamic(fn, buf[:nArgs]...))
+}
+
+func CallFuncVoid5[A1, A2, A3, A4, A5 any](fn Value, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5) {
+	if f, ok := fn.(func(A1, A2, A3, A4, A5)); ok && f != nil {
+		f(a1, a2, a3, a4, a5)
+		return
+	}
+	callFuncVoidFallback5(fn, nArgs, a1, a2, a3, a4, a5)
+}
+
+//go:noinline
+func callFuncVoidFallback5[A1, A2, A3, A4, A5 any](fn Value, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5) {
+	var buf [5]Value
+	if nArgs >= 1 {
+		buf[0] = callArg(a1)
+	}
+	if nArgs >= 2 {
+		buf[1] = callArg(a2)
+	}
+	if nArgs >= 3 {
+		buf[2] = callArg(a3)
+	}
+	if nArgs >= 4 {
+		buf[3] = callArg(a4)
+	}
+	if nArgs >= 5 {
+		buf[4] = callArg(a5)
+	}
+	CallDynamic(fn, buf[:nArgs]...)
+}
+
+func CallFunc6[A1, A2, A3, A4, A5, A6, R any](fn Value, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5, a6 A6) R {
+	if f, ok := fn.(func(A1, A2, A3, A4, A5, A6) R); ok && f != nil {
+		return f(a1, a2, a3, a4, a5, a6)
+	}
+	return callFuncFallback6[A1, A2, A3, A4, A5, A6, R](fn, nArgs, a1, a2, a3, a4, a5, a6)
+}
+
+//go:noinline
+func callFuncFallback6[A1, A2, A3, A4, A5, A6, R any](fn Value, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5, a6 A6) R {
+	var buf [6]Value
+	if nArgs >= 1 {
+		buf[0] = callArg(a1)
+	}
+	if nArgs >= 2 {
+		buf[1] = callArg(a2)
+	}
+	if nArgs >= 3 {
+		buf[2] = callArg(a3)
+	}
+	if nArgs >= 4 {
+		buf[3] = callArg(a4)
+	}
+	if nArgs >= 5 {
+		buf[4] = callArg(a5)
+	}
+	if nArgs >= 6 {
+		buf[5] = callArg(a6)
+	}
+	return fromCallResult[R](CallDynamic(fn, buf[:nArgs]...))
+}
+
+func CallFuncVoid6[A1, A2, A3, A4, A5, A6 any](fn Value, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5, a6 A6) {
+	if f, ok := fn.(func(A1, A2, A3, A4, A5, A6)); ok && f != nil {
+		f(a1, a2, a3, a4, a5, a6)
+		return
+	}
+	callFuncVoidFallback6(fn, nArgs, a1, a2, a3, a4, a5, a6)
+}
+
+//go:noinline
+func callFuncVoidFallback6[A1, A2, A3, A4, A5, A6 any](fn Value, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5, a6 A6) {
+	var buf [6]Value
+	if nArgs >= 1 {
+		buf[0] = callArg(a1)
+	}
+	if nArgs >= 2 {
+		buf[1] = callArg(a2)
+	}
+	if nArgs >= 3 {
+		buf[2] = callArg(a3)
+	}
+	if nArgs >= 4 {
+		buf[3] = callArg(a4)
+	}
+	if nArgs >= 5 {
+		buf[4] = callArg(a5)
+	}
+	if nArgs >= 6 {
+		buf[5] = callArg(a6)
+	}
+	CallDynamic(fn, buf[:nArgs]...)
+}
+
+func CallFunc7[A1, A2, A3, A4, A5, A6, A7, R any](fn Value, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5, a6 A6, a7 A7) R {
+	if f, ok := fn.(func(A1, A2, A3, A4, A5, A6, A7) R); ok && f != nil {
+		return f(a1, a2, a3, a4, a5, a6, a7)
+	}
+	return callFuncFallback7[A1, A2, A3, A4, A5, A6, A7, R](fn, nArgs, a1, a2, a3, a4, a5, a6, a7)
+}
+
+//go:noinline
+func callFuncFallback7[A1, A2, A3, A4, A5, A6, A7, R any](fn Value, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5, a6 A6, a7 A7) R {
+	var buf [7]Value
+	if nArgs >= 1 {
+		buf[0] = callArg(a1)
+	}
+	if nArgs >= 2 {
+		buf[1] = callArg(a2)
+	}
+	if nArgs >= 3 {
+		buf[2] = callArg(a3)
+	}
+	if nArgs >= 4 {
+		buf[3] = callArg(a4)
+	}
+	if nArgs >= 5 {
+		buf[4] = callArg(a5)
+	}
+	if nArgs >= 6 {
+		buf[5] = callArg(a6)
+	}
+	if nArgs >= 7 {
+		buf[6] = callArg(a7)
+	}
+	return fromCallResult[R](CallDynamic(fn, buf[:nArgs]...))
+}
+
+func CallFuncVoid7[A1, A2, A3, A4, A5, A6, A7 any](fn Value, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5, a6 A6, a7 A7) {
+	if f, ok := fn.(func(A1, A2, A3, A4, A5, A6, A7)); ok && f != nil {
+		f(a1, a2, a3, a4, a5, a6, a7)
+		return
+	}
+	callFuncVoidFallback7(fn, nArgs, a1, a2, a3, a4, a5, a6, a7)
+}
+
+//go:noinline
+func callFuncVoidFallback7[A1, A2, A3, A4, A5, A6, A7 any](fn Value, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5, a6 A6, a7 A7) {
+	var buf [7]Value
+	if nArgs >= 1 {
+		buf[0] = callArg(a1)
+	}
+	if nArgs >= 2 {
+		buf[1] = callArg(a2)
+	}
+	if nArgs >= 3 {
+		buf[2] = callArg(a3)
+	}
+	if nArgs >= 4 {
+		buf[3] = callArg(a4)
+	}
+	if nArgs >= 5 {
+		buf[4] = callArg(a5)
+	}
+	if nArgs >= 6 {
+		buf[5] = callArg(a6)
+	}
+	if nArgs >= 7 {
+		buf[6] = callArg(a7)
+	}
+	CallDynamic(fn, buf[:nArgs]...)
+}
