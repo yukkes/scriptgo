@@ -839,6 +839,9 @@ func (e *Emitter) call(n *ast.Node) expr {
 		}
 		target := e.expr(callee)
 		if target.t == Dyn && !e.calleeIsFunctionDecl(callee, target) {
+			if call, ok := e.genericValueCall(target, callee, args, n); ok {
+				return call
+			}
 			return expr{c: "rt.CallDynamic(" + target.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 		}
 		if e.isTypeParamName(target.t) {
@@ -881,7 +884,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 			}
 			if fParams, fRet, ok := parseGoFuncSig(target.t); ok {
 				if inner, okAs := unwrapAsFunc(target.c, target.t); okAs {
-					if call, okCall := e.typedDynFuncCall(inner, fParams, fRet, args, sig, n); okCall {
+					if call, okCall := e.typedDynFuncCall(inner, fParams, fRet, args, sig, n, true); okCall {
 						return call
 					}
 				}
@@ -935,7 +938,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 			}
 			if fParams, fRet, ok := parseGoFuncSig(target.t); ok {
 				if inner, okAs := unwrapAsFunc(target.c, target.t); okAs {
-					if call, okCall := e.typedDynFuncCall(inner, fParams, fRet, args, sig, n); okCall {
+					if call, okCall := e.typedDynFuncCall(inner, fParams, fRet, args, sig, n, true); okCall {
 						return call
 					}
 				}
@@ -949,10 +952,53 @@ func (e *Emitter) call(n *ast.Node) expr {
 		return expr{c: target.c + "(" + e.arguments(args, sig, n) + ")", t: retType(sig, target.t)}
 	}
 	if target.t == Dyn {
+		if call, ok := e.genericValueCall(target, callee, args, n); ok {
+			return call
+		}
 		return expr{c: "rt.CallDynamic(" + target.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
 	}
 	e.fail(n, "call of "+callee.Kind.String())
 	return expr{}
+}
+
+// genericValueCall calls a function value held as rt.Value because its type
+// has no Go func type: a generic function type, or an overloaded one. The
+// function stored in it is most likely a Go function with the type
+// parameters erased to rt.Value and, for overloads, the widest signature (an
+// overloaded function's implementation takes every overload's parameters).
+// The call asserts that signature and calls it directly, falling back to
+// rt.CallDynamic for anything else.
+func (e *Emitter) genericValueCall(target expr, callee *ast.Node, args []*ast.Node, n *ast.Node) (expr, bool) {
+	for _, a := range args {
+		if ast.IsSpreadElement(a) {
+			return expr{}, false
+		}
+	}
+	sigs := e.c.GetSignaturesOfType(e.c.GetTypeAtLocation(callee), checker.SignatureKindCall)
+	if len(sigs) == 0 || len(sigs) == 1 && len(sigs[0].TypeParameters()) == 0 {
+		return expr{}, false
+	}
+	var d *ast.Node
+	most, tie := -1, false
+	for _, sig := range sigs {
+		sd := sig.Declaration()
+		if sd == nil || !(ast.IsFunctionTypeNode(sd) || ast.IsMethodSignatureDeclaration(sd) || ast.IsCallSignatureDeclaration(sd)) {
+			return expr{}, false
+		}
+		if k := len(sd.Parameters()); k > most {
+			d, most, tie = sd, k, false
+		} else if k == most {
+			tie = true
+		}
+	}
+	if tie {
+		return expr{}, false // no one widest signature
+	}
+	es := e.erasedSignature(d)
+	if len(es.prologue) > 0 || len(es.patterns) > 0 {
+		return expr{}, false
+	}
+	return e.typedDynFuncCall(target.c, es.types, es.ret, args, e.c.GetResolvedSignature(n), n, false)
 }
 
 func commaList(s string) string {
@@ -1276,8 +1322,11 @@ func unwrapAsFunc(c, fnT string) (string, bool) {
 // is rt.Value (any) and the actual argument is already a concrete struct
 // pointer (e.g. forEachChildTable dispatch), we narrow the type argument to
 // match the stored Go function directly.
-func (e *Emitter) typedDynFuncCall(inner string, fParams []string, fRet string, args []*ast.Node, sig *checker.Signature, n *ast.Node) (expr, bool) {
-	if len(fParams) > 4 || len(args) > len(fParams) {
+//
+// narrow is false where the stored function's own parameter types are the
+// ones given (a generic function type's erased signature).
+func (e *Emitter) typedDynFuncCall(inner string, fParams []string, fRet string, args []*ast.Node, sig *checker.Signature, n *ast.Node, narrow bool) (expr, bool) {
+	if len(fParams) > 7 || len(args) > len(fParams) {
 		return expr{}, false
 	}
 	for i, pt := range fParams {
@@ -1308,7 +1357,7 @@ func (e *Emitter) typedDynFuncCall(inner string, fParams []string, fRet string, 
 		if i < len(args) {
 			if pt == Dyn {
 				ax := e.expr(args[i])
-				if e.plan.structOf(ax.t) != nil {
+				if narrow && e.plan.structOf(ax.t) != nil {
 					paramTypes[i] = ax.t
 					outArgs = append(outArgs, ax.c)
 				} else {
