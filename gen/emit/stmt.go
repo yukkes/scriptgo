@@ -2,6 +2,7 @@ package emit
 
 import (
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -123,10 +124,12 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 	// closure holds a pointer to each one it uses; the struct is one
 	// allocation, and a closure holds one pointer to it.
 	env := ""
-	if len(fns) >= localFuncEnvMin {
+	if len(fns) >= localFuncEnvMin && !slices.ContainsFunc(fns, func(s *ast.Node) bool { return GoName(s.Name().Text()) == lazyMakeField }) {
 		env = e.localFuncEnvName(fns[0].Parent)
 		e.line("var %s struct {", env)
+		e.line("\t%s func(int)", lazyMakeField)
 	}
+	var lazy []*ast.Node
 	for _, s := range fns {
 		savedErase := e.m.eraseTypeParams
 		if len(s.TypeParameters()) > 0 {
@@ -140,7 +143,11 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 				name = name[i+1:]
 			}
 			e.line("\t%s func(%s)%s", name, strings.Join(sig.types, ", "), retSuffix(sig.ret))
-			e.plan.localRenames[s] = env + "." + name
+			// Made at its first use (lazyLocalFunctions): a call that
+			// returns early does not pay for the closures it never calls.
+			e.lazyField[s] = env + "." + name
+			e.plan.localRenames[s] = "rt.Lazy(&" + env + "." + name + ", " + env + "." + lazyMakeField + ", " + strconv.Itoa(len(lazy)) + ")"
+			lazy = append(lazy, s)
 			e.predeclared[s] = true
 			continue
 		}
@@ -155,6 +162,16 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 		e.line("_ = %s", env)
 	}
 	early := e.earlyLocalFunctions(stmts)
+	if len(lazy) > 0 {
+		// Written at the top of the block, in the factory: every block
+		// variable they read is declared before it.
+		if early == nil {
+			early = map[*ast.Node]bool{}
+		}
+		for _, s := range lazy {
+			early[s] = true
+		}
+	}
 	// Index all block-local variable declarations by symbol and declaration order.
 	declPos := map[*ast.Symbol]int{}
 	declNode := map[*ast.Symbol]*ast.Node{}
@@ -273,13 +290,32 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 			e.predeclared[d] = true
 		}
 	}
+	if len(lazy) > 0 {
+		e.line("%s.%s = func(%s int) {", env, lazyMakeField, lazyMakeParam)
+		e.line("switch %s {", lazyMakeParam)
+		for i, s := range lazy {
+			e.line("case %d:", i)
+			e.localFunction(s)
+			e.hoistedFuncs[s] = true
+		}
+		e.line("}")
+		e.line("}")
+	}
 	for _, s := range stmts {
-		if early[s] {
+		if early[s] && !e.hoistedFuncs[s] {
 			e.localFunction(s)
 			e.hoistedFuncs[s] = true
 		}
 	}
 }
+
+// lazyMakeField is the field of a block's local function struct that makes
+// the function its argument numbers (rt.Lazy).
+const lazyMakeField = "_mk"
+
+// lazyMakeParam names the factory's parameter: a name no TS variable the
+// functions read is likely to have.
+const lazyMakeParam = "_mkWhich"
 
 // valueSymbolAt is the symbol of the value an identifier reads: for a
 // shorthand property ({ x }), the variable x rather than the property.
@@ -554,6 +590,12 @@ func (e *Emitter) localFunction(n *ast.Node) {
 	}
 	sig := e.signature(n)
 	name := e.localFuncName(n)
+	if field, ok := e.lazyField[n]; ok {
+		e.line("%s = func(%s)%s {", field, sig.params, retSuffix(sig.ret))
+		e.emitFuncBody(n, n.Body(), sig)
+		e.line("}")
+		return
+	}
 	if !e.predeclared[n] {
 		e.line("var %s func(%s)%s", name, strings.Join(sig.types, ", "), retSuffix(sig.ret))
 	}

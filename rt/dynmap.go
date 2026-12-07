@@ -424,3 +424,25 @@ func viewCollection(v Value, target reflect.Type) (reflect.Value, bool) {
 	}
 	return reflect.Value{}, false
 }
+
+// findStr is the entry index of string key ks, or -1: getOK and hasKey for
+// a string key without boxing it (a boxed key escapes through mapKey).
+func (c *orderedMapCore) findStr(ks string) int {
+	switch {
+	case c.strIndex != nil:
+		if i, ok := c.strIndex[ks]; ok {
+			return i
+		}
+	case c.index != nil:
+		if i, ok := c.index[ks]; ok {
+			return i
+		}
+	default:
+		for i := range c.entries {
+			if s, ok := c.entries[i].k.(string); ok && s == ks {
+				return i
+			}
+		}
+	}
+	return -1
+}

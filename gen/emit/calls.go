@@ -371,7 +371,17 @@ func (e *Emitter) call(n *ast.Node) expr {
 	// C.prototype.m.call(obj, ...args) / .apply(obj, args): m called on obj.
 	if ast.IsPropertyAccessExpression(callee) && len(args) > 0 {
 		if how := callee.Name().Text(); how == "call" || how == "apply" {
-			if m := callee.Expression(); ast.IsPropertyAccessExpression(m) && ast.IsPropertyAccessExpression(m.Expression()) && m.Expression().Name().Text() == "prototype" && !e.hasProtoTable(m.Expression().Expression()) {
+			m := callee.Expression()
+			if d := e.plan.declarationOf(e.c.GetSymbolAtLocation(m)); ast.IsIdentifier(m) && d != nil && d.Parent != nil &&
+				d.Parent.Flags&ast.NodeFlagsConst != 0 && e.isLibProtoMethodInit(d) {
+				// const has = Object.prototype.hasOwnProperty; has.call(obj, k):
+				// the method called on obj, as for the property access itself.
+				m = skipCasts(d.Initializer())
+				if how == "call" && len(args) == 2 && m.Name().Text() == "hasOwnProperty" && e.libIdentifierIs(m.Expression().Expression(), "Object") {
+					return expr{c: "rt.ObjectHasOwn(" + e.coerce(e.expr(args[0]), Dyn, args[0]) + ", " + e.coerce(e.expr(args[1]), Dyn, args[1]) + ")", t: "bool"}
+				}
+			}
+			if ast.IsPropertyAccessExpression(m) && ast.IsPropertyAccessExpression(m.Expression()) && m.Expression().Name().Text() == "prototype" && !e.hasProtoTable(m.Expression().Expression()) {
 				recv := e.coerce(e.expr(args[0]), Dyn, args[0])
 				rest := commaList(e.variadicArgs(args[1:], Dyn, n))
 				if how == "apply" {
@@ -1314,6 +1324,12 @@ func unwrapAsFunc(c, fnT string) (string, bool) {
 		return "", false
 	}
 	return c[len(prefix) : len(c)-1], true
+}
+
+// libIdentifierIs reports n naming the built-in global name.
+func (e *Emitter) libIdentifierIs(n *ast.Node, name string) bool {
+	id, lib := e.libIdentifier(n)
+	return lib && id == name
 }
 
 // typedDynFuncCall emits rt.CallFunc0..4 / CallFuncVoid0..4 when a dynamic

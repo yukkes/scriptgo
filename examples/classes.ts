@@ -147,3 +147,13 @@ class PrivateStaticCounter {
 	}
 }
 console.log("priv-static", PrivateStaticCounter.bump(5), PrivateStaticCounter.bump(2));
+
+// A class expression's declared-only fields (declare, abstract) define no
+// property; a field without an initializer is defined as undefined.
+interface BrandLinks { flags?: number }
+const BrandLinksCtor = class implements BrandLinks {
+	declare _brand: any;
+	flags?: number;
+};
+const brandLinks = new BrandLinksCtor();
+console.log("class-expr-declare", Object.keys(brandLinks).join(","), "_brand" in brandLinks, "flags" in brandLinks);

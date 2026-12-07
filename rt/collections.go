@@ -744,6 +744,16 @@ func NewMap[K any, V any]() *OrderedMap[K, V] {
 
 // Get is Map.prototype.get; a missing key yields the zero value.
 func (m *OrderedMap[K, V]) Get(k K) V {
+	if ks, ok := any(k).(string); ok {
+		if i := m.findStr(ks); i >= 0 {
+			if v, ok := m.entries[i].v.(V); ok {
+				return v
+			}
+			return As[V](m.entries[i].v)
+		}
+		var zero V
+		return zero
+	}
 	if raw, ok := m.orderedMapCore.getOK(k); ok {
 		if v, ok := raw.(V); ok {
 			return v
@@ -757,6 +767,12 @@ func (m *OrderedMap[K, V]) Get(k K) V {
 // GetValue is Map.prototype.get returning Value, so missing keys yield undefined
 // even when V is a primitive type such as float64 or string.
 func (m *OrderedMap[K, V]) GetValue(k K) Value {
+	if ks, ok := any(k).(string); ok {
+		if i := m.findStr(ks); i >= 0 {
+			return m.entries[i].v
+		}
+		return Undefined
+	}
 	return m.orderedMapCore.getValue(k)
 }
 
@@ -776,6 +792,9 @@ func (m *OrderedMap[K, V]) ValuesArray() *Array[V] {
 
 // Has is Map.prototype.has.
 func (m *OrderedMap[K, V]) Has(k K) bool {
+	if ks, ok := any(k).(string); ok {
+		return m.findStr(ks) >= 0
+	}
 	return m.orderedMapCore.hasKey(k)
 }
 
@@ -851,7 +870,12 @@ func (s *OrderedSet[T]) Add(v T) *OrderedSet[T] {
 }
 
 // Has is Set.prototype.has.
-func (s *OrderedSet[T]) Has(v T) bool { return s.m.hasKey(v) }
+func (s *OrderedSet[T]) Has(v T) bool {
+	if vs, ok := any(v).(string); ok {
+		return s.m.findStr(vs) >= 0
+	}
+	return s.m.hasKey(v)
+}
 
 // Delete is Set.prototype.delete.
 func (s *OrderedSet[T]) Delete(v T) bool { return s.m.deleteKey(v) }

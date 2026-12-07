@@ -23,6 +23,9 @@ func NumberToString(x float64) string {
 		return "-Infinity"
 	case x < 0:
 		return "-" + NumberToString(-x)
+	case x < 1e15 && x == math.Trunc(x):
+		// An integer below 10^15 prints as its digits (no exponent form).
+		return strconv.FormatInt(int64(x), 10)
 	}
 	// Shortest round-trip digits d1..dk and exponent n such that
 	// x = 0.d1..dk × 10^n.

@@ -445,3 +445,22 @@ function localFuncEnv(): string {
 	return shown.join(",") + " " + same.join(",") + " " + String(made[0] === made[1]);
 }
 console.log("local-func-env", localFuncEnv());
+
+// Local functions made at first use: reading block variables declared after
+// them, assigned before and after the first call, passed as callbacks.
+function lazyLocals(n: number): string {
+	if (n < 0) return "none";
+	function bump(): number { return ++count; }
+	function describe(): string { return prefix + ":" + count + ":" + twice(count); }
+	function twice(x: number): number { return x * 2; }
+	function unused(): string { return prefix.repeat(3); }
+	let count = n;
+	let prefix = "p";
+	bump();
+	prefix = "q";
+	const doubled = [1, 2, 3].map(twice);
+	const again = [4].map(twice);
+	bump();
+	return describe() + " " + doubled.join("|") + " " + again.join("|") + " " + typeof unused;
+}
+console.log("lazy-locals", lazyLocals(-1), lazyLocals(5));
