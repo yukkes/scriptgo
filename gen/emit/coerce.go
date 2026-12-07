@@ -477,6 +477,10 @@ func (e *Emitter) truthy(v expr, n *ast.Node) string {
 	case v.t == "bool":
 		return v.c
 	case v.t == "float64":
+		// A string's length is 0 exactly when it has no bytes: no unit count.
+		if strings.HasPrefix(v.c, "rt.StrLen(") && matchingClose(v.c, len("rt.StrLen(")-1) == len(v.c)-1 {
+			return "(len(" + v.c[len("rt.StrLen("):len(v.c)-1] + ") != 0)"
+		}
 		return "rt.NumberTruthy(" + v.c + ")"
 	case v.t == "string":
 		return "(" + v.c + ` != "")`
@@ -679,7 +683,8 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 	return mk + "(" + x.c + ")", true
 }
 
-var adaptCachable = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$`)
+// (or a block's local function, made once: rt.Lazy)
+var adaptCachable = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$|^rt\.Lazy\(&[A-Za-z_][A-Za-z0-9_.]*, [A-Za-z_][A-Za-z0-9_.]*, [0-9]+\)$`)
 
 // canInferOptType reports whether Go infers type want from rt.Some(code) without
 // needing an explicit type argument.

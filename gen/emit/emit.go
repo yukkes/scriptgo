@@ -110,6 +110,9 @@ type Emitter struct {
 	// hoistedFuncs are local function declarations already written at the
 	// top of their block (they are used before where they are written).
 	hoistedFuncs map[*ast.Node]bool
+	// lazyField is the struct field a local function made by rt.Lazy is
+	// stored in.
+	lazyField map[*ast.Node]string
 	// nsObjs names the cached namespace object of each module used as a
 	// value in this file (one object per module, as in JS).
 	nsObjs map[*ast.Symbol]string
@@ -134,6 +137,7 @@ func New(plan *Plan, m *Module) *Emitter {
 		inChain:       map[*ast.Node]bool{},
 		predeclared:   map[*ast.Node]bool{},
 		hoistedFuncs:  map[*ast.Node]bool{},
+		lazyField:     map[*ast.Node]string{},
 	}
 	e.m = &typeMapper{
 		c:         plan.c,
