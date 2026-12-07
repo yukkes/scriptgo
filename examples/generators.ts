@@ -126,3 +126,35 @@ function firstKeyOver<K>(coll: ReadonlyColl<K>, pred: (k: K) => boolean): K | un
 	return undefined;
 }
 console.log("map-keys-iter", firstKeyOver(new Map([["a", 1], ["bb", 2], ["ccc", 3]]), k => k.length > 1), firstKeyOver(new Set([1, 2]), k => k > 5));
+
+// A throw inside a generator reaches the caller of next(); the generator is
+// done afterwards. Leaving a for-of early runs finally blocks; a throw from
+// one reaches the loop. Generators driving generators.
+function* failing(): Generator<number> {
+	yield 1;
+	throw new Error("gen-boom");
+}
+const fg = failing();
+const fgLog: string[] = [String(fg.next().value)];
+try { fg.next(); } catch (e) { fgLog.push((e as Error).message); }
+fgLog.push(String(fg.next().done));
+console.log("gen-throw", fgLog.join(","));
+
+function* finallyThrows(): Generator<number> {
+	try { yield 1; yield 2; } finally { throw new Error("finally-boom"); }
+}
+try {
+	for (const v of finallyThrows()) { if (v === 1) break; }
+	console.log("gen-finally no throw");
+} catch (e) { console.log("gen-finally", (e as Error).message); }
+
+function* inner(n: number): Generator<number> { for (let i = 0; i < n; i++) yield i; }
+function* outer(): Generator<string> {
+	for (const a of inner(3)) {
+		for (const b of inner(a)) yield a + ":" + b;
+	}
+}
+console.log("gen-nested", [...outer()].join(" "));
+let early = "";
+for (const v of outer()) { early += v; if (v === "2:0") break; }
+console.log("gen-nested-break", early);
