@@ -310,7 +310,11 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		if name == "done" {
 			return expr{c: obj.c + ".Done", t: "bool"}
 		}
-		return expr{c: obj.c + ".Value", t: obj.t[len("*rt.GenResult[") : len(obj.t)-1]}
+		inner := obj.t[len("*rt.GenResult[") : len(obj.t)-1]
+		if inner != Dyn && e.goTypeOf(n) == inner {
+			return expr{c: obj.c + ".Value", t: inner}
+		}
+		return expr{c: obj.c + ".GetValue()", t: Dyn}
 	case obj.t == "*node_fetch.Response":
 		switch name {
 		case "status":
@@ -454,7 +458,7 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 		return expr{c: obj.c + "." + goProp, t: t}
 	case hasPrefix(obj.t, "*rt.Record["):
 		return expr{c: obj.c + ".Get(" + strconv.Quote(name) + ")", t: obj.t[len("*rt.Record[") : len(obj.t)-1]}
-	case obj.t == Dyn || e.isTypeParamName(obj.t) || hasPrefix(obj.t, "*rt.AsyncGenerator["):
+	case obj.t == Dyn || e.isTypeParamName(obj.t) || hasPrefix(obj.t, "*rt.Generator[") || hasPrefix(obj.t, "*rt.AsyncGenerator["):
 		return expr{c: "rt.GetProp(" + obj.c + ", \"" + name + "\")", t: Dyn}
 	}
 	if hasPrefix(obj.t, "*rt.Array[") || hasPrefix(obj.t, "*rt.OrderedMap[") || hasPrefix(obj.t, "*rt.OrderedSet[") || obj.t == "string" {
