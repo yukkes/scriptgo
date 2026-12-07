@@ -1488,6 +1488,10 @@ func (e *Emitter) localClassExpr(n *ast.Node, classVar string) string {
 		if !ast.IsPropertyDeclaration(m) || ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) || m.Name() == nil {
 			continue
 		}
+		if ast.HasSyntacticModifier(m, ast.ModifierFlagsAmbient|ast.ModifierFlagsAbstract) {
+			// declare x: T; and abstract x: T; define no property.
+			continue
+		}
 		key := localMemberKey(e, m.Name())
 		if key == "" {
 			continue
