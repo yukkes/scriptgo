@@ -481,6 +481,10 @@ func (e *Emitter) truthy(v expr, n *ast.Node) string {
 		if strings.HasPrefix(v.c, "rt.StrLen(") && matchingClose(v.c, len("rt.StrLen(")-1) == len(v.c)-1 {
 			return "(len(" + v.c[len("rt.StrLen("):len(v.c)-1] + ") != 0)"
 		}
+		// Bitwise results are int32/uint32 (never NaN): test != 0 directly.
+		if inner, _, ok := unwrapBitwiseFloat64(v.c, n); ok {
+			return "(" + inner + " != 0)"
+		}
 		return "rt.NumberTruthy(" + v.c + ")"
 	case v.t == "string":
 		return "(" + v.c + ` != "")`

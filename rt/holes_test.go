@@ -39,6 +39,27 @@ func TestHoleBitsOperations(t *testing.T) {
 	if !h.truncate(0) || h.count != 0 {
 		t.Fatal("truncate(0) should clear all holes")
 	}
+	// Small arrays (<= 64) use inline w0 without allocating words.
+	sm := ArrayWithLen[float64](64)
+	if sm.holes == nil || sm.holes.words != nil || sm.holes.count != 64 || !sm.holes.has(0) || !sm.holes.has(63) {
+		t.Fatalf("small ArrayWithLen(64): %+v", sm.holes)
+	}
+	sm.Set(63, 1)
+	if sm.holes.count != 63 || sm.holes.has(63) || !sm.holes.has(62) {
+		t.Fatalf("after Set(63): %+v", sm.holes)
+	}
+	// Boundary around 64..65
+	h2 := &holeBits{}
+	h2.markRange(60, 68)
+	if h2.count != 8 || !h2.has(60) || !h2.has(63) || !h2.has(64) || !h2.has(67) || h2.has(68) {
+		t.Fatalf("markRange(60,68): %+v", h2)
+	}
+	if h2.clearRange(62, 66) || h2.count != 4 || h2.has(63) || h2.has(64) || !h2.has(61) || !h2.has(66) {
+		t.Fatalf("clearRange(62,66): %+v", h2)
+	}
+	if h2.truncate(64) || h2.words != nil || h2.count != 2 {
+		t.Fatalf("truncate(64): %+v", h2)
+	}
 }
 
 func TestNumberArrayHoles(t *testing.T) {
