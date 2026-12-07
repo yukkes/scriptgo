@@ -427,3 +427,21 @@ function useMakers(): string {
 	return out.join(",");
 }
 console.log("overloaded-fn-values", useMakers());
+
+// Local functions of one block share a struct: each run of the block (each
+// loop iteration, each call) still gets its own functions and captures.
+function localFuncEnv(): string {
+	const made: (() => string)[] = [];
+	const same: boolean[] = [];
+	for (let i = 0; i < 3; i++) {
+		function isEven(n: number): boolean { return n === 0 ? true : isOdd(n - 1); }
+		function isOdd(n: number): boolean { return n === 0 ? false : isEven(n - 1); }
+		function show(): string { return i + (isEven(i) ? "e" : "o") + label(); }
+		function label(): string { return "#" + made.length; }
+		made.push(show);
+		same.push(made[made.length - 1] === show);
+	}
+	const shown = made.map(f => f());
+	return shown.join(",") + " " + same.join(",") + " " + String(made[0] === made[1]);
+}
+console.log("local-func-env", localFuncEnv());

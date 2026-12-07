@@ -2396,7 +2396,7 @@ func (e *Emitter) calleeIsFunctionDecl(callee *ast.Node, target expr) bool {
 		return true
 	}
 	// A local overloaded function is called directly as its Go variable.
-	return !e.topLevel[sym] && overloadImpl(sym) == d && isGoIdent(target.c)
+	return !e.topLevel[sym] && overloadImpl(sym) == d && target.c == e.localFuncName(d)
 }
 
 // overloadInstantiation: for a call of an overloaded Go generic function,

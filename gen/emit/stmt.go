@@ -108,6 +108,7 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 	// A local function declaration is hoisted in JS: declare its variable
 	// before the block's statements so code above it (in closures) can
 	// refer to it; localFunction assigns it where it is written.
+	var fns []*ast.Node
 	for _, s := range stmts {
 		if !ast.IsFunctionDeclaration(s) || s.Body() == nil || s.Name() == nil {
 			continue
@@ -115,17 +116,43 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 		if sym := e.c.GetSymbolAtLocation(s.Name()); sym == nil || e.topLevel[sym] {
 			continue
 		}
+		fns = append(fns, s)
+	}
+	// Several of them are fields of one struct instead: each variable a
+	// closure captures and assigns lives on the heap on its own, and every
+	// closure holds a pointer to each one it uses; the struct is one
+	// allocation, and a closure holds one pointer to it.
+	env := ""
+	if len(fns) >= localFuncEnvMin {
+		env = e.localFuncEnvName(fns[0].Parent)
+		e.line("var %s struct {", env)
+	}
+	for _, s := range fns {
 		savedErase := e.m.eraseTypeParams
 		if len(s.TypeParameters()) > 0 {
 			e.m.eraseTypeParams = true
 		}
 		sig := e.signature(s)
 		e.m.eraseTypeParams = savedErase
+		if env != "" {
+			name := e.localFuncName(s)
+			if i := strings.LastIndexByte(name, '.'); i >= 0 {
+				name = name[i+1:]
+			}
+			e.line("\t%s func(%s)%s", name, strings.Join(sig.types, ", "), retSuffix(sig.ret))
+			e.plan.localRenames[s] = env + "." + name
+			e.predeclared[s] = true
+			continue
+		}
 		e.line("var %s func(%s)%s", e.localFuncName(s), strings.Join(sig.types, ", "), retSuffix(sig.ret))
 		if e.unused(s.Name()) {
 			e.line("_ = %s", e.localFuncName(s))
 		}
 		e.predeclared[s] = true
+	}
+	if env != "" {
+		e.line("}")
+		e.line("_ = %s", env)
 	}
 	early := e.earlyLocalFunctions(stmts)
 	// Index all block-local variable declarations by symbol and declaration order.
@@ -2403,6 +2430,24 @@ func (e *Emitter) ifHeads(heads []string, body func()) {
 // its own name, unless that is the Go name of a top-level declaration the
 // enclosing function refers to (through another name, e.g. an import
 // alias), which the local would shadow; then it is suffixed.
+// localFuncEnvMin is how many local functions a block declares before they
+// become fields of one struct (predeclareClosures).
+const localFuncEnvMin = 3
+
+// localFuncEnvName names the struct holding the local functions of block,
+// the same each time the block is emitted.
+func (e *Emitter) localFuncEnvName(block *ast.Node) string {
+	if v, ok := e.plan.localFuncEnvs[block]; ok {
+		return v
+	}
+	if e.plan.localFuncEnvs == nil {
+		e.plan.localFuncEnvs = map[*ast.Node]string{}
+	}
+	v := "fns" + strconv.Itoa(len(e.plan.localFuncEnvs)+1)
+	e.plan.localFuncEnvs[block] = v
+	return v
+}
+
 func (e *Emitter) localFuncName(fn *ast.Node) string {
 	name := GoName(fn.Name().Text())
 	if v, ok := e.plan.localRenames[fn]; ok {
