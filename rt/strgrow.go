@@ -33,6 +33,15 @@ var growBufs struct {
 	next  int
 }
 
+// StrAdd is a + b where a may be a string being built up (s += "x"): short
+// results take Go's +, longer ones strAppend.
+func StrAdd(a, b string) string {
+	if len(a)+len(b) < growMinLen {
+		return a + b
+	}
+	return strAppend(a, b)
+}
+
 func strAppend(a, b string) string {
 	la, lb := len(a), len(b)
 	if la+lb < growMinLen || lb == 0 || la == 0 {

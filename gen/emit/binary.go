@@ -247,11 +247,15 @@ func (e *Emitter) binary(n *ast.Node) expr {
 // concatCode is the Go for concatenating string code parts. Where two parts
 // meet that may hold lone UTF-16 surrogates (a high one ending the first, a
 // low one starting the second), it calls rt.StrCat, which joins such a pair;
-// a string literal on either side needs no check.
+// a string literal on either side needs no check. A variable followed by a
+// literal (s + ",", how a string is built up in a loop) goes through
+// rt.StrAdd, which extends it in place instead of copying it each time.
 func concatCode(parts ...string) string {
 	out := parts[0]
 	for _, p := range parts[1:] {
-		if endsWithPlainLiteral(out) || startsWithPlainLiteral(p) {
+		if isGoIdent(out) && !endsWithPlainLiteral(out) && startsWithPlainLiteral(p) {
+			out = "rt.StrAdd(" + out + ", " + p + ")"
+		} else if endsWithPlainLiteral(out) || startsWithPlainLiteral(p) {
 			out += " + " + p
 		} else {
 			out = "rt.StrCat(" + out + ", " + p + ")"
