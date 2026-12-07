@@ -693,9 +693,26 @@ func (e *Emitter) call(n *ast.Node) expr {
 			el := obj.t[len("*rt.Iter[") : len(obj.t)-1]
 			return expr{c: obj.c + ".Next()", t: "*rt.GenResult[" + el + "]"}
 		}
+		if hasPrefix(obj.t, "*rt.Generator[") {
+			el := obj.t[len("*rt.Generator[") : len(obj.t)-1]
+			switch method {
+			case "next":
+				return expr{c: obj.c + ".Next()", t: "*rt.GenResult[" + el + "]"}
+			case "return":
+				return expr{c: obj.c + ".Return(" + e.variadicArgs(args, Dyn, n) + ")", t: "*rt.GenResult[" + el + "]"}
+			case "throw":
+				return expr{c: obj.c + ".Throw(" + e.variadicArgs(args, Dyn, n) + ")", t: "*rt.GenResult[" + el + "]"}
+			}
+		}
 		if hasPrefix(obj.t, "*rt.AsyncGenerator[") {
 			el := obj.t[len("*rt.AsyncGenerator[") : len(obj.t)-1]
 			switch method {
+			case "next":
+				return expr{c: obj.c + ".Next()", t: "*rt.Promise[*rt.GenResult[" + el + "]]"}
+			case "return":
+				return expr{c: obj.c + ".Return(" + e.variadicArgs(args, Dyn, n) + ")", t: "*rt.Promise[*rt.GenResult[" + el + "]]"}
+			case "throw":
+				return expr{c: obj.c + ".Throw(" + e.variadicArgs(args, Dyn, n) + ")", t: "*rt.Promise[*rt.GenResult[" + el + "]]"}
 			case "getReader":
 				return expr{c: obj.c + ".GetReader()", t: "*rt.StreamReader[" + el + "]"}
 			case "cancel":

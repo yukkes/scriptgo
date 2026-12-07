@@ -767,15 +767,25 @@ func (e *Emitter) builtinCall(callee *ast.Node, args []*ast.Node, n *ast.Node) (
 		}
 		e.fail(n, "string method "+method)
 	}
-	if el, isAsync := e.m.generatorElement(objType); el != nil && method == "next" {
+	if el, isAsync := e.m.generatorElement(objType); el != nil && (method == "next" || method == "return" || method == "throw") {
 		inner := e.m.goType(el)
 		if inner == "" {
 			inner = Dyn
 		}
-		if isAsync {
-			return expr{c: e.exprAs(object, e.m.goType(objType)) + ".Next()", t: "*rt.Promise[*rt.GenResult[" + inner + "]]"}, true
+		recv := e.exprAs(object, e.m.goType(objType))
+		var callExpr string
+		switch method {
+		case "next":
+			callExpr = recv + ".Next()"
+		case "return":
+			callExpr = recv + ".Return(" + e.variadicArgs(args, Dyn, n) + ")"
+		case "throw":
+			callExpr = recv + ".Throw(" + e.variadicArgs(args, Dyn, n) + ")"
 		}
-		return expr{c: e.exprAs(object, e.m.goType(objType)) + ".Next()", t: "*rt.GenResult[" + inner + "]"}, true
+		if isAsync {
+			return expr{c: callExpr, t: "*rt.Promise[*rt.GenResult[" + inner + "]]"}, true
+		}
+		return expr{c: callExpr, t: "*rt.GenResult[" + inner + "]"}, true
 	}
 	if e.m.goType(objType) == "*node_fetch.Response" {
 		r := e.exprAs(object, e.m.goType(objType))

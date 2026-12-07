@@ -12,22 +12,47 @@ type genCmd int
 const (
 	genCmdNext genCmd = iota
 	genCmdClose
+	genCmdThrow
 )
 
 // GenResult is the { value, done } object returned by Generator.prototype.next().
 type GenResult[T any] struct {
-	Value T
-	Done  bool
+	Value  T
+	Done   bool
+	retVal Value // non-nil when Done carries an explicit return value (e.g. return(v))
+}
+
+func firstArg(args []Value) Value {
+	if len(args) > 0 && args[0] != nil {
+		return args[0]
+	}
+	return Undefined
+}
+
+func returnResult[T any](v Value) *GenResult[T] {
+	if v == nil {
+		v = Undefined
+	}
+	return &GenResult[T]{Value: As[T](v), Done: true, retVal: v}
+}
+
+// GetValue returns the JS .value property of the result: r.Value when not done,
+// the explicit return value if present, or undefined when done without one.
+func (r *GenResult[T]) GetValue() Value {
+	if r.Done {
+		if r.retVal != nil {
+			return r.retVal
+		}
+		return Undefined
+	}
+	return r.Value
 }
 
 // GetField allows dynamic property reads (.value, .done) on IteratorResult.
 func (r *GenResult[T]) GetField(name string) (Value, bool) {
 	switch name {
 	case "value":
-		if r.Done {
-			return Undefined, true
-		}
-		return r.Value, true
+		return r.GetValue(), true
 	case "done":
 		return r.Done, true
 	}
@@ -39,11 +64,7 @@ func (r *GenResult[T]) SetField(string, Value) bool { return false }
 
 // InspectFields formats GenResult like Node.
 func (r *GenResult[T]) InspectFields() (string, []string, []Value) {
-	var v Value = r.Value
-	if r.Done {
-		v = Undefined
-	}
-	return "", []string{"value", "done"}, []Value{v, r.Done}
+	return "", []string{"value", "done"}, []Value{r.GetValue(), r.Done}
 }
 
 // Generator is a JavaScript synchronous Generator<T> run as a coroutine,
@@ -52,6 +73,10 @@ type Generator[T any] struct {
 	body    func(yield func(T))
 	started bool
 	done    bool
+	cmd     genCmd
+	thrown  Value
+	retVal  Value
+	hasRet  bool
 	// next and stop resume and end the body, run as a coroutine (iter.Pull):
 	// each yield switches to the caller and back without the scheduler.
 	next func() (T, bool)
@@ -107,9 +132,11 @@ func (g *Generator[T]) start() {
 		defer func() {
 			if r := recover(); r != nil {
 				if _, ok := r.(genStop); ok {
-					// Close ended the body at a yield (its finally blocks ran).
+					// Close or Return ended the body at a yield (its finally blocks ran).
 					return
 				}
+				g.hasRet = false
+				g.retVal = nil
 				panic(r)
 			}
 		}()
@@ -117,8 +144,28 @@ func (g *Generator[T]) start() {
 			if !yield(v) {
 				panic(genStop{})
 			}
+			switch g.cmd {
+			case genCmdClose:
+				g.cmd = genCmdNext
+				panic(genStop{})
+			case genCmdThrow:
+				g.cmd = genCmdNext
+				e := g.thrown
+				g.thrown = nil
+				Throw(e)
+			}
 		})
 	})
+}
+
+func (g *Generator[T]) finishReturn() *GenResult[T] {
+	if g.hasRet {
+		rv := g.retVal
+		g.hasRet = false
+		g.retVal = nil
+		return returnResult[T](rv)
+	}
+	return &GenResult[T]{Done: true}
 }
 
 // Next advances the generator to the next yield or return.
@@ -137,12 +184,54 @@ func (g *Generator[T]) Next() *GenResult[T] {
 	if !g.started {
 		g.start()
 	}
+	g.cmd = genCmdNext
 	// A throw in the body reaches the caller from next: the generator is
 	// done then too.
 	g.done = true
 	v, ok := g.next()
 	if !ok {
+		return g.finishReturn()
+	}
+	g.done = false
+	return &GenResult[T]{Value: v}
+}
+
+// Return terminates a generator with a return value, running active finally blocks.
+func (g *Generator[T]) Return(args ...Value) *GenResult[T] {
+	rv := firstArg(args)
+	if g.done {
+		return returnResult[T](rv)
+	}
+	if !g.started || g.src != nil {
+		g.done = true
+		return returnResult[T](rv)
+	}
+	g.cmd = genCmdClose
+	g.retVal = rv
+	g.hasRet = true
+	g.done = true
+	v, ok := g.next()
+	if !ok {
+		return g.finishReturn()
+	}
+	g.done = false
+	return &GenResult[T]{Value: v}
+}
+
+// Throw injects an exception at the generator's current yield point.
+func (g *Generator[T]) Throw(args ...Value) *GenResult[T] {
+	ev := firstArg(args)
+	if g.done || !g.started || g.src != nil {
+		g.done = true
+		Throw(ev)
 		return &GenResult[T]{Done: true}
+	}
+	g.cmd = genCmdThrow
+	g.thrown = ev
+	g.done = true
+	v, ok := g.next()
+	if !ok {
+		return g.finishReturn()
 	}
 	g.done = false
 	return &GenResult[T]{Value: v}
@@ -154,6 +243,9 @@ func (g *Generator[T]) Close() {
 		return
 	}
 	g.done = true
+	g.hasRet = false
+	g.retVal = nil
+	g.thrown = nil
 	if !g.started || g.src != nil {
 		return
 	}
@@ -218,6 +310,9 @@ type AsyncGenerator[T any] struct {
 	done     bool
 	wake     chan struct{}
 	cmd      genCmd
+	thrown   Value
+	retVal   Value
+	hasRet   bool
 	pending  *Promise[*GenResult[T]]
 	// src is the object this is the async iterator of, when an object
 	// typed AsyncIterable was converted to its iterator: its other members
@@ -264,6 +359,16 @@ func NewAsyncGenerator[T any](body func(yield func(T))) *AsyncGenerator[T] {
 	return &AsyncGenerator[T]{body: body}
 }
 
+func (g *AsyncGenerator[T]) finishReturn() *GenResult[T] {
+	if g.hasRet {
+		rv := g.retVal
+		g.hasRet = false
+		g.retVal = nil
+		return returnResult[T](rv)
+	}
+	return &GenResult[T]{Done: true}
+}
+
 func (g *AsyncGenerator[T]) start() {
 	g.started = true
 	g.wake = make(chan struct{}, 1)
@@ -275,11 +380,13 @@ func (g *AsyncGenerator[T]) start() {
 					if g.pending != nil {
 						p := g.pending
 						g.pending = nil
-						p.Resolve(&GenResult[T]{Done: true})
+						p.Resolve(g.finishReturn())
 					}
 					loop.finishTurn()
 					return
 				}
+				g.hasRet = false
+				g.retVal = nil
 				if t, ok := r.(*Thrown); ok {
 					if g.pending != nil {
 						p := g.pending
@@ -295,7 +402,7 @@ func (g *AsyncGenerator[T]) start() {
 			if g.pending != nil {
 				p := g.pending
 				g.pending = nil
-				p.Resolve(&GenResult[T]{Done: true})
+				p.Resolve(g.finishReturn())
 			}
 			loop.finishTurn()
 		}()
@@ -314,8 +421,15 @@ func (g *AsyncGenerator[T]) start() {
 			}
 			loop.finishTurn()
 			<-g.wake
-			if g.cmd == genCmdClose {
+			switch g.cmd {
+			case genCmdClose:
+				g.cmd = genCmdNext
 				panic(genStop{})
+			case genCmdThrow:
+				g.cmd = genCmdNext
+				e := g.thrown
+				g.thrown = nil
+				Throw(e)
 			}
 		}
 		g.body(yield)
@@ -337,11 +451,64 @@ func (g *AsyncGenerator[T]) Next() *Promise[*GenResult[T]] {
 	return p
 }
 
+// Return terminates an async generator with a return value, running active finally blocks.
+func (g *AsyncGenerator[T]) Return(args ...Value) *Promise[*GenResult[T]] {
+	rv := firstArg(args)
+	if g.done {
+		return PromiseResolve(returnResult[T](rv))
+	}
+	if !g.started {
+		g.done = true
+		return PromiseResolve(returnResult[T](rv))
+	}
+	if g.pending != nil {
+		g.done = true
+		g.cmd = genCmdClose
+		p := g.pending
+		g.pending = nil
+		p.Resolve(&GenResult[T]{Done: true})
+		return PromiseResolve(returnResult[T](rv))
+	}
+	p := NewPromise[*GenResult[T]]()
+	g.pending = p
+	g.cmd = genCmdClose
+	g.retVal = rv
+	g.hasRet = true
+	loop.resumeGoroutine(g.wake)
+	return p
+}
+
+// Throw injects an exception at the async generator's current yield point.
+func (g *AsyncGenerator[T]) Throw(args ...Value) *Promise[*GenResult[T]] {
+	ev := firstArg(args)
+	if g.done || !g.started {
+		g.done = true
+		return PromiseReject[*GenResult[T]](ev)
+	}
+	if g.pending != nil {
+		g.done = true
+		g.cmd = genCmdClose
+		p := g.pending
+		g.pending = nil
+		p.Resolve(&GenResult[T]{Done: true})
+		return PromiseReject[*GenResult[T]](ev)
+	}
+	p := NewPromise[*GenResult[T]]()
+	g.pending = p
+	g.cmd = genCmdThrow
+	g.thrown = ev
+	loop.resumeGoroutine(g.wake)
+	return p
+}
+
 // Close terminates an active async generator early, running its finally blocks.
 func (g *AsyncGenerator[T]) Close() *Promise[*GenResult[T]] {
 	if g.done {
 		return PromiseResolve(&GenResult[T]{Done: true})
 	}
+	g.hasRet = false
+	g.retVal = nil
+	g.thrown = nil
 	if !g.started {
 		g.done = true
 		return PromiseResolve(&GenResult[T]{Done: true})
@@ -518,7 +685,7 @@ func (g *AsyncGenerator[T]) asyncGen() {}
 // it stands for) be used through rt.Value.
 func (g *AsyncGenerator[T]) HasMethod(name string) bool {
 	switch name {
-	case "next", "return", "getReader", "cancel":
+	case "next", "return", "throw", "getReader", "cancel":
 		return true
 	}
 	return g.src != nil && (HasProp(g.src, name) || TypeOf(GetProp(g.src, name)) == "function")
@@ -529,7 +696,9 @@ func (g *AsyncGenerator[T]) CallMethod(name string, args ...Value) (Value, bool)
 	case "next":
 		return g.Next(), true
 	case "return":
-		return g.Close(), true
+		return g.Return(args...), true
+	case "throw":
+		return g.Throw(args...), true
 	case "getReader":
 		return g.GetReader(), true
 	case "cancel":
@@ -588,7 +757,7 @@ func IterGenerator[T any](v Value) *Generator[T] {
 
 func (g *Generator[T]) HasMethod(name string) bool {
 	switch name {
-	case "next", "return":
+	case "next", "return", "throw":
 		return true
 	}
 	return false
@@ -599,8 +768,9 @@ func (g *Generator[T]) CallMethod(name string, args ...Value) (Value, bool) {
 	case "next":
 		return g.Next(), true
 	case "return":
-		g.Close()
-		return NewObject("value", Undefined, "done", true), true
+		return g.Return(args...), true
+	case "throw":
+		return g.Throw(args...), true
 	}
 	return nil, false
 }
