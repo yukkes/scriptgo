@@ -170,8 +170,8 @@ func hasOwnPropView(v Value, name string) bool {
 		_, ok := expandoGet(v, name)
 		return ok
 	case goArray:
-		if idx, ok := arrayIndex(name); ok && int(idx) < arrayLenDyn(x) {
-			return true
+		if idx, ok := arrayIndex(name); ok {
+			return x.hasIndex(int(idx))
 		}
 		_, ok := expandoGet(v, name)
 		return ok

@@ -19,7 +19,7 @@ func (e *Emitter) arrayLiteral(n *ast.Node) expr {
 		e.fail(n, "array literal of type "+t)
 	}
 	el := t[len("*rt.Array[") : len(t)-1]
-	var items, parts []string
+	var items, parts, holeIdxs []string
 	spread := false
 	flush := func() {
 		if len(items) > 0 {
@@ -27,7 +27,12 @@ func (e *Emitter) arrayLiteral(n *ast.Node) expr {
 			items = nil
 		}
 	}
-	for _, x := range elements {
+	for i, x := range elements {
+		if x.Kind == ast.KindOmittedExpression {
+			items = append(items, zeroOf(el))
+			holeIdxs = append(holeIdxs, strconv.Itoa(i))
+			continue
+		}
 		if !ast.IsSpreadElement(x) {
 			items = append(items, e.coerce(e.expr(x), el, x))
 			continue
@@ -59,6 +64,9 @@ func (e *Emitter) arrayLiteral(n *ast.Node) expr {
 		}
 	}
 	if !spread {
+		if len(holeIdxs) > 0 {
+			return expr{c: "rt.NewArrayHoles([]" + el + "{" + strings.Join(items, ", ") + "}, " + strings.Join(holeIdxs, ", ") + ")", t: t}
+		}
 		return expr{c: e.newArrayCall(el, items), t: t}
 	}
 	flush()

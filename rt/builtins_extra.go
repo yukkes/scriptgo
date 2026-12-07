@@ -629,7 +629,11 @@ func ArrayEntries[T any](a *Array[T]) *Iter[*Array[Value]] {
 	a.dense()
 	out := make([]*Array[Value], len(a.Items))
 	for i, v := range a.Items {
-		out[i] = NewArray[Value](float64(i), v)
+		var val Value = v
+		if a.holes != nil && a.holes.has(i) {
+			val = Undefined
+		}
+		out[i] = NewArray[Value](float64(i), val)
 	}
 	return NewIter(out)
 }
@@ -642,6 +646,9 @@ func ArrayFindLast[T any](a *Array[T], pred func(T, float64) bool) Value {
 	a.dense()
 	for i := len(a.Items) - 1; i >= 0; i-- {
 		if pred(a.Items[i], float64(i)) {
+			if a.holes != nil && a.holes.has(i) {
+				return Undefined
+			}
 			return a.Items[i]
 		}
 	}
@@ -981,6 +988,9 @@ func ArrayLastIndexOf[T any](a *Array[T], val T, from ...float64) float64 {
 		}
 	}
 	for i := start; i >= 0; i-- {
+		if a.holes != nil && a.holes.has(i) {
+			continue
+		}
 		if StrictEquals(a.Items[i], val) {
 			return float64(i)
 		}
@@ -1182,6 +1192,9 @@ func ArrayAt[T any](a *Array[T], idx float64) Value {
 	if i < 0 || i >= len(a.Items) {
 		return Undefined
 	}
+	if a.holes != nil && a.holes.has(i) {
+		return Undefined
+	}
 	return a.Items[i]
 }
 
@@ -1200,7 +1213,7 @@ func ArrayFlat[T any](a *Array[T], depth ...float64) *Array[Value] {
 	flatten = func(items []Value, rem int) {
 		for _, v := range items {
 			if rem > 0 {
-				if vals, ok := asArrayValues(v); ok {
+				if vals, ok := presentArrayValues(v); ok {
 					flatten(vals, rem-1)
 					continue
 				}
@@ -1209,7 +1222,9 @@ func ArrayFlat[T any](a *Array[T], depth ...float64) *Array[Value] {
 		}
 	}
 	if a != nil {
-		flatten(ToValues(a.Dense()), d)
+		if vals, ok := presentArrayValues(a); ok {
+			flatten(vals, d)
+		}
 	}
 	return &Array[Value]{Items: out}
 }
@@ -1231,13 +1246,16 @@ func ObjectKeysAny(v Value) []string {
 	case Ordered:
 		_, ks, _ := structInspect(x)
 		return ks
-	case goArray, *MatchArray:
-		n := arrayLenDyn(x)
+	case goArray:
+		ks := arrayOwnIndexKeys(x)
+		// Then the properties added to the array (arr.pos = 1).
+		return append(ks, expandoKeys(x)...)
+	case *MatchArray:
+		n := len(x.Items)
 		ks := make([]string, n)
 		for i := 0; i < n; i++ {
 			ks[i] = NumberToString(float64(i))
 		}
-		// Then the properties added to the array (arr.pos = 1).
 		return append(ks, expandoKeys(x)...)
 	case *Bytes:
 		n := len(x.Data)

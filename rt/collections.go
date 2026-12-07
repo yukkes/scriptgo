@@ -48,6 +48,7 @@ type Array[T any] struct {
 	expando *Object
 	origin  Value // source array when this Array is a small converted view (len <= 64)
 	sparse  *sparseTail[T]
+	holes   *holeBits
 }
 
 // sparseTail holds a sparse array's elements past its dense prefix Items, as
@@ -65,6 +66,61 @@ type sparseTail[T any] struct {
 const sparseGap = 1024
 
 func (*Array[T]) isGoArray() {}
+
+func (a *Array[T]) holeSlot() **holeBits { return &a.holes }
+
+func (a *Array[T]) hasIndex(i int) bool {
+	if a == nil || i < 0 {
+		return false
+	}
+	if i < len(a.Items) {
+		return a.holes == nil || !a.holes.has(i)
+	}
+	if a.sparse != nil && i < a.sparse.length {
+		_, ok := a.sparse.m[i]
+		return ok
+	}
+	return false
+}
+
+func (a *Array[T]) sparseKeys() (int, []int, bool) {
+	if a == nil || a.sparse == nil {
+		return 0, nil, false
+	}
+	tail := make([]int, 0, len(a.sparse.m))
+	for k := range a.sparse.m {
+		tail = append(tail, k)
+	}
+	return len(a.Items), tail, true
+}
+
+func (a *Array[T]) deleteIndex(i int) {
+	if a == nil || i < 0 {
+		return
+	}
+	if i < len(a.Items) {
+		var zero T
+		a.Items[i] = zero
+		if a.holes == nil {
+			a.holes = &holeBits{}
+		}
+		a.holes.mark(i)
+		return
+	}
+	if a.sparse != nil {
+		delete(a.sparse.m, i)
+	}
+}
+
+func (a *Array[T]) markHoleRange(lo, hi int) {
+	if lo >= hi {
+		return
+	}
+	if a.holes == nil {
+		a.holes = &holeBits{}
+	}
+	a.holes.markRange(lo, hi)
+}
 
 // Dense returns the elements as one slice, making a sparse array dense first.
 // It is the way to read Items when the array may be sparse.
@@ -97,8 +153,14 @@ func (a *Array[T]) densify() {
 		items = items[:s.length]
 		clear(items[n:])
 	}
+	if s.length > n {
+		a.markHoleRange(n, s.length)
+	}
 	for k, v := range s.m {
 		items[k] = v
+		if a.holes != nil && a.holes.clear(k) {
+			a.holes = nil
+		}
 	}
 	a.Items = items
 }
@@ -199,6 +261,9 @@ func (a *Array[T]) SetLength(n float64) {
 	if k <= len(a.Items) {
 		a.Items = a.Items[:k]
 		a.sparse = nil
+		if a.holes != nil && a.holes.truncate(k) {
+			a.holes = nil
+		}
 		return
 	}
 	if s := a.sparse; s != nil {
@@ -214,6 +279,7 @@ func (a *Array[T]) SetLength(n float64) {
 		a.sparse = &sparseTail[T]{m: map[int]T{}, length: k}
 		return
 	}
+	a.markHoleRange(len(a.Items), k)
 	for len(a.Items) < k {
 		var zero T
 		a.Items = append(a.Items, zero)
@@ -235,7 +301,7 @@ func (a *Array[T]) At(i float64) T {
 	return a.Items[n]
 }
 
-// AtValue reads a[i] as a dynamic Value, returning Undefined out of range.
+// AtValue reads a[i] as a dynamic Value, returning Undefined out of range or on a hole.
 func (a *Array[T]) AtValue(i float64) Value {
 	n := int(i)
 	if float64(n) != i || n < 0 {
@@ -247,10 +313,13 @@ func (a *Array[T]) AtValue(i float64) Value {
 		}
 		return Undefined
 	}
+	if a.holes != nil && a.holes.has(n) {
+		return Undefined
+	}
 	return a.Items[n]
 }
 
-// AtOpt reads a[i] as T | undefined: undefined (None) out of range.
+// AtOpt reads a[i] as T | undefined: undefined (None) out of range or on a hole.
 func (a *Array[T]) AtOpt(i float64) Opt[T] {
 	n := int(i)
 	if float64(n) != i || n < 0 {
@@ -262,19 +331,31 @@ func (a *Array[T]) AtOpt(i float64) Opt[T] {
 		}
 		return Opt[T]{}
 	}
+	if a.holes != nil && a.holes.has(n) {
+		return Opt[T]{}
+	}
 	return Some(a.Items[n])
 }
 
 // Set writes a[i], growing the array as JavaScript does.
 func (a *Array[T]) Set(i float64, v T) {
 	n := int(i)
-	if n >= 0 && n < len(a.Items) {
-		a.Items[n] = v
+	if n < 0 {
 		return
 	}
-	if n >= 0 && (a.sparse != nil || n-len(a.Items) > sparseGap) {
+	if n < len(a.Items) {
+		a.Items[n] = v
+		if a.holes != nil && a.holes.clear(n) {
+			a.holes = nil
+		}
+		return
+	}
+	if a.sparse != nil || n-len(a.Items) > sparseGap {
 		a.setSparse(n, v)
 		return
+	}
+	if n > len(a.Items) {
+		a.markHoleRange(len(a.Items), n)
 	}
 	for len(a.Items) <= n {
 		var zero T
@@ -297,32 +378,48 @@ func (a *Array[T]) Pop() T {
 	if len(a.Items) == 0 {
 		return zero
 	}
-	v := a.Items[len(a.Items)-1]
-	a.Items = a.Items[:len(a.Items)-1]
+	last := len(a.Items) - 1
+	v := a.Items[last]
+	a.Items = a.Items[:last]
+	if a.holes != nil && a.holes.clear(last) {
+		a.holes = nil
+	}
 	return v
 }
 
-// PopOpt is pop() of an array of a value type: None when empty.
+// PopOpt is pop() of an array of a value type: None when empty or a hole.
 func (a *Array[T]) PopOpt() Opt[T] {
 	a.dense()
 	if len(a.Items) == 0 {
 		return Opt[T]{}
 	}
-	return Some(a.Pop())
+	last := len(a.Items) - 1
+	isHole := a.holes != nil && a.holes.has(last)
+	v := a.Pop()
+	if isHole {
+		return Opt[T]{}
+	}
+	return Some(v)
 }
 
-// ShiftOpt is shift() of an array of a value type: None when empty.
+// ShiftOpt is shift() of an array of a value type: None when empty or a hole.
 func (a *Array[T]) ShiftOpt() Opt[T] {
 	a.dense()
 	if len(a.Items) == 0 {
 		return Opt[T]{}
 	}
-	return Some(a.Shift())
+	isHole := a.holes != nil && a.holes.has(0)
+	v := a.Shift()
+	if isHole {
+		return Opt[T]{}
+	}
+	return Some(v)
 }
 
 // Shift removes the first element.
 func (a *Array[T]) Shift() T {
 	a.dense()
+	a.holes = nil
 	var zero T
 	if len(a.Items) == 0 {
 		return zero
@@ -335,6 +432,7 @@ func (a *Array[T]) Shift() T {
 // Unshift prepends values and returns the new length.
 func (a *Array[T]) Unshift(vs ...T) float64 {
 	a.dense()
+	a.holes = nil
 	if len(vs) > 0 {
 		a.Items = append(append([]T(nil), vs...), a.Items...)
 	}
@@ -344,6 +442,7 @@ func (a *Array[T]) Unshift(vs ...T) float64 {
 // Reverse reverses the array in place and returns it.
 func (a *Array[T]) Reverse() *Array[T] {
 	a.dense()
+	a.holes = nil
 	for i, j := 0, len(a.Items)-1; i < j; i, j = i+1, j-1 {
 		a.Items[i], a.Items[j] = a.Items[j], a.Items[i]
 	}
@@ -353,6 +452,7 @@ func (a *Array[T]) Reverse() *Array[T] {
 // Sort sorts the array stably in place and returns it.
 func (a *Array[T]) Sort(cmp ...func(T, T) float64) *Array[T] {
 	a.dense()
+	a.holes = nil
 	if len(cmp) > 0 && cmp[0] != nil {
 		f := cmp[0]
 		sort.SliceStable(a.Items, func(i, j int) bool {
@@ -379,6 +479,7 @@ func (a *Array[T]) SpliceVoid(start float64, hasCount bool, deleteCount float64,
 
 func (a *Array[T]) splice(start float64, hasCount bool, deleteCount float64, keepRemoved bool, items []T) *Array[T] {
 	a.dense()
+	a.holes = nil
 	n := len(a.Items)
 	s := int(start)
 	if start < 0 {
@@ -492,6 +593,9 @@ func (a *Array[T]) Find(f func(T, float64) bool) Value {
 	a.dense()
 	for i, v := range a.Items {
 		if f(v, float64(i)) {
+			if a.holes != nil && a.holes.has(i) {
+				return Undefined
+			}
 			return v
 		}
 	}
@@ -527,6 +631,9 @@ func (a *Array[T]) Fill(v T, bounds ...float64) *Array[T] {
 	for i := start; i < end; i++ {
 		a.Items[i] = v
 	}
+	if a.holes != nil && a.holes.clearRange(start, end) {
+		a.holes = nil
+	}
 	return a
 }
 
@@ -535,6 +642,9 @@ func FlatMap[T, U any](a *Array[T], f func(T, float64) *Array[U]) *Array[U] {
 	a.dense()
 	out := []U{}
 	for i, v := range a.Items {
+		if a.holes != nil && a.holes.has(i) {
+			continue
+		}
 		if sub := f(v, float64(i)); sub != nil {
 			out = append(out, sub.Dense()...)
 		}
@@ -573,10 +683,24 @@ func Map[T, U any](a *Array[T], f func(T, float64) U) *Array[U] {
 	}
 	a.dense()
 	out := make([]U, len(a.Items))
+	if a.holes == nil {
+		for i, v := range a.Items {
+			out[i] = f(v, float64(i))
+		}
+		return &Array[U]{Items: out}
+	}
+	var outHoles *holeBits
 	for i, v := range a.Items {
+		if a.holes != nil && a.holes.has(i) {
+			if outHoles == nil {
+				outHoles = &holeBits{}
+			}
+			outHoles.mark(i)
+			continue
+		}
 		out[i] = f(v, float64(i))
 	}
-	return &Array[U]{Items: out}
+	return &Array[U]{Items: out, holes: outHoles}
 }
 
 // Filter is Array.prototype.filter.
@@ -584,6 +708,9 @@ func (a *Array[T]) Filter(f func(T, float64) bool) *Array[T] {
 	a.dense()
 	out := []T{}
 	for i, v := range a.Items {
+		if a.holes != nil && a.holes.has(i) {
+			continue
+		}
 		if f(v, float64(i)) {
 			out = append(out, v)
 		}
@@ -595,6 +722,9 @@ func (a *Array[T]) Filter(f func(T, float64) bool) *Array[T] {
 func (a *Array[T]) ForEach(f func(T, float64)) {
 	a.dense()
 	for i, v := range a.Items {
+		if a.holes != nil && a.holes.has(i) {
+			continue
+		}
 		f(v, float64(i))
 	}
 }
@@ -603,6 +733,9 @@ func (a *Array[T]) ForEach(f func(T, float64)) {
 func (a *Array[T]) Some(f func(T, float64) bool) bool {
 	a.dense()
 	for i, v := range a.Items {
+		if a.holes != nil && a.holes.has(i) {
+			continue
+		}
 		if f(v, float64(i)) {
 			return true
 		}
@@ -614,6 +747,9 @@ func (a *Array[T]) Some(f func(T, float64) bool) bool {
 func (a *Array[T]) Every(f func(T, float64) bool) bool {
 	a.dense()
 	for i, v := range a.Items {
+		if a.holes != nil && a.holes.has(i) {
+			continue
+		}
 		if !f(v, float64(i)) {
 			return false
 		}
@@ -626,6 +762,9 @@ func Reduce[T, U any](a *Array[T], f func(U, T, float64) U, init U) U {
 	a.dense()
 	acc := init
 	for i, v := range a.Items {
+		if a.holes != nil && a.holes.has(i) {
+			continue
+		}
 		acc = f(acc, v, float64(i))
 	}
 	return acc
@@ -636,7 +775,7 @@ func (a *Array[T]) Slice(args ...float64) *Array[T] {
 	a.dense()
 	start, end := sliceBounds(len(a.Items), args)
 	out := append([]T(nil), a.Items[start:end]...)
-	return &Array[T]{Items: out}
+	return &Array[T]{Items: out, holes: a.holes.slice(start, end)}
 }
 
 // Join is Array.prototype.join.
@@ -652,6 +791,9 @@ func (a *Array[T]) Join(sep ...string) string {
 func (a *Array[T]) IndexOf(v T) float64 {
 	a.dense()
 	for i, x := range a.Items {
+		if a.holes != nil && a.holes.has(i) {
+			continue
+		}
 		if StrictEquals(any(x), any(v)) {
 			return float64(i)
 		}
@@ -660,7 +802,25 @@ func (a *Array[T]) IndexOf(v T) float64 {
 }
 
 // Includes is Array.prototype.includes.
-func (a *Array[T]) Includes(v T) bool { return a.IndexOf(v) >= 0 }
+func (a *Array[T]) Includes(v T) bool {
+	a.dense()
+	target := any(v)
+	targetUndef := IsUndefined(target)
+	targetNaN := isNaNValue(target)
+	for i, x := range a.Items {
+		if a.holes != nil && a.holes.has(i) {
+			if targetUndef {
+				return true
+			}
+			continue
+		}
+		xv := any(x)
+		if StrictEquals(xv, target) || (targetNaN && isNaNValue(xv)) {
+			return true
+		}
+	}
+	return false
+}
 
 func sliceBounds(n int, args []float64) (int, int) {
 	clamp := func(x float64) int {
@@ -837,9 +997,9 @@ func (m *OrderedMap[K, V]) Entries(f func(K, V) bool) {
 }
 
 // ArrayElem reads a[i] as JavaScript does where the program tests the result
-// for undefined: an index out of range yields undefined, not the zero value.
+// for undefined: an index out of range or a hole yields undefined, not the zero value.
 func ArrayElem[T any](a *Array[T], i float64) Value {
-	if a.sparse != nil {
+	if a.sparse != nil || a.holes != nil {
 		return a.AtValue(i)
 	}
 	n := int(i)
@@ -934,6 +1094,33 @@ func ToValues[T any](xs []T) []Value {
 // NewSetFromString creates a Set of single-character strings from s (new Set("abc")).
 func NewSetFromString(s string) *OrderedSet[string] {
 	return NewSet(StrChars(s)...)
+}
+
+// ArrayWithLen implements new Array(n) / Array(n): an array of length n whose
+// slots are holes.
+func ArrayWithLen[T any](length float64) *Array[T] {
+	n := int(length)
+	if n <= 0 {
+		return &Array[T]{}
+	}
+	if n > sparseGap {
+		return &Array[T]{sparse: &sparseTail[T]{m: map[int]T{}, length: n}}
+	}
+	h := &holeBits{}
+	h.markRange(0, n)
+	return &Array[T]{Items: make([]T, n), holes: h}
+}
+
+// NewArrayHoles builds an array literal containing omitted elements (e.g. [1, , 3]).
+func NewArrayHoles[T any](items []T, holeIndices ...int) *Array[T] {
+	var h *holeBits
+	if len(holeIndices) > 0 {
+		h = &holeBits{}
+		for _, idx := range holeIndices {
+			h.mark(idx)
+		}
+	}
+	return &Array[T]{Items: items, holes: h}
 }
 
 // ArrayFromLen implements Array.from({ length: n }, mapFn?).
@@ -1073,14 +1260,33 @@ func ToValueArray[T any](a *Array[T]) *Array[Value] {
 			arr  Array[Value]
 			elem [1]Value
 		}
-		box.elem[0] = a.Items[0]
+		if a.holes != nil && a.holes.has(0) {
+			box.elem[0] = Undefined
+			box.arr.holes = a.holes.clone()
+		} else {
+			box.elem[0] = a.Items[0]
+		}
 		box.arr.Items = box.elem[:]
 		box.arr.expando = a.expando
 		box.arr.origin = a
 		return &box.arr
 	}
-	vals := ToValues(a.Items)
-	out := &Array[Value]{Items: vals, expando: a.expando}
+	var vals []Value
+	var outHoles *holeBits
+	if a.holes != nil {
+		vals = make([]Value, n)
+		for i, x := range a.Items {
+			if a.holes.has(i) {
+				vals[i] = Undefined
+			} else {
+				vals[i] = x
+			}
+		}
+		outHoles = a.holes.clone()
+	} else {
+		vals = ToValues(a.Items)
+	}
+	out := &Array[Value]{Items: vals, expando: a.expando, holes: outHoles}
 	if n <= 64 {
 		out.origin = a
 	} else {
@@ -1147,6 +1353,7 @@ func (s *OrderedSet[T]) jsToStringTag() string  { return "Set" }
 // CopyWithin is Array.prototype.copyWithin(target, start, end?).
 func (a *Array[T]) CopyWithin(target, start float64, end ...float64) *Array[T] {
 	a.dense()
+	a.holes = nil
 	n := float64(len(a.Items))
 	rel := func(x float64) int {
 		if x != x {

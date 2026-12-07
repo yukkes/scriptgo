@@ -469,6 +469,11 @@ func inspect(v Value, depth int) string {
 	case *Bytes:
 		return x.InspectBytes()
 	case goArray, *MatchArray:
+		if ga, ok := x.(goArray); ok && !isNilPointer(x) {
+			if s, ok := inspectArrayWithHoles(ga, depth); ok {
+				return s
+			}
+		}
 		items, _ := asArrayValues(x)
 		if len(items) == 0 {
 			return "[]"
