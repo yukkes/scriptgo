@@ -14,6 +14,10 @@ import (
 type goArray interface {
 	isGoArray()
 	ensureDense() // field 0 is read directly below: a sparse array goes dense first
+	hasIndex(i int) bool
+	holeSlot() **holeBits
+	sparseKeys() (prefixLen int, tail []int, isSparse bool)
+	deleteIndex(i int)
 }
 
 var arrayMethods = map[string]bool{
@@ -48,7 +52,18 @@ func asArrayValues(v Value) ([]Value, bool) {
 		if a.Items == nil {
 			return []Value{}, true // non-nil: see below
 		}
-		return a.Items, true
+		if a.holes == nil {
+			return a.Items, true
+		}
+		out := make([]Value, len(a.Items))
+		for i, x := range a.Items {
+			if a.holes.has(i) {
+				out[i] = Undefined
+			} else {
+				out[i] = x
+			}
+		}
+		return out, true
 	}
 	if ma, ok := v.(*MatchArray); ok {
 		if ma == nil {
@@ -73,9 +88,20 @@ func asArrayValues(v Value) ([]Value, bool) {
 		// lose their identity. A zero-length slice does not allocate.
 		return []Value{}, true
 	}
+	h := *ga.holeSlot()
 	out := make([]Value, n)
-	for i := 0; i < n; i++ {
-		out[i] = s.Index(i).Interface()
+	if h == nil {
+		for i := 0; i < n; i++ {
+			out[i] = s.Index(i).Interface()
+		}
+	} else {
+		for i := 0; i < n; i++ {
+			if h.has(i) {
+				out[i] = Undefined
+			} else {
+				out[i] = s.Index(i).Interface()
+			}
+		}
 	}
 	return out, true
 }
@@ -146,6 +172,12 @@ func arrayGetIndex(v Value, k Value) Value {
 	if float64(n) != f || n < 0 {
 		return Undefined
 	}
+	if ra, ok := v.(ReadonlyArray); ok {
+		if isNilPointer(v) {
+			return Undefined
+		}
+		return ra.AtValue(f)
+	}
 	s, ok := goArraySlice(v)
 	if !ok || n >= s.Len() {
 		return Undefined
@@ -155,6 +187,20 @@ func arrayGetIndex(v Value, k Value) Value {
 
 //go:noinline
 func arraySetIndex(v Value, k Value, val Value) {
+	if a, ok := v.(*Array[Value]); ok {
+		if a == nil {
+			return
+		}
+		f := ToNumber(k)
+		if n := int(f); float64(n) == f && n >= 0 {
+			a.Set(f, val)
+		}
+		return
+	}
+	ga, ok := v.(goArray)
+	if !ok {
+		return
+	}
 	s, ok := goArraySlice(v)
 	if !ok {
 		return
@@ -170,6 +216,21 @@ func arraySetIndex(v Value, k Value, val Value) {
 	n := int(ToNumber(k))
 	if n < 0 {
 		return
+	}
+	oldLen := s.Len()
+	hs := ga.holeSlot()
+	if n < oldLen {
+		s.Index(n).Set(elem)
+		if *hs != nil && (*hs).clear(n) {
+			*hs = nil
+		}
+		return
+	}
+	if n > oldLen {
+		if *hs == nil {
+			*hs = &holeBits{}
+		}
+		(*hs).markRange(oldLen, n)
 	}
 	for s.Len() <= n {
 		s = reflect.Append(s, reflect.Zero(elemType))
@@ -216,6 +277,10 @@ func adoptArrayReflect(v Value, target reflect.Type) (reflect.Value, bool) {
 
 //go:noinline
 func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
+	ga, ok := a.(goArray)
+	if !ok {
+		return nil, false
+	}
 	itemsF, ok := goArraySlice(a)
 	if !ok {
 		return nil, false
@@ -224,11 +289,21 @@ func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
 	sliceType := itemsF.Type()
 	elemType := sliceType.Elem()
 	n := itemsF.Len()
-	at := func(i int) Value { return itemsF.Index(i).Interface() }
+	hs := ga.holeSlot()
+	isHole := func(i int) bool { return *hs != nil && (*hs).has(i) }
+	at := func(i int) Value {
+		if isHole(i) {
+			return Undefined
+		}
+		return itemsF.Index(i).Interface()
+	}
 	call := func(fn Value, v Value, i int) Value { return CallDynamic(fn, v, float64(i), a) }
-	newSame := func(sl reflect.Value) Value {
+	newSame := func(sl reflect.Value, h *holeBits) Value {
 		res := reflect.New(arrType)
 		res.Elem().Field(0).Set(sl)
+		if h != nil {
+			*res.Interface().(goArray).holeSlot() = h
+		}
 		return res.Interface()
 	}
 
@@ -236,14 +311,25 @@ func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
 	case "map":
 		fn := argOr(args, 0)
 		out := make([]Value, n)
+		var outHoles *holeBits
 		for i := 0; i < n; i++ {
+			if isHole(i) {
+				if outHoles == nil {
+					outHoles = &holeBits{}
+				}
+				outHoles.mark(i)
+				continue
+			}
 			out[i] = call(fn, at(i), i)
 		}
-		return &Array[Value]{Items: out}, true
+		return &Array[Value]{Items: out, holes: outHoles}, true
 	case "flatMap":
 		fn := argOr(args, 0)
 		var out []Value
 		for i := 0; i < n; i++ {
+			if isHole(i) {
+				continue
+			}
 			r := call(fn, at(i), i)
 			if vals, ok := asArrayValues(r); ok {
 				out = append(out, vals...)
@@ -255,8 +341,11 @@ func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
 	case "flat":
 		var out []Value
 		for i := 0; i < n; i++ {
+			if isHole(i) {
+				continue
+			}
 			v := at(i)
-			if vals, ok := asArrayValues(v); ok {
+			if vals, ok := presentArrayValues(v); ok {
 				out = append(out, vals...)
 			} else {
 				out = append(out, v)
@@ -267,15 +356,21 @@ func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
 		fn := argOr(args, 0)
 		out := reflect.MakeSlice(sliceType, 0, 0)
 		for i := 0; i < n; i++ {
+			if isHole(i) {
+				continue
+			}
 			el := itemsF.Index(i)
 			if Truthy(call(fn, el.Interface(), i)) {
 				out = reflect.Append(out, el)
 			}
 		}
-		return newSame(out), true
+		return newSame(out, nil), true
 	case "forEach":
 		fn := argOr(args, 0)
 		for i := 0; i < n; i++ {
+			if isHole(i) {
+				continue
+			}
 			call(fn, at(i), i)
 		}
 		return Undefined, true
@@ -312,6 +407,9 @@ func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
 	case "some", "every":
 		fn := argOr(args, 0)
 		for i := 0; i < n; i++ {
+			if isHole(i) {
+				continue
+			}
 			t := Truthy(call(fn, at(i), i))
 			if name == "some" && t {
 				return true, true
@@ -324,6 +422,9 @@ func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
 	case "includes", "indexOf":
 		x := argOr(args, 0)
 		for i := 0; i < n; i++ {
+			if name == "indexOf" && isHole(i) {
+				continue
+			}
 			v := at(i)
 			if StrictEquals(v, x) || (name == "includes" && isNaNValue(v) && isNaNValue(x)) {
 				if name == "includes" {
@@ -355,7 +456,7 @@ func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
 		start, end := sliceBounds(n, bounds)
 		out := reflect.MakeSlice(sliceType, end-start, end-start)
 		reflect.Copy(out, itemsF.Slice(start, end))
-		return newSame(out), true
+		return newSame(out, (*hs).slice(start, end)), true
 	case "push":
 		sl := itemsF
 		for _, x := range args {
@@ -364,6 +465,7 @@ func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
 		itemsF.Set(sl)
 		return float64(sl.Len()), true
 	case "unshift":
+		*hs = nil
 		if len(args) > 0 {
 			next := reflect.MakeSlice(sliceType, len(args)+n, len(args)+n)
 			for i, x := range args {
@@ -379,11 +481,15 @@ func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
 		}
 		var v Value
 		if name == "pop" {
-			v = itemsF.Index(n - 1).Interface()
+			v = at(n - 1)
 			itemsF.Set(itemsF.Slice(0, n-1))
+			if *hs != nil && (*hs).clear(n-1) {
+				*hs = nil
+			}
 		} else {
-			v = itemsF.Index(0).Interface()
+			v = at(0)
 			itemsF.Set(itemsF.Slice(1, n))
+			*hs = nil
 		}
 		return v, true
 	case "concat":
@@ -404,13 +510,19 @@ func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
 		if len(args) > 1 {
 			acc = args[1]
 		} else {
-			if n == 0 {
+			for i < n && isHole(i) {
+				i++
+			}
+			if i >= n {
 				Throw(NewTypeError("Reduce of empty array with no initial value"))
 			}
-			acc = at(0)
-			i = 1
+			acc = at(i)
+			i++
 		}
 		for ; i < n; i++ {
+			if isHole(i) {
+				continue
+			}
 			acc = CallDynamic(fn, acc, at(i), float64(i), a)
 		}
 		return acc, true
@@ -438,6 +550,7 @@ func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
 			next.Index(i).Set(itemsF.Index(orig))
 		}
 		itemsF.Set(next)
+		*hs = nil
 		return a, true
 	case "reverse":
 		tmp := reflect.New(elemType).Elem()
@@ -446,6 +559,7 @@ func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
 			itemsF.Index(i).Set(itemsF.Index(j))
 			itemsF.Index(j).Set(tmp)
 		}
+		*hs = nil
 		return a, true
 	case "at":
 		idx := int(ToNumber(argOr(args, 0)))
@@ -506,7 +620,8 @@ func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
 		}
 		next = reflect.AppendSlice(next, itemsF.Slice(s+dc, n))
 		itemsF.Set(next)
-		return newSame(removed), true
+		*hs = nil
+		return newSame(removed, nil), true
 	case "fill":
 		var bounds []float64
 		for _, x := range args[min(1, len(args)):] {
@@ -516,6 +631,9 @@ func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
 		fv := asValueReflect(argOr(args, 0), elemType)
 		for i := start; i < end; i++ {
 			itemsF.Index(i).Set(fv)
+		}
+		if *hs != nil && (*hs).clearRange(start, end) {
+			*hs = nil
 		}
 		return a, true
 	}

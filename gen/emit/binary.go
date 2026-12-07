@@ -38,7 +38,7 @@ func (e *Emitter) binary(n *ast.Node) expr {
 		switch {
 		case hasPrefix(obj.t, "*rt.Record["):
 			return expr{c: obj.c + ".Has(" + key + ")", t: "bool"}
-		case e.plan.structOf(obj.t) != nil || obj.t == Dyn || isClassPointer(obj.t) || isClassInterface(obj.t) || e.plan.unionOf(obj.t) != nil || e.isTypeParamName(obj.t) || obj.t == "*rt.Error" || obj.t == "*rt.Object":
+		case e.plan.structOf(obj.t) != nil || obj.t == Dyn || isClassPointer(obj.t) || isClassInterface(obj.t) || e.plan.unionOf(obj.t) != nil || e.isTypeParamName(obj.t) || obj.t == "*rt.Error" || obj.t == "*rt.Object" || hasPrefix(obj.t, "*rt.Array[") || obj.t == ReadonlyArrayType:
 			return expr{c: "rt.HasProp(" + obj.c + ", " + key + ")", t: "bool"}
 		}
 		e.fail(n, "in on "+obj.t)

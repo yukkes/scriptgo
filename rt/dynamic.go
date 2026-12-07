@@ -1041,8 +1041,8 @@ func HasProp(v Value, name string) bool {
 		if name == "length" {
 			return true
 		}
-		if idx, ok := arrayIndex(name); ok && int(idx) < arrayLenDyn(x) {
-			return true
+		if idx, ok := arrayIndex(name); ok {
+			return x.hasIndex(int(idx))
 		}
 	case *MatchArray:
 		if name == "length" || name == "index" || name == "input" || name == "groups" {
@@ -1107,6 +1107,11 @@ func DeleteProp(v Value, name string) bool {
 		return x.Delete(name)
 	case interface{ Delete(string) bool }:
 		return x.Delete(name)
+	case goArray:
+		if idx, ok := arrayIndex(name); ok {
+			x.deleteIndex(int(idx))
+			return true
+		}
 	}
 	return true
 }
@@ -1196,6 +1201,13 @@ func ObjectValues(v Value) *Array[Value] {
 	case Ordered:
 		_, _, vs := structInspect(x)
 		return &Array[Value]{Items: vs}
+	case goArray:
+		ks := ObjectKeysAny(x)
+		out := make([]Value, len(ks))
+		for i, k := range ks {
+			out[i] = GetProp(x, k)
+		}
+		return &Array[Value]{Items: out}
 	}
 	return NewArray[Value]()
 }
@@ -1231,6 +1243,13 @@ func ObjectEntries(v Value) *Array[*Array[Value]] {
 		out := make([]*Array[Value], len(ks))
 		for i, k := range ks {
 			out[i] = NewArray[Value](k, vs[i])
+		}
+		return &Array[*Array[Value]]{Items: out}
+	case goArray:
+		ks := ObjectKeysAny(x)
+		out := make([]*Array[Value], len(ks))
+		for i, k := range ks {
+			out[i] = NewArray[Value](k, GetProp(x, k))
 		}
 		return &Array[*Array[Value]]{Items: out}
 	}

@@ -140,7 +140,7 @@ func (e *Emitter) globalFunction(name string, args []*ast.Node, n *ast.Node) exp
 			return expr{c: "rt.NewArray[" + el + "]()", t: "*rt.Array[" + el + "]"}
 		}
 		if len(args) == 1 && e.m.isNumber(e.typeOf(args[0])) {
-			return expr{c: "rt.ArrayFromLen[" + el + "](" + e.coerce(a(0), "float64", args[0]) + ", nil)", t: "*rt.Array[" + el + "]"}
+			return expr{c: "rt.ArrayWithLen[" + el + "](" + e.coerce(a(0), "float64", args[0]) + ")", t: "*rt.Array[" + el + "]"}
 		}
 		var items []string
 		for _, arg := range args {
