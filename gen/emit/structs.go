@@ -164,7 +164,11 @@ func (st *structInfo) orderedFields() []structField {
 	}
 	out := make([]structField, 0, len(st.fields))
 	seen := map[string]bool{}
-	for _, k := range append(append(append([]string(nil), st.litOrder...), st.ctorOrder...), st.lateOrder...) {
+	first, second := st.litOrder, st.ctorOrder
+	if len(st.ctorOrder) > len(st.litOrder) {
+		first, second = st.ctorOrder, st.litOrder
+	}
+	for _, k := range append(append(append([]string(nil), first...), second...), st.lateOrder...) {
 		if seen[k] {
 			continue
 		}

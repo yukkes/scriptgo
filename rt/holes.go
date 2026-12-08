@@ -3,6 +3,7 @@ package rt
 import (
 	"fmt"
 	"math/bits"
+	"reflect"
 	"sort"
 	"strings"
 )
@@ -227,15 +228,77 @@ func (h *holeBits) slice(start, end int) *holeBits {
 	return out
 }
 
+func arrayPrefixLen(ga goArray) int {
+	rv := reflect.ValueOf(ga)
+	if !rv.IsValid() || rv.IsNil() {
+		return 0
+	}
+	return rv.Elem().Field(arrayItemsField).Len()
+}
+
+func arrayHasIndex(ga goArray, i int) bool {
+	if i < 0 {
+		return false
+	}
+	b := ga.arrayBasePtr()
+	if b == nil {
+		return false
+	}
+	prefixLen := arrayPrefixLen(ga)
+	if i < prefixLen {
+		return b.holes == nil || !b.holes.has(i)
+	}
+	if b.sparse != nil && i < b.sparse.length {
+		_, ok := b.sparse.m[i]
+		return ok
+	}
+	return false
+}
+
+func arrayDeleteIndex(ga goArray, i int) {
+	if i < 0 {
+		return
+	}
+	b := ga.arrayBasePtr()
+	if b == nil {
+		return
+	}
+	rv := reflect.ValueOf(ga)
+	if !rv.IsValid() || rv.IsNil() {
+		return
+	}
+	s := rv.Elem().Field(arrayItemsField)
+	if i < s.Len() {
+		s.Index(i).SetZero()
+		if b.holes == nil {
+			b.holes = &holeBits{}
+		}
+		b.holes.mark(i)
+		return
+	}
+	if b.sparse != nil {
+		delete(b.sparse.m, i)
+	}
+}
+
 func arrayOwnIndexKeys(ga goArray) []string {
-	if prefixLen, tail, isSparse := ga.sparseKeys(); isSparse {
-		h := *ga.holeSlot()
+	b := ga.arrayBasePtr()
+	if b == nil {
+		return nil
+	}
+	if b.sparse != nil {
+		prefixLen := arrayPrefixLen(ga)
+		h := b.holes
 		var ks []string
 		for i := 0; i < prefixLen; i++ {
 			if h != nil && h.has(i) {
 				continue
 			}
 			ks = append(ks, NumberToString(float64(i)))
+		}
+		tail := make([]int, 0, len(b.sparse.m))
+		for k := range b.sparse.m {
+			tail = append(tail, k)
 		}
 		sort.Ints(tail)
 		for _, k := range tail {
@@ -244,7 +307,7 @@ func arrayOwnIndexKeys(ga goArray) []string {
 		return ks
 	}
 	n := arrayLenDyn(ga)
-	h := *ga.holeSlot()
+	h := b.holes
 	if h == nil || h.count == 0 {
 		ks := make([]string, n)
 		for i := 0; i < n; i++ {
@@ -269,8 +332,12 @@ func formatEmptyRun(count int) string {
 }
 
 func inspectArrayWithHoles(ga goArray, depth int) (string, bool) {
-	prefixLen, tail, isSparse := ga.sparseKeys()
-	h := *ga.holeSlot()
+	b := ga.arrayBasePtr()
+	if b == nil {
+		return "", false
+	}
+	isSparse := b.sparse != nil
+	h := b.holes
 	if !isSparse && (h == nil || h.count == 0) {
 		return "", false
 	}
@@ -290,6 +357,7 @@ func inspectArrayWithHoles(ga goArray, depth int) (string, bool) {
 		}
 	}
 	if isSparse {
+		prefixLen := arrayPrefixLen(ga)
 		for i := 0; i < prefixLen; i++ {
 			if h != nil && h.has(i) {
 				emptyRun++
@@ -297,6 +365,10 @@ func inspectArrayWithHoles(ga goArray, depth int) (string, bool) {
 			}
 			flushEmpty()
 			parts = append(parts, inspect(arrayAtDyn(ga, i), depth+1))
+		}
+		tail := make([]int, 0, len(b.sparse.m))
+		for k := range b.sparse.m {
+			tail = append(tail, k)
 		}
 		sort.Ints(tail)
 		pos := prefixLen
@@ -332,14 +404,15 @@ func presentArrayValues(v Value) ([]Value, bool) {
 	if !ok {
 		return asArrayValues(v)
 	}
-	if isNilPointer(v) {
+	b := ga.arrayBasePtr()
+	if b == nil {
 		return nil, false
 	}
 	vals, ok := asArrayValues(v)
 	if !ok {
 		return nil, false
 	}
-	h := *ga.holeSlot()
+	h := b.holes
 	if h == nil || h.count == 0 {
 		return vals, true
 	}
