@@ -431,6 +431,18 @@ func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) s
 				return bang + "rt.SameArray(" + left.c + ", " + right.c + ")"
 			}
 			if _, ok := isOptType(left.t); !ok {
+				if left.t == "float64" {
+					if rf, ok := parseConstFloat(right, right.c); ok && rf == 0 {
+						if inner, _, ok := unwrapBitwiseFloat64(left.c, ln); ok {
+							return "(" + inner + " " + eq + " 0)"
+						}
+					}
+					if lf, ok := parseConstFloat(left, left.c); ok && lf == 0 {
+						if inner, _, ok := unwrapBitwiseFloat64(right.c, rn); ok {
+							return "(0 " + eq + " " + inner + ")"
+						}
+					}
+				}
 				return left.c + " " + eq + " " + right.c
 			}
 		}
@@ -440,14 +452,96 @@ func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) s
 		}
 		return bang + f + "(" + left.c + ", " + right.c + ")"
 	case "&", "|", "^":
-		return "float64(rt.ToInt32(" + numc(left, ln) + ") " + op + " rt.ToInt32(" + numc(right, rn) + "))"
+		return "float64(" + toInt32Expr(left, numc(left, ln), ln) + " " + op + " " + toInt32Expr(right, numc(right, rn), rn) + ")"
 	case "<<", ">>":
-		return "float64(rt.ToInt32(" + numc(left, ln) + ") " + op + " (rt.ToUint32(" + numc(right, rn) + ") & 31))"
+		return "float64(" + toInt32Expr(left, numc(left, ln), ln) + " " + op + " " + toUint32ShiftExpr(right, numc(right, rn), rn) + ")"
 	case ">>>":
-		return "float64(rt.ToUint32(" + numc(left, ln) + ") >> (rt.ToUint32(" + numc(right, rn) + ") & 31))"
+		return "float64(" + toUint32Expr(left, numc(left, ln), ln) + " >> " + toUint32ShiftExpr(right, numc(right, rn), rn) + ")"
 	}
 	e.fail(n, "operator "+op)
 	return ""
+}
+
+func unwrapBitwiseFloat64(code string, n *ast.Node) (string, bool, bool) {
+	if n == nil || !strings.HasPrefix(code, "float64(") || matchingClose(code, len("float64(")-1) != len(code)-1 {
+		return "", false, false
+	}
+	cur := ast.SkipParentheses(n)
+	if cur == nil {
+		return "", false, false
+	}
+	switch cur.Kind {
+	case ast.KindBinaryExpression:
+		switch cur.AsBinaryExpression().OperatorToken.Kind {
+		case ast.KindAmpersandToken, ast.KindBarToken, ast.KindCaretToken,
+			ast.KindLessThanLessThanToken, ast.KindGreaterThanGreaterThanToken:
+			return code[len("float64(") : len(code)-1], false, true
+		case ast.KindGreaterThanGreaterThanGreaterThanToken:
+			return code[len("float64(") : len(code)-1], true, true
+		}
+	case ast.KindPrefixUnaryExpression:
+		if cur.AsPrefixUnaryExpression().Operator == ast.KindTildeToken {
+			return code[len("float64(") : len(code)-1], false, true
+		}
+	}
+	return "", false, false
+}
+
+func parseConstFloat(e expr, code string) (float64, bool) {
+	if e.k != nil {
+		return *e.k, true
+	}
+	if len(code) == 0 {
+		return 0, false
+	}
+	c0 := code[0]
+	if (c0 < '0' || c0 > '9') && c0 != '-' && c0 != '.' {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(code, 64)
+	if err != nil || f != f || f > 1e308 || f < -1e308 {
+		return 0, false
+	}
+	return f, true
+}
+
+func toInt32Expr(v expr, code string, n *ast.Node) string {
+	if f, ok := parseConstFloat(v, code); ok {
+		return fmt.Sprintf("int32(%d)", int32(jsnum.Number(f).BitwiseOR(0)))
+	}
+	if inner, isU32, ok := unwrapBitwiseFloat64(code, n); ok {
+		if isU32 {
+			return "int32(" + inner + ")"
+		}
+		return "(" + inner + ")"
+	}
+	return "rt.ToInt32(" + code + ")"
+}
+
+func toUint32Expr(v expr, code string, n *ast.Node) string {
+	if f, ok := parseConstFloat(v, code); ok {
+		return fmt.Sprintf("uint32(%d)", uint32(jsnum.Number(f).UnsignedRightShift(0)))
+	}
+	if inner, isU32, ok := unwrapBitwiseFloat64(code, n); ok {
+		if isU32 {
+			return "(" + inner + ")"
+		}
+		return "uint32(" + inner + ")"
+	}
+	return "rt.ToUint32(" + code + ")"
+}
+
+func toUint32ShiftExpr(v expr, code string, n *ast.Node) string {
+	if f, ok := parseConstFloat(v, code); ok {
+		return fmt.Sprintf("uint32(%d)", uint32(jsnum.Number(f).UnsignedRightShift(0))&31)
+	}
+	if inner, isU32, ok := unwrapBitwiseFloat64(code, n); ok {
+		if isU32 {
+			return "(" + inner + " & 31)"
+		}
+		return "(uint32(" + inner + ") & 31)"
+	}
+	return "(rt.ToUint32(" + code + ") & 31)"
 }
 
 func binaryResultType(op string, left, right expr) string {

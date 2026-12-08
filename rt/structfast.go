@@ -36,17 +36,30 @@ type eface struct {
 	typ, data unsafe.Pointer
 }
 
+type fastTable struct {
+	typ    unsafe.Pointer // eface type word of *T
+	fields []fastField
+}
+
 var (
 	stringType     = reflect.TypeFor[string]()
 	optF64Type     = reflect.TypeFor[Opt[float64]]()
 	optBoolType    = reflect.TypeFor[Opt[bool]]()
 	optStringType  = reflect.TypeFor[Opt[string]]()
-	fastFieldsByTy sync.Map // struct pointer type word -> []fastField
+	fastFieldsByTy sync.Map // fallback for shared FieldOrder: struct pointer type word -> []fastField
 )
 
 // fastFieldsOf is the declared fields' layout of the struct s points to, by
 // the struct pointer's type word t (decl's fields come first, in order).
-func fastFieldsOf(s Ordered, t unsafe.Pointer, n int) []fastField {
+func fastFieldsOf(s Ordered, decl *FieldOrder, t unsafe.Pointer, n int) []fastField {
+	if ft := decl.fast.Load(); ft != nil && ft.typ == t {
+		return ft.fields
+	}
+	return fastFieldsOfSlow(s, decl, t, n)
+}
+
+//go:noinline
+func fastFieldsOfSlow(s Ordered, decl *FieldOrder, t unsafe.Pointer, n int) []fastField {
 	if ff, ok := fastFieldsByTy.Load(t); ok {
 		return ff.([]fastField)
 	}
@@ -81,6 +94,7 @@ func fastFieldsOf(s Ordered, t unsafe.Pointer, n int) []fastField {
 			}
 		}
 	}
+	decl.fast.CompareAndSwap(nil, &fastTable{typ: t, fields: ff})
 	fastFieldsByTy.Store(t, ff)
 	return ff
 }
@@ -92,7 +106,7 @@ func fastGet(s Ordered, decl *FieldOrder, i int) (Value, bool) {
 	if e.data == nil {
 		return nil, false
 	}
-	f := fastFieldsOf(s, e.typ, len(decl.names))[i]
+	f := fastFieldsOf(s, decl, e.typ, len(decl.names))[i]
 	p := unsafe.Add(e.data, f.off)
 	switch f.kind {
 	case fastF64:
@@ -135,7 +149,7 @@ func fastSet(s Ordered, decl *FieldOrder, i int, v Value) bool {
 	if e.data == nil {
 		return false
 	}
-	f := fastFieldsOf(s, e.typ, len(decl.names))[i]
+	f := fastFieldsOf(s, decl, e.typ, len(decl.names))[i]
 	p := unsafe.Add(e.data, f.off)
 	switch f.kind {
 	case fastF64:
@@ -198,7 +212,7 @@ func fastSet(s Ordered, decl *FieldOrder, i int, v Value) bool {
 func fastRestOf(s Ordered, decl *FieldOrder) (*Object, bool) {
 	a := any(s)
 	e := (*eface)(unsafe.Pointer(&a))
-	f := fastFieldsOf(s, e.typ, len(decl.names))[len(decl.names)]
+	f := fastFieldsOf(s, decl, e.typ, len(decl.names))[len(decl.names)]
 	if f.kind != fastRest {
 		return nil, false
 	}

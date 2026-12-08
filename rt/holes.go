@@ -8,10 +8,12 @@ import (
 )
 
 // holeBits tracks unset indices (holes) in an Array[T]'s dense Items slice.
-// Bit i is 1 iff index i is a hole. When count reaches 0, the array drops its
-// *holeBits pointer back to nil so dense arrays pay only a nil check.
+// Bit i is 1 iff index i is a hole. Bits 0..63 live inline in w0 so arrays
+// up to length 64 need no slice allocation. When count reaches 0, the array
+// drops its *holeBits pointer back to nil so dense arrays pay only a nil check.
 type holeBits struct {
-	words []uint64
+	w0    uint64
+	words []uint64 // word w holds bits 64*(w+1) .. 64*(w+2)-1
 	count int
 }
 
@@ -19,7 +21,10 @@ func (h *holeBits) has(i int) bool {
 	if h == nil || i < 0 {
 		return false
 	}
-	w := i >> 6
+	if i < 64 {
+		return h.w0&(uint64(1)<<uint(i)) != 0
+	}
+	w := (i >> 6) - 1
 	if w >= len(h.words) {
 		return false
 	}
@@ -27,7 +32,15 @@ func (h *holeBits) has(i int) bool {
 }
 
 func (h *holeBits) mark(i int) {
-	w := i >> 6
+	if i < 64 {
+		bit := uint64(1) << uint(i)
+		if h.w0&bit == 0 {
+			h.w0 |= bit
+			h.count++
+		}
+		return
+	}
+	w := (i >> 6) - 1
 	if w >= len(h.words) {
 		grown := make([]uint64, w+1)
 		copy(grown, h.words)
@@ -44,28 +57,42 @@ func (h *holeBits) markRange(lo, hi int) {
 	if lo >= hi {
 		return
 	}
-	lastW := (hi - 1) >> 6
+	if lo < 64 {
+		end := hi
+		if end > 64 {
+			end = 64
+		}
+		mask := (^uint64(0) << uint(lo)) & (^uint64(0) >> (64 - uint(end)))
+		h.count += bits.OnesCount64(mask &^ h.w0)
+		h.w0 |= mask
+		if hi <= 64 {
+			return
+		}
+		lo = 64
+	}
+	firstW := (lo >> 6) - 1
+	lastW := ((hi - 1) >> 6) - 1
 	if lastW >= len(h.words) {
 		grown := make([]uint64, lastW+1)
 		copy(grown, h.words)
 		h.words = grown
 	}
-	w := lo >> 6
 	loBit := uint(lo) & 63
-	if w == lastW {
-		mask := (^uint64(0) << loBit) & (^uint64(0) >> (64 - uint(hi-w*64)))
-		h.count += bits.OnesCount64(mask &^ h.words[w])
-		h.words[w] |= mask
+	hiInLast := uint(hi - (lastW+1)*64)
+	if firstW == lastW {
+		mask := (^uint64(0) << loBit) & (^uint64(0) >> (64 - hiInLast))
+		h.count += bits.OnesCount64(mask &^ h.words[firstW])
+		h.words[firstW] |= mask
 		return
 	}
 	firstMask := ^uint64(0) << loBit
-	h.count += bits.OnesCount64(firstMask &^ h.words[w])
-	h.words[w] |= firstMask
-	for w++; w < lastW; w++ {
+	h.count += bits.OnesCount64(firstMask &^ h.words[firstW])
+	h.words[firstW] |= firstMask
+	for w := firstW + 1; w < lastW; w++ {
 		h.count += bits.OnesCount64(^h.words[w])
 		h.words[w] = ^uint64(0)
 	}
-	lastMask := ^uint64(0) >> (64 - uint(hi-lastW*64))
+	lastMask := ^uint64(0) >> (64 - hiInLast)
 	h.count += bits.OnesCount64(lastMask &^ h.words[lastW])
 	h.words[lastW] |= lastMask
 }
@@ -75,7 +102,15 @@ func (h *holeBits) clear(i int) bool {
 	if h == nil || i < 0 {
 		return true
 	}
-	w := i >> 6
+	if i < 64 {
+		bit := uint64(1) << uint(i)
+		if h.w0&bit != 0 {
+			h.w0 &^= bit
+			h.count--
+		}
+		return h.count == 0
+	}
+	w := (i >> 6) - 1
 	if w >= len(h.words) {
 		return h.count == 0
 	}
@@ -95,30 +130,44 @@ func (h *holeBits) clearRange(lo, hi int) bool {
 	if lo >= hi {
 		return h.count == 0
 	}
-	maxLen := len(h.words) * 64
+	if lo < 64 {
+		end := hi
+		if end > 64 {
+			end = 64
+		}
+		mask := (^uint64(0) << uint(lo)) & (^uint64(0) >> (64 - uint(end)))
+		h.count -= bits.OnesCount64(h.w0 & mask)
+		h.w0 &^= mask
+		if hi <= 64 {
+			return h.count == 0
+		}
+		lo = 64
+	}
+	maxLen := (len(h.words) + 1) * 64
 	if hi > maxLen {
 		hi = maxLen
 	}
 	if lo >= hi {
 		return h.count == 0
 	}
-	lastW := (hi - 1) >> 6
-	w := lo >> 6
+	firstW := (lo >> 6) - 1
+	lastW := ((hi - 1) >> 6) - 1
 	loBit := uint(lo) & 63
-	if w == lastW {
-		mask := (^uint64(0) << loBit) & (^uint64(0) >> (64 - uint(hi-w*64)))
-		h.count -= bits.OnesCount64(h.words[w] & mask)
-		h.words[w] &^= mask
+	hiInLast := uint(hi - (lastW+1)*64)
+	if firstW == lastW {
+		mask := (^uint64(0) << loBit) & (^uint64(0) >> (64 - hiInLast))
+		h.count -= bits.OnesCount64(h.words[firstW] & mask)
+		h.words[firstW] &^= mask
 		return h.count == 0
 	}
 	firstMask := ^uint64(0) << loBit
-	h.count -= bits.OnesCount64(h.words[w] & firstMask)
-	h.words[w] &^= firstMask
-	for w++; w < lastW; w++ {
+	h.count -= bits.OnesCount64(h.words[firstW] & firstMask)
+	h.words[firstW] &^= firstMask
+	for w := firstW + 1; w < lastW; w++ {
 		h.count -= bits.OnesCount64(h.words[w])
 		h.words[w] = 0
 	}
-	lastMask := ^uint64(0) >> (64 - uint(hi-lastW*64))
+	lastMask := ^uint64(0) >> (64 - hiInLast)
 	h.count -= bits.OnesCount64(h.words[lastW] & lastMask)
 	h.words[lastW] &^= lastMask
 	return h.count == 0
@@ -130,17 +179,22 @@ func (h *holeBits) truncate(n int) bool {
 		return true
 	}
 	if n <= 0 {
+		h.w0 = 0
 		h.words = nil
 		h.count = 0
 		return true
 	}
-	if len(h.words)*64 <= n {
-		return h.count == 0
+	maxLen := (len(h.words) + 1) * 64
+	if n < maxLen {
+		h.clearRange(n, maxLen)
 	}
-	h.clearRange(n, len(h.words)*64)
-	need := (n + 63) >> 6
-	if need < len(h.words) {
-		h.words = h.words[:need]
+	if n <= 64 {
+		h.words = nil
+	} else {
+		need := (n - 1) >> 6
+		if need < len(h.words) {
+			h.words = h.words[:need]
+		}
 	}
 	return h.count == 0
 }
@@ -149,9 +203,12 @@ func (h *holeBits) clone() *holeBits {
 	if h == nil || h.count == 0 {
 		return nil
 	}
-	w := make([]uint64, len(h.words))
-	copy(w, h.words)
-	return &holeBits{words: w, count: h.count}
+	var w []uint64
+	if len(h.words) > 0 {
+		w = make([]uint64, len(h.words))
+		copy(w, h.words)
+	}
+	return &holeBits{w0: h.w0, words: w, count: h.count}
 }
 
 func (h *holeBits) slice(start, end int) *holeBits {

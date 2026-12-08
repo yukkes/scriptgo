@@ -1106,8 +1106,13 @@ func ArrayWithLen[T any](length float64) *Array[T] {
 	if n > sparseGap {
 		return &Array[T]{sparse: &sparseTail[T]{m: map[int]T{}, length: n}}
 	}
-	h := &holeBits{}
-	h.markRange(0, n)
+	var h *holeBits
+	if n <= 64 {
+		h = &holeBits{w0: ^uint64(0) >> (64 - uint(n)), count: n}
+	} else {
+		h = &holeBits{}
+		h.markRange(0, n)
+	}
 	return &Array[T]{Items: make([]T, n), holes: h}
 }
 

@@ -48,6 +48,7 @@ type FieldOrder struct {
 	numReq     int                       // count of non-hidden required declared fields
 	lastReqIdx int                       // highest index of a non-hidden required field, or -1
 	pres       atomic.Pointer[presTable] // field presence by offset (fieldpresence.go)
+	fast       atomic.Pointer[fastTable] // fast field access by offset (structfast.go)
 	trieMu     sync.Mutex
 	trieRoot   Keys
 	trieNodes  int

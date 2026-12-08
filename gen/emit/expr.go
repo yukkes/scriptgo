@@ -578,7 +578,7 @@ func (e *Emitter) prefixUnary(n *ast.Node) expr {
 	case ast.KindPlusToken:
 		return expr{c: e.coerce(v, "float64", pu.Operand), t: "float64"}
 	case ast.KindTildeToken:
-		return expr{c: "float64(^rt.ToInt32(" + e.coerce(v, "float64", pu.Operand) + "))", t: "float64"}
+		return expr{c: "float64(^" + toInt32Expr(v, e.coerce(v, "float64", pu.Operand), pu.Operand) + ")", t: "float64"}
 	}
 	e.fail(n, "prefix "+pu.Operator.String())
 	return expr{}
