@@ -3,9 +3,7 @@ package rt
 import (
 	"fmt"
 	"iter"
-	"math"
 	"reflect"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1123,170 +1121,6 @@ func NewTypeError(message string, opts ...Value) *Error {
 	return e
 }
 
-// MathMax is Math.max.
-func MathMax(xs ...float64) float64 {
-	r := math.Inf(-1)
-	for _, x := range xs {
-		if math.IsNaN(x) {
-			return x
-		}
-		if x > r || (x == 0 && r == 0 && !math.Signbit(x)) {
-			r = x
-		}
-	}
-	return r
-}
-
-// MathMin is Math.min.
-func MathMin(xs ...float64) float64 {
-	r := math.Inf(1)
-	for _, x := range xs {
-		if math.IsNaN(x) {
-			return x
-		}
-		if x < r || (x == 0 && r == 0 && math.Signbit(x)) {
-			r = x
-		}
-	}
-	return r
-}
-
-// MathRound is Math.round: halves round toward +Infinity.
-func MathRound(x float64) float64 {
-	if math.IsNaN(x) || math.IsInf(x, 0) {
-		return x
-	}
-	return math.Floor(x + 0.5)
-}
-
-// ObjectKeys is Object.keys for dynamic values.
-func ObjectKeys(v Value) *Array[string] {
-	if IsNullish(v) {
-		return NewArray[string]()
-	}
-	switch x := v.(type) {
-	case *Object:
-		return x.Keys()
-	case interface{ inspectRecord() ([]string, []Value) }:
-		ks, _ := x.inspectRecord()
-		return NewArray(ks...)
-	case Inspectable:
-		_, ks, _ := x.InspectFields()
-		return NewArray(ks...)
-	case Ordered:
-		_, ks, _ := structInspect(x)
-		return NewArray(ks...)
-	}
-	return NewArray(ObjectKeysAny(v)...)
-}
-
-// ObjectValues is Object.values for dynamic values.
-func ObjectValues(v Value) *Array[Value] {
-	if IsNullish(v) {
-		return NewArray[Value]()
-	}
-	switch x := v.(type) {
-	case *Object:
-		out := make([]Value, len(x.keys))
-		for i, k := range x.keys {
-			out[i] = x.Get(k)
-		}
-		return &Array[Value]{Items: out}
-	case interface{ inspectRecord() ([]string, []Value) }:
-		_, vs := x.inspectRecord()
-		return &Array[Value]{Items: vs}
-	case Inspectable:
-		_, _, vs := x.InspectFields()
-		return &Array[Value]{Items: vs}
-	case Ordered:
-		_, _, vs := structInspect(x)
-		return &Array[Value]{Items: vs}
-	case goArray:
-		ks := ObjectKeysAny(x)
-		out := make([]Value, len(ks))
-		for i, k := range ks {
-			out[i] = GetProp(x, k)
-		}
-		return &Array[Value]{Items: out}
-	}
-	return NewArray[Value]()
-}
-
-// ObjectEntries is Object.entries for dynamic values.
-func ObjectEntries(v Value) *Array[*Array[Value]] {
-	if IsNullish(v) {
-		return NewArray[*Array[Value]]()
-	}
-	switch x := v.(type) {
-	case *Object:
-		out := make([]*Array[Value], len(x.keys))
-		for i, k := range x.keys {
-			out[i] = NewArray[Value](k, x.Get(k))
-		}
-		return &Array[*Array[Value]]{Items: out}
-	case interface{ inspectRecord() ([]string, []Value) }:
-		ks, vs := x.inspectRecord()
-		out := make([]*Array[Value], len(ks))
-		for i, k := range ks {
-			out[i] = NewArray[Value](k, vs[i])
-		}
-		return &Array[*Array[Value]]{Items: out}
-	case Inspectable:
-		_, ks, vs := x.InspectFields()
-		out := make([]*Array[Value], len(ks))
-		for i, k := range ks {
-			out[i] = NewArray[Value](k, vs[i])
-		}
-		return &Array[*Array[Value]]{Items: out}
-	case Ordered:
-		_, ks, vs := structInspect(x)
-		out := make([]*Array[Value], len(ks))
-		for i, k := range ks {
-			out[i] = NewArray[Value](k, vs[i])
-		}
-		return &Array[*Array[Value]]{Items: out}
-	case goArray:
-		ks := ObjectKeysAny(x)
-		out := make([]*Array[Value], len(ks))
-		for i, k := range ks {
-			out[i] = NewArray[Value](k, GetProp(x, k))
-		}
-		return &Array[*Array[Value]]{Items: out}
-	}
-	return NewArray[*Array[Value]]()
-}
-
-// ObjectAssign is Object.assign for dynamic objects.
-func ObjectAssign(target Value, sources ...Value) Value {
-	for _, src := range sources {
-		if IsNullish(src) {
-			continue
-		}
-		switch s := src.(type) {
-		case *Object:
-			for _, k := range s.keys {
-				SetProp(target, k, s.Get(k))
-			}
-		case interface{ inspectRecord() ([]string, []Value) }:
-			ks, vs := s.inspectRecord()
-			for i, k := range ks {
-				SetProp(target, k, vs[i])
-			}
-		case Inspectable:
-			_, ks, vs := s.InspectFields()
-			for i, k := range ks {
-				SetProp(target, k, vs[i])
-			}
-		case Ordered:
-			_, ks, vs := structInspect(s)
-			for i, k := range ks {
-				SetProp(target, k, vs[i])
-			}
-		}
-	}
-	return target
-}
-
 // Symbol is a JavaScript Symbol value compared by pointer identity.
 type Symbol struct {
 	Description string
@@ -1455,20 +1289,6 @@ func HasIndex(v Value, k Value) bool {
 	return HasProp(v, ToString(k))
 }
 
-// ObjectGetOwnPropertySymbols is Object.getOwnPropertySymbols.
-func ObjectGetOwnPropertySymbols(v Value) *Array[Value] {
-	out := NewArray[Value]()
-	if IsNullish(v) {
-		Throw(NewTypeError("Cannot convert undefined or null to object"))
-	}
-	if o, ok := v.(*Object); ok {
-		for _, p := range o.syms {
-			out.Push(p.sym)
-		}
-	}
-	return out
-}
-
 // EnumSet adds member key = val to enum object e, with the reverse mapping
 // e[val] = key that a numeric member also gets (E[E["A"] = 0] = "A").
 func EnumSet(e Value, key string, val Value) {
@@ -1498,44 +1318,6 @@ func SpreadRest[T any](xs Value, k int, conv func(Value) T) []T {
 		out = append(out, conv(v))
 	}
 	return out
-}
-
-// ObjectGetOwnPropertyNames is Object.getOwnPropertyNames: the own string
-// keys, non-enumerable ones included.
-func ObjectGetOwnPropertyNames(v Value) *Array[string] {
-	if IsNullish(v) {
-		Throw(NewTypeError("Cannot convert undefined or null to object"))
-	}
-	if o, ok := v.(*Object); ok {
-		out := append([]string(nil), o.keys...)
-		seen := make(map[string]bool, len(out))
-		for _, k := range out {
-			seen[k] = true
-		}
-		var hidden []string
-		if o.props != nil {
-			for k := range o.props {
-				if !seen[k] {
-					hidden = append(hidden, k)
-				}
-			}
-		}
-		sort.Strings(hidden)
-		return NewArray(append(out, hidden...)...)
-	}
-	keys := ObjectKeys(v)
-	if _, ok := v.(goArray); ok {
-		keys.Push("length")
-	}
-	return keys
-}
-
-// ObjectWithPrototype is Object.create(proto) or Object.setPrototypeOf(o,
-// proto) for a prototype other than null or Object.prototype, which the
-// runtime does not model: it throws rather than ignore the prototype.
-func ObjectWithPrototype(proto Value) Value {
-	Throw(NewTypeError("scriptgo: objects with a custom prototype are not supported"))
-	return Undefined
 }
 
 // FuncLength is a function's length: the number of its Go parameters, not

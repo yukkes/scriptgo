@@ -50,10 +50,10 @@ func (e *Emitter) expr(n *ast.Node) expr {
 
 func (e *Emitter) exprInner(n *ast.Node) expr {
 	e.noteExpr(n)
-	if x, ok := e.preset[n]; ok {
+	if x, ok := e.chain.preset[n]; ok {
 		return x
 	}
-	if ast.IsOptionalChain(n) && ast.IsOutermostOptionalChain(n) && !e.inChain[n] {
+	if ast.IsOptionalChain(n) && ast.IsOutermostOptionalChain(n) && !e.chain.inChain[n] {
 		return e.optionalChain(n)
 	}
 	switch {
@@ -214,13 +214,13 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 		return expr{c: "func() rt.Value { " + e.simpleStatement(n.Expression()) + "; return rt.Undefined }()", t: Dyn}
 	case n.Kind == ast.KindYieldExpression:
 		ye := n.AsYieldExpression()
-		el := e.genYieldType
+		el := e.gen.yieldType
 		if el == "" {
 			el = Dyn
 		}
 		if ye.AsteriskToken != nil {
 			src := e.expr(ye.Expression)
-			if e.genAsync {
+			if e.gen.async {
 				return expr{c: "rt.AsyncYieldAll[" + el + "](_yield, " + src.c + ")", t: ""}
 			}
 			return expr{c: "rt.YieldAll[" + el + "](_yield, " + src.c + ")", t: ""}
@@ -596,10 +596,7 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 	if root == n && ast.IsCallExpression(n) && e.builtinMethodExists(object) {
 		// m.get?.(k) on a Map (or another built-in whose method is always
 		// there): a plain call.
-		e.plainRoot[n] = true
-		e.inChain[n] = true
-		defer delete(e.plainRoot, n)
-		defer delete(e.inChain, n)
+		defer e.chain.enterPlain(n)()
 		return e.expr(n)
 	}
 	var obj expr
@@ -632,9 +629,7 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 	case obj.t == Dyn:
 		test, present = "rt.IsNullish("+v+")", "!rt.IsNullish("+v+")"
 	}
-	e.preset[object] = presetVal
-	e.plainRoot[root] = true
-	e.inChain[n] = true
+	leave := e.chain.enter(object, presetVal, root, n)
 	inner := e.expr(n)
 	if inner.t != "" && (ast.IsPropertyAccessExpression(n) || ast.IsElementAccessExpression(n)) {
 		// x?.rec.key on a Record: a missing key is undefined (the chain's
@@ -650,9 +645,7 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 			inner = expr{c: ro.c + ".Elem(" + key + ")", t: Dyn}
 		}
 	}
-	delete(e.preset, object)
-	delete(e.plainRoot, root)
-	delete(e.inChain, n)
+	leave()
 	if test == "" {
 		// The object cannot be undefined: the chain reads as a plain access.
 		if bind == "" {
