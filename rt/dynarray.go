@@ -13,11 +13,8 @@ import (
 
 type goArray interface {
 	isGoArray()
-	ensureDense() // field 0 is read directly below: a sparse array goes dense first
-	hasIndex(i int) bool
-	holeSlot() **holeBits
-	sparseKeys() (prefixLen int, tail []int, isSparse bool)
-	deleteIndex(i int)
+	ensureDense() // Array[T].Items (arrayItemsField) is read directly below: a sparse array goes dense first
+	arrayBasePtr() *arrayBase
 }
 
 var arrayMethods = map[string]bool{
@@ -39,7 +36,7 @@ func goArraySlice(v Value) (reflect.Value, bool) {
 		return reflect.Value{}, false
 	}
 	ga.ensureDense()
-	return rv.Elem().Field(0), true
+	return rv.Elem().Field(arrayItemsField), true
 }
 
 //go:noinline
@@ -80,7 +77,7 @@ func asArrayValues(v Value) ([]Value, bool) {
 		return nil, true
 	}
 	ga.ensureDense()
-	s := rv.Elem().Field(0)
+	s := rv.Elem().Field(arrayItemsField)
 	n := s.Len()
 	if n == 0 {
 		// Non-nil: vals == nil means "a nil array" (AsArray) or "not read
@@ -88,7 +85,7 @@ func asArrayValues(v Value) ([]Value, bool) {
 		// lose their identity. A zero-length slice does not allocate.
 		return []Value{}, true
 	}
-	h := *ga.holeSlot()
+	h := ga.arrayBasePtr().holes
 	out := make([]Value, n)
 	if h == nil {
 		for i := 0; i < n; i++ {
@@ -218,7 +215,7 @@ func arraySetIndex(v Value, k Value, val Value) {
 		return
 	}
 	oldLen := s.Len()
-	hs := ga.holeSlot()
+	hs := &ga.arrayBasePtr().holes
 	if n < oldLen {
 		s.Index(n).Set(elem)
 		if *hs != nil && (*hs).clear(n) {
@@ -236,7 +233,7 @@ func arraySetIndex(v Value, k Value, val Value) {
 		s = reflect.Append(s, reflect.Zero(elemType))
 	}
 	s.Index(n).Set(elem)
-	reflect.ValueOf(v).Elem().Field(0).Set(s)
+	reflect.ValueOf(v).Elem().Field(arrayItemsField).Set(s)
 }
 
 //go:noinline
@@ -262,7 +259,7 @@ func adoptArrayReflect(v Value, target reflect.Type) (reflect.Value, bool) {
 		}
 	}
 	out := reflect.New(target.Elem())
-	sliceField := out.Elem().Field(0)
+	sliceField := out.Elem().Field(arrayItemsField)
 	sliceType := sliceField.Type()
 	elemType := sliceType.Elem()
 	sl := reflect.MakeSlice(sliceType, len(items), len(items))
@@ -289,7 +286,7 @@ func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
 	sliceType := itemsF.Type()
 	elemType := sliceType.Elem()
 	n := itemsF.Len()
-	hs := ga.holeSlot()
+	hs := &ga.arrayBasePtr().holes
 	isHole := func(i int) bool { return *hs != nil && (*hs).has(i) }
 	at := func(i int) Value {
 		if isHole(i) {
@@ -300,9 +297,9 @@ func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
 	call := func(fn Value, v Value, i int) Value { return CallDynamic(fn, v, float64(i), a) }
 	newSame := func(sl reflect.Value, h *holeBits) Value {
 		res := reflect.New(arrType)
-		res.Elem().Field(0).Set(sl)
+		res.Elem().Field(arrayItemsField).Set(sl)
 		if h != nil {
-			*res.Interface().(goArray).holeSlot() = h
+			res.Interface().(goArray).arrayBasePtr().holes = h
 		}
 		return res.Interface()
 	}
@@ -322,7 +319,7 @@ func arrayCallMethod(a Value, name string, args []Value) (Value, bool) {
 			}
 			out[i] = call(fn, at(i), i)
 		}
-		return &Array[Value]{Items: out, holes: outHoles}, true
+		return &Array[Value]{arrayBase: arrayBase{holes: outHoles}, Items: out}, true
 	case "flatMap":
 		fn := argOr(args, 0)
 		var out []Value

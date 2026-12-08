@@ -1323,9 +1323,13 @@ func (e *Emitter) thisFuncValue(n, d *ast.Node, name string) (expr, bool) {
 		construct := call
 		if strings.HasPrefix(thisT, "*") && e.plan.structOf(thisT) != nil {
 			alloc = "&" + thisT[1:] + "{}"
-			// The new object has no properties until the constructor
-			// assigns them: they are listed in the order it does.
-			construct = "rt.KeyFresh(self); defer rt.KeyDone(self); " + call
+			// An empty constructor body assigns no properties; otherwise track
+			// insertion order during construction without defer overhead.
+			if b := d.Body(); b != nil && ast.IsBlock(b) && len(b.AsBlock().Statements.Nodes) == 0 {
+				construct = call
+			} else {
+				construct = "rt.KeyFresh(self); " + call + "; rt.KeyDone(self)"
+			}
 		}
 		conv := e.coerce(expr{c: "this", t: Dyn}, thisT, params[0])
 		body = "var self " + thisT + "; if rt.IsNewTarget(this) { self = " + e.coerce(expr{c: alloc, t: strings.TrimPrefix(alloc, "&")}, thisT, params[0]) + "; " + construct + "; return self }; self = " + conv + "; " + body

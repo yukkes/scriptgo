@@ -38,6 +38,7 @@ func CloneStruct[T any, PT interface {
 	srcKeys, decl := src.XKeys()
 	if k := *srcKeys; k != nil && k.fresh {
 		// Never share a mutable fresh Keys: copy its snapshot as immutable.
+		k.syncFreshNames(decl)
 		outKeys, _ := PT(out).XKeys()
 		*outKeys = &Keys{names: append([]string(nil), k.names...)}
 	}
@@ -114,6 +115,9 @@ func structInspect(s Ordered) (string, []string, []Value) {
 		vs = append(vs, val)
 	}
 	rest, _ := sv.Field(n).Interface().(*Object)
+	if k := *keys; k != nil && k.fresh {
+		k.syncFreshNames(decl)
+	}
 	return FinishFields(rest, *keys, ks, vs)
 }
 
@@ -366,7 +370,7 @@ func asArrayForField(v Value, target reflect.Type) reflect.Value {
 		return rv.Convert(target)
 	}
 	out := reflect.New(target.Elem())
-	sliceField := out.Elem().Field(0)
+	sliceField := out.Elem().Field(arrayItemsField)
 	sliceType := sliceField.Type()
 	elemType := sliceType.Elem()
 	if vals, ok := asArrayValues(v); ok {

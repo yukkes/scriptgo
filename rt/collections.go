@@ -37,6 +37,39 @@ func ReadonlyArrayFromDyn(v Value) ReadonlyArray {
 	return &Array[Value]{Items: []Value{v}}
 }
 
+// arrayItemsField is the reflect field index of Array[T].Items.
+const arrayItemsField = 1
+
+// sparseTail holds a sparse array's elements past its dense prefix Items, as
+// JavaScript engines keep an array written far past its end: a[100000] = x on
+// an empty array stores one element, not 100001. Stored non-generically in
+// arrayBase so sparse helpers are not monomorphized per element type T.
+type sparseTail struct {
+	m      map[int]Value
+	length int // the array's length, > len(Items)
+}
+
+// arrayBase holds the non-generic metadata of every Array[T] at offset 0 so
+// promoted methods (expandoSlot, arrayBasePtr, isGoArray) are compiled once
+// rather than monomorphized per element type T and remain nil-safe.
+type arrayBase struct {
+	expando *Object
+	origin  Value // source array when this Array is a small converted view (len <= 64)
+	sparse  *sparseTail
+	holes   *holeBits
+}
+
+func (*arrayBase) isGoArray() {}
+
+func (b *arrayBase) arrayBasePtr() *arrayBase { return b }
+
+func (b *arrayBase) expandoSlot() **Object {
+	if b == nil {
+		return nil
+	}
+	return &b.expando
+}
+
 // Array is a JavaScript array of T. Arrays are reference values, so generated
 // code always holds *Array[T].
 //
@@ -44,73 +77,13 @@ func ReadonlyArrayFromDyn(v Value) ReadonlyArray {
 // dense prefix there: code outside the methods that handle the sparse form
 // reads the elements through Dense.
 type Array[T any] struct {
-	Items   []T
-	expando *Object
-	origin  Value // source array when this Array is a small converted view (len <= 64)
-	sparse  *sparseTail[T]
-	holes   *holeBits
-}
-
-// sparseTail holds a sparse array's elements past its dense prefix Items, as
-// JavaScript engines keep an array written far past its end: a[100000] = x on
-// an empty array stores one element, not 100001. At, Set, Length and SetLength
-// read and write it in place; every other operation first makes the array
-// dense.
-type sparseTail[T any] struct {
-	m      map[int]T
-	length int // the array's length, > len(Items)
+	arrayBase
+	Items []T
 }
 
 // sparseGap is how far past the end a write must land to make the array sparse
 // (V8 switches to dictionary elements past a similar gap).
 const sparseGap = 1024
-
-func (*Array[T]) isGoArray() {}
-
-func (a *Array[T]) holeSlot() **holeBits { return &a.holes }
-
-func (a *Array[T]) hasIndex(i int) bool {
-	if a == nil || i < 0 {
-		return false
-	}
-	if i < len(a.Items) {
-		return a.holes == nil || !a.holes.has(i)
-	}
-	if a.sparse != nil && i < a.sparse.length {
-		_, ok := a.sparse.m[i]
-		return ok
-	}
-	return false
-}
-
-func (a *Array[T]) sparseKeys() (int, []int, bool) {
-	if a == nil || a.sparse == nil {
-		return 0, nil, false
-	}
-	tail := make([]int, 0, len(a.sparse.m))
-	for k := range a.sparse.m {
-		tail = append(tail, k)
-	}
-	return len(a.Items), tail, true
-}
-
-func (a *Array[T]) deleteIndex(i int) {
-	if a == nil || i < 0 {
-		return
-	}
-	if i < len(a.Items) {
-		var zero T
-		a.Items[i] = zero
-		if a.holes == nil {
-			a.holes = &holeBits{}
-		}
-		a.holes.mark(i)
-		return
-	}
-	if a.sparse != nil {
-		delete(a.sparse.m, i)
-	}
-}
 
 func (a *Array[T]) markHoleRange(lo, hi int) {
 	if lo >= hi {
@@ -157,7 +130,11 @@ func (a *Array[T]) densify() {
 		a.markHoleRange(n, s.length)
 	}
 	for k, v := range s.m {
-		items[k] = v
+		if tv, ok := v.(T); ok {
+			items[k] = tv
+		} else {
+			items[k] = As[T](v)
+		}
 		if a.holes != nil && a.holes.clear(k) {
 			a.holes = nil
 		}
@@ -169,7 +146,7 @@ func (a *Array[T]) densify() {
 func (a *Array[T]) setSparse(n int, v T) {
 	s := a.sparse
 	if s == nil {
-		s = &sparseTail[T]{m: map[int]T{}, length: len(a.Items)}
+		s = &sparseTail{m: map[int]Value{}, length: len(a.Items)}
 		a.sparse = s
 	}
 	if n >= s.length {
@@ -191,7 +168,11 @@ func (a *Array[T]) setSparse(n int, v T) {
 			break
 		}
 		delete(s.m, len(a.Items))
-		a.Items = append(a.Items, x)
+		if tx, ok := x.(T); ok {
+			a.Items = append(a.Items, tx)
+		} else {
+			a.Items = append(a.Items, As[T](x))
+		}
 	}
 	if len(a.Items) >= s.length {
 		a.Items = a.Items[:s.length]
@@ -201,42 +182,18 @@ func (a *Array[T]) setSparse(n int, v T) {
 
 // sparseAt is a[n] for n past the dense prefix.
 func (a *Array[T]) sparseAt(n int) (T, bool) {
+	var zero T
 	if a.sparse == nil {
-		var zero T
 		return zero, false
 	}
 	v, ok := a.sparse.m[n]
-	return v, ok
-}
-
-func (a *Array[T]) expandoSlot() **Object {
-	if a == nil {
-		return nil
+	if !ok {
+		return zero, false
 	}
-	return &a.expando
-}
-
-func (a *Array[T]) viewOrigin() Value {
-	if a == nil {
-		return nil
+	if tv, ok := v.(T); ok {
+		return tv, true
 	}
-	return a.origin
-}
-
-func (a *Array[T]) setViewOrigin(v Value) bool {
-	if a == nil || a.sparse != nil || len(a.Items) > 64 {
-		return false
-	}
-	a.origin = v
-	return true
-}
-
-func (a *Array[T]) viewLen() int {
-	if a == nil {
-		return 0
-	}
-	a.dense()
-	return len(a.Items)
+	return As[T](v), true
 }
 
 // NewArray builds an array from its elements.
@@ -276,7 +233,7 @@ func (a *Array[T]) SetLength(n float64) {
 		return
 	}
 	if k-len(a.Items) > sparseGap {
-		a.sparse = &sparseTail[T]{m: map[int]T{}, length: k}
+		a.sparse = &sparseTail{m: map[int]Value{}, length: k}
 		return
 	}
 	a.markHoleRange(len(a.Items), k)
@@ -700,7 +657,7 @@ func Map[T, U any](a *Array[T], f func(T, float64) U) *Array[U] {
 		}
 		out[i] = f(v, float64(i))
 	}
-	return &Array[U]{Items: out, holes: outHoles}
+	return &Array[U]{arrayBase: arrayBase{holes: outHoles}, Items: out}
 }
 
 // Filter is Array.prototype.filter.
@@ -775,7 +732,7 @@ func (a *Array[T]) Slice(args ...float64) *Array[T] {
 	a.dense()
 	start, end := sliceBounds(len(a.Items), args)
 	out := append([]T(nil), a.Items[start:end]...)
-	return &Array[T]{Items: out, holes: a.holes.slice(start, end)}
+	return &Array[T]{arrayBase: arrayBase{holes: a.holes.slice(start, end)}, Items: out}
 }
 
 // Join is Array.prototype.join.
@@ -1104,7 +1061,7 @@ func ArrayWithLen[T any](length float64) *Array[T] {
 		return &Array[T]{}
 	}
 	if n > sparseGap {
-		return &Array[T]{sparse: &sparseTail[T]{m: map[int]T{}, length: n}}
+		return &Array[T]{arrayBase: arrayBase{sparse: &sparseTail{m: map[int]Value{}, length: n}}}
 	}
 	var h *holeBits
 	if n <= 64 {
@@ -1113,7 +1070,7 @@ func ArrayWithLen[T any](length float64) *Array[T] {
 		h = &holeBits{}
 		h.markRange(0, n)
 	}
-	return &Array[T]{Items: make([]T, n), holes: h}
+	return &Array[T]{arrayBase: arrayBase{holes: h}, Items: make([]T, n)}
 }
 
 // NewArrayHoles builds an array literal containing omitted elements (e.g. [1, , 3]).
@@ -1125,7 +1082,7 @@ func NewArrayHoles[T any](items []T, holeIndices ...int) *Array[T] {
 			h.mark(idx)
 		}
 	}
-	return &Array[T]{Items: items, holes: h}
+	return &Array[T]{arrayBase: arrayBase{holes: h}, Items: items}
 }
 
 // ArrayFromLen implements Array.from({ length: n }, mapFn?).
@@ -1258,7 +1215,7 @@ func ToValueArray[T any](a *Array[T]) *Array[Value] {
 	}
 	n := len(a.Items)
 	if n == 0 {
-		return &Array[Value]{expando: a.expando, origin: a}
+		return &Array[Value]{arrayBase: arrayBase{expando: a.expando, origin: a}}
 	}
 	if n == 1 {
 		var box struct {
@@ -1291,7 +1248,7 @@ func ToValueArray[T any](a *Array[T]) *Array[Value] {
 	} else {
 		vals = ToValues(a.Items)
 	}
-	out := &Array[Value]{Items: vals, expando: a.expando, holes: outHoles}
+	out := &Array[Value]{arrayBase: arrayBase{expando: a.expando, holes: outHoles}, Items: vals}
 	if n <= 64 {
 		out.origin = a
 	} else {

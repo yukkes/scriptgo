@@ -163,3 +163,38 @@ func (pt *presTable) firstPresentAfter(base unsafe.Pointer, s Ordered, decl *Fie
 	}
 	return -1
 }
+
+// appendPresent appends the names of all present declared fields in [lo, hi) to dst.
+func (pt *presTable) appendPresent(dst []string, base unsafe.Pointer, s Ordered, decl *FieldOrder, lo, hi int) []string {
+	fields := pt.fields
+	names := decl.names
+	for i := lo; i < hi; i++ {
+		pf := fields[i]
+		switch pf.kind {
+		case presWord:
+			if *(*uintptr)(unsafe.Add(base, pf.off)) != 0 {
+				dst = append(dst, names[i])
+			}
+		case presOptOk:
+			if *(*bool)(unsafe.Add(base, pf.off)) {
+				dst = append(dst, names[i])
+			}
+		case presAlways:
+			dst = append(dst, names[i])
+		case presNever:
+		case presValue:
+			p := unsafe.Add(base, pf.off)
+			if *(*uintptr)(p) != 0 {
+				v := *(*Value)(p)
+				if v != Undefined && !isUndefined(v) {
+					dst = append(dst, names[i])
+				}
+			}
+		default:
+			if fieldPresent(reflect.ValueOf(s).Elem(), decl, i) {
+				dst = append(dst, names[i])
+			}
+		}
+	}
+	return dst
+}

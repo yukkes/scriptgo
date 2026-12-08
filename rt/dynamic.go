@@ -1042,7 +1042,7 @@ func HasProp(v Value, name string) bool {
 			return true
 		}
 		if idx, ok := arrayIndex(name); ok {
-			return x.hasIndex(int(idx))
+			return arrayHasIndex(x, int(idx))
 		}
 	case *MatchArray:
 		if name == "length" || name == "index" || name == "input" || name == "groups" {
@@ -1109,7 +1109,7 @@ func DeleteProp(v Value, name string) bool {
 		return x.Delete(name)
 	case goArray:
 		if idx, ok := arrayIndex(name); ok {
-			x.deleteIndex(int(idx))
+			arrayDeleteIndex(x, int(idx))
 			return true
 		}
 	}

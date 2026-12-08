@@ -20,19 +20,16 @@ var arrayViews struct {
 
 type arrayViewPair struct{ view, origin Value }
 
-type arrayViewOrigin interface {
-	viewOrigin() Value
-	setViewOrigin(Value) bool
-	viewLen() int
-}
-
 // noteArrayView records view as a converted copy of the array origin.
 func noteArrayView(view, origin Value) {
 	if view == nil || origin == nil || isNilPointer(origin) {
 		return
 	}
-	if av, ok := view.(arrayViewOrigin); ok && av.setViewOrigin(origin) {
-		return
+	if ga, ok := view.(goArray); ok {
+		if b := ga.arrayBasePtr(); b != nil && b.sparse == nil && arrayLenDyn(view) <= 64 {
+			b.origin = origin
+			return
+		}
 	}
 	v := &arrayViews
 	v.Lock()
@@ -101,13 +98,15 @@ func viewRoot(a Value) Value {
 
 // viewOriginOf is the array view was converted from, or nil.
 func viewOriginOf(view Value) Value {
-	if av, ok := view.(arrayViewOrigin); ok {
-		if o := av.viewOrigin(); o != nil {
-			return o
-		}
-		// Small arrays always store origin directly; only large arrays use the ring.
-		if av.viewLen() <= 64 {
-			return nil
+	if ga, ok := view.(goArray); ok {
+		if b := ga.arrayBasePtr(); b != nil {
+			if b.origin != nil {
+				return b.origin
+			}
+			// Small arrays always store origin directly; only large arrays use the ring.
+			if b.sparse == nil && arrayLenDyn(view) <= 64 {
+				return nil
+			}
 		}
 	}
 	v := &arrayViews
