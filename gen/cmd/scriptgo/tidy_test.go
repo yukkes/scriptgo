@@ -120,3 +120,35 @@ func f(node *N, msg any, eq func(any, string) bool) bool {
 		t.Errorf("logical chain not wrapped at ||:\n%s", got)
 	}
 }
+
+func TestFormatGoHeaderCompositeLitAndDoubleParenNegation(t *testing.T) {
+	src := `package p
+
+type S struct{}
+
+func check(s S) bool { return true }
+
+func f(a, b int) {
+	if !(check(S{})) {
+	}
+	if !((a != b)) {
+	}
+	if !(S{} == S{}) {
+	}
+}
+`
+	out, err := formatGo([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(out)
+	if !strings.Contains(got, "if !check(S{}) {") {
+		t.Errorf("call arg composite lit blocked unparen:\n%s", got)
+	}
+	if !strings.Contains(got, "if a == b {") {
+		t.Errorf("doubly-parenthesized negation not flipped:\n%s", got)
+	}
+	if !strings.Contains(got, "if (S{} != S{}) {") {
+		t.Errorf("top-level composite lit in header broken:\n%s", got)
+	}
+}
