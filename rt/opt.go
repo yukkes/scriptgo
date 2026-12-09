@@ -138,8 +138,10 @@ func SpreadObject(parts ...Value) *Object {
 			for _, k := range s.keys {
 				out.Put(k, s.Get(k))
 			}
-			for _, sp := range s.syms {
-				out.SymSet(sp.sym, sp.v)
+			if s.syms != nil {
+				for _, sp := range *s.syms {
+					out.SymSet(sp.sym, sp.v)
+				}
 			}
 		case interface{ inspectRecord() ([]string, []Value) }:
 			ks, vs := s.inspectRecord()

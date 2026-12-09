@@ -547,6 +547,9 @@ func structFromDynReflect(v Value, target reflect.Type) reflect.Value {
 	if IsNullish(v) {
 		return reflect.Zero(target)
 	}
+	if o, ok := v.(*Object); ok {
+		return structFromObjectReflect(o, target)
+	}
 	// A falsy primitive asserted to an object type (false as Node) has no
 	// properties of its own: return nil so it stays falsy. A truthy primitive
 	// (or a string converted to a shape like { length: number } whose property
@@ -585,13 +588,7 @@ func structFromDynReflect(v Value, target reflect.Type) reflect.Value {
 		}
 	}
 	sv := out.Elem()
-	if o, ok := v.(*Object); ok && o.isEmpty() && emptyObjectFields(target, decl).IsValid() {
-		// (new C() of a class with no fields, as a links object is made):
-		// every field as an empty object gives it, made once per type.
-		sv.Set(emptyObjectFields(target, decl))
-	} else {
-		fillFieldsFromDyn(sv, decl, v)
-	}
+	fillFieldsFromDyn(sv, decl, v)
 	rest := UndeclaredProps(v, ord)
 	if rest != nil {
 		if _, restIdx := structLayout(sv.Type(), len(decl.names)); restIdx >= 0 {
@@ -600,6 +597,129 @@ func structFromDynReflect(v Value, target reflect.Type) reflect.Value {
 	}
 	KeysFrom(ord, v)
 	return out
+}
+
+func structFromObjectReflect(o *Object, target reflect.Type) reflect.Value {
+	out := reflect.New(target.Elem())
+	ord := out.Interface().(Ordered)
+	keys, decl := ord.XKeys()
+	decl.init()
+	tmpl := emptyStructInfo(target, decl)
+	if o.isEmpty() {
+		if !tmpl.allZero {
+			if tmpl.shareable {
+				out.Elem().Set(tmpl.val)
+			} else {
+				fillFieldsFromDyn(out.Elem(), decl, o)
+			}
+		}
+		return out
+	}
+	sv := out.Elem()
+	if !tmpl.allZero {
+		if !tmpl.shareable {
+			fillFieldsFromDyn(sv, decl, o)
+			if rest := UndeclaredProps(o, ord); rest != nil {
+				if _, restIdx := structLayout(sv.Type(), len(decl.names)); restIdx >= 0 {
+					sv.Field(restIdx).Set(reflect.ValueOf(rest))
+				}
+			}
+			*keys = decl.internKeys(o.keys, hasAllRequired(o.keys, decl))
+			return out
+		}
+		sv.Set(tmpl.val)
+	}
+	// Populate only the keys present on o: O(len(o.keys)) instead of O(len(decl.names)),
+	// writing declared fields via fastSet and undeclared keys directly into X_rest.
+	a := any(ord)
+	ef := (*eface)(unsafe.Pointer(&a))
+	fieldBase, restIdx := -1, -1
+	var rest *Object
+	for i, k := range o.keys {
+		var val Value
+		if o.props == nil {
+			val = o.inV[i]
+		} else {
+			val = o.props[k]
+		}
+		if idx, declared := decl.index[k]; declared {
+			if decl.optional(idx) && decl.Opts[idx] == '2' && val == nil {
+				val = Undefined
+			}
+			if !fastSet(ord, decl, ef, idx, val) {
+				if fieldBase < 0 {
+					fieldBase, restIdx = structLayout(sv.Type(), len(decl.names))
+				}
+				setFieldFromDyn(fieldVal(sv, fieldBase+idx), val)
+			}
+		} else {
+			if rest == nil {
+				rest = NewObject()
+			}
+			rest.Put(k, val)
+		}
+	}
+	if rest != nil {
+		if restIdx < 0 {
+			_, restIdx = structLayout(sv.Type(), len(decl.names))
+		}
+		if restIdx >= 0 {
+			sv.Field(restIdx).Set(reflect.ValueOf(rest))
+		}
+	}
+	if len(o.keys) >= 2 || decl.numReq > 0 {
+		*keys = decl.internKeys(o.keys, hasAllRequired(o.keys, decl))
+	}
+	return out
+}
+
+type emptyStructTmpl struct {
+	allZero   bool
+	shareable bool
+	val       reflect.Value
+}
+
+var emptyStructInfoByType sync.Map // reflect.Type (*S) -> emptyStructTmpl
+
+func emptyStructInfo(target reflect.Type, decl *FieldOrder) emptyStructTmpl {
+	if v, ok := emptyStructInfoByType.Load(target); ok {
+		return v.(emptyStructTmpl)
+	}
+	sv := reflect.New(target.Elem()).Elem()
+	fillFieldsFromDyn(sv, decl, &Object{})
+	fieldBase, _ := structLayout(sv.Type(), len(decl.names))
+	allZero := true
+	shareable := true
+	for i := range decl.names {
+		fv := sv.Field(fieldBase + i)
+		if !fv.IsZero() {
+			allZero = false
+			if !shareableField(fv) {
+				shareable = false
+				break
+			}
+		}
+	}
+	info := emptyStructTmpl{allZero: allZero, shareable: shareable}
+	if !allZero && shareable {
+		info.val = sv
+	}
+	emptyStructInfoByType.Store(target, info)
+	return info
+}
+
+func shareableField(fv reflect.Value) bool {
+	switch fv.Kind() {
+	case reflect.Float64, reflect.Bool, reflect.String:
+		return true
+	case reflect.Interface:
+		switch fv.Elem().Kind() {
+		case reflect.Float64, reflect.Bool, reflect.String:
+			return true
+		}
+		return fv.Elem().Type() == reflect.TypeOf(Undefined) || fv.Elem().Type() == reflect.TypeOf(Null)
+	}
+	return false
 }
 
 // fillFieldsFromDyn sets each declared field of struct sv from v's property.
@@ -618,44 +738,7 @@ func fillFieldsFromDyn(sv reflect.Value, decl *FieldOrder, v Value) {
 	}
 }
 
-var emptyObjectFieldsByType sync.Map // struct pointer type -> reflect.Value
-
-// emptyObjectFields is struct *target's value with its fields set from an
-// object with no properties.
-func emptyObjectFields(target reflect.Type, decl *FieldOrder) reflect.Value {
-	if v, ok := emptyObjectFieldsByType.Load(target); ok {
-		return v.(reflect.Value)
-	}
-	sv := reflect.New(target.Elem()).Elem()
-	fillFieldsFromDyn(sv, decl, &Object{})
-	fieldBase, _ := structLayout(sv.Type(), len(decl.names))
-	// Copied into each struct made: only if no field holds something a
-	// copy would share (an array made for a missing property, say).
-	for i := range decl.names {
-		if fv := sv.Field(fieldBase + i); !fv.IsZero() && !shareableField(fv) {
-			sv = reflect.Value{}
-			break
-		}
-	}
-	emptyObjectFieldsByType.Store(target, sv)
-	return sv
-}
-
-func shareableField(fv reflect.Value) bool {
-	switch fv.Kind() {
-	case reflect.Float64, reflect.Bool, reflect.String:
-		return true
-	case reflect.Interface:
-		switch fv.Elem().Kind() {
-		case reflect.Float64, reflect.Bool, reflect.String:
-			return true
-		}
-		return fv.Elem().Type() == reflect.TypeOf(Undefined) || fv.Elem().Type() == reflect.TypeOf(Null)
-	}
-	return false
-}
-
 // isEmpty reports o having no properties, string- or symbol-keyed.
 func (o *Object) isEmpty() bool {
-	return len(o.keys) == 0 && len(o.props) == 0 && len(o.syms) == 0
+	return len(o.keys) == 0 && len(o.props) == 0 && (o.syms == nil || len(*o.syms) == 0)
 }

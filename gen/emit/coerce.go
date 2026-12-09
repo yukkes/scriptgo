@@ -729,7 +729,7 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 		adapter = "rt.NoteNarrowed(" + adapter + ", rt.Value(" + fnVar + "))"
 	}
 	mk := "func(" + fnVar + " " + x.t + ") " + want + " { if " + fnVar + " == nil { return nil }; return " + adapter + " }"
-	if adaptCachable.MatchString(x.c) {
+	if adaptCachable.MatchString(x.c) && !e.isSingleUseLocalClosure(n) {
 		// A function named by a variable is adapted the same way each time:
 		// the site reuses its last adapter for the same function, so the
 		// adapted value stays one function value (=== holds across calls,
@@ -737,6 +737,65 @@ func (e *Emitter) adaptFunc(x expr, want string, n *ast.Node) (string, bool) {
 		return "rt.Adapt(" + e.plan.adaptCacheVar() + ", " + x.c + ", " + mk + ")", true
 	}
 	return mk + "(" + x.c + ")", true
+}
+
+// isSingleUseLocalClosure reports whether n is an identifier referencing a
+// local function declaration or local closure variable in the same enclosing
+// block with no loop or nested function between the declaration and n. Such a
+// site executes at most once per closure creation, so rt.Adapt can never hit.
+func (e *Emitter) isSingleUseLocalClosure(n *ast.Node) bool {
+	if n == nil {
+		return false
+	}
+	id := ast.SkipParentheses(n)
+	if !ast.IsIdentifier(id) {
+		return false
+	}
+	s := e.c.GetSymbolAtLocation(id)
+	d := e.plan.declarationOf(s)
+	if d == nil {
+		return false
+	}
+	var declBlock *ast.Node
+	switch {
+	case ast.IsFunctionDeclaration(d):
+		if e.plan.nameOf(d) != "" {
+			return false
+		}
+		declBlock = d.Parent
+	case ast.IsVariableDeclaration(d):
+		if e.plan.nameOf(d) != "" {
+			return false
+		}
+		init := d.Initializer()
+		if init == nil {
+			return false
+		}
+		init = ast.SkipParentheses(init)
+		if !ast.IsFunctionExpression(init) && !ast.IsArrowFunction(init) {
+			return false
+		}
+		p := d.Parent
+		if p != nil {
+			p = p.Parent
+		}
+		if p != nil {
+			declBlock = p.Parent
+		}
+	default:
+		return false
+	}
+	if declBlock == nil || ast.IsSourceFile(declBlock) {
+		return false
+	}
+	cur := id.Parent
+	for cur != nil && cur != declBlock {
+		if ast.IsFunctionLike(cur) || ast.IsIterationStatement(cur, false) {
+			return false
+		}
+		cur = cur.Parent
+	}
+	return cur == declBlock
 }
 
 // (or a block's local function, made once: rt.Lazy)

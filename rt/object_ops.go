@@ -142,8 +142,10 @@ func ObjectGetOwnPropertySymbols(v Value) *Array[Value] {
 		Throw(NewTypeError("Cannot convert undefined or null to object"))
 	}
 	if o, ok := v.(*Object); ok {
-		for _, p := range o.syms {
-			out.Push(p.sym)
+		if o.syms != nil {
+			for _, p := range *o.syms {
+				out.Push(p.sym)
+			}
 		}
 	}
 	return out

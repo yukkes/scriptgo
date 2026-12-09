@@ -141,6 +141,21 @@ func (p *Plan) namespaceVar(mod *ast.Symbol) string {
 	return name
 }
 
+// ctorFuncVar returns the package variable holding a top-level this-constructor's
+// *rt.CtorFunc (emitted once in scriptgo_types.go).
+func (p *Plan) ctorFuncVar(fnName, callFn, newFn string) string {
+	vName := "xctorfn_" + localIdent(fnName)
+	if p.ctorFuncVars[vName] {
+		return vName
+	}
+	if p.ctorFuncVars == nil {
+		p.ctorFuncVars = map[string]bool{}
+	}
+	p.ctorFuncVars[vName] = true
+	p.litKeys = append(p.litKeys, fmt.Sprintf("var %s = &rt.CtorFunc{CallFn: %s, New: %s}\n", vName, callFn, newFn))
+	return vName
+}
+
 // noteLiteralOrder records the key order of an object literal of st.
 func (st *structInfo) noteLiteralOrder(keys []string) {
 	n := 0

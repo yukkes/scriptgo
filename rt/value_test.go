@@ -4,6 +4,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 func TestStrEqAndBoolEq(t *testing.T) {
@@ -565,5 +566,120 @@ func TestRecordViewAnyNonValue(t *testing.T) {
 	}
 	if v := (*Record[Value])(nil).viewAny(o); v == nil {
 		t.Fatal("Record[Value].viewAny() should return view")
+	}
+}
+
+func TestCtorFuncAndConstructN(t *testing.T) {
+	cf := &CtorFunc{
+		CallFn: func(this Value, args ...Value) Value {
+			if IsNewTarget(this) {
+				return &testMethodOrd{n: ToNumber(ArgAt(args, 0)), optN: Some(ToNumber(ArgAt(args, 1)))}
+			}
+			s := AsStruct[*testMethodOrd](this)
+			s.n = ToNumber(ArgAt(args, 0))
+			return Undefined
+		},
+		New: func(a, b float64) *testMethodOrd {
+			return &testMethodOrd{n: a, optN: Some(b)}
+		},
+	}
+	if TypeOf(cf) != "function" {
+		t.Fatalf("TypeOf(*CtorFunc) = %q, want function", TypeOf(cf))
+	}
+	if FuncLength(cf) != 2 {
+		t.Fatalf("FuncLength(*CtorFunc) = %v, want 2", FuncLength(cf))
+	}
+	got := Construct2[float64, float64, *testMethodOrd](cf, 10, 20)
+	if got.n != 10 || !got.optN.Ok || got.optN.V != 20 {
+		t.Fatalf("Construct2 = (%v, %+v), want (10, {20 true})", got.n, got.optN)
+	}
+	// .call(obj, 99) via funcMethod
+	CallMethod(cf, "call", got, float64(99))
+	if got.n != 99 {
+		t.Fatalf("cf.call set n = %v, want 99", got.n)
+	}
+	// Fallback from empty DynamicClass -> Ordered struct (required float64 field n becomes NaN from Undefined)
+	dc := NewDynamicClass(func(...Value) Value { return NewObject() })
+	got2 := Construct0[*testMethodOrd](dc)
+	if got2 == nil || !math.IsNaN(got2.n) || got2.optN.Ok {
+		t.Fatalf("Construct0 DynamicClass->Ordered = %+v", got2)
+	}
+	// Construct2 fast path should allocate only the returned struct (1 alloc, no []Value slice)
+	if allocs := testing.AllocsPerRun(20, func() {
+		_ = Construct2[float64, float64, *testMethodOrd](cf, 10, 20)
+	}); allocs != 1 {
+		t.Fatalf("Construct2 fast path allocated %v times, want 1", allocs)
+	}
+}
+
+func TestArrayViewZeroAlloc(t *testing.T) {
+	orig := NewArray(&testMethodOrd{n: 1}, &testMethodOrd{n: 2})
+	view := ToValueArray(orig)
+	back := AsArray(view, AsStruct[*testMethodOrd])
+	if back != orig {
+		t.Fatal("AsArray round-trip did not return original array")
+	}
+	if !SameArray(orig, view) {
+		t.Fatal("SameArray(orig, view) = false, want true")
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		if AsArray(view, AsStruct[*testMethodOrd]) != orig {
+			t.Fatal("round-trip mismatch")
+		}
+		if !SameArray(orig, view) {
+			t.Fatal("SameArray mismatch")
+		}
+	}); allocs != 0 {
+		t.Fatalf("AsArray/SameArray view round-trip allocated %v times, want 0", allocs)
+	}
+	nums := NewArray(float64(1), float64(2), float64(3))
+	if s := arrayJoinDyn(nums, "-"); s != "1-2-3" {
+		t.Fatalf("arrayJoinDyn = %q, want 1-2-3", s)
+	}
+}
+
+func TestAdaptCache4Slots(t *testing.T) {
+	var cache AdaptCache
+	fns := [4]func(float64) float64{
+		func(x float64) float64 { return x + 1 },
+		func(x float64) float64 { return x + 2 },
+		func(x float64) float64 { return x + 3 },
+		func(x float64) float64 { return x + 4 },
+	}
+	mk := func(f func(float64) float64) func(Value) Value {
+		return func(v Value) Value { return BoxNum(f(ToNumber(v))) }
+	}
+	// Warm up 4 slots
+	for _, f := range fns {
+		_ = Adapt(&cache, f, mk)
+	}
+	// All 4 alternating functions must now hit the cache with 0 allocs
+	if allocs := testing.AllocsPerRun(20, func() {
+		for _, f := range fns {
+			_ = Adapt(&cache, f, mk)
+		}
+	}); allocs != 0 {
+		t.Fatalf("Adapt 4-slot cache allocated %v times, want 0", allocs)
+	}
+}
+
+func TestAsStructFromObjectAndObjectLayout(t *testing.T) {
+	if sz := unsafe.Sizeof(Object{}); sz > 176 {
+		t.Fatalf("sizeof(Object) = %d, want <= 176", sz)
+	}
+	o := NewObject("optN", float64(7), "n", float64(3), "extra", "hi")
+	s := AsStruct[*testMethodOrd](o)
+	if s.n != 3 || !s.optN.Ok || s.optN.V != 7 || GetProp(s, "extra") != "hi" {
+		t.Fatalf("AsStruct from Object = (%v, %+v, %v)", s.n, s.optN, GetProp(s, "extra"))
+	}
+	ks := ObjectKeysAny(s)
+	if len(ks) < 3 || ks[0] != "optN" || ks[1] != "n" || ks[2] != "extra" {
+		t.Fatalf("AsStruct key order = %v, want prefix [optN n extra]", ks)
+	}
+	// Symbol properties on lazy-allocated syms pointer
+	sym := NewSymbol("k")
+	o.SymSet(sym, "val")
+	if v, ok := o.SymGet(sym); !ok || v != "val" {
+		t.Fatalf("SymGet = (%v, %v), want (val, true)", v, ok)
 	}
 }

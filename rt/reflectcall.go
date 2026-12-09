@@ -427,6 +427,9 @@ func callReflect(fn Value, args []Value) (Value, bool) {
 
 // funcMethod implements bind, call and apply on a function value.
 func funcMethod(fn Value, name string, args []Value) (Value, bool) {
+	if cf, ok := fn.(*CtorFunc); ok && cf != nil {
+		fn = cf.CallFn
+	}
 	if reflect.ValueOf(fn).Kind() != reflect.Func {
 		return nil, false
 	}

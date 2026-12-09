@@ -16,6 +16,7 @@ type goArray interface {
 	ensureDense() // Array[T].Items (arrayItemsField) is read directly below: a sparse array goes dense first
 	arrayBasePtr() *arrayBase
 	Length() float64
+	atValueInt(i int) Value
 }
 
 var arrayMethods = map[string]bool{
@@ -73,33 +74,20 @@ func asArrayValues(v Value) ([]Value, bool) {
 	if !ok {
 		return nil, false
 	}
-	rv := reflect.ValueOf(v)
-	if !rv.IsValid() || rv.IsNil() {
+	if isNilPointer(v) {
 		return nil, true
 	}
 	ga.ensureDense()
-	s := rv.Elem().Field(arrayItemsField)
-	n := s.Len()
+	n := int(ga.Length())
 	if n == 0 {
 		// Non-nil: vals == nil means "a nil array" (AsArray) or "not read
 		// yet" (arrayViewOf, sameElements); an empty array's views would
 		// lose their identity. A zero-length slice does not allocate.
 		return []Value{}, true
 	}
-	h := ga.arrayBasePtr().holes
 	out := make([]Value, n)
-	if h == nil {
-		for i := 0; i < n; i++ {
-			out[i] = s.Index(i).Interface()
-		}
-	} else {
-		for i := 0; i < n; i++ {
-			if h.has(i) {
-				out[i] = Undefined
-			} else {
-				out[i] = s.Index(i).Interface()
-			}
-		}
+	for i := 0; i < n; i++ {
+		out[i] = ga.atValueInt(i)
 	}
 	return out, true
 }
@@ -148,6 +136,30 @@ func arrayAtDyn(v Value, i int) Value {
 
 //go:noinline
 func arrayJoinDyn(v Value, sep string) string {
+	if ga, ok := v.(goArray); ok {
+		if isNilPointer(v) {
+			return ""
+		}
+		ga.ensureDense()
+		n := int(ga.Length())
+		if n == 0 {
+			return ""
+		}
+		if n == 1 {
+			x := ga.atValueInt(0)
+			if IsNullish(x) {
+				return ""
+			}
+			return ToString(x)
+		}
+		parts := make([]string, n)
+		for i := 0; i < n; i++ {
+			if x := ga.atValueInt(i); !IsNullish(x) {
+				parts[i] = ToString(x)
+			}
+		}
+		return strJoin(parts, sep)
+	}
 	vals, ok := asArrayValues(v)
 	if !ok {
 		return ""

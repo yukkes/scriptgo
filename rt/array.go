@@ -276,6 +276,16 @@ func (a *Array[T]) AtValue(i float64) Value {
 	return Undefined
 }
 
+func (a *Array[T]) atValueInt(i int) Value {
+	if uint(i) >= uint(len(a.Items)) {
+		return Undefined
+	}
+	if a.holes != nil && a.holes.has(i) {
+		return Undefined
+	}
+	return a.Items[i]
+}
+
 // AtOpt reads a[i] as T | undefined: undefined (None) out of range or on a hole.
 func (a *Array[T]) AtOpt(i float64) Opt[T] {
 	n := int(i)

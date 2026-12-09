@@ -85,6 +85,7 @@ type Plan struct {
 	adaptSeq          int                    // adapter cache variables (adaptCacheVar)
 	litSeq            int                    // object-literal key order variables (litKeysVar)
 	nsVars            map[*ast.Symbol]string // namespace object variables (namespaceVar)
+	ctorFuncVars      map[string]bool        // cached *rt.CtorFunc package variables (ctorFuncVar)
 	litKeys           []string               // auxiliary package vars emitted in types file
 	classFields       map[string][]structField
 	classMethods      map[string][]classMethodInfo

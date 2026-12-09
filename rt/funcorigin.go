@@ -132,8 +132,12 @@ func NarrowedOrigin(fn Value) (Value, bool) {
 	return nil, false
 }
 
-// AdaptCache is one adapter site's last adapter and the function it adapts.
-type AdaptCache struct{ last atomic.Pointer[adaptEntry] }
+// AdaptCache is one adapter site's 4-slot cache of recent adapters and the
+// functions they adapt.
+type AdaptCache struct {
+	slots [4]atomic.Pointer[adaptEntry]
+	next  atomic.Uint32
+}
 
 type adaptEntry struct {
 	id uintptr
@@ -141,22 +145,29 @@ type adaptEntry struct {
 	f  any
 }
 
-// Adapt is mk(fn), reusing the adapter the site made last when fn is the
-// same function: a function adapted to another Go func type stays one
-// function value across conversions.
+// Adapt is mk(fn), reusing a cached adapter at this site when fn is the same
+// function: a function adapted to another Go func type stays one function
+// value across conversions.
 func Adapt[F, G any](c *AdaptCache, fn F, mk func(F) G) G {
 	id := funcIdentity(any(fn))
 	if id == 0 {
 		return mk(fn)
 	}
-	if e := c.last.Load(); e != nil && e.id == id {
-		// A site in a generic function serves each instantiation: the
-		// cached adapter counts only when it has this one's type.
-		if g, ok := e.f.(G); ok {
-			return g
+	for i := range c.slots {
+		e := c.slots[i].Load()
+		if e == nil {
+			break
+		}
+		if e.id == id {
+			// A site in a generic function serves each instantiation: the
+			// cached adapter counts only when it has this one's type.
+			if g, ok := e.f.(G); ok {
+				return g
+			}
 		}
 	}
 	g := mk(fn)
-	c.last.Store(&adaptEntry{id, fn, g})
+	idx := (c.next.Add(1) - 1) & 3
+	c.slots[idx].Store(&adaptEntry{id, fn, g})
 	return g
 }
