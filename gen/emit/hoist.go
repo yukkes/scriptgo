@@ -42,6 +42,23 @@ func (e *Emitter) withHoistingCond(cond *ast.Node, emit func()) {
 	// a && b as a condition is Go's && on each side's truthiness already:
 	// only its left side may move, like a statement's.
 	c := ast.SkipParentheses(cond)
+	// ident?.prop (and !ident?.prop) is lowered inline by optChainCondition
+	// into `ident != nil && truthy(ident.Prop)`: don't hoist it to a temp var.
+	inner := c
+	if ast.IsPrefixUnaryExpression(inner) && inner.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken {
+		inner = ast.SkipParentheses(inner.AsPrefixUnaryExpression().Operand)
+	}
+	if ast.IsOptionalChain(inner) && ast.IsOptionalChainRoot(inner) && ast.IsPropertyAccessExpression(inner) {
+		before := len(e.lines)
+		im, al := e.snapshotImports()
+		_, ok := e.optChainCondition(inner)
+		e.lines = e.lines[:before]
+		e.imports, e.importAliases = im, al
+		if ok {
+			emit()
+			return
+		}
+	}
 	e.hoistIn([]*ast.Node{cond}, isLogicalExpr(c) && !ast.IsOptionalChain(c), emit)
 }
 

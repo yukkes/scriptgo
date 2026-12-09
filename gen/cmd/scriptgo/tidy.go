@@ -43,9 +43,10 @@ func formatGo(src []byte) ([]byte, error) {
 // per line.
 const maxLine = 150
 
-// wrapLongLines puts, on lines wider than maxLine, the elements of the
-// outermost call or composite literal written on the line (two or more of
-// them) one per line, with the trailing comma Go then needs. Positions come
+// wrapLongLines puts, on lines wider than maxLine, either the elements of
+// the widest call/composite literal on the line (pairing key/value args for
+// rt.NewObject, and handling calls whose last arg spans multiple lines) or
+// the operands of a long && / || chain onto separate lines. Positions come
 // from the syntax tree, so strings and blocks are never split.
 func wrapLongLines(src []byte) ([]byte, bool) {
 	fset := token.NewFileSet()
@@ -64,51 +65,146 @@ func wrapLongLines(src []byte) ([]byte, bool) {
 	if len(long) == 0 {
 		return src, false
 	}
-	type list struct {
-		open, close int   // offsets of ( or { and ) or }
-		ends        []int // offsets just past each element
+	type wrapCand struct {
+		span   int
+		open   int   // offset of ( or { when breaking a list (-1 for logical chain)
+		close  int   // offset of ) or } (-1 when closing is on a later line or logical chain)
+		ends   []int // offsets past each element (for lists)
+		breaks []int // exact byte offsets to insert "\n" (for logical chains)
+		paired bool  // rt.NewObject key/value pairs: break every 2 args
 	}
-	best := map[int]list{} // per line, the widest list on it
+	best := map[int]wrapCand{}
+	isNewObjectCall := func(c *ast.CallExpr) bool {
+		sel, ok := c.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "NewObject" {
+			return false
+		}
+		id, ok := sel.X.(*ast.Ident)
+		return ok && id.Name == "rt"
+	}
+	seenBin := map[*ast.BinaryExpr]bool{}
 	ast.Inspect(f, func(n ast.Node) bool {
-		var l list
+		if b, ok := n.(*ast.BinaryExpr); ok && (b.Op == token.LOR || b.Op == token.LAND) && !seenBin[b] {
+			// Collect maximal same-operator chain on the same line.
+			op := b.Op
+			var ops []int
+			var collect func(e ast.Expr)
+			collect = func(e ast.Expr) {
+				if sub, ok := e.(*ast.BinaryExpr); ok && sub.Op == op {
+					seenBin[sub] = true
+					collect(sub.X)
+					ops = append(ops, file.Offset(sub.OpPos)+2)
+					collect(sub.Y)
+				}
+			}
+			collect(b)
+			line := file.Line(b.Pos())
+			if long[line] && file.Line(b.End()) == line && len(ops) >= 2 {
+				span := file.Offset(b.End()) - file.Offset(b.Pos())
+				if span >= 80 {
+					if prev, ok := best[line]; !ok || span > prev.span {
+						best[line] = wrapCand{span: span, open: -1, close: -1, breaks: ops}
+					}
+				}
+			}
+			return true
+		}
+		var openPos, closePos token.Pos
 		var elems []ast.Expr
+		paired := false
 		switch x := n.(type) {
 		case *ast.CallExpr:
 			if !x.Lparen.IsValid() || !x.Rparen.IsValid() {
 				return true
 			}
-			l.open, l.close, elems = file.Offset(x.Lparen), file.Offset(x.Rparen), x.Args
+			openPos, closePos, elems = x.Lparen, x.Rparen, x.Args
+			if isNewObjectCall(x) && len(elems) >= 4 && len(elems)%2 == 0 {
+				paired = true
+			}
 		case *ast.CompositeLit:
 			if !x.Lbrace.IsValid() || !x.Rbrace.IsValid() {
 				return true
 			}
-			l.open, l.close, elems = file.Offset(x.Lbrace), file.Offset(x.Rbrace), x.Elts
+			openPos, closePos, elems = x.Lbrace, x.Rbrace, x.Elts
 		case *ast.FieldList:
 			// A parameter list (not a struct's or interface's braces).
 			if !x.Opening.IsValid() || !x.Closing.IsValid() || src[file.Offset(x.Opening)] != '(' {
 				return true
 			}
-			l.open, l.close = file.Offset(x.Opening), file.Offset(x.Closing)
+			openPos, closePos = x.Opening, x.Closing
 			for _, fld := range x.List {
 				elems = append(elems, fld.Type) // End of the field is its type's
 			}
 		default:
 			return true
 		}
-		line := file.Line(file.Pos(l.open))
-		if !long[line] || file.Line(file.Pos(l.close)) != line || len(elems) < 2 || l.close-l.open < 40 {
+		line := file.Line(openPos)
+		if !long[line] || len(elems) < 2 {
 			return true
 		}
-		if b, ok := best[line]; ok && b.close-b.open >= l.close-l.open {
+		openOff := file.Offset(openPos)
+		closeOff := file.Offset(closePos)
+		sameLine := file.Line(closePos) == line
+		if sameLine {
+			span := closeOff - openOff
+			if span < 40 {
+				return true
+			}
+			if prev, ok := best[line]; ok && prev.span >= span {
+				return true
+			}
+			ends := make([]int, len(elems))
+			for i, e := range elems {
+				ends[i] = file.Offset(e.End())
+			}
+			if c, ok := n.(*ast.CallExpr); ok && c.Ellipsis.IsValid() {
+				ends[len(ends)-1] = file.Offset(c.Ellipsis) + len("...")
+			}
+			best[line] = wrapCand{span: span, open: openOff, close: closeOff, ends: ends, paired: paired}
 			return true
 		}
+		// Multi-line call/literal whose header on `line` packs multiple args
+		// (e.g. rt.NewObject("a", 1, "b", 2, "fn", func() {\n...\n})).
+		if _, isFields := n.(*ast.FieldList); isFields {
+			return true
+		}
+		onLine := 0
+		lastOnLineEnd := openOff
 		for _, e := range elems {
-			l.ends = append(l.ends, file.Offset(e.End()))
+			if file.Line(e.Pos()) != line {
+				break
+			}
+			onLine++
+			if file.Line(e.End()) == line {
+				lastOnLineEnd = file.Offset(e.End())
+			} else {
+				break
+			}
 		}
-		if c, ok := n.(*ast.CallExpr); ok && c.Ellipsis.IsValid() {
-			l.ends[len(l.ends)-1] = file.Offset(c.Ellipsis) + len("...")
+		minElems := 3
+		if paired {
+			minElems = 2
 		}
-		best[line] = l
+		if onLine < minElems || lastOnLineEnd-openOff < 40 {
+			return true
+		}
+		span := lastOnLineEnd - openOff
+		if prev, ok := best[line]; ok && prev.span >= span {
+			return true
+		}
+		var ends []int
+		for i, e := range elems {
+			if i >= onLine {
+				break
+			}
+			if file.Line(e.End()) == line {
+				ends = append(ends, file.Offset(e.End()))
+			}
+		}
+		if len(ends) == 0 {
+			return true
+		}
+		best[line] = wrapCand{span: span, open: openOff, close: -1, ends: ends, paired: paired}
 		return true
 	})
 	if len(best) == 0 {
@@ -120,17 +216,30 @@ func wrapLongLines(src []byte) ([]byte, bool) {
 		text string
 	}
 	var all []ins
-	for _, l := range best {
-		all = append(all, ins{l.open + 1, "\n"})
-		for k, end := range l.ends {
+	for _, cand := range best {
+		if cand.open < 0 {
+			for _, pos := range cand.breaks {
+				all = append(all, ins{pos, "\n"})
+			}
+			continue
+		}
+		all = append(all, ins{cand.open + 1, "\n"})
+		limit := len(src)
+		if cand.close >= 0 {
+			limit = cand.close
+		}
+		for k, end := range cand.ends {
+			if cand.paired && k%2 == 0 {
+				continue // keep "key", value on the same line
+			}
 			// Past the comma that follows the element (the last may have none).
 			c := end
-			for c < l.close && src[c] != ',' {
+			for c < limit && src[c] != ',' {
 				c++
 			}
-			if k < len(l.ends)-1 || c < l.close {
+			if c < limit {
 				all = append(all, ins{c + 1, "\n"})
-			} else {
+			} else if cand.close >= 0 {
 				all = append(all, ins{end, ",\n"})
 			}
 		}
@@ -227,8 +336,37 @@ func unparen(f *ast.File, flip bool) {
 				x.Rhs[i] = strip(x.Rhs[i], notFuncType, inHeader)
 			}
 		case *ast.CallExpr:
+			x.Fun = strip(x.Fun, isIdentOrSelector, inHeader)
 			for i := range x.Args {
 				x.Args[i] = strip(x.Args[i], notFuncType, inHeader)
+			}
+		case *ast.SelectorExpr:
+			x.X = strip(x.X, isSelectorOperand, inHeader)
+		case *ast.IndexExpr:
+			x.X = strip(x.X, isSelectorOperand, inHeader)
+			x.Index = strip(x.Index, notFuncType, inHeader)
+		case *ast.SliceExpr:
+			x.X = strip(x.X, isSelectorOperand, inHeader)
+			if x.Low != nil {
+				x.Low = strip(x.Low, notFuncType, inHeader)
+			}
+			if x.High != nil {
+				x.High = strip(x.High, notFuncType, inHeader)
+			}
+			if x.Max != nil {
+				x.Max = strip(x.Max, notFuncType, inHeader)
+			}
+		case *ast.TypeAssertExpr:
+			x.X = strip(x.X, isSelectorOperand, inHeader)
+		case *ast.ValueSpec:
+			for i := range x.Values {
+				x.Values[i] = strip(x.Values[i], notFuncType, false)
+			}
+		case *ast.KeyValueExpr:
+			x.Value = strip(x.Value, notFuncType, inHeader)
+		case *ast.CompositeLit:
+			for i := range x.Elts {
+				x.Elts[i] = strip(x.Elts[i], notFuncType, inHeader)
 			}
 		case *ast.IfStmt:
 			x.Cond = strip(x.Cond, always, true)
@@ -294,6 +432,21 @@ func isOperand(x ast.Expr) bool {
 	switch x.(type) {
 	case *ast.Ident, *ast.BasicLit, *ast.SelectorExpr, *ast.CallExpr, *ast.IndexExpr, *ast.IndexListExpr,
 		*ast.SliceExpr, *ast.TypeAssertExpr, *ast.CompositeLit:
+		return true
+	}
+	return false
+}
+
+func isSelectorOperand(x ast.Expr) bool {
+	if _, isLit := x.(*ast.BasicLit); isLit {
+		return false
+	}
+	return isOperand(x)
+}
+
+func isIdentOrSelector(x ast.Expr) bool {
+	switch x.(type) {
+	case *ast.Ident, *ast.SelectorExpr:
 		return true
 	}
 	return false

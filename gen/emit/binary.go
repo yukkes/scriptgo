@@ -594,9 +594,16 @@ func foldNumber(op string, a, b float64) (float64, bool) {
 func (e *Emitter) logical(n *ast.Node) expr {
 	be := n.AsBinaryExpression()
 	kind := be.OperatorToken.Kind
-	left := e.expr(be.Left)
+	e.lastLogical = nil
+	var left expr
 	if kind == ast.KindQuestionQuestionToken {
 		left = e.maybeMissing(be.Left)
+	} else {
+		left = e.expr(be.Left)
+	}
+	leftParts := e.lastLogical
+	if leftParts != nil && leftParts.node != ast.SkipParentheses(be.Left) {
+		leftParts = nil
 	}
 	t := e.goTypeOf(n)
 	if t == "" {
@@ -619,43 +626,10 @@ func (e *Emitter) logical(n *ast.Node) expr {
 			t = Dyn
 		}
 	}
-	v := e.fresh("v")
-	bind := v + " := " + left.c + "; "
-	if l := ast.SkipParentheses(be.Left); ast.IsIdentifier(l) && isGoIdent(left.c) {
-		// A plain variable is tested and used as itself.
-		v, bind = left.c, ""
-	}
-	lv := expr{c: v, t: left.t}
-	var test string
-	switch kind {
-	case ast.KindQuestionQuestionToken:
-		switch {
-		case nilable(left.t) || e.plan.unionOf(left.t) != nil:
-			test = v + " != nil"
-		case func() bool { _, ok := isOptType(left.t); return ok }():
-			test = v + ".Ok"
-		case left.t == Dyn:
-			test = "!rt.IsNullish(" + v + ")"
-		default:
-			test = "true"
-		}
-	case ast.KindBarBarToken:
-		test = e.truthy(lv, be.Left)
-	default:
-		test = "!" + e.truthy(lv, be.Left)
-	}
-	keep := e.coerce(lv, t, be.Left)
-	if kind == ast.KindAmpersandAmpersandToken && left.t != t && nilable(left.t) && left.t != "*rt.BigInt" && e.plan.unionOf(left.t) == nil {
-		// A falsy object is nil (undefined): the result's undefined, not
-		// the nil pointer converted to the result's type.
-		if nilable(t) || e.plan.unionOf(t) != nil {
-			keep = "nil"
-		} else if _, ok := isOptType(t); ok {
-			keep = t + "{}"
-		}
-	}
 	right := e.coerce(rightExpr, t, be.Right)
-	if isPureSimpleGo(right) {
+	// Skip single-expression helpers when left is already an IIFE (leftParts != nil),
+	// so `a?.b ?? c` flattens cleanly instead of wrapping an IIFE with `.Or(...)`.
+	if isPureSimpleGo(right) && !(leftParts != nil && strings.HasPrefix(left.c, "func() ")) {
 		switch kind {
 		case ast.KindQuestionQuestionToken:
 			if inner, ok := isOptType(left.t); ok {
@@ -694,21 +668,152 @@ func (e *Emitter) logical(n *ast.Node) expr {
 			}
 		}
 	}
+	makeTestAndKeep := func(lv expr, node *ast.Node) (string, string) {
+		var test string
+		switch kind {
+		case ast.KindQuestionQuestionToken:
+			switch {
+			case nilable(lv.t) || e.plan.unionOf(lv.t) != nil:
+				test = lv.c + " != nil"
+			case func() bool { _, ok := isOptType(lv.t); return ok }():
+				test = lv.c + ".Ok"
+			case lv.t == Dyn:
+				test = "!rt.IsNullish(" + lv.c + ")"
+			default:
+				test = "true"
+			}
+		case ast.KindBarBarToken:
+			test = e.truthy(lv, node)
+		default:
+			test = "!" + e.truthy(lv, node)
+		}
+		keep := e.coerce(lv, t, node)
+		if kind == ast.KindAmpersandAmpersandToken && lv.t != t && nilable(lv.t) && lv.t != "*rt.BigInt" && e.plan.unionOf(lv.t) == nil {
+			// A falsy object is nil (undefined): the result's undefined, not
+			// the nil pointer converted to the result's type.
+			if nilable(t) || e.plan.unionOf(t) != nil {
+				keep = "nil"
+			} else if _, ok := isOptType(t); ok {
+				keep = t + "{}"
+			}
+		}
+		return test, keep
+	}
+
+	var arms []logicalArm
+	switch {
+	case leftParts != nil && leftParts.op == kind && leftParts.t == t:
+		// Flatten left-associative chains: (a || b) || c -> [arm(a), arm(b)], right=c.
+		v := e.fresh("v")
+		bind := v + " := " + leftParts.right + "; "
+		if leftParts.rightNode != nil {
+			if l := ast.SkipParentheses(leftParts.rightNode); ast.IsIdentifier(l) && isGoIdent(leftParts.right) {
+				v, bind = leftParts.right, ""
+			}
+		}
+		test, keep := makeTestAndKeep(expr{c: v, t: leftParts.t}, leftParts.rightNode)
+		arms = append(append([]logicalArm(nil), leftParts.arms...), logicalArm{heads: []string{bind + test}, keep: keep})
+	case leftParts != nil && leftParts.zeroRight && leftParts.op == 0 && len(leftParts.arms) == 1 && (kind == ast.KindQuestionQuestionToken || kind == ast.KindBarBarToken):
+		// Flatten optional chain on LHS of ?? or ||: when any ?. fails,
+		// the optional chain yields nullish/falsy and falls through to right.
+		oc := leftParts.arms[0]
+		if kind == ast.KindQuestionQuestionToken {
+			if innerOpt, ok := isOptType(left.t); ok {
+				if raw, ok := unwrapRtSome(oc.keep); ok {
+					// rt.Some(raw) is always non-nullish: no extra .Ok check needed.
+					arms = []logicalArm{{
+						heads: append([]string(nil), oc.heads...),
+						keep:  e.coerce(expr{c: raw, t: innerOpt}, t, be.Left),
+					}}
+					break
+				}
+			}
+		}
+		v := e.fresh("v")
+		test, keep := makeTestAndKeep(expr{c: v, t: left.t}, be.Left)
+		if test == "true" {
+			arms = []logicalArm{{
+				heads: append([]string(nil), oc.heads...),
+				keep:  e.coerce(expr{c: oc.keep, t: left.t}, t, be.Left),
+			}}
+		} else {
+			heads := append(append([]string(nil), oc.heads...), v+" := "+oc.keep+"; "+test)
+			arms = []logicalArm{{heads: heads, keep: keep}}
+		}
+	default:
+		v := e.fresh("v")
+		bind := v + " := " + left.c + "; "
+		if l := ast.SkipParentheses(be.Left); ast.IsIdentifier(l) && isGoIdent(left.c) {
+			// A plain variable is tested and used as itself.
+			v, bind = left.c, ""
+		}
+		test, keep := makeTestAndKeep(expr{c: v, t: left.t}, be.Left)
+		arms = []logicalArm{{heads: []string{bind + test}, keep: keep}}
+	}
+
 	// A statement writing this to a variable or returning it uses the parts
-	// as an if statement (assignLowered, emitReturn).
-	e.lastLogical = &logicalParts{node: n, heads: []string{bind + test}, keep: keep, right: right, t: t}
-	return expr{c: "func() " + t + " { if " + bind + test + " { return " + keep + " }; return " + right + " }()", t: t}
+	// as if statements (assignLoweredParts, emitReturn).
+	e.lastLogical = &logicalParts{
+		node:      n,
+		op:        kind,
+		arms:      arms,
+		right:     right,
+		rightNode: be.Right,
+		t:         t,
+	}
+	return expr{c: formatLogicalIIFE(arms, right, t), t: t}
 }
 
-// logicalParts are the pieces of a &&, || or ?? expression written as
-// if head { keep } else { right }, all values of type t.
+func unwrapRtSome(s string) (string, bool) {
+	if !strings.HasPrefix(s, "rt.Some(") || !strings.HasSuffix(s, ")") {
+		return "", false
+	}
+	if matchingClose(s, len("rt.Some")) != len(s)-1 {
+		return "", false
+	}
+	return s[len("rt.Some(") : len(s)-1], true
+}
+
+func formatLogicalIIFE(arms []logicalArm, right, t string) string {
+	var b strings.Builder
+	b.WriteString("func() ")
+	b.WriteString(t)
+	b.WriteString(" { ")
+	for _, arm := range arms {
+		for _, h := range arm.heads {
+			b.WriteString("if ")
+			b.WriteString(h)
+			b.WriteString(" { ")
+		}
+		b.WriteString("return ")
+		b.WriteString(arm.keep)
+		for range arm.heads {
+			b.WriteString(" }")
+		}
+		b.WriteString("; ")
+	}
+	b.WriteString("return ")
+	b.WriteString(right)
+	b.WriteString(" }()")
+	return b.String()
+}
+
+// logicalArm is one short-circuiting branch of a logical expression or optional
+// chain: when every condition in heads holds, the expression evaluates to keep.
+type logicalArm struct {
+	heads []string
+	keep  string
+}
+
+// logicalParts are the pieces of a &&, ||, ?? or optional-chain expression,
+// each arm evaluated in order before falling through to right (all of type t).
 type logicalParts struct {
-	node *ast.Node
-	// heads are the conditions, each an if statement inside the one before
-	// (an optional chain a?.b?.c has one per ?.).
-	heads       []string
-	keep, right string
-	t           string
+	node      *ast.Node
+	op        ast.Kind // KindBarBarToken, KindQuestionQuestionToken, KindAmpersandAmpersandToken, or 0 for optionalChain
+	arms      []logicalArm
+	right     string
+	rightNode *ast.Node
+	t         string
 	// zeroRight: right is the type's undefined, a constant (a chain that
 	// stops), so it may be written before the conditions.
 	zeroRight bool
