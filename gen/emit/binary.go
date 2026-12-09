@@ -826,6 +826,10 @@ type logicalParts struct {
 	// zeroRight: right is the type's undefined, a constant (a chain that
 	// stops), so it may be written before the conditions.
 	zeroRight bool
+	// rawKeep/rawKeepT: pre-coercion inner expression for optionalChain,
+	// used when an optional-chain call statement discards its result.
+	rawKeep  string
+	rawKeepT string
 }
 
 // dynUpdate is ++/-- on a dynamic value: a property or element of a dynamic
