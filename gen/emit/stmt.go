@@ -568,13 +568,37 @@ func (e *Emitter) canShortVarDecl(t string, initExpr expr, v string) bool {
 		return false
 	}
 	if t == Dyn {
-		// Safe only when v is a single call whose Go return type is rt.Value.
+		// Safe only when v is a single call whose Go static return type is rt.Value.
 		open := strings.IndexByte(v, '(')
-		if open <= 0 || matchingClose(v, open) != len(v)-1 {
+		if open <= 0 {
 			return false
 		}
-		switch v[:open] {
-		case "rt.GetProp", "rt.OptGetProp", "rt.GetIndex", "rt.CallMethod", "rt.CallDynamic", "rt.AwaitValue", "rt.NullishOr":
+		callee := v[:open]
+		if callee == "rt.Lazy" {
+			// rt.Lazy(&fns.x, fns._mk, i)(args...) returns the local func's Go result type.
+			close1 := matchingClose(v, open)
+			return v == initExpr.c && initExpr.t == Dyn && close1 > open && close1+1 < len(v) && v[close1+1] == '(' && matchingClose(v, close1+1) == len(v)-1
+		}
+		if matchingClose(v, open) != len(v)-1 {
+			return false
+		}
+		switch callee {
+		case "rt.GetProp", "rt.OptGetProp", "rt.GetIndex", "rt.CallMethod", "rt.CallDynamic", "rt.AwaitValue", "rt.NullishOr",
+			"rt.JSONParse", "rt.BoxNum", "rt.OptNumValue", "rt.Construct", "rt.ArrayElem", "rt.StrMatch", "rt.Value":
+			return true
+		case "rt.Await":
+			return v == initExpr.c && initExpr.t == Dyn
+		}
+		if callee == "rt.CallMethod0[rt.Value]" || (strings.HasPrefix(callee, "rt.CallMethod") && strings.HasSuffix(callee, ", rt.Value]")) {
+			return true
+		}
+		// User-compiled TS function/method call returning rt.Value (never a
+		// builtin or Go stdlib/binding wrapper whose Go return type may differ).
+		if v == initExpr.c && initExpr.t == Dyn &&
+			!strings.HasPrefix(callee, "rt.") && !strings.HasPrefix(callee, "node_") && !strings.HasPrefix(callee, "bind_") &&
+			!strings.HasPrefix(callee, "strings.") && !strings.HasPrefix(callee, "math.") && !strings.HasPrefix(callee, "regexp.") &&
+			!strings.HasPrefix(callee, "strconv.") && !strings.HasPrefix(callee, "fmt.") && !strings.HasPrefix(callee, "func(") &&
+			isPlainGoCallee(callee) {
 			return true
 		}
 		return false
@@ -1251,6 +1275,10 @@ func (e *Emitter) emitReturnNode(x, n *ast.Node, ret string) {
 			k := e.returnExpr(expr{c: arm.keep, t: lp.t}, x, n, ret)
 			e.ifHeads(arm.heads, func() { e.emitReturnValue(k) })
 		}
+		if e.hoist == nil && !lp.zeroRight && !lp.rightIsZero && lp.rightNode != nil && e.lowersToIf(lp.rightNode) {
+			e.emitReturnNode(lp.rightNode, n, ret)
+			return
+		}
 		e.emitReturnFinal(e.returnExpr(expr{c: lp.right, t: lp.t}, x, n, ret), x, ret)
 	case ast.IsBinaryExpression(x) && ast.IsAssignmentOperator(x.AsBinaryExpression().OperatorToken.Kind):
 		be := x.AsBinaryExpression()
@@ -1869,7 +1897,7 @@ func (e *Emitter) assignmentStore(x *ast.Node, be *ast.BinaryExpression, kind as
 	if op == "" {
 		e.fail(x, "compound assignment "+kind.String())
 	}
-	return e.store(be.Left, func(cur string) string {
+	stmt := e.store(be.Left, func(cur string) string {
 		right := e.expr(be.Right)
 		if r := ast.SkipParentheses(be.Right); ast.IsBinaryExpression(r) || ast.IsConditionalExpression(r) {
 			// x *= a - b is x = x * (a - b).
@@ -1888,6 +1916,14 @@ func (e *Emitter) assignmentStore(x *ast.Node, be *ast.BinaryExpression, kind as
 		res := e.binaryCode(op, curX, right, be.Left, be.Right, x)
 		return e.coerce(expr{c: res, t: binaryResultType(op, curX, right)}, lvT, x)
 	})
+	if op == "+" || op == "-" || op == "*" || op == "/" {
+		if lhs, rhs, ok := strings.Cut(stmt, " = "); ok && isPlainGoLValue(lhs) {
+			if rest, ok := strings.CutPrefix(rhs, lhs+" "+op+" "); ok {
+				return lhs + " " + op + "= " + rest
+			}
+		}
+	}
+	return stmt
 }
 
 func (e *Emitter) lvalueType(target *ast.Node) string {
@@ -2635,7 +2671,11 @@ func (e *Emitter) assignLoweredPartsWithTouch(target, t, touch string, x *ast.No
 		}
 		e.line("} else {")
 		e.indent++
-		e.emitAssignLine(target, touch, right)
+		if e.hoist == nil && !lp.rightIsZero && lp.rightNode != nil && e.lowersToIf(lp.rightNode) {
+			e.assignLoweredWithTouch(target, t, touch, lp.rightNode, false)
+		} else {
+			e.emitAssignLine(target, touch, right)
+		}
 		e.indent--
 		e.line("}")
 		return
@@ -2684,7 +2724,11 @@ func (e *Emitter) assignLoweredPartsWithTouch(target, t, touch string, x *ast.No
 	}
 	e.line("if !%s {", okVar)
 	e.indent++
-	e.emitAssignLine(target, touch, right)
+	if e.hoist == nil && !lp.rightIsZero && lp.rightNode != nil && e.lowersToIf(lp.rightNode) {
+		e.assignLoweredWithTouch(target, t, touch, lp.rightNode, false)
+	} else {
+		e.emitAssignLine(target, touch, right)
+	}
 	e.indent--
 	e.line("}")
 }
@@ -2817,11 +2861,47 @@ func (e *Emitter) emitShortInitLogical(name, t string, x *ast.Node, lp *logicalP
 		e.line("\t%s = %s", name, steps[i].rhs)
 		e.line("}")
 	}
-	right := e.coerce(expr{c: lp.right, t: lp.t}, t, x)
 	e.line("if %s {", steps[len(steps)-1].fb)
-	e.line("\t%s = %s", name, right)
+	e.indent++
+	if e.hoist == nil && lp.rightNode != nil && e.lowersToIf(lp.rightNode) {
+		e.assignLowered(name, t, lp.rightNode)
+	} else {
+		right := e.coerce(expr{c: lp.right, t: lp.t}, t, x)
+		e.line("%s = %s", name, right)
+	}
+	e.indent--
 	e.line("}")
 	return true
+}
+
+// isPlainGoCallee reports whether s is a selector/ident callee (optionally with
+// Go generic type arguments `[...]`), with no spaces or operators outside `[...]`.
+func isPlainGoCallee(s string) bool {
+	if s == "" {
+		return false
+	}
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == '[' {
+			depth++
+			continue
+		}
+		if ch == ']' {
+			depth--
+			if depth < 0 {
+				return false
+			}
+			continue
+		}
+		if depth > 0 {
+			continue
+		}
+		if !(ch == '_' || ch == '.' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+			return false
+		}
+	}
+	return depth == 0
 }
 
 func (e *Emitter) logicalAssignTest(kind ast.Kind, target, v string, left *ast.Node) string {

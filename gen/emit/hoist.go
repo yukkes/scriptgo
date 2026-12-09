@@ -48,7 +48,7 @@ func (e *Emitter) withHoistingCond(cond *ast.Node, emit func()) {
 	if ast.IsPrefixUnaryExpression(inner) && inner.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken {
 		inner = ast.SkipParentheses(inner.AsPrefixUnaryExpression().Operand)
 	}
-	if ast.IsOptionalChain(inner) && singleOptPropRoot(inner) != nil {
+	if ast.IsOptionalChain(inner) && singleOptChainRoot(inner) != nil {
 		before := len(e.lines)
 		im, al := e.snapshotImports()
 		_, ok := e.optChainCondition(inner)
