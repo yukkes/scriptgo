@@ -7,6 +7,21 @@ import (
 	"unsafe"
 )
 
+// structLayout returns the reflect field index of declared field 0 and the
+// reflect field index of X_rest (-1 if absent) for struct type st.
+// Generated structs place X_keys and X_rest at fields 0 and 1 so they share
+// cache line 0 with the hottest declared fields; hand-written test structs may
+// place them after the declared fields.
+func structLayout(st reflect.Type, numDecl int) (fieldBase int, restIdx int) {
+	if st.NumField() >= 2 && st.Field(0).Name == "X_keys" && st.Field(1).Name == "X_rest" {
+		return 2, 1
+	}
+	if numDecl < st.NumField() && st.Field(numDecl).Type == objectPtrType {
+		return 0, numDecl
+	}
+	return 0, -1
+}
+
 func fieldVal(sv reflect.Value, i int) reflect.Value {
 	fv := sv.Field(i)
 	if !fv.CanInterface() {
@@ -45,9 +60,11 @@ func CloneStruct[T any, PT interface {
 	decl.init()
 	n := len(decl.names)
 	sv := reflect.ValueOf(out).Elem()
-	restField := sv.Field(n)
-	if rest, _ := restField.Interface().(*Object); rest != nil {
-		restField.Set(reflect.ValueOf(MergeRest(nil, rest)))
+	if _, restIdx := structLayout(sv.Type(), n); restIdx >= 0 {
+		restField := sv.Field(restIdx)
+		if rest, _ := restField.Interface().(*Object); rest != nil {
+			restField.Set(reflect.ValueOf(MergeRest(nil, rest)))
+		}
 	}
 	if kl != nil {
 		kl.AddFrom(src)
@@ -65,13 +82,14 @@ func structInspect(s Ordered) (string, []string, []Value) {
 	decl.init()
 	sv := rv.Elem()
 	n := len(decl.names)
+	fieldBase, restIdx := structLayout(sv.Type(), n)
 	var ks []string
 	var vs []Value
 	for i, name := range decl.names {
 		if strings.HasPrefix(name, "\xfe") {
 			continue
 		}
-		fv := fieldVal(sv, i)
+		fv := fieldVal(sv, fieldBase+i)
 		opt := decl.optional(i)
 		if opt {
 			if fv.Kind() == reflect.Struct && fv.Type().PkgPath() == "scriptgo/rt" && strings.HasPrefix(fv.Type().Name(), "Opt[") {
@@ -114,7 +132,10 @@ func structInspect(s Ordered) (string, []string, []Value) {
 		ks = append(ks, name)
 		vs = append(vs, val)
 	}
-	rest, _ := sv.Field(n).Interface().(*Object)
+	var rest *Object
+	if restIdx >= 0 {
+		rest, _ = sv.Field(restIdx).Interface().(*Object)
+	}
 	if k := *keys; k != nil && k.fresh {
 		k.syncFreshNames(decl)
 	}
@@ -123,15 +144,20 @@ func structInspect(s Ordered) (string, []string, []Value) {
 
 //go:noinline
 func structGetField(s Ordered, name string) (Value, bool) {
-	if a := any(s); a == nil || (*eface)(unsafe.Pointer(&a)).data == nil {
+	a := any(s)
+	if a == nil {
+		return nil, false
+	}
+	e := (*eface)(unsafe.Pointer(&a))
+	if e.data == nil {
 		return nil, false
 	}
 	if _, decl := s.XKeys(); decl.init() != nil {
 		if i, ok := decl.index[name]; ok {
-			if v, ok := fastGet(s, decl, i); ok {
+			if v, ok := fastGet(s, decl, e, i); ok {
 				return v, true
 			}
-		} else if rest, ok := fastRestOf(s, decl); ok {
+		} else if rest, ok := fastRestOf(s, decl, e); ok {
 			return RestGet(rest, name)
 		}
 	}
@@ -142,8 +168,9 @@ func structGetField(s Ordered, name string) (Value, bool) {
 	_, decl := s.XKeys()
 	decl.init()
 	sv := rv.Elem()
+	fieldBase, restIdx := structLayout(sv.Type(), len(decl.names))
 	if i, ok := decl.index[name]; ok {
-		fv := fieldVal(sv, i)
+		fv := fieldVal(sv, fieldBase+i)
 		switch fv.Kind() {
 		case reflect.Float64:
 			if fv.Type() == float64Type {
@@ -181,34 +208,63 @@ func structGetField(s Ordered, name string) (Value, bool) {
 		}
 		return val, true
 	}
-	rest, _ := sv.Field(len(decl.names)).Interface().(*Object)
+	if restIdx < 0 {
+		return nil, false
+	}
+	rest, _ := sv.Field(restIdx).Interface().(*Object)
 	return RestGet(rest, name)
 }
 
 //go:noinline
 func structSetField(s Ordered, name string, v Value) bool {
-	rv := reflect.ValueOf(s)
-	if !rv.IsValid() || rv.IsNil() {
+	a := any(s)
+	if a == nil {
+		return false
+	}
+	e := (*eface)(unsafe.Pointer(&a))
+	if e.data == nil {
 		return false
 	}
 	keys, decl := s.XKeys()
 	decl.init()
-	sv := rv.Elem()
 	if i, ok := decl.index[name]; ok {
 		if decl.optional(i) || (*keys != nil && (*keys).fresh) {
-			KeyTouch(s, name)
+			KeyTouchAt(s, i)
 		}
 		if decl.optional(i) && decl.Opts[i] == '2' && v == nil {
 			v = Undefined
 		}
-		if fastSet(s, decl, i, v) {
+		if fastSet(s, decl, e, i, v) {
 			return true
 		}
-		setFieldFromDyn(fieldVal(sv, i), v)
+		rv := reflect.ValueOf(s)
+		if !rv.IsValid() || rv.IsNil() {
+			return false
+		}
+		sv := rv.Elem()
+		fieldBase, _ := structLayout(sv.Type(), len(decl.names))
+		setFieldFromDyn(fieldVal(sv, fieldBase+i), v)
 		return true
 	}
-	KeyTouch(s, name)
-	restField := sv.Field(len(decl.names))
+	// Undeclared properties sit in X_rest after all declared fields, so when
+	// *keys == nil no key-order update is needed.
+	if k := *keys; k != nil {
+		keyTouchWithKeys(keys, decl, s, k, name)
+	}
+	if rp, ok := fastRestPtr(s, decl, e); ok {
+		*rp = RestPut(*rp, name, v)
+		return true
+	}
+	rv := reflect.ValueOf(s)
+	if !rv.IsValid() || rv.IsNil() {
+		return false
+	}
+	sv := rv.Elem()
+	_, restIdx := structLayout(sv.Type(), len(decl.names))
+	if restIdx < 0 {
+		return true
+	}
+	restField := sv.Field(restIdx)
 	rest, _ := restField.Interface().(*Object)
 	rest = RestPut(rest, name, v)
 	restField.Set(reflect.ValueOf(rest))
@@ -504,7 +560,9 @@ func structFromDynReflect(v Value, target reflect.Type) reflect.Value {
 	}
 	rest := UndeclaredProps(v, ord)
 	if rest != nil {
-		sv.Field(len(decl.names)).Set(reflect.ValueOf(rest))
+		if _, restIdx := structLayout(sv.Type(), len(decl.names)); restIdx >= 0 {
+			sv.Field(restIdx).Set(reflect.ValueOf(rest))
+		}
 	}
 	KeysFrom(ord, v)
 	return out
@@ -512,11 +570,12 @@ func structFromDynReflect(v Value, target reflect.Type) reflect.Value {
 
 // fillFieldsFromDyn sets each declared field of struct sv from v's property.
 func fillFieldsFromDyn(sv reflect.Value, decl *FieldOrder, v Value) {
+	fieldBase, _ := structLayout(sv.Type(), len(decl.names))
 	for i, name := range decl.names {
 		if decl.optional(i) && decl.Opts[i] == '2' && !HasProp(v, name) {
 			continue
 		}
-		fv := fieldVal(sv, i)
+		fv := fieldVal(sv, fieldBase+i)
 		val := GetProp(v, name)
 		if decl.optional(i) && decl.Opts[i] == '2' && val == nil {
 			val = Undefined
@@ -535,10 +594,11 @@ func emptyObjectFields(target reflect.Type, decl *FieldOrder) reflect.Value {
 	}
 	sv := reflect.New(target.Elem()).Elem()
 	fillFieldsFromDyn(sv, decl, &Object{})
+	fieldBase, _ := structLayout(sv.Type(), len(decl.names))
 	// Copied into each struct made: only if no field holds something a
 	// copy would share (an array made for a missing property, say).
 	for i := range decl.names {
-		if fv := sv.Field(i); !fv.IsZero() && !shareableField(fv) {
+		if fv := sv.Field(fieldBase + i); !fv.IsZero() && !shareableField(fv) {
 			sv = reflect.Value{}
 			break
 		}
