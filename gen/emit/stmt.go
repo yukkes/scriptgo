@@ -1802,6 +1802,9 @@ func (e *Emitter) assignment(x *ast.Node) string {
 }
 
 func (e *Emitter) assignmentTouch(x *ast.Node, be *ast.BinaryExpression) string {
+	if e.skipKeyTouch {
+		return ""
+	}
 	if !ast.IsPropertyAccessExpression(be.Left) {
 		return ""
 	}
@@ -1869,7 +1872,11 @@ func (e *Emitter) assignmentStore(x *ast.Node, be *ast.BinaryExpression, kind as
 			// A class method replaced on an instance (hooks.go): the
 			// replacement is the instance's.
 			pa := be.Left.AsPropertyAccessExpression()
-			return "rt.SetProp(" + e.coerce(e.expr(pa.Expression), Dyn, pa.Expression) + ", " + strconv.Quote(pa.Name().Text()) + ", " + e.coerce(e.expr(be.Right), Dyn, be.Right) + ")"
+			rhs := e.coerce(e.expr(be.Right), Dyn, be.Right)
+			if inner, ok := unwrapBoxNum(rhs); ok {
+				return "rt.SetPropNum(" + e.coerce(e.expr(pa.Expression), Dyn, pa.Expression) + ", " + strconv.Quote(pa.Name().Text()) + ", " + inner + ")"
+			}
+			return "rt.SetProp(" + e.coerce(e.expr(pa.Expression), Dyn, pa.Expression) + ", " + strconv.Quote(pa.Name().Text()) + ", " + rhs + ")"
 		}
 		target := e.lvalueType(be.Left)
 		return e.store(be.Left, func(string) string {
@@ -1989,9 +1996,7 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 		// struct copy the assertion would make.
 		if inner := skipAssertions(target.Expression()); inner != target.Expression() {
 			if in := e.expr(inner); in.t == Dyn {
-				return e.storePropOnce(in.c, func(o string) (string, string) {
-					return "rt.SetProp(" + o + ", " + strconv.Quote(prop) + ", ", "rt.GetProp(" + o + ", " + strconv.Quote(prop) + ")"
-				}, ")", e.withStoreT(Dyn, value))
+				return e.storeSetProp(in.c, prop, value)
 			}
 		}
 		if st := e.plan.structOf(obj.t); st != nil {
@@ -2009,9 +2014,7 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 			}
 			// A member the struct does not declare (one a sub-interface of
 			// its family adds): held dynamically.
-			return e.storePropOnce(obj.c, func(o string) (string, string) {
-				return "rt.SetProp(" + o + ", " + strconv.Quote(prop) + ", ", "rt.GetProp(" + o + ", " + strconv.Quote(prop) + ")"
-			}, ")", e.withStoreT(Dyn, value))
+			return e.storeSetProp(obj.c, prop, value)
 		}
 		if obj.t == "*node_url.URL" {
 			// A URL property setter updates href and the other parts.
@@ -2020,9 +2023,7 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 			}, ")", e.withStoreT("string", value))
 		}
 		if spec := e.plan.isBoundType(obj.t); spec != nil && spec.dynMember[prop] {
-			return e.storePropOnce(obj.c, func(o string) (string, string) {
-				return "rt.SetProp(" + o + ", " + strconv.Quote(prop) + ", ", "rt.GetProp(" + o + ", " + strconv.Quote(prop) + ")"
-			}, ")", e.withStoreT(Dyn, value))
+			return e.storeSetProp(obj.c, prop, value)
 		}
 		if e.plan.isBoundType(obj.t) != nil && !isWorkspaceType(obj.t) {
 			return e.storePropOnce(obj.c, func(o string) (string, string) {
@@ -2093,15 +2094,11 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 			case "code":
 				return e.storePropOnce(obj.c, func(o string) (string, string) { return o + ".Code = ", o + ".Code" }, "", value)
 			default:
-				return e.storePropOnce(obj.c, func(o string) (string, string) {
-					return "rt.SetProp(" + o + ", " + strconv.Quote(prop) + ", ", "rt.GetProp(" + o + ", " + strconv.Quote(prop) + ")"
-				}, ")", e.withStoreT(Dyn, value))
+				return e.storeSetProp(obj.c, prop, value)
 			}
 		}
 		if obj.t == Dyn || e.plan.unionOf(obj.t) != nil || e.isTypeParamName(obj.t) || hasPrefix(obj.t, "*rt.Array[") {
-			return e.storePropOnce(obj.c, func(o string) (string, string) {
-				return "rt.SetProp(" + o + ", " + strconv.Quote(prop) + ", ", "rt.GetProp(" + o + ", " + strconv.Quote(prop) + ")"
-			}, ")", e.withStoreT(Dyn, value))
+			return e.storeSetProp(obj.c, prop, value)
 		}
 		e.fail(target, "property assignment on "+obj.t)
 	case ast.IsElementAccessExpression(target):
@@ -2196,6 +2193,61 @@ func (e *Emitter) storePropOnce(objCode string, parts func(o string) (lhsPrefix,
 		return lhs0 + rhs + suffix
 	}
 	return "func() { " + o + " := " + objCode + "; " + lhs + rhs + suffix + " }()"
+}
+
+func (e *Emitter) storeSetProp(objCode, prop string, value func(string) string) string {
+	valFn := e.withStoreT(Dyn, value)
+	qprop := strconv.Quote(prop)
+	emit := func(o, rhs string) string {
+		if inner, ok := unwrapBoxNum(rhs); ok {
+			return "rt.SetPropNum(" + o + ", " + qprop + ", " + inner + ")"
+		}
+		return "rt.SetProp(" + o + ", " + qprop + ", " + rhs + ")"
+	}
+	if isPureSimpleGo(objCode) || isSimpleSelector(objCode) {
+		return emit(objCode, valFn("rt.GetProp("+objCode+", "+qprop+")"))
+	}
+	o := e.fresh("o")
+	rhs := valFn("rt.GetProp(" + o + ", " + qprop + ")")
+	if !containsIdent(rhs, o) {
+		return emit(objCode, rhs)
+	}
+	return "func() { " + o + " := " + objCode + "; " + emit(o, rhs) + " }()"
+}
+
+func unwrapBoxNum(s string) (string, bool) {
+	const prefix = "rt.BoxNum("
+	if !strings.HasPrefix(s, prefix) || !strings.HasSuffix(s, ")") {
+		return "", false
+	}
+	depth := 0
+	inStr := byte(0)
+	for i := len(prefix) - 1; i < len(s); i++ {
+		c := s[i]
+		if inStr != 0 {
+			if c == '\\' && inStr != '`' {
+				i++
+			} else if c == inStr {
+				inStr = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'', '`':
+			inStr = c
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				if i == len(s)-1 {
+					return s[len(prefix) : len(s)-1], true
+				}
+				return "", false
+			}
+		}
+	}
+	return "", false
 }
 
 func (e *Emitter) storeElemOnce(objCode, keyCode string, parts func(o, k string) (lhsPrefix, cur string), suffix string, value func(string) string) string {

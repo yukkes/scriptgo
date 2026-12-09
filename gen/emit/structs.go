@@ -44,6 +44,9 @@ type structInfo struct {
 	src *structInfo
 	// keyTouchConst maps TS field name -> Go const name for rt.KeyTouchAt.
 	keyTouchConst map[string]string
+	// ctorOrderChecks maps Go const name (xctor_<fn>_inOrder) -> declared field
+	// names assigned in AST order by pure this-constructor <fn>.
+	ctorOrderChecks map[string][]string
 }
 
 // finalFields is the field layout the struct is declared with, once all code
@@ -880,6 +883,32 @@ func (p *Plan) EmitTypesFile() string {
 				if cName, ok := st.keyTouchConst[f.tsName]; ok {
 					b.WriteString(fmt.Sprintf("\t%s = %d\n", cName, i))
 				}
+			}
+			b.WriteString(")\n\n")
+		}
+		if len(st.ctorOrderChecks) > 0 {
+			idxOf := make(map[string]int, len(st.fields))
+			for i, f := range st.fields {
+				idxOf[f.tsName] = i
+			}
+			cNames := make([]string, 0, len(st.ctorOrderChecks))
+			for cName := range st.ctorOrderChecks {
+				cNames = append(cNames, cName)
+			}
+			sort.Strings(cNames)
+			b.WriteString("const (\n")
+			for _, cName := range cNames {
+				inOrder := true
+				last := -1
+				for _, fn := range st.ctorOrderChecks[cName] {
+					idx, ok := idxOf[fn]
+					if !ok || idx < last {
+						inOrder = false
+						break
+					}
+					last = idx
+				}
+				b.WriteString(fmt.Sprintf("\t%s = %v\n", cName, inOrder))
 			}
 			b.WriteString(")\n\n")
 		}

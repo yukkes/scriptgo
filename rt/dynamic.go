@@ -532,6 +532,11 @@ func CallMethod(v Value, name string, args ...Value) Value {
 
 // CallDynamic invokes a dynamic function value.
 func CallDynamic(fn Value, args ...Value) Value {
+	if haveFuncOrigins.Load() {
+		if orig, ok := NarrowedOrigin(fn); ok {
+			fn = orig
+		}
+	}
 	switch f := fn.(type) {
 	case ThisFunc:
 		return f(takeThis(), args...)
@@ -998,6 +1003,17 @@ func SetProp(v Value, name string, value Value) {
 	}
 	// A property the value's type does not declare.
 	expandoSet(v, name, value)
+}
+
+// SetPropNum writes a number property without boxing it when the target is a
+// generated struct with a float64 or Opt[float64] field.
+func SetPropNum(v Value, name string, n float64) {
+	if ord, ok := v.(Ordered); ok {
+		if structSetNumField(ord, name, n) {
+			return
+		}
+	}
+	SetProp(v, name, BoxNum(n))
 }
 
 // HasProp is the in operator on a dynamic value.

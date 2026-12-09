@@ -465,6 +465,8 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			declT := e.m.goType(e.c.GetTypeAtLocation(d.Name()))
 			if ast.IsParameterDeclaration(d) && e.isReadonlyArrayParam(d) {
 				declT = ReadonlyArrayType
+			} else if ast.IsParameterDeclaration(d) && e.isDynRecordParam(d) {
+				declT = Dyn
 			}
 			if ov, ok := e.paramTypeOverride[d]; ok {
 				declT = ov
@@ -518,7 +520,7 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 				if strings.HasPrefix(t, "func(") {
 					t = "func(" + strings.Join(sig.types, ", ") + ")" + retSuffix(sig.ret)
 				}
-			} else if impl := e.implOrDecl(d); impl != nil && !isCallTarget && e.hasReadonlyArrayParam(impl) {
+			} else if impl := e.implOrDecl(d); impl != nil && !isCallTarget && (e.hasReadonlyArrayParam(impl) || e.hasDynRecordParam(impl)) {
 				savedErase := e.m.eraseTypeParams
 				if len(impl.TypeParameters()) > 0 {
 					e.m.eraseTypeParams = true
@@ -1348,23 +1350,27 @@ func (e *Emitter) thisFuncValue(n, d *ast.Node, name string) (expr, bool) {
 		}
 	}
 	if self == "self" {
-		// this has a Go type: new allocates it; a call converts this to it.
-		alloc := "rt.NewObject()"
-		allocT := "*rt.Object"
-		construct := call
-		if strings.HasPrefix(thisT, "*") && e.plan.structOf(thisT) != nil {
-			alloc = "&" + thisT[1:] + "{}"
-			allocT = thisT
-			// An empty constructor body assigns no properties; otherwise track
-			// insertion order during construction without defer overhead.
-			if b := d.Body(); b != nil && ast.IsBlock(b) && len(b.AsBlock().Statements.Nodes) == 0 {
-				construct = call
-			} else {
-				construct = "rt.KeyFresh(self); " + call + "; rt.KeyDone(self)"
-			}
-		}
 		conv := e.coerce(expr{c: "this", t: Dyn}, thisT, params[0])
-		body = "var self " + thisT + "; if rt.IsNewTarget(this) { self = " + e.coerce(expr{c: alloc, t: allocT}, thisT, params[0]) + "; " + construct + "; return self }; self = " + conv + "; " + body
+		if _, _, ok := e.pureThisCtor(d); ok {
+			body = "if rt.IsNewTarget(this) { return xnew_" + name + "(" + strings.Join(callArgs[1:], ", ") + ") }; self := " + conv + "; " + body
+		} else {
+			// this has a Go type: new allocates it; a call converts this to it.
+			alloc := "rt.NewObject()"
+			allocT := "*rt.Object"
+			construct := call
+			if strings.HasPrefix(thisT, "*") && e.plan.structOf(thisT) != nil {
+				alloc = "&" + thisT[1:] + "{}"
+				allocT = thisT
+				// An empty constructor body assigns no properties; otherwise track
+				// insertion order during construction without defer overhead.
+				if b := d.Body(); b != nil && ast.IsBlock(b) && len(b.AsBlock().Statements.Nodes) == 0 {
+					construct = call
+				} else {
+					construct = "rt.KeyFresh(self); " + call + "; rt.KeyDone(self)"
+				}
+			}
+			body = "var self " + thisT + "; if rt.IsNewTarget(this) { self = " + e.coerce(expr{c: alloc, t: allocT}, thisT, params[0]) + "; " + construct + "; return self }; self = " + conv + "; " + body
+		}
 	}
 	return expr{c: "rt.Value(rt.ThisFunc(func(this rt.Value, args ...rt.Value) rt.Value { " + body + " }))", t: Dyn}, true
 }

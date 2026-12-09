@@ -15,6 +15,21 @@ import "reflect"
 // CallMethod and converts the result to R.
 
 //go:noinline
+func methodProp(v Value, name string) Value {
+	switch x := v.(type) {
+	case *Object:
+		if x != nil {
+			return x.Get(name)
+		}
+	case Ordered:
+		if fn, ok := structGetField(x, name); ok {
+			return fn
+		}
+	}
+	return nil
+}
+
+//go:noinline
 func callArg(a Value) Value {
 	if o, ok := a.(optValuer); ok {
 		return o.OptValue()
@@ -47,8 +62,8 @@ func fromCallResultSlow[R any](v Value) R {
 }
 
 func CallMethod0[R any](v Value, name string) R {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func() R); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func() R); ok && fn != nil {
 			pendingThis = v
 			r := fn()
 			pendingThis = nil
@@ -59,12 +74,20 @@ func CallMethod0[R any](v Value, name string) R {
 }
 
 func CallMethod1[A1, R any](v Value, name string, nArgs int, a1 A1) R {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func(A1) R); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func(A1) R); ok && fn != nil {
 			pendingThis = v
 			r := fn(a1)
 			pendingThis = nil
 			return r
+		}
+		if !hasFuncOrigin(raw) {
+			if fn, ok := raw.(func() R); ok && fn != nil {
+				pendingThis = v
+				r := fn()
+				pendingThis = nil
+				return r
+			}
 		}
 	}
 	return callMethodFallback1[A1, R](v, name, nArgs, a1)
@@ -79,12 +102,20 @@ func callMethodFallback1[A1, R any](v Value, name string, nArgs int, a1 A1) R {
 }
 
 func CallMethod2[A1, A2, R any](v Value, name string, nArgs int, a1 A1, a2 A2) R {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func(A1, A2) R); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func(A1, A2) R); ok && fn != nil {
 			pendingThis = v
 			r := fn(a1, a2)
 			pendingThis = nil
 			return r
+		}
+		if nArgs >= 1 && !hasFuncOrigin(raw) {
+			if fn, ok := raw.(func(A1) R); ok && fn != nil {
+				pendingThis = v
+				r := fn(a1)
+				pendingThis = nil
+				return r
+			}
 		}
 	}
 	return callMethodFallback2[A1, A2, R](v, name, nArgs, a1, a2)
@@ -103,8 +134,8 @@ func callMethodFallback2[A1, A2, R any](v Value, name string, nArgs int, a1 A1, 
 }
 
 func CallMethod3[A1, A2, A3, R any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3) R {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func(A1, A2, A3) R); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func(A1, A2, A3) R); ok && fn != nil {
 			pendingThis = v
 			r := fn(a1, a2, a3)
 			pendingThis = nil
@@ -130,8 +161,8 @@ func callMethodFallback3[A1, A2, A3, R any](v Value, name string, nArgs int, a1 
 }
 
 func CallMethod4[A1, A2, A3, A4, R any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4) R {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func(A1, A2, A3, A4) R); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func(A1, A2, A3, A4) R); ok && fn != nil {
 			pendingThis = v
 			r := fn(a1, a2, a3, a4)
 			pendingThis = nil
@@ -160,8 +191,8 @@ func callMethodFallback4[A1, A2, A3, A4, R any](v Value, name string, nArgs int,
 }
 
 func CallMethod5[A1, A2, A3, A4, A5, R any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5) R {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func(A1, A2, A3, A4, A5) R); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func(A1, A2, A3, A4, A5) R); ok && fn != nil {
 			pendingThis = v
 			r := fn(a1, a2, a3, a4, a5)
 			pendingThis = nil
@@ -193,8 +224,8 @@ func callMethodFallback5[A1, A2, A3, A4, A5, R any](v Value, name string, nArgs 
 }
 
 func CallMethod6[A1, A2, A3, A4, A5, A6, R any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5, a6 A6) R {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func(A1, A2, A3, A4, A5, A6) R); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func(A1, A2, A3, A4, A5, A6) R); ok && fn != nil {
 			pendingThis = v
 			r := fn(a1, a2, a3, a4, a5, a6)
 			pendingThis = nil
@@ -229,8 +260,8 @@ func callMethodFallback6[A1, A2, A3, A4, A5, A6, R any](v Value, name string, nA
 }
 
 func CallMethod7[A1, A2, A3, A4, A5, A6, A7, R any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5, a6 A6, a7 A7) R {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func(A1, A2, A3, A4, A5, A6, A7) R); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func(A1, A2, A3, A4, A5, A6, A7) R); ok && fn != nil {
 			pendingThis = v
 			r := fn(a1, a2, a3, a4, a5, a6, a7)
 			pendingThis = nil
@@ -268,8 +299,8 @@ func callMethodFallback7[A1, A2, A3, A4, A5, A6, A7, R any](v Value, name string
 }
 
 func CallMethodVoid0(v Value, name string) {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func()); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func()); ok && fn != nil {
 			pendingThis = v
 			fn()
 			pendingThis = nil
@@ -280,12 +311,20 @@ func CallMethodVoid0(v Value, name string) {
 }
 
 func CallMethodVoid1[A1 any](v Value, name string, nArgs int, a1 A1) {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func(A1)); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func(A1)); ok && fn != nil {
 			pendingThis = v
 			fn(a1)
 			pendingThis = nil
 			return
+		}
+		if !hasFuncOrigin(raw) {
+			if fn, ok := raw.(func()); ok && fn != nil {
+				pendingThis = v
+				fn()
+				pendingThis = nil
+				return
+			}
 		}
 	}
 	callMethodVoidFallback1(v, name, nArgs, a1)
@@ -301,12 +340,20 @@ func callMethodVoidFallback1[A1 any](v Value, name string, nArgs int, a1 A1) {
 }
 
 func CallMethodVoid2[A1, A2 any](v Value, name string, nArgs int, a1 A1, a2 A2) {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func(A1, A2)); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func(A1, A2)); ok && fn != nil {
 			pendingThis = v
 			fn(a1, a2)
 			pendingThis = nil
 			return
+		}
+		if nArgs >= 1 && !hasFuncOrigin(raw) {
+			if fn, ok := raw.(func(A1)); ok && fn != nil {
+				pendingThis = v
+				fn(a1)
+				pendingThis = nil
+				return
+			}
 		}
 	}
 	callMethodVoidFallback2(v, name, nArgs, a1, a2)
@@ -325,8 +372,8 @@ func callMethodVoidFallback2[A1, A2 any](v Value, name string, nArgs int, a1 A1,
 }
 
 func CallMethodVoid3[A1, A2, A3 any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3) {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func(A1, A2, A3)); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func(A1, A2, A3)); ok && fn != nil {
 			pendingThis = v
 			fn(a1, a2, a3)
 			pendingThis = nil
@@ -352,8 +399,8 @@ func callMethodVoidFallback3[A1, A2, A3 any](v Value, name string, nArgs int, a1
 }
 
 func CallMethodVoid4[A1, A2, A3, A4 any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4) {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func(A1, A2, A3, A4)); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func(A1, A2, A3, A4)); ok && fn != nil {
 			pendingThis = v
 			fn(a1, a2, a3, a4)
 			pendingThis = nil
@@ -382,8 +429,8 @@ func callMethodVoidFallback4[A1, A2, A3, A4 any](v Value, name string, nArgs int
 }
 
 func CallMethodVoid5[A1, A2, A3, A4, A5 any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5) {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func(A1, A2, A3, A4, A5)); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func(A1, A2, A3, A4, A5)); ok && fn != nil {
 			pendingThis = v
 			fn(a1, a2, a3, a4, a5)
 			pendingThis = nil
@@ -415,8 +462,8 @@ func callMethodVoidFallback5[A1, A2, A3, A4, A5 any](v Value, name string, nArgs
 }
 
 func CallMethodVoid6[A1, A2, A3, A4, A5, A6 any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5, a6 A6) {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func(A1, A2, A3, A4, A5, A6)); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func(A1, A2, A3, A4, A5, A6)); ok && fn != nil {
 			pendingThis = v
 			fn(a1, a2, a3, a4, a5, a6)
 			pendingThis = nil
@@ -451,8 +498,8 @@ func callMethodVoidFallback6[A1, A2, A3, A4, A5, A6 any](v Value, name string, n
 }
 
 func CallMethodVoid7[A1, A2, A3, A4, A5, A6, A7 any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3, a4 A4, a5 A5, a6 A6, a7 A7) {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func(A1, A2, A3, A4, A5, A6, A7)); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func(A1, A2, A3, A4, A5, A6, A7)); ok && fn != nil {
 			pendingThis = v
 			fn(a1, a2, a3, a4, a5, a6, a7)
 			pendingThis = nil

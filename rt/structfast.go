@@ -88,7 +88,7 @@ func fastFieldsOfSlow(s Ordered, decl *FieldOrder, t unsafe.Pointer, n int) []fa
 		case optStringType:
 			ff[i].kind = fastOptStr
 		default:
-			if f.Type.Kind() == reflect.Pointer {
+			if f.Type.Kind() == reflect.Pointer || f.Type.Kind() == reflect.Func {
 				ff[i].kind = fastPtr
 				z := reflect.Zero(f.Type).Interface()
 				ff[i].typ = (*eface)(unsafe.Pointer(&z)).typ

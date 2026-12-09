@@ -448,3 +448,122 @@ func TestToInt32AndStrCharCodeAtEdgeCases(t *testing.T) {
 		t.Fatalf("cached long Unicode charCodeAt(301) = %x, want DE00", int(got))
 	}
 }
+
+type testMethodOrd struct {
+	X_keys *Keys
+	X_rest *Object
+	add2   func(float64, float64) float64
+	unary  func(float64) float64
+	void0  func()
+	void1  func(float64)
+	n      float64
+	optN   Opt[float64]
+}
+
+var testMethodOrdOrder = FieldOrder{
+	Names: "add2\x00unary\x00void0\x00void1\x00n\x00optN",
+	Opts:  "000001",
+}
+
+func (s *testMethodOrd) XKeys() (**Keys, *FieldOrder) {
+	return &s.X_keys, &testMethodOrdOrder
+}
+
+func TestCallMethodOnOrderedStruct(t *testing.T) {
+	var seen []float64
+	origTwo := func(a, b float64) float64 { return a*10 + b }
+	narrowed := NoteNarrowed(func(a float64) float64 { return origTwo(a, 0) }, origTwo)
+	s := &testMethodOrd{
+		add2:  func(a, b float64) float64 { return a + b },
+		unary: func(a float64) float64 { return a * 2 },
+		void0: func() { seen = append(seen, 99) },
+		void1: func(a float64) { seen = append(seen, a) },
+	}
+	// Exact arity on Ordered struct
+	if got := CallMethod2[float64, float64, float64](s, "add2", 2, 3, 4); got != 7 {
+		t.Fatalf("CallMethod2 exact = %v, want 7", got)
+	}
+	// 1-fewer-arg fast match on Ordered struct
+	if got := CallMethod2[float64, float64, float64](s, "unary", 2, 5, 99); got != 10 {
+		t.Fatalf("CallMethod2 1-fewer = %v, want 10", got)
+	}
+	// Void 1-fewer-arg on Ordered struct
+	CallMethodVoid1[float64](s, "void0", 1, 7)
+	CallMethodVoid2[float64, float64](s, "void1", 2, 11, 22)
+	if len(seen) != 2 || seen[0] != 99 || seen[1] != 11 {
+		t.Fatalf("CallMethodVoid seen = %v, want [99 11]", seen)
+	}
+	// NoteNarrowed function MUST still dispatch to origTwo, not short-circuit on 1-arg wrapper
+	s.unary = narrowed
+	if got := CallMethod2[float64, float64, float64](s, "unary", 2, 3, 4); got != 34 {
+		t.Fatalf("CallMethod2 NoteNarrowed = %v, want 34", got)
+	}
+	// Zero-alloc check on warm Ordered struct CallMethod2 (exact & 1-fewer)
+	s.unary = func(a float64) float64 { return a * 2 }
+	if allocs := testing.AllocsPerRun(20, func() {
+		_ = CallMethod2[float64, float64, float64](s, "add2", 2, 3, 4)
+		_ = CallMethod2[float64, float64, float64](s, "unary", 2, 5, 99)
+	}); allocs != 0 {
+		t.Fatalf("CallMethod2 on Ordered struct allocated %v times, want 0", allocs)
+	}
+}
+
+func TestSetPropNumOrdered(t *testing.T) {
+	s := &testMethodOrd{}
+	SetPropNum(s, "n", 42)
+	SetPropNum(s, "optN", 7)
+	if s.n != 42 || !s.optN.Ok || s.optN.V != 7 {
+		t.Fatalf("SetPropNum fields = (%v, %+v), want (42, {7 true})", s.n, s.optN)
+	}
+	// Undeclared property falls back to X_rest
+	SetPropNum(s, "extra", 9)
+	if v := GetProp(s, "extra"); v != float64(9) {
+		t.Fatalf("SetPropNum extra = %v, want 9", v)
+	}
+	// Plain *Object fallback
+	o := NewObject()
+	SetPropNum(o, "k", 123)
+	if v := o.Get("k"); v != float64(123) {
+		t.Fatalf("SetPropNum Object = %v, want 123", v)
+	}
+	// Zero alloc on warm Ordered struct float64 & Opt[float64] fields
+	if allocs := testing.AllocsPerRun(20, func() {
+		SetPropNum(s, "n", 100)
+		SetPropNum(s, "optN", 200)
+	}); allocs != 0 {
+		t.Fatalf("SetPropNum on Ordered struct allocated %v times, want 0", allocs)
+	}
+}
+
+func TestFuncOriginBloomFilter(t *testing.T) {
+	plain := func(x float64) float64 { return x }
+	if _, ok := NarrowedOrigin(plain); ok {
+		t.Fatal("unregistered func should not be found by NarrowedOrigin")
+	}
+	if _, ok := FuncOrigin(plain).(func(float64) float64); !ok {
+		t.Fatal("unregistered func FuncOrigin should return itself")
+	}
+	orig := func(x, y float64) float64 { return x + y }
+	wrapped := NoteNarrowed(func(x float64) float64 { return orig(x, 0) }, orig)
+	if got, ok := NarrowedOrigin(wrapped); !ok || got == nil {
+		t.Fatal("NoteNarrowed func should be found by NarrowedOrigin")
+	}
+	if _, ok := FuncOrigin(wrapped).(func(float64, float64) float64); !ok {
+		t.Fatal("NoteNarrowed func FuncOrigin should return original 2-arg func")
+	}
+}
+
+func TestRecordViewAnyNonValue(t *testing.T) {
+	o := NewObject("a", float64(1))
+	if (*Record[float64])(nil).viewAny(o) != nil {
+		t.Fatal("Record[float64].viewAny() should return nil")
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		_ = (*Record[float64])(nil).viewAny(o)
+	}); allocs != 0 {
+		t.Fatalf("Record[float64].viewAny() allocated %v times, want 0", allocs)
+	}
+	if v := (*Record[Value])(nil).viewAny(o); v == nil {
+		t.Fatal("Record[Value].viewAny() should return view")
+	}
+}
