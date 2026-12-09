@@ -24,12 +24,22 @@ func (e *Emitter) statement(n *ast.Node) {
 		// x?.f(): if v := x; v != nil { v.f() }.
 		x := ast.SkipParentheses(n.Expression())
 		v, lp := e.lowered(x)
-		if lp == nil || lp.t != "" {
-			e.line("%s", e.simpleStatement(n.Expression()))
+		if lp == nil {
+			if v.t == "" || ((ast.IsCallExpression(x) || ast.IsNewExpression(x)) && isGoCallStmt(v.c)) {
+				e.line("%s", v.c)
+			} else {
+				e.line("_ = %s", v.c)
+			}
 			break
 		}
-		_ = v
-		e.ifHeads(lp.arms[0].heads, func() { e.line("%s", lp.arms[0].keep) })
+		stmt := lp.rawKeep
+		if stmt == "" {
+			stmt = lp.arms[0].keep
+		}
+		if lp.rawKeepT != "" && !((ast.IsCallExpression(x) || ast.IsNewExpression(x)) && isGoCallStmt(stmt)) {
+			stmt = "_ = " + stmt
+		}
+		e.ifHeads(lp.arms[0].heads, func() { e.line("%s", stmt) })
 	case ast.IsExpressionStatement(n) && e.lowerAssignment(n.Expression()):
 	case ast.IsExpressionStatement(n):
 		e.withHoisting([]*ast.Node{n.Expression()}, func() { e.line("%s", e.simpleStatement(n.Expression())) })
@@ -516,9 +526,9 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 			}
 			if top || e.predeclared[d] {
 				e.line("%s = %s", name, v)
-			} else if ast.IsArrowFunction(init) || ast.IsFunctionExpression(init) || e.refersTo(init, sym) {
-				// A closure in the initializer may refer to the variable
-				// itself, which Go only allows once it is declared.
+			} else if e.refersTo(init, sym) {
+				// An initializer that refers to the variable itself (e.g. a
+				// recursive closure) requires the variable to be declared first.
 				e.line("var %s %s", name, t)
 				e.line("%s = %s", name, v)
 			} else if canShort {
@@ -527,9 +537,10 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 				e.line("var %s %s = %s", name, t, v)
 			}
 		} else if !top && !e.predeclared[d] {
-			e.line("var %s %s", name, t)
 			if t == Dyn {
-				e.line("%s = rt.Undefined", name)
+				e.line("var %s %s = rt.Undefined", name, t)
+			} else {
+				e.line("var %s %s", name, t)
 			}
 		} else if e.predeclared[d] && t == Dyn {
 			e.line("%s = rt.Undefined", name)
@@ -1184,52 +1195,198 @@ func (e *Emitter) emitReturn(n *ast.Node) {
 		ret = e.returnType[len(e.returnType)-1]
 	}
 	x := n.Expression()
-	val := ""
 	switch {
 	case x == nil:
 		// `return;` in a function whose Go result is a value: undefined.
 		if ret != "" {
-			val = zeroOf(ret)
+			e.emitReturnValue(zeroOf(ret))
+		} else {
+			e.emitReturnValue("")
 		}
 	case ret == "" && inAsyncFunction(n):
 		e.line("%s", e.asyncVoidResult(x))
+		e.emitReturnValue("")
 	case ret == "":
-		e.line("%s", e.simpleStatement(x))
-	case ast.IsConditionalExpression(ast.SkipParentheses(x)):
+		if !e.lowerAssignment(x) {
+			e.line("%s", e.simpleStatement(x))
+		}
+		e.emitReturnValue("")
+	default:
+		e.emitReturnNode(x, n, ret)
+	}
+}
+
+func (e *Emitter) emitReturnNode(x, n *ast.Node, ret string) {
+	x = ast.SkipParentheses(x)
+	switch {
+	case ast.IsConditionalExpression(x):
 		// return cond ? a : b as flat `if cond { return a }; return b`
 		// (or one-line `return rt.If(...)` for simple literal/ident branches).
-		x = ast.SkipParentheses(x)
 		ce0 := x.AsConditionalExpression()
 		if isSimpleBranchAST(ce0.WhenTrue) && isSimpleBranchAST(ce0.WhenFalse) {
-			val = e.returnValue(x, n, ret)
-			break
+			e.emitReturnFinal(e.returnValue(x, n, ret), x, ret)
+			return
 		}
 		for ast.IsConditionalExpression(x) {
 			ce := x.AsConditionalExpression()
 			e.line("if %s {", e.condition(ce.Condition))
 			e.indent++
-			e.emitReturnValue(e.returnValue(ce.WhenTrue, n, ret))
+			e.emitReturnNode(ce.WhenTrue, n, ret)
 			e.indent--
 			e.line("}")
 			x = ast.SkipParentheses(ce.WhenFalse)
 		}
-		e.emitReturnValue(e.returnValue(x, n, ret))
-		return
-	case isLogicalExpr(ast.SkipParentheses(x)):
-		v, lp := e.lowered(ast.SkipParentheses(x))
+		e.emitReturnNode(x, n, ret)
+	case isLogicalExpr(x):
+		v, lp := e.lowered(x)
 		if lp == nil {
-			val = e.returnExpr(v, x, n, ret)
-			break
+			e.emitReturnFinal(e.returnExpr(v, x, n, ret), x, ret)
+			return
 		}
 		for _, arm := range lp.arms {
 			k := e.returnExpr(expr{c: arm.keep, t: lp.t}, x, n, ret)
 			e.ifHeads(arm.heads, func() { e.emitReturnValue(k) })
 		}
-		val = e.returnExpr(expr{c: lp.right, t: lp.t}, x, n, ret)
+		e.emitReturnFinal(e.returnExpr(expr{c: lp.right, t: lp.t}, x, n, ret), x, ret)
+	case ast.IsBinaryExpression(x) && ast.IsAssignmentOperator(x.AsBinaryExpression().OperatorToken.Kind):
+		be := x.AsBinaryExpression()
+		if !ast.IsArrayLiteralExpression(be.Left) && !ast.IsObjectLiteralExpression(be.Left) {
+			if !e.lowerAssignment(x) {
+				e.line("%s", e.assignment(x))
+			}
+			e.emitReturnValue(e.returnExpr(e.expr(be.Left), x, n, ret))
+			return
+		}
+		e.emitReturnFinal(e.returnValue(x, n, ret), x, ret)
 	default:
-		val = e.returnValue(x, n, ret)
+		e.emitReturnFinal(e.returnValue(x, n, ret), x, ret)
+	}
+}
+
+func (e *Emitter) emitReturnFinal(val string, x *ast.Node, ret string) {
+	if len(e.tryStack) == 0 && len(e.closingIters()) == 0 && ret != "" && canUnwrapReturnIIFE(x) {
+		if body, ok := unwrapZeroParamIIFE(val, ret); ok {
+			e.line("%s", body)
+			return
+		}
 	}
 	e.emitReturnValue(val)
+}
+
+func canUnwrapReturnIIFE(x *ast.Node) bool {
+	inner := skipAssertions(x)
+	return ast.IsObjectLiteralExpression(inner) ||
+		ast.IsArrayLiteralExpression(inner) ||
+		ast.IsNewExpression(inner) ||
+		ast.IsBinaryExpression(inner) ||
+		ast.IsConditionalExpression(inner) ||
+		ast.IsOptionalChain(inner)
+}
+
+func unwrapZeroParamIIFE(s, ret string) (string, bool) {
+	prefix := "func() " + ret + " {"
+	if !strings.HasPrefix(s, prefix) || !strings.HasSuffix(s, "}()") {
+		return "", false
+	}
+	open := len(prefix) - 1
+	closePos := matchingGoBrace(s, open)
+	if closePos != len(s)-3 {
+		return "", false
+	}
+	body := strings.TrimSpace(s[open+1 : closePos])
+	if body == "" || strings.Contains(body, "defer ") {
+		return "", false
+	}
+	return body, true
+}
+
+func matchingGoBrace(s string, open int) int {
+	depth := 0
+	for i := open; i < len(s); i++ {
+		switch s[i] {
+		case '"', '\'':
+			q := s[i]
+			for i++; i < len(s); i++ {
+				if s[i] == '\\' {
+					i++
+				} else if s[i] == q {
+					break
+				}
+			}
+		case '`':
+			for i++; i < len(s) && s[i] != '`'; i++ {
+			}
+		case '/':
+			if i+1 < len(s) && s[i+1] == '/' {
+				for i += 2; i < len(s) && s[i] != '\n'; i++ {
+				}
+			} else if i+1 < len(s) && s[i+1] == '*' {
+				for i += 2; i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/'); i++ {
+				}
+				i++
+			}
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func isGoCallStmt(s string) bool {
+	if s == "" || strings.HasPrefix(s, "func() ") || strings.HasPrefix(s, "(") || !strings.HasSuffix(s, ")") {
+		return false
+	}
+	for _, conv := range []string{"rt.Value(", "float64(", "string(", "bool(", "int(", "int32(", "uint32("} {
+		if strings.HasPrefix(s, conv) {
+			return false
+		}
+	}
+	// Find the '(' matching the final ')' while ignoring string literals.
+	// Track top-level parentheses from left to right.
+	depth := 0
+	lastOpen := -1
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '"', '\'':
+			q := s[i]
+			for i++; i < len(s); i++ {
+				if s[i] == '\\' {
+					i++
+				} else if s[i] == q {
+					break
+				}
+			}
+		case '`':
+			for i++; i < len(s) && s[i] != '`'; i++ {
+			}
+		case '/':
+			if i+1 < len(s) && s[i+1] == '/' {
+				for i += 2; i < len(s) && s[i] != '\n'; i++ {
+				}
+			} else if i+1 < len(s) && s[i+1] == '*' {
+				for i += 2; i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/'); i++ {
+				}
+				i++
+			}
+		case '(':
+			if depth == 0 {
+				lastOpen = i
+			}
+			depth++
+		case ')':
+			depth--
+		}
+	}
+	if depth != 0 || lastOpen <= 0 {
+		return false
+	}
+	prev := s[lastOpen-1]
+	return prev == '_' || prev == ')' || prev == ']' || (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9')
 }
 
 // returnValue is the Go value return x gives in a function whose result is
@@ -1605,45 +1762,51 @@ func (e *Emitter) simpleStatement(x *ast.Node) string {
 func (e *Emitter) assignment(x *ast.Node) string {
 	be := x.AsBinaryExpression()
 	kind := be.OperatorToken.Kind
-	touch := ""
-	if ast.IsPropertyAccessExpression(be.Left) {
-		obj := be.Left.Expression()
-		if st := e.plan.structOf(e.goTypeOf(obj)); st != nil {
-			name := be.Left.Name().Text()
-			ctorThis := obj.Kind == ast.KindThisKeyword && inPlainFunction(x)
-			if ctorThis {
-				// A constructor function's this.x = ...: the order every
-				// object it builds gets its properties in.
-				st.noteCtorAssign(name)
-			}
-			st.noteAssign(name)
-			// Adding an optional property puts it after those the object
-			// has (rt/keys.go). The object is read twice, so only a plain
-			// reference. A constructor function's this records required
-			// properties too: new builds it from no properties.
-			if f, ok := st.fieldMap[name]; ok && (f.optional || ctorThis) && isPlainRef(obj) {
-				if ox := e.expr(obj); ox.t == "*"+st.name {
-					if st.src == nil && !strings.Contains(st.name, ".") {
-						if st.keyTouchConst == nil {
-							st.keyTouchConst = map[string]string{}
-						}
-						cName, ok := st.keyTouchConst[name]
-						if !ok {
-							cName = "xk_" + localIdent(st.name) + "_" + f.goName
-							st.keyTouchConst[name] = cName
-						}
-						touch = "rt.KeyTouchAt(" + ox.c + ", " + cName + "); "
-					} else {
-						touch = "rt.KeyTouch(" + ox.c + ", " + strconv.Quote(name) + "); "
-					}
-				}
-			}
-		}
-	}
+	touch := e.assignmentTouch(x, be)
 	if touch != "" {
 		return touch + e.assignmentStore(x, be, kind)
 	}
 	return e.assignmentStore(x, be, kind)
+}
+
+func (e *Emitter) assignmentTouch(x *ast.Node, be *ast.BinaryExpression) string {
+	if !ast.IsPropertyAccessExpression(be.Left) {
+		return ""
+	}
+	obj := be.Left.Expression()
+	st := e.plan.structOf(e.goTypeOf(obj))
+	if st == nil {
+		return ""
+	}
+	name := be.Left.Name().Text()
+	ctorThis := obj.Kind == ast.KindThisKeyword && inPlainFunction(x)
+	if ctorThis {
+		// A constructor function's this.x = ...: the order every
+		// object it builds gets its properties in.
+		st.noteCtorAssign(name)
+	}
+	st.noteAssign(name)
+	// Adding an optional property puts it after those the object
+	// has (rt/keys.go). The object is read twice, so only a plain
+	// reference. A constructor function's this records required
+	// properties too: new builds it from no properties.
+	if f, ok := st.fieldMap[name]; ok && (f.optional || ctorThis) && isPlainRef(obj) {
+		if ox := e.expr(obj); ox.t == "*"+st.name {
+			if st.src == nil && !strings.Contains(st.name, ".") {
+				if st.keyTouchConst == nil {
+					st.keyTouchConst = map[string]string{}
+				}
+				cName, ok := st.keyTouchConst[name]
+				if !ok {
+					cName = "xk_" + localIdent(st.name) + "_" + f.goName
+					st.keyTouchConst[name] = cName
+				}
+				return "rt.KeyTouchAt(" + ox.c + ", " + cName + "); "
+			}
+			return "rt.KeyTouch(" + ox.c + ", " + strconv.Quote(name) + "); "
+		}
+	}
+	return ""
 }
 
 // isPlainRef reports whether n is a name, this, or a property chain on one.
@@ -1693,23 +1856,7 @@ func (e *Emitter) assignmentStore(x *ast.Node, be *ast.BinaryExpression, kind as
 				target = e.storeT
 			}
 			v := e.fresh("v")
-			var test string
-			switch kind {
-			case ast.KindQuestionQuestionEqualsToken:
-				if _, ok := isOptType(target); ok {
-					test = "!" + v + ".Ok"
-				} else if nilable(target) || e.plan.unionOf(target) != nil {
-					test = v + " == nil"
-				} else if target == Dyn {
-					test = "rt.IsNullish(" + v + ")"
-				} else {
-					test = "false"
-				}
-			case ast.KindBarBarEqualsToken:
-				test = "!(" + e.truthy(expr{c: v, t: target}, be.Left) + ")"
-			case ast.KindAmpersandAmpersandEqualsToken:
-				test = e.truthy(expr{c: v, t: target}, be.Left)
-			}
+			test := e.logicalAssignTest(kind, target, v, be.Left)
 			rhs := e.coerce(e.expr(be.Right), target, be.Right)
 			return "func() " + target + " { " + v + " := " + cur + "; if " + test + " { return " + rhs + " }; return " + v + " }()"
 		})
@@ -2267,7 +2414,7 @@ func (e *Emitter) refersTo(n *ast.Node, sym *ast.Symbol) bool {
 		if found {
 			return true
 		}
-		if ast.IsIdentifier(x) && x.Text() == sym.Name && e.c.GetSymbolAtLocation(x) == sym {
+		if ast.IsIdentifier(x) && x.Text() == sym.Name && e.valueSymbolAt(x) == sym {
 			found = true
 			return true
 		}
@@ -2397,14 +2544,25 @@ func (e *Emitter) assignLowered(target, t string, x *ast.Node) {
 // assignLoweredTo is assignLowered; declared says target was just declared
 // (holding its type's Go zero value).
 func (e *Emitter) assignLoweredTo(target, t string, x *ast.Node, declared bool) {
+	e.assignLoweredWithTouch(target, t, "", x, declared)
+}
+
+func (e *Emitter) emitAssignLine(target, touch, val string) {
+	if touch != "" {
+		e.line("%s", strings.TrimSuffix(touch, "; "))
+	}
+	e.line("%s = %s", target, val)
+}
+
+func (e *Emitter) assignLoweredWithTouch(target, t, touch string, x *ast.Node, declared bool) {
 	x = ast.SkipParentheses(x)
 	if !ast.IsConditionalExpression(x) {
 		v, lp := e.lowered(x)
 		if lp == nil {
-			e.line("%s = %s", target, e.coerce(v, t, x))
+			e.emitAssignLine(target, touch, e.coerce(v, t, x))
 			return
 		}
-		e.assignLoweredParts(target, t, x, v, lp, declared)
+		e.assignLoweredPartsWithTouch(target, t, touch, x, v, lp, declared)
 		return
 	}
 	kw := "if"
@@ -2412,34 +2570,45 @@ func (e *Emitter) assignLoweredTo(target, t string, x *ast.Node, declared bool) 
 		ce := x.AsConditionalExpression()
 		e.line("%s %s {", kw, e.condition(ce.Condition))
 		e.indent++
-		e.assignLoweredTo(target, t, ce.WhenTrue, false)
+		e.assignLoweredWithTouch(target, t, touch, ce.WhenTrue, false)
 		e.indent--
 		kw = "} else if"
 		x = ast.SkipParentheses(ce.WhenFalse)
 	}
 	e.line("} else {")
 	e.indent++
-	e.assignLoweredTo(target, t, x, false)
+	e.assignLoweredWithTouch(target, t, touch, x, false)
 	e.indent--
 	e.line("}")
 }
 
 func (e *Emitter) assignLoweredParts(target, t string, x *ast.Node, v expr, lp *logicalParts, declared bool) {
+	e.assignLoweredPartsWithTouch(target, t, "", x, v, lp, declared)
+}
+
+func containsAssignTarget(code, target string) bool {
+	if strings.Contains(target, ".") {
+		return strings.Contains(code, target)
+	}
+	return containsGoIdent(code, target)
+}
+
+func (e *Emitter) assignLoweredPartsWithTouch(target, t, touch string, x *ast.Node, v expr, lp *logicalParts, declared bool) {
 	right := e.coerce(expr{c: lp.right, t: lp.t}, t, x)
 	if lp.zeroRight {
 		arm := lp.arms[0]
 		keep := e.coerce(expr{c: arm.keep, t: lp.t}, t, x)
-		if containsGoIdent(goStringLits.ReplaceAllString(strings.Join(arm.heads, " ")+" "+keep, `""`), target) {
+		if containsAssignTarget(goStringLits.ReplaceAllString(strings.Join(arm.heads, " ")+" "+keep, `""`), target) {
 			// The chain reads the target (x = x?.next): storing its
 			// undefined first would lose it.
-			e.line("%s = %s", target, e.coerce(v, t, x))
+			e.emitAssignLine(target, touch, e.coerce(v, t, x))
 			return
 		}
 		// The chain's undefined first, then the value where it is there.
 		if !declared || t == Dyn || right != zeroOf(t) {
-			e.line("%s = %s", target, right)
+			e.emitAssignLine(target, touch, right)
 		}
-		e.ifHeads(arm.heads, func() { e.line("%s = %s", target, keep) })
+		e.ifHeads(arm.heads, func() { e.emitAssignLine(target, touch, keep) })
 		return
 	}
 	singleHead := true
@@ -2456,10 +2625,14 @@ func (e *Emitter) assignLoweredParts(target, t string, x *ast.Node, v expr, lp *
 				kw = "} else if"
 			}
 			e.line("%s %s {", kw, arm.heads[0])
-			e.line("\t%s = %s", target, e.coerce(expr{c: arm.keep, t: lp.t}, t, x))
+			e.indent++
+			e.emitAssignLine(target, touch, e.coerce(expr{c: arm.keep, t: lp.t}, t, x))
+			e.indent--
 		}
 		e.line("} else {")
-		e.line("\t%s = %s", target, right)
+		e.indent++
+		e.emitAssignLine(target, touch, right)
+		e.indent--
 		e.line("}")
 		return
 	}
@@ -2472,10 +2645,12 @@ func (e *Emitter) assignLoweredParts(target, t string, x *ast.Node, v expr, lp *
 		lastHead := arm.heads[len(arm.heads)-1]
 		if rhs, ok := unwrapNilBindHead(lastHead, arm.keep); ok {
 			prior := arm.heads[:len(arm.heads)-1]
-			if !containsGoIdent(goStringLits.ReplaceAllString(strings.Join(prior, " ")+" "+rhs, `""`), target) {
-				e.ifHeads(prior, func() { e.line("%s = %s", target, rhs) })
+			if !containsAssignTarget(goStringLits.ReplaceAllString(strings.Join(prior, " ")+" "+rhs, `""`), target) {
+				e.ifHeads(prior, func() { e.emitAssignLine(target, touch, rhs) })
 				e.line("if %s == nil {", target)
-				e.line("\t%s = %s", target, right)
+				e.indent++
+				e.emitAssignLine(target, touch, right)
+				e.indent--
 				e.line("}")
 				return
 			}
@@ -2489,7 +2664,7 @@ func (e *Emitter) assignLoweredParts(target, t string, x *ast.Node, v expr, lp *
 		keep := e.coerce(expr{c: arm.keep, t: lp.t}, t, x)
 		emitArm := func() {
 			e.ifHeads(arm.heads, func() {
-				e.line("%s = %s", target, keep)
+				e.emitAssignLine(target, touch, keep)
 				e.line("%s = true", okVar)
 			})
 		}
@@ -2504,7 +2679,9 @@ func (e *Emitter) assignLoweredParts(target, t string, x *ast.Node, v expr, lp *
 		}
 	}
 	e.line("if !%s {", okVar)
-	e.line("\t%s = %s", target, right)
+	e.indent++
+	e.emitAssignLine(target, touch, right)
+	e.indent--
 	e.line("}")
 }
 
@@ -2521,33 +2698,165 @@ func unwrapNilBindHead(head, keep string) (string, bool) {
 	return head[len(prefix) : len(head)-len(suffix)], true
 }
 
+func (e *Emitter) logicalAssignTest(kind ast.Kind, target, v string, left *ast.Node) string {
+	switch kind {
+	case ast.KindQuestionQuestionEqualsToken:
+		if _, ok := isOptType(target); ok {
+			return "!" + v + ".Ok"
+		}
+		if nilable(target) || e.plan.unionOf(target) != nil {
+			return v + " == nil"
+		}
+		if target == Dyn {
+			return "rt.IsNullish(" + v + ")"
+		}
+		return "false"
+	case ast.KindBarBarEqualsToken:
+		return negateCond(e.truthy(expr{c: v, t: target}, left))
+	default:
+		return e.truthy(expr{c: v, t: target}, left)
+	}
+}
+
+func (e *Emitter) plainStoreTarget(left *ast.Node) (lhs, t string, ok bool) {
+	if !isPlainRef(left) {
+		return "", "", false
+	}
+	if cls, _ := e.hookedMethodAt(left); cls != nil {
+		return "", "", false
+	}
+	const mark = "\x00value"
+	t = e.lvalueType(left)
+	saved := e.storeT
+	e.storeT = ""
+	store := e.store(left, func(string) string {
+		if e.storeT != "" {
+			t = e.storeT
+		}
+		return mark
+	})
+	e.storeT = saved
+	lhs, ok = strings.CutSuffix(store, " = "+mark)
+	if !ok || !isPlainGoLValue(lhs) || t == "" {
+		return "", "", false
+	}
+	return lhs, t, true
+}
+
+func (e *Emitter) logicalAssignIf(x *ast.Node) (lhs, t, stmt string, ok bool) {
+	x = ast.SkipParentheses(x)
+	if !ast.IsBinaryExpression(x) {
+		return "", "", "", false
+	}
+	be := x.AsBinaryExpression()
+	kind := be.OperatorToken.Kind
+	if kind != ast.KindQuestionQuestionEqualsToken && kind != ast.KindBarBarEqualsToken && kind != ast.KindAmpersandAmpersandEqualsToken {
+		return "", "", "", false
+	}
+	lhs, t, ok = e.plainStoreTarget(be.Left)
+	if !ok {
+		return "", "", "", false
+	}
+	touch := e.assignmentTouch(x, be)
+	test := e.logicalAssignTest(kind, t, lhs, be.Left)
+	rhs := e.coerce(e.expr(be.Right), t, be.Right)
+	return lhs, t, "if " + test + " { " + touch + lhs + " = " + rhs + " }", true
+}
+
+func (e *Emitter) assignsToRoot(rhs, left *ast.Node) bool {
+	root := left
+	for {
+		switch {
+		case ast.IsParenthesizedExpression(root):
+			root = root.Expression()
+		case ast.IsPropertyAccessExpression(root):
+			root = root.Expression()
+		default:
+			goto done
+		}
+	}
+done:
+	if root.Kind == ast.KindThisKeyword {
+		return false
+	}
+	if !ast.IsIdentifier(root) {
+		return true
+	}
+	sym := e.c.GetSymbolAtLocation(root)
+	if sym == nil {
+		return true
+	}
+	found := false
+	var visit func(n *ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if found {
+			return true
+		}
+		if ast.IsBinaryExpression(n) && ast.IsAssignmentOperator(n.AsBinaryExpression().OperatorToken.Kind) {
+			if e.refersTo(n.AsBinaryExpression().Left, sym) {
+				found = true
+				return true
+			}
+		}
+		n.ForEachChild(visit)
+		return found
+	}
+	visit(rhs)
+	return found
+}
+
 // lowerAssignment writes x = c ? a : b (or a &&, || or ?? expression, or
-// an optional chain) to a plain variable as an if statement; false when the
-// statement is not one.
+// an optional chain) or x ||= / ??= / &&= to a plain variable/field as an if
+// statement; false when the statement is not one.
 func (e *Emitter) lowerAssignment(x *ast.Node) bool {
 	x = ast.SkipParentheses(x)
-	if !ast.IsBinaryExpression(x) || x.AsBinaryExpression().OperatorToken.Kind != ast.KindEqualsToken {
+	if !ast.IsBinaryExpression(x) {
 		return false
 	}
 	be := x.AsBinaryExpression()
-	if !ast.IsIdentifier(be.Left) || !e.lowersToIf(be.Right) {
+	kind := be.OperatorToken.Kind
+	if kind == ast.KindQuestionQuestionEqualsToken || kind == ast.KindBarBarEqualsToken || kind == ast.KindAmpersandAmpersandEqualsToken {
+		lhs, t, ok := e.plainStoreTarget(be.Left)
+		if !ok {
+			return false
+		}
+		touch := e.assignmentTouch(x, be)
+		test := e.logicalAssignTest(kind, t, lhs, be.Left)
+		e.line("if %s {", test)
+		e.indent++
+		if e.lowersToIf(be.Right) {
+			e.assignLoweredWithTouch(lhs, t, touch, be.Right, false)
+		} else {
+			e.emitAssignLine(lhs, touch, e.coerce(e.expr(be.Right), t, be.Right))
+		}
+		e.indent--
+		e.line("}")
+		return true
+	}
+	if kind != ast.KindEqualsToken || !e.lowersToIf(be.Right) {
 		return false
 	}
-	// Only where the store is a plain Go assignment to the variable.
-	const mark = "\x00value"
-	t := e.lvalueType(be.Left)
-	saved := e.storeT
-	e.storeT = ""
-	store := e.store(be.Left, func(string) string { return mark })
-	if e.storeT != "" {
-		t = e.storeT
-	}
-	e.storeT = saved
-	name, ok := strings.CutSuffix(store, " = "+mark)
-	if !ok || !isGoIdent(name) || t == "" {
+	lhs, t, ok := e.plainStoreTarget(be.Left)
+	if !ok {
 		return false
 	}
-	e.assignLowered(name, t, be.Right)
+	if !ast.IsIdentifier(be.Left) && e.assignsToRoot(be.Right, be.Left) {
+		return false
+	}
+	touch := e.assignmentTouch(x, be)
+	e.assignLoweredWithTouch(lhs, t, touch, be.Right, false)
+	return true
+}
+
+func isPlainGoLValue(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, part := range strings.Split(s, ".") {
+		if !isGoIdent(part) {
+			return false
+		}
+	}
 	return true
 }
 

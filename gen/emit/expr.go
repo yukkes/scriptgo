@@ -171,7 +171,12 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 	case ast.IsBinaryExpression(n):
 		if ast.IsAssignmentOperator(n.AsBinaryExpression().OperatorToken.Kind) {
 			be := n.AsBinaryExpression()
-			stmt := e.assignment(n)
+			stmt := ""
+			if _, _, s, ok := e.logicalAssignIf(n); ok {
+				stmt = s
+			} else {
+				stmt = e.assignment(n)
+			}
 			lhs := e.expr(be.Left)
 			return expr{c: "func() " + lhs.t + " { " + stmt + "; return " + lhs.c + " }()", t: lhs.t}
 		}
@@ -721,6 +726,8 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 		right:     strings.TrimSpace(zero),
 		t:         t,
 		zeroRight: true,
+		rawKeep:   inner.c,
+		rawKeepT:  inner.t,
 	}
 	return expr{c: "func()" + ret + " { " + bind + "if " + test + " { return" + zero + " }; " + body + " }()", t: t}
 }
@@ -951,6 +958,16 @@ func (e *Emitter) exprReturn(body *ast.Node, ret string) {
 		e.emitExprReturnVal(v, x, ret)
 		return
 	}
+	if ast.IsBinaryExpression(x) && ast.IsAssignmentOperator(x.AsBinaryExpression().OperatorToken.Kind) {
+		be := x.AsBinaryExpression()
+		if !ast.IsArrayLiteralExpression(be.Left) && !ast.IsObjectLiteralExpression(be.Left) {
+			if !e.lowerAssignment(x) {
+				e.line("%s", e.assignment(x))
+			}
+			e.emitExprReturnVal(e.expr(be.Left), x, ret)
+			return
+		}
+	}
 	e.emitExprReturnVal(e.expr(body), body, ret)
 }
 
@@ -964,7 +981,14 @@ func (e *Emitter) emitExprReturnVal(v expr, body *ast.Node, ret string) {
 		// An async arrow's result adopts a promise it is given.
 		v = expr{c: "rt.AdoptValue(" + v.c + ")", t: Dyn}
 	}
-	e.line("return %s", e.coerce(adoptPromise(v, ret), ret, body))
+	val := e.coerce(adoptPromise(v, ret), ret, body)
+	if ret != "" && canUnwrapReturnIIFE(body) {
+		if unwrapped, ok := unwrapZeroParamIIFE(val, ret); ok {
+			e.line("%s", unwrapped)
+			return
+		}
+	}
+	e.line("return %s", val)
 }
 
 // nilBig reports whether a bigint operand is the conversion of undefined or
