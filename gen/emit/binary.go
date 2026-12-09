@@ -626,7 +626,12 @@ func (e *Emitter) logical(n *ast.Node) expr {
 		}
 		return expr{c: left.c + " " + op + " " + right, t: "bool"}
 	}
+	e.lastLogical = nil
 	rightExpr := e.expr(be.Right)
+	rightParts := e.lastLogical
+	if rightParts != nil && rightParts.node != ast.SkipParentheses(be.Right) {
+		rightParts = nil
+	}
 	if kind == ast.KindQuestionQuestionToken && t != Dyn && !e.canCoerce(rightExpr.t, t) {
 		if isEmptyArrayLiteral(be.Right) && hasPrefix(t, "*rt.Array[") {
 			el := t[len("*rt.Array[") : len(t)-1]
@@ -694,7 +699,7 @@ func (e *Emitter) logical(n *ast.Node) expr {
 		case ast.KindBarBarToken:
 			test = e.truthy(lv, node)
 		default:
-			test = "!" + e.truthy(lv, node)
+			test = negateCond(e.truthy(lv, node))
 		}
 		keep := e.coerce(lv, t, node)
 		if kind == ast.KindAmpersandAmpersandToken && lv.t != t && nilable(lv.t) && lv.t != "*rt.BigInt" && e.plan.unionOf(lv.t) == nil {
@@ -711,8 +716,40 @@ func (e *Emitter) logical(n *ast.Node) expr {
 
 	var arms []logicalArm
 	switch {
-	case leftParts != nil && leftParts.op == kind && leftParts.t == t:
+	case leftParts != nil && leftParts.op == kind && (leftParts.t == t || (kind != ast.KindAmpersandAmpersandToken && e.canCoerce(leftParts.t, t))):
 		// Flatten left-associative chains: (a || b) || c -> [arm(a), arm(b)], right=c.
+		coerceKeep := func(k string) string {
+			if leftParts.t == t {
+				return k
+			}
+			if innerOpt, ok := isOptType(leftParts.t); ok && innerOpt == t {
+				if raw, ok := unwrapRtSome(k); ok {
+					return raw
+				}
+			}
+			return e.coerce(expr{c: k, t: leftParts.t}, t, be.Left)
+		}
+		arms = make([]logicalArm, 0, len(leftParts.arms)+1)
+		for _, a := range leftParts.arms {
+			arms = append(arms, logicalArm{heads: a.heads, keep: coerceKeep(a.keep)})
+		}
+		if !leftParts.rightIsZero {
+			v := e.fresh("v")
+			bind := v + " := " + leftParts.right + "; "
+			if leftParts.rightNode != nil {
+				if l := ast.SkipParentheses(leftParts.rightNode); ast.IsIdentifier(l) && isGoIdent(leftParts.right) {
+					v, bind = leftParts.right, ""
+				}
+			}
+			test, keep := makeTestAndKeep(expr{c: v, t: leftParts.t}, leftParts.rightNode)
+			arms = append(arms, logicalArm{heads: []string{bind + test}, keep: keep})
+		}
+	case leftParts != nil && leftParts.op == ast.KindAmpersandAmpersandToken && kind == ast.KindBarBarToken && len(leftParts.arms) >= 1 && allSingleHead(leftParts.arms):
+		// Flatten (a && b) || c: a && b is truthy iff a is truthy and b is truthy.
+		heads := make([]string, 0, len(leftParts.arms)+1)
+		for _, a := range leftParts.arms {
+			heads = append(heads, negateLogicalHead(a.heads[0]))
+		}
 		v := e.fresh("v")
 		bind := v + " := " + leftParts.right + "; "
 		if leftParts.rightNode != nil {
@@ -721,7 +758,8 @@ func (e *Emitter) logical(n *ast.Node) expr {
 			}
 		}
 		test, keep := makeTestAndKeep(expr{c: v, t: leftParts.t}, leftParts.rightNode)
-		arms = append(append([]logicalArm(nil), leftParts.arms...), logicalArm{heads: []string{bind + test}, keep: keep})
+		heads = append(heads, bind+test)
+		arms = []logicalArm{{heads: heads, keep: keep}}
 	case leftParts != nil && leftParts.zeroRight && leftParts.op == 0 && len(leftParts.arms) == 1 && (kind == ast.KindQuestionQuestionToken || kind == ast.KindBarBarToken):
 		// Flatten optional chain on LHS of ?? or ||: when any ?. fails,
 		// the optional chain yields nullish/falsy and falls through to right.
@@ -760,17 +798,71 @@ func (e *Emitter) logical(n *ast.Node) expr {
 		arms = []logicalArm{{heads: []string{bind + test}, keep: keep}}
 	}
 
+	rightIsZero := false
+	if kind == ast.KindQuestionQuestionToken && rightParts != nil && rightParts.zeroRight && rightParts.op == 0 && len(rightParts.arms) == 1 && rightParts.t == t {
+		if _, ok := isOptType(t); ok {
+			if _, isSome := unwrapRtSome(rightParts.arms[0].keep); isSome {
+				// a ?? b?.c() where b?.c() returns rt.Some(raw): append as another arm.
+				arms = append(arms, rightParts.arms[0])
+				right = rightParts.right
+				rightIsZero = true
+			}
+		}
+	}
+
 	// A statement writing this to a variable or returning it uses the parts
 	// as if statements (assignLoweredParts, emitReturn).
 	e.lastLogical = &logicalParts{
-		node:      n,
-		op:        kind,
-		arms:      arms,
-		right:     right,
-		rightNode: be.Right,
-		t:         t,
+		node:        n,
+		op:          kind,
+		arms:        arms,
+		right:       right,
+		rightNode:   be.Right,
+		t:           t,
+		rightIsZero: rightIsZero,
 	}
 	return expr{c: formatLogicalIIFE(arms, right, t), t: t}
+}
+
+func allSingleHead(arms []logicalArm) bool {
+	for _, a := range arms {
+		if len(a.heads) != 1 {
+			return false
+		}
+	}
+	return true
+}
+
+func negateLogicalHead(h string) string {
+	// Split optional `v := rhs; cond` at the top-level `; `.
+	depth := 0
+	var quote byte
+	for i := 0; i+1 < len(h); i++ {
+		ch := h[i]
+		if quote != 0 {
+			if quote != '`' && ch == '\\' {
+				i++
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '"', '\'', '`':
+			quote = ch
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		case ';':
+			if depth == 0 && h[i+1] == ' ' {
+				return h[:i+2] + negateCond(h[i+2:])
+			}
+		}
+	}
+	return negateCond(h)
 }
 
 func unwrapRtSome(s string) (string, bool) {
@@ -826,6 +918,9 @@ type logicalParts struct {
 	// zeroRight: right is the type's undefined, a constant (a chain that
 	// stops), so it may be written before the conditions.
 	zeroRight bool
+	// rightIsZero: for ?? where every arm is already verified non-nullish and
+	// right is the zero value, so an enclosing ?? can skip right completely.
+	rightIsZero bool
 	// rawKeep/rawKeepT: pre-coercion inner expression for optionalChain,
 	// used when an optional-chain call statement discards its result.
 	rawKeep  string

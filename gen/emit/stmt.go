@@ -486,10 +486,14 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 				}
 				e.assignLoweredTo(name, t, x, fresh)
 			} else if v, lp := e.lowered(x); lp != nil {
-				if fresh {
-					e.line("var %s %s", name, t)
+				if fresh && e.emitShortInitLogical(name, t, x, lp) {
+					// Emitted as `x := a; if x == nil { x = b }`.
+				} else {
+					if fresh {
+						e.line("var %s %s", name, t)
+					}
+					e.assignLoweredParts(name, t, x, v, lp, fresh)
 				}
-				e.assignLoweredParts(name, t, x, v, lp, fresh)
 			} else {
 				code := e.coerce(v, t, init)
 				if !fresh {
@@ -2696,6 +2700,128 @@ func unwrapNilBindHead(head, keep string) (string, bool) {
 		return "", false
 	}
 	return head[len(prefix) : len(head)-len(suffix)], true
+}
+
+// extractSimpleLogicalArm matches a single-head arm whose keep is the tested
+// value itself (`v := rhs; cond(v)` or `ident` with `cond(ident)`), returning
+// the RHS expression and the negated condition parameterized by `name`.
+func extractSimpleLogicalArm(arm logicalArm, name string) (rhs, fallbackCond string, ok bool) {
+	if len(arm.heads) != 1 || !isGoIdent(arm.keep) {
+		return "", "", false
+	}
+	v := arm.keep
+	head := arm.heads[0]
+	var cond string
+	if prefix := v + " := "; strings.HasPrefix(head, prefix) {
+		// Find top-level `; ` after `v := `.
+		rest := head[len(prefix):]
+		depth := 0
+		var quote byte
+		sep := -1
+		for i := 0; i+1 < len(rest); i++ {
+			ch := rest[i]
+			if quote != 0 {
+				if quote != '`' && ch == '\\' {
+					i++
+					continue
+				}
+				if ch == quote {
+					quote = 0
+				}
+				continue
+			}
+			switch ch {
+			case '"', '\'', '`':
+				quote = ch
+			case '(', '[', '{':
+				depth++
+			case ')', ']', '}':
+				depth--
+			case ';':
+				if depth == 0 && rest[i+1] == ' ' {
+					sep = i
+				}
+			}
+			if sep >= 0 {
+				break
+			}
+		}
+		if sep < 0 {
+			return "", "", false
+		}
+		rhs = rest[:sep]
+		cond = rest[sep+2:]
+	} else {
+		rhs = v
+		cond = head
+	}
+	cond = stripOuterParens(cond)
+	switch cond {
+	case v + " != nil":
+		return rhs, name + " == nil", true
+	case v + ".Ok":
+		return rhs, "!" + name + ".Ok", true
+	case "!rt.IsNullish(" + v + ")":
+		return rhs, "rt.IsNullish(" + name + ")", true
+	case v + ` != ""`:
+		return rhs, name + ` == ""`, true
+	case "rt.Truthy(" + v + ")":
+		return rhs, "!rt.Truthy(" + name + ")", true
+	case "rt.OptTruthyString(" + v + ")":
+		return rhs, "!rt.OptTruthyString(" + name + ")", true
+	case "rt.OptTruthyNumber(" + v + ")":
+		return rhs, "!rt.OptTruthyNumber(" + name + ")", true
+	case "rt.OptTruthyBool(" + v + ")":
+		return rhs, "!rt.OptTruthyBool(" + name + ")", true
+	case "rt.NumberTruthy(" + v + ")":
+		return rhs, "!rt.NumberTruthy(" + name + ")", true
+	}
+	return "", "", false
+}
+
+// emitShortInitLogical lowers fresh `const x = a ?? b` or `const x = a || b`
+// into `x := a; if x == nil { x = b }` when every arm's kept value is the
+// tested value itself of exact type t.
+func (e *Emitter) emitShortInitLogical(name, t string, x *ast.Node, lp *logicalParts) bool {
+	if (lp.op != ast.KindQuestionQuestionToken && lp.op != ast.KindBarBarToken) || lp.t != t || lp.zeroRight || lp.rightIsZero || len(lp.arms) == 0 {
+		return false
+	}
+	isIface := isClassInterface(t) || e.plan.unionOf(t) != nil || strings.HasPrefix(t, "interface{") || strings.Contains(t, "Like")
+	if isIface {
+		// Assigning a concrete typed-nil pointer into an interface produces a
+		// non-nil interface value, breaking subsequent `name == nil` checks.
+		return false
+	}
+	type step struct {
+		rhs, fb string
+	}
+	steps := make([]step, 0, len(lp.arms))
+	for _, arm := range lp.arms {
+		rhs, fb, ok := extractSimpleLogicalArm(arm, name)
+		if !ok {
+			return false
+		}
+		if t == Dyn && fb == name+" == nil" {
+			// Guard against boxing a concrete typed-nil pointer into rt.Value.
+			return false
+		}
+		steps = append(steps, step{rhs, fb})
+	}
+	if e.canShortVarDecl(t, expr{c: steps[0].rhs, t: t}, steps[0].rhs) {
+		e.line("%s := %s", name, steps[0].rhs)
+	} else {
+		e.line("var %s %s = %s", name, t, steps[0].rhs)
+	}
+	for i := 1; i < len(steps); i++ {
+		e.line("if %s {", steps[i-1].fb)
+		e.line("\t%s = %s", name, steps[i].rhs)
+		e.line("}")
+	}
+	right := e.coerce(expr{c: lp.right, t: lp.t}, t, x)
+	e.line("if %s {", steps[len(steps)-1].fb)
+	e.line("\t%s = %s", name, right)
+	e.line("}")
+	return true
 }
 
 func (e *Emitter) logicalAssignTest(kind ast.Kind, target, v string, left *ast.Node) string {

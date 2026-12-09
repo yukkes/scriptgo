@@ -293,7 +293,11 @@ func unparen(f *ast.File, flip bool) {
 			x.X = strip(x.X, operand, inHeader)
 			if p, ok := x.X.(*ast.ParenExpr); ok && x.Op == token.NOT && flip {
 				// !(a != b) is a == b, !(a == b) is a != b (NaN included).
-				if b, ok := p.X.(*ast.BinaryExpr); ok && (b.Op == token.EQL || b.Op == token.NEQ) {
+				inner := p.X
+				for p2, ok := inner.(*ast.ParenExpr); ok; p2, ok = inner.(*ast.ParenExpr) {
+					inner = p2.X
+				}
+				if b, ok := inner.(*ast.BinaryExpr); ok && (b.Op == token.EQL || b.Op == token.NEQ) {
 					if b.Op == token.EQL {
 						b.Op = token.NEQ
 					} else {
@@ -459,15 +463,33 @@ func isUnary(x ast.Expr) bool {
 
 func hasCompositeLit(x ast.Expr) bool {
 	found := false
-	ast.Inspect(x, func(n ast.Node) bool {
-		switch n.(type) {
-		case *ast.CompositeLit:
-			found = true
-		case *ast.FuncLit:
+	var walk func(n ast.Node) bool
+	walk = func(n ast.Node) bool {
+		if found || n == nil {
 			return false
 		}
-		return !found
-	})
+		switch v := n.(type) {
+		case *ast.CompositeLit:
+			found = true
+			return false
+		case *ast.FuncLit, *ast.ParenExpr:
+			return false
+		case *ast.CallExpr:
+			ast.Inspect(v.Fun, walk)
+			return false
+		case *ast.IndexExpr:
+			ast.Inspect(v.X, walk)
+			return false
+		case *ast.IndexListExpr:
+			ast.Inspect(v.X, walk)
+			return false
+		case *ast.SliceExpr:
+			ast.Inspect(v.X, walk)
+			return false
+		}
+		return true
+	}
+	ast.Inspect(x, walk)
 	return found
 }
 

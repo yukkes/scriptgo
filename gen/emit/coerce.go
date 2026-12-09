@@ -439,7 +439,7 @@ func (e *Emitter) condition(n *ast.Node) string {
 		case ast.KindBarBarToken:
 			return "(" + e.condition(be.Left) + " || " + e.condition(be.Right) + ")"
 		}
-	case ast.IsOptionalChain(n) && ast.IsOptionalChainRoot(n) && ast.IsPropertyAccessExpression(n):
+	case ast.IsOptionalChain(n) && ast.IsPropertyAccessExpression(n):
 		if cond, ok := e.optChainCondition(n); ok {
 			return cond
 		}
@@ -447,10 +447,32 @@ func (e *Emitter) condition(n *ast.Node) string {
 	return e.truthy(e.expr(n), n)
 }
 
-// optChainCondition simplifies `if (ident?.prop)` on a nilable identifier/this
-// into `(ident != nil && truthy(ident.Prop))`, avoiding an IIFE.
+// singleOptPropRoot finds the OptionalChainRoot of a single-`?.` property access
+// chain (e.g. `ident?.prop` or `ident?.prop.subprop`), returning nil if there
+// are nested `?.` hops or non-property steps.
+func singleOptPropRoot(n *ast.Node) *ast.Node {
+	cur := n
+	for ast.IsPropertyAccessExpression(cur) {
+		if ast.IsOptionalChainRoot(cur) {
+			return cur
+		}
+		if cur.AsPropertyAccessExpression().QuestionDotToken != nil {
+			return nil
+		}
+		cur = cur.Expression()
+	}
+	return nil
+}
+
+// optChainCondition simplifies `if (ident?.prop)` or `if (ident?.prop.subprop)`
+// on a nilable identifier/this into `(ident != nil && truthy(ident.Prop...))`,
+// avoiding an IIFE.
 func (e *Emitter) optChainCondition(n *ast.Node) (string, bool) {
-	object := n.Expression()
+	root := singleOptPropRoot(n)
+	if root == nil {
+		return "", false
+	}
+	object := root.Expression()
 	o := ast.SkipParentheses(object)
 	if !ast.IsIdentifier(o) && o.Kind != ast.KindThisKeyword {
 		return "", false
@@ -459,7 +481,7 @@ func (e *Emitter) optChainCondition(n *ast.Node) (string, bool) {
 	if !isGoIdent(obj.c) || (!nilable(obj.t) && e.plan.unionOf(obj.t) == nil) || hasPrefix(obj.t, "*rt.Record[") {
 		return "", false
 	}
-	leave := e.chain.enter(object, expr{c: obj.c, t: obj.t}, n, n)
+	leave := e.chain.enter(object, expr{c: obj.c, t: obj.t}, root, n)
 	inner := e.expr(n)
 	leave()
 	if inner.t == "" {
