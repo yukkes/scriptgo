@@ -439,7 +439,7 @@ func (e *Emitter) condition(n *ast.Node) string {
 		case ast.KindBarBarToken:
 			return "(" + e.condition(be.Left) + " || " + e.condition(be.Right) + ")"
 		}
-	case ast.IsOptionalChain(n) && ast.IsPropertyAccessExpression(n):
+	case ast.IsOptionalChain(n):
 		if cond, ok := e.optChainCondition(n); ok {
 			return cond
 		}
@@ -447,28 +447,48 @@ func (e *Emitter) condition(n *ast.Node) string {
 	return e.truthy(e.expr(n), n)
 }
 
-// singleOptPropRoot finds the OptionalChainRoot of a single-`?.` property access
-// chain (e.g. `ident?.prop` or `ident?.prop.subprop`), returning nil if there
-// are nested `?.` hops or non-property steps.
-func singleOptPropRoot(n *ast.Node) *ast.Node {
+// singleOptChainRoot finds the OptionalChainRoot of a single-`?.` optional
+// chain (property access, call, or element access), returning nil if there are
+// nested `?.` hops.
+func singleOptChainRoot(n *ast.Node) *ast.Node {
 	cur := n
-	for ast.IsPropertyAccessExpression(cur) {
-		if ast.IsOptionalChainRoot(cur) {
-			return cur
-		}
-		if cur.AsPropertyAccessExpression().QuestionDotToken != nil {
+	for {
+		switch {
+		case ast.IsPropertyAccessExpression(cur):
+			if ast.IsOptionalChainRoot(cur) {
+				return cur
+			}
+			if cur.AsPropertyAccessExpression().QuestionDotToken != nil {
+				return nil
+			}
+			cur = cur.Expression()
+		case ast.IsCallExpression(cur):
+			if ast.IsOptionalChainRoot(cur) {
+				return cur
+			}
+			if cur.AsCallExpression().QuestionDotToken != nil {
+				return nil
+			}
+			cur = cur.Expression()
+		case ast.IsElementAccessExpression(cur):
+			if ast.IsOptionalChainRoot(cur) {
+				return cur
+			}
+			if cur.AsElementAccessExpression().QuestionDotToken != nil {
+				return nil
+			}
+			cur = cur.Expression()
+		default:
 			return nil
 		}
-		cur = cur.Expression()
 	}
-	return nil
 }
 
-// optChainCondition simplifies `if (ident?.prop)` or `if (ident?.prop.subprop)`
-// on a nilable identifier/this into `(ident != nil && truthy(ident.Prop...))`,
-// avoiding an IIFE.
+// optChainCondition simplifies `if (ident?.prop...)` / `if (ident?.method(...))`
+// on a nilable, rt.Opt, or dynamic identifier/this into `(present && truthy(...))`,
+// avoiding an IIFE and rt.OptTruthyBool wrapper.
 func (e *Emitter) optChainCondition(n *ast.Node) (string, bool) {
-	root := singleOptPropRoot(n)
+	root := singleOptChainRoot(n)
 	if root == nil {
 		return "", false
 	}
@@ -478,16 +498,30 @@ func (e *Emitter) optChainCondition(n *ast.Node) (string, bool) {
 		return "", false
 	}
 	obj := e.maybeMissing(object)
-	if !isGoIdent(obj.c) || (!nilable(obj.t) && e.plan.unionOf(obj.t) == nil) || hasPrefix(obj.t, "*rt.Record[") {
+	if !isGoIdent(obj.c) || hasPrefix(obj.t, "*rt.Record[") {
 		return "", false
 	}
-	leave := e.chain.enter(object, expr{c: obj.c, t: obj.t}, root, n)
+	var present string
+	presetVal := expr{c: obj.c, t: obj.t}
+	switch {
+	case nilable(obj.t) || e.plan.unionOf(obj.t) != nil:
+		present = obj.c + " != nil"
+	case func() bool { _, ok := isOptType(obj.t); return ok }():
+		inner, _ := isOptType(obj.t)
+		present = obj.c + ".Ok"
+		presetVal = expr{c: obj.c + ".V", t: inner}
+	case obj.t == Dyn:
+		present = "!rt.IsNullish(" + obj.c + ")"
+	default:
+		return "", false
+	}
+	leave := e.chain.enter(object, presetVal, root, n)
 	inner := e.expr(n)
 	leave()
 	if inner.t == "" {
 		return "", false
 	}
-	return "(" + obj.c + " != nil && " + e.truthy(inner, n) + ")", true
+	return "(" + present + " && " + e.truthy(inner, n) + ")", true
 }
 
 func (e *Emitter) truthy(v expr, n *ast.Node) string {

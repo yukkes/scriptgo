@@ -58,7 +58,7 @@ func (e *Emitter) globalFunction(name string, args []*ast.Node, n *ast.Node) exp
 		if len(args) == 0 {
 			return expr{c: "false", t: "bool"}
 		}
-		return expr{c: e.truthy(a(0), args[0]), t: "bool"}
+		return expr{c: e.condition(args[0]), t: "bool"}
 	case "parseInt":
 		radix := "0"
 		if len(args) > 1 {

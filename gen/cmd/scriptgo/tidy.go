@@ -85,22 +85,29 @@ func wrapLongLines(src []byte) ([]byte, bool) {
 	seenBin := map[*ast.BinaryExpr]bool{}
 	ast.Inspect(f, func(n ast.Node) bool {
 		if b, ok := n.(*ast.BinaryExpr); ok && (b.Op == token.LOR || b.Op == token.LAND) && !seenBin[b] {
-			// Collect maximal same-operator chain on the same line.
+			// Collect maximal same-operator chain and group breaks per long line
+			// (also catches chains starting on an earlier line, e.g. after `}()`).
 			op := b.Op
-			var ops []int
+			byLine := map[int][]int{}
 			var collect func(e ast.Expr)
 			collect = func(e ast.Expr) {
 				if sub, ok := e.(*ast.BinaryExpr); ok && sub.Op == op {
 					seenBin[sub] = true
 					collect(sub.X)
-					ops = append(ops, file.Offset(sub.OpPos)+2)
+					ln := file.Line(sub.OpPos)
+					byLine[ln] = append(byLine[ln], file.Offset(sub.OpPos)+2)
 					collect(sub.Y)
 				}
 			}
 			collect(b)
-			line := file.Line(b.Pos())
-			if long[line] && file.Line(b.End()) == line && len(ops) >= 2 {
-				span := file.Offset(b.End()) - file.Offset(b.Pos())
+			for line, ops := range byLine {
+				if !long[line] || len(ops) < 2 {
+					continue
+				}
+				span := len(lines[line-1])
+				if file.Line(b.Pos()) == line && file.Line(b.End()) == line {
+					span = file.Offset(b.End()) - file.Offset(b.Pos())
+				}
 				if span >= 80 {
 					if prev, ok := best[line]; !ok || span > prev.span {
 						best[line] = wrapCand{span: span, open: -1, close: -1, breaks: ops}
@@ -181,11 +188,7 @@ func wrapLongLines(src []byte) ([]byte, bool) {
 				break
 			}
 		}
-		minElems := 3
-		if paired {
-			minElems = 2
-		}
-		if onLine < minElems || lastOnLineEnd-openOff < 40 {
+		if onLine < 2 || lastOnLineEnd-openOff < 40 {
 			return true
 		}
 		span := lastOnLineEnd - openOff
