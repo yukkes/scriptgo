@@ -313,3 +313,138 @@ func TestKeyFreshAndOutOfOrderIdx(t *testing.T) {
 		}
 	}
 }
+
+// testFrontLayoutStruct mirrors the generated struct layout (X_keys, X_rest first)
+// with enough optional fields to exercise presTable.fastZeroTail.
+type testFrontLayoutStruct struct {
+	X_keys *Keys
+	X_rest *Object
+	F0     float64
+	F1     Opt[float64]
+	F2     Opt[bool]
+	F3     *Object
+	F4     Opt[string]
+	F5     *Object
+	F6     Value
+	F7     Opt[float64]
+	F8     *Object
+	F9     Opt[bool]
+	F10    *Object
+	F11    Opt[string]
+}
+
+var testFrontLayoutOrder = &FieldOrder{
+	Names: "f0\x00f1\x00f2\x00f3\x00f4\x00f5\x00f6\x00f7\x00f8\x00f9\x00f10\x00f11",
+	Opts:  "011111111111",
+}
+
+func (s *testFrontLayoutStruct) XKeys() (**Keys, *FieldOrder) {
+	return &s.X_keys, testFrontLayoutOrder
+}
+
+func TestFrontLayoutFastZeroTailAndStructDyn(t *testing.T) {
+	// All optional tail fields zero: KeyTouchAt on f1 must keep X_keys == nil.
+	s := &testFrontLayoutStruct{F0: 1}
+	KeyTouchAt(s, 1)
+	s.F1 = Some(2.0)
+	if s.X_keys != nil {
+		t.Fatalf("expected nil X_keys for in-order tail, got %v", s.X_keys.names)
+	}
+	// Set a late optional field (f11), then touch f2: must detect f11 via zero-tail fallback.
+	s.F11 = Some("end")
+	KeyTouchAt(s, 2)
+	s.F2 = Some(true)
+	if s.X_keys == nil {
+		t.Fatal("expected non-nil X_keys when touching f2 after f11")
+	}
+	got := presentNamesInto(s, nil)
+	want := []string{"f0", "f1", "f11", "f2"}
+	if len(got) != len(want) {
+		t.Fatalf("got keys %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got keys %v, want %v", got, want)
+		}
+	}
+
+	// Dynamic SetProp / GetProp on declared & undeclared (X_rest) fields without reflect.
+	s2 := &testFrontLayoutStruct{F0: 10}
+	SetProp(s2, "f4", "hello")
+	SetProp(s2, "extra", 99.0)
+	if v := GetProp(s2, "f4"); v != "hello" {
+		t.Fatalf("GetProp(f4) = %v, want hello", v)
+	}
+	if v := GetProp(s2, "extra"); v != 99.0 {
+		t.Fatalf("GetProp(extra) = %v, want 99", v)
+	}
+	if v := GetProp(s2, "missing"); v != Undefined {
+		t.Fatalf("GetProp(missing) = %v, want Undefined", v)
+	}
+	if s2.X_keys != nil {
+		t.Fatalf("expected nil X_keys for in-order dynamic sets, got %v", s2.X_keys.names)
+	}
+}
+
+func TestToInt32AndStrCharCodeAtEdgeCases(t *testing.T) {
+	intCases := []struct {
+		in   float64
+		want int32
+	}{
+		{0, 0},
+		{math.Copysign(0, -1), 0},
+		{math.NaN(), 0},
+		{math.Inf(1), 0},
+		{math.Inf(-1), 0},
+		{3.9, 3},
+		{-3.9, -3},
+		{math.MinInt32, math.MinInt32},
+		{math.MaxInt32, math.MaxInt32},
+		{math.MaxInt32 + 0.9, math.MaxInt32},
+		{math.MinInt32 - 0.9, math.MinInt32},
+		{math.MaxInt32 + 1, math.MinInt32},
+		{math.MinInt32 - 1, math.MaxInt32},
+		{4294967295, -1},
+		{4294967296, 0},
+		{4294967297, 1},
+		{-4294967297, -1},
+	}
+	for _, tc := range intCases {
+		if got := ToInt32(tc.in); got != tc.want {
+			t.Fatalf("ToInt32(%v) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+
+	if !math.IsNaN(StrCharCodeAt("", 0)) {
+		t.Fatal("charCodeAt on empty string must be NaN")
+	}
+	if got := StrCharCodeAt("abc", 0); got != 'a' {
+		t.Fatalf("charCodeAt(abc, 0) = %v", got)
+	}
+	if got := StrCharCodeAt("abc", math.NaN()); got != 'a' {
+		t.Fatalf("charCodeAt(abc, NaN) = %v", got)
+	}
+	if got := StrCharCodeAt("abc", -0.5); got != 'a' {
+		t.Fatalf("charCodeAt(abc, -0.5) = %v", got)
+	}
+	if !math.IsNaN(StrCharCodeAt("abc", -1)) || !math.IsNaN(StrCharCodeAt("abc", 3)) || !math.IsNaN(StrCharCodeAt("abc", math.Inf(1))) || !math.IsNaN(StrCharCodeAt("abc", 1e30)) {
+		t.Fatal("out-of-range charCodeAt must be NaN")
+	}
+	longASCII := strings.Repeat("x", 300) + "Z"
+	if got := StrCharCodeAt(longASCII, 300); got != 'Z' {
+		t.Fatalf("long ASCII charCodeAt(300) = %v", got)
+	}
+	if got := StrCharCodeAt(longASCII, 300); got != 'Z' {
+		t.Fatalf("cached long ASCII charCodeAt(300) = %v", got)
+	}
+	if !math.IsNaN(StrCharCodeAt(longASCII, 1e30)) {
+		t.Fatal("cached long ASCII charCodeAt(1e30) must be NaN")
+	}
+	longUni := strings.Repeat("あ", 300) + "😀"
+	if got := StrCharCodeAt(longUni, 300); got != 0xD83D {
+		t.Fatalf("long Unicode charCodeAt(300) = %x, want D83D", int(got))
+	}
+	if got := StrCharCodeAt(longUni, 301); got != 0xDE00 {
+		t.Fatalf("cached long Unicode charCodeAt(301) = %x, want DE00", int(got))
+	}
+}

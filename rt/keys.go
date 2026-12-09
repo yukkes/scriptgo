@@ -566,7 +566,9 @@ func presentNamesInto(s Ordered, dst []string) []string {
 				ks = append(ks, decl.names[i])
 			}
 		}
-		rest, _ = sv.Field(n).Interface().(*Object)
+		if _, restIdx := structLayout(sv.Type(), n); restIdx >= 0 {
+			rest, _ = sv.Field(restIdx).Interface().(*Object)
+		}
 	}
 	runtime.KeepAlive(s)
 	if rest != nil {
@@ -584,11 +586,11 @@ func presentNamesInto(s Ordered, dst []string) []string {
 
 // orderNames is OrderKeys over names only.
 func orderNames(keys *Keys, ks []string) []string {
-	if len(ks) > 16 {
+	if len(ks) > 64 {
 		return orderNamesMap(keys, ks)
 	}
 	out := make([]string, 0, len(ks))
-	var used [16]bool
+	var used [64]bool
 	for _, n := range keys.names {
 		for i, k := range ks {
 			if !used[i] && k == n {
@@ -607,8 +609,23 @@ func orderNames(keys *Keys, ks []string) []string {
 }
 
 func orderNamesMap(keys *Keys, ks []string) []string {
-	vs := make([]Value, len(ks))
-	out, _ := OrderKeys(keys, ks, vs)
+	pos := make(map[string]int, len(ks))
+	for i, k := range ks {
+		pos[k] = i
+	}
+	out := make([]string, 0, len(ks))
+	used := make([]bool, len(ks))
+	for _, n := range keys.names {
+		if i, ok := pos[n]; ok && !used[i] {
+			used[i] = true
+			out = append(out, ks[i])
+		}
+	}
+	for i, k := range ks {
+		if !used[i] {
+			out = append(out, k)
+		}
+	}
 	return out
 }
 
@@ -622,7 +639,8 @@ func fieldPresent(sv reflect.Value, decl *FieldOrder, i int) bool {
 	if !decl.optional(i) {
 		return true
 	}
-	fv := fieldVal(sv, i)
+	fieldBase, _ := structLayout(sv.Type(), len(decl.names))
+	fv := fieldVal(sv, fieldBase+i)
 	if fv.Kind() == reflect.Struct && fv.Type().PkgPath() == "scriptgo/rt" && strings.HasPrefix(fv.Type().Name(), "Opt[") {
 		return fv.Field(1).Bool()
 	}

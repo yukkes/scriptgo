@@ -64,12 +64,13 @@ func fastFieldsOfSlow(s Ordered, decl *FieldOrder, t unsafe.Pointer, n int) []fa
 		return ff.([]fastField)
 	}
 	st := reflect.TypeOf(s).Elem()
+	fieldBase, restIdx := structLayout(st, n)
 	ff := make([]fastField, n+1)
-	if n < st.NumField() && st.Field(n).Type == reflect.TypeFor[*Object]() {
-		ff[n] = fastField{off: st.Field(n).Offset, kind: fastRest}
+	if restIdx >= 0 {
+		ff[n] = fastField{off: st.Field(restIdx).Offset, kind: fastRest}
 	}
-	for i := 0; i < n && i < st.NumField(); i++ {
-		f := st.Field(i)
+	for i := 0; i < n && fieldBase+i < st.NumField(); i++ {
+		f := st.Field(fieldBase + i)
 		ff[i].off = f.Offset
 		switch f.Type {
 		case float64Type:
@@ -100,9 +101,7 @@ func fastFieldsOfSlow(s Ordered, decl *FieldOrder, t unsafe.Pointer, n int) []fa
 }
 
 // fastGet reads declared field i of s, if its type is a common one.
-func fastGet(s Ordered, decl *FieldOrder, i int) (Value, bool) {
-	a := any(s)
-	e := (*eface)(unsafe.Pointer(&a))
+func fastGet(s Ordered, decl *FieldOrder, e *eface, i int) (Value, bool) {
 	if e.data == nil {
 		return nil, false
 	}
@@ -143,9 +142,7 @@ func fastGet(s Ordered, decl *FieldOrder, i int) (Value, bool) {
 
 // fastSet writes v to declared field i of s, if the field's type is a common
 // one and v needs no conversion beyond what setFieldFromDyn does in place.
-func fastSet(s Ordered, decl *FieldOrder, i int, v Value) bool {
-	a := any(s)
-	e := (*eface)(unsafe.Pointer(&a))
+func fastSet(s Ordered, decl *FieldOrder, e *eface, i int, v Value) bool {
 	if e.data == nil {
 		return false
 	}
@@ -209,12 +206,19 @@ func fastSet(s Ordered, decl *FieldOrder, i int, v Value) bool {
 
 // fastRestOf is the undeclared properties' bag of s (nil if none), and
 // whether s's layout has one where expected.
-func fastRestOf(s Ordered, decl *FieldOrder) (*Object, bool) {
-	a := any(s)
-	e := (*eface)(unsafe.Pointer(&a))
+func fastRestOf(s Ordered, decl *FieldOrder, e *eface) (*Object, bool) {
 	f := fastFieldsOf(s, decl, e.typ, len(decl.names))[len(decl.names)]
 	if f.kind != fastRest {
 		return nil, false
 	}
 	return *(**Object)(unsafe.Add(e.data, f.off)), true
+}
+
+// fastRestPtr returns a pointer to s's X_rest field if present.
+func fastRestPtr(s Ordered, decl *FieldOrder, e *eface) (**Object, bool) {
+	f := fastFieldsOf(s, decl, e.typ, len(decl.names))[len(decl.names)]
+	if f.kind != fastRest {
+		return nil, false
+	}
+	return (**Object)(unsafe.Add(e.data, f.off)), true
 }

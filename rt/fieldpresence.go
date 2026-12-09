@@ -26,11 +26,13 @@ type presField struct {
 }
 
 type presTable struct {
-	typ      reflect.Type
-	ifaceTab uintptr // Ordered itab for *T when T is not Inspectable (0 if unset)
-	fields   []presField
-	hasRest  bool
-	restOff  uintptr
+	typ          reflect.Type
+	ifaceTab     uintptr // Ordered itab for *T when T is not Inspectable (0 if unset)
+	fields       []presField
+	hasRest      bool
+	fastZeroTail bool // declared fields are contiguous at the tail with no presReflect
+	restOff      uintptr
+	size         uintptr
 }
 
 type ifaceHeader struct {
@@ -62,9 +64,17 @@ func presenceTable(decl *FieldOrder, st reflect.Type, tab uintptr) *presTable {
 		return nil
 	}
 	decl.init()
-	pt := &presTable{typ: st, ifaceTab: tab, fields: make([]presField, len(decl.names))}
+	fieldBase, restIdx := structLayout(st, len(decl.names))
+	pt := &presTable{
+		typ:          st,
+		ifaceTab:     tab,
+		fields:       make([]presField, len(decl.names)),
+		fastZeroTail: fieldBase == 2 && st.Size() <= math.MaxUint32,
+		size:         st.Size(),
+	}
+	var prevOff uint32
 	for i, name := range decl.names {
-		f := st.Field(i)
+		f := st.Field(fieldBase + i)
 		if f.Offset > math.MaxUint32 {
 			return nil
 		}
@@ -90,15 +100,17 @@ func presenceTable(decl *FieldOrder, st reflect.Type, tab uintptr) *presTable {
 			pf.kind = presWord
 		case f.Type.Kind() == reflect.Struct:
 			pf.kind = presReflect
+			pt.fastZeroTail = false
 		}
+		if i > 0 && pf.off < prevOff {
+			pt.fastZeroTail = false
+		}
+		prevOff = pf.off
 		pt.fields[i] = pf
 	}
-	if n := len(decl.names); n < st.NumField() {
-		rf := st.Field(n)
-		if rf.Type == objectPtrType {
-			pt.hasRest = true
-			pt.restOff = rf.Offset
-		}
+	if restIdx >= 0 {
+		pt.hasRest = true
+		pt.restOff = st.Field(restIdx).Offset
 	}
 	decl.pres.Store(pt)
 	return pt
@@ -141,6 +153,48 @@ func (pt *presTable) present(base unsafe.Pointer, s Ordered, decl *FieldOrder, i
 // firstPresentAfter returns the lowest index >= start that is present, or -1.
 func (pt *presTable) firstPresentAfter(base unsafe.Pointer, s Ordered, decl *FieldOrder, start int) int {
 	fields := pt.fields
+	if start >= len(fields) {
+		return -1
+	}
+	if pt.fastZeroTail && start > decl.lastReqIdx && len(fields)-start >= 8 {
+		// All declared fields from start onward are optional/hidden and live
+		// contiguously in [startOff, pt.size): an all-zero memory tail proves
+		// none of them is present without switching per field.
+		p := uintptr(fields[start].off)
+		end := pt.size
+		for p < end && p&7 != 0 {
+			if *(*byte)(unsafe.Add(base, p)) != 0 {
+				goto scanFields
+			}
+			p++
+		}
+		for p+32 <= end {
+			if (*(*uint64)(unsafe.Add(base, p)) |
+				*(*uint64)(unsafe.Add(base, p+8)) |
+				*(*uint64)(unsafe.Add(base, p+16)) |
+				*(*uint64)(unsafe.Add(base, p+24))) != 0 {
+				goto scanFields
+			}
+			p += 32
+		}
+		for p+8 <= end {
+			if *(*uint64)(unsafe.Add(base, p)) != 0 {
+				goto scanFields
+			}
+			p += 8
+		}
+		for p < end {
+			if *(*byte)(unsafe.Add(base, p)) != 0 {
+				goto scanFields
+			}
+			p++
+		}
+		return -1
+	scanFields:
+		for start < len(fields) && uintptr(fields[start].off)+8 <= p {
+			start++
+		}
+	}
 	for i := start; i < len(fields); i++ {
 		pf := fields[i]
 		switch pf.kind {

@@ -333,19 +333,47 @@ func StrLastIndexOf(s, sub string, from ...float64) float64 {
 
 // StrCharCodeAt is String.prototype.charCodeAt.
 func StrCharCodeAt(s string, i float64) float64 {
-	if isASCII(s) {
-		n := 0
-		if i == i { // NaN reads index 0
-			n = int(i)
+	if len(s) == 0 {
+		return nan()
+	}
+	n := 0
+	if i == i { // NaN reads index 0
+		if i <= -1 {
+			return nan()
 		}
-		if i < 0 || n >= len(s) {
+		n = int(i)
+	}
+	if n == 0 && s[0] < utf8.RuneSelf {
+		return float64(s[0])
+	}
+	if len(s) >= strCacheMin {
+		if c := strCacheLast.Load(); c != nil && c.n == len(s) && c.p == unsafe.StringData(s) {
+			if c.ascii {
+				if uint(n) >= uint(len(s)) {
+					return nan()
+				}
+				return float64(s[n])
+			}
+			u := c.units(s)
+			if uint(n) >= uint(len(u)) {
+				return nan()
+			}
+			return float64(u[n])
+		}
+	}
+	return strCharCodeAtSlow(s, n)
+}
+
+//go:noinline
+func strCharCodeAtSlow(s string, n int) float64 {
+	if isASCII(s) {
+		if uint(n) >= uint(len(s)) {
 			return nan()
 		}
 		return float64(s[n])
 	}
 	u := units(s)
-	n := int(i)
-	if n < 0 || n >= len(u) {
+	if uint(n) >= uint(len(u)) {
 		return nan()
 	}
 	return float64(u[n])

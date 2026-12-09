@@ -841,14 +841,14 @@ func (p *Plan) EmitTypesFile() string {
 			b.WriteString(l + "\n")
 		}
 		b.WriteString(fmt.Sprintf("type %s struct {\n", st.name))
+		b.WriteString("\tX_keys *rt.Keys   // property order when not the field order (rt/keys.go)\n")
+		b.WriteString("\tX_rest *rt.Object // properties the type does not declare (rt/rest.go)\n")
 		for _, f := range st.fields {
 			b.WriteString(fmt.Sprintf("\t%s %s\n", f.goName, f.typ))
 			// Dynamic property reads (rt.GetProp via FieldOrder) box a
 			// class-typed field into rt.Value, where its methods are called dynamically.
 			p.markDynClass(f.typ)
 		}
-		b.WriteString("\tX_rest *rt.Object // properties the type does not declare (rt/rest.go)\n")
-		b.WriteString("\tX_keys *rt.Keys   // property order when not the field order (rt/keys.go)\n")
 		b.WriteString("}\n\n")
 		var names []string
 		hasOpt := false

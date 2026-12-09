@@ -1,6 +1,9 @@
 package rt
 
-import "sync"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // ThisFunc is a function that reads `this`: a class method taken from the
 // class's prototype (Reflect.get(C.prototype, "m"), C.prototype.m), whose
@@ -91,6 +94,8 @@ func IncIndex(obj, key Value, delta float64, post bool) float64 {
 	return old + delta
 }
 
+var constructObjCache atomic.Pointer[Object]
+
 var constructObjPool = sync.Pool{
 	New: func() any {
 		o := &Object{}
@@ -105,7 +110,10 @@ var constructObjPool = sync.Pool{
 // anything else (a class's constructor function) is called.
 func Construct(ctor Value, args ...Value) Value {
 	if tf, ok := ctor.(ThisFunc); ok {
-		obj := constructObjPool.Get().(*Object)
+		obj := constructObjCache.Swap(nil)
+		if obj == nil {
+			obj = constructObjPool.Get().(*Object)
+		}
 		obj.constructing = true
 		obj.discarded = false
 		var poolBack bool
@@ -113,7 +121,9 @@ func Construct(ctor Value, args ...Value) Value {
 			obj.constructing = false
 			obj.discarded = false
 			if poolBack {
-				constructObjPool.Put(obj)
+				if !constructObjCache.CompareAndSwap(nil, obj) {
+					constructObjPool.Put(obj)
+				}
 			}
 		}()
 		if r := tf(obj, args...); isConstructResult(r) {

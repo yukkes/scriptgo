@@ -62,10 +62,10 @@ func UndeclaredProps(src Value, dst Value) *Object {
 //
 //go:noinline
 func RestGet(rest *Object, name string) (Value, bool) {
-	if rest == nil || !rest.Has(name) {
+	if rest == nil {
 		return nil, false
 	}
-	return rest.Get(name), true
+	return rest.getOK(name)
 }
 
 // RestPut stores an undeclared property, creating the bag on first use.

@@ -159,6 +159,35 @@ func (o *Object) Get(k string) Value {
 	return Undefined
 }
 
+// getOK reads an own property in a single lookup, reporting whether it exists.
+func (o *Object) getOK(k string) (Value, bool) {
+	if o.props == nil {
+		for i, key := range o.keys {
+			if key == k {
+				v := o.inV[i]
+				if a, ok := v.(*accessorProp); ok {
+					if a.get == nil {
+						return Undefined, true
+					}
+					return a.get(), true
+				}
+				return v, true
+			}
+		}
+		return nil, false
+	}
+	if v, ok := o.props[k]; ok {
+		if a, ok := v.(*accessorProp); ok {
+			if a.get == nil {
+				return Undefined, true
+			}
+			return a.get(), true
+		}
+		return v, true
+	}
+	return nil, false
+}
+
 // Put writes a property. An accessor property calls its setter.
 func (o *Object) Put(k string, v Value) {
 	if o.props == nil {
