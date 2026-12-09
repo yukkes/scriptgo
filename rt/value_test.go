@@ -2,6 +2,7 @@ package rt
 
 import (
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 	"unsafe"
@@ -681,5 +682,163 @@ func TestAsStructFromObjectAndObjectLayout(t *testing.T) {
 	o.SymSet(sym, "val")
 	if v, ok := o.SymGet(sym); !ok || v != "val" {
 		t.Fatalf("SymGet = (%v, %v), want (val, true)", v, ok)
+	}
+}
+
+func TestNumberToStringCache(t *testing.T) {
+	cases := []struct {
+		in   float64
+		want string
+	}{
+		{0, "0"},
+		{math.Copysign(0, -1), "0"},
+		{1, "1"},
+		{127, "127"},
+		{128, "128"},
+		{12345, "12345"},
+		{32767, "32767"},
+		{32768, "32768"},
+		{-42, "-42"},
+		{1.5, "1.5"},
+		{math.NaN(), "NaN"},
+		{math.Inf(1), "Infinity"},
+		{math.Inf(-1), "-Infinity"},
+	}
+	for _, tc := range cases {
+		if got := NumberToString(tc.in); got != tc.want {
+			t.Fatalf("NumberToString(%v) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	// Warm page for 12345 and verify 0 allocs on repeated calls.
+	_ = NumberToString(12345)
+	if allocs := testing.AllocsPerRun(50, func() {
+		if s := NumberToString(12345); s != "12345" {
+			t.Fatal(s)
+		}
+	}); allocs != 0 {
+		t.Fatalf("NumberToString(12345) allocated %v times, want 0", allocs)
+	}
+}
+
+func TestFieldOrderLookupIdx(t *testing.T) {
+	fo := NewFieldOrder("kind", "pos", "end", "flags", "escapedName")
+	// Heap-allocated string copy to verify content comparison, not pointer identity.
+	heapKey := string([]byte{'f', 'l', 'a', 'g', 's'})
+	heapMiss := string([]byte{'n', 'o', 'p', 'e'})
+	if i, ok := fo.lookupIdx(heapKey); !ok || i != 3 {
+		t.Fatalf("lookupIdx(flags) = (%d, %v), want (3, true)", i, ok)
+	}
+	if _, ok := fo.lookupIdx(heapMiss); ok {
+		t.Fatal("lookupIdx(nope) = true, want false")
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if i, ok := fo.lookupIdx(heapKey); !ok || i != 3 {
+			t.Fatal("mismatch")
+		}
+		if _, ok := fo.lookupIdx(heapMiss); ok {
+			t.Fatal("unexpected hit")
+		}
+	}); allocs != 0 {
+		t.Fatalf("FieldOrder.lookupIdx allocated %v times, want 0", allocs)
+	}
+}
+
+func TestOrderedMapOptString(t *testing.T) {
+	m := NewMap[Opt[string], *testMethodOrd]()
+	v1 := &testMethodOrd{n: 1}
+	v2 := &testMethodOrd{n: 2}
+	v3 := &testMethodOrd{n: 3}
+	v4 := &testMethodOrd{n: 4}
+	v5 := &testMethodOrd{n: 5}
+	for i, v := range []*testMethodOrd{v1, v2, v3, v4, v5} {
+		m.Set(Some(string(rune('a'+i))), v)
+	}
+	if m.strIndex == nil || m.index != nil {
+		t.Fatalf("expected strIndex fast path for Opt[string] keys (strIndex=%v, index=%v)", m.strIndex != nil, m.index != nil)
+	}
+	// Dynamic lookup with plain string must find Opt[string] key.
+	if got := CallMethod(m, "get", "c"); got != v3 {
+		t.Fatalf("dynamic get(\"c\") = %v, want v3", got)
+	}
+	// ConvertMap view as OrderedMap[string, *testMethodOrd] shares storage cleanly.
+	strView := ConvertMap(m, func(o Opt[string]) string { return o.V }, func(x *testMethodOrd) *testMethodOrd { return x })
+	if got := strView.Get("e"); got != v5 {
+		t.Fatalf("strView.Get(\"e\") = %v, want v5", got)
+	}
+	keyC := Some("c")
+	if allocs := testing.AllocsPerRun(50, func() {
+		if m.Get(keyC) != v3 || !m.Has(keyC) {
+			t.Fatal("lookup mismatch")
+		}
+		m.Set(keyC, v3)
+		var count int
+		m.Entries(func(k Opt[string], v *testMethodOrd) bool {
+			if k.Ok && v != nil {
+				count++
+			}
+			return true
+		})
+		if count != 5 {
+			t.Fatal("entries count mismatch")
+		}
+	}); allocs != 0 {
+		t.Fatalf("OrderedMap[Opt[string], *T] hot ops allocated %v times, want 0", allocs)
+	}
+	// Absent Opt[string]{} maps to JS undefined key.
+	vU := &testMethodOrd{n: 99}
+	m.Set(Opt[string]{}, vU)
+	if !m.Has(Opt[string]{}) || m.Get(Opt[string]{}) != vU {
+		t.Fatal("Opt[string]{} undefined key failed")
+	}
+	if got := CallMethod(m, "get", Undefined); got != vU {
+		t.Fatalf("dynamic get(undefined) = %v, want vU", got)
+	}
+	if !m.Delete(keyC) || m.Has(keyC) {
+		t.Fatal("Delete(Some(\"c\")) failed")
+	}
+	if !m.Delete(Opt[string]{}) || m.Has(Opt[string]{}) {
+		t.Fatal("Delete(Opt[string]{}) failed")
+	}
+	// Inserting fresh string keys into an inline-capacity map must not box keys.
+	var small OrderedMap[string, *testMethodOrd]
+	if allocs := testing.AllocsPerRun(50, func() {
+		small.Clear()
+		small.Set("k1", v1)
+		small.Set("k2", v2)
+		small.Set("k3", v3)
+		if small.Get("k2") != v2 {
+			t.Fatal("small map mismatch")
+		}
+	}); allocs != 0 {
+		t.Fatalf("small OrderedMap string Set/Get allocated %v times, want 0", allocs)
+	}
+}
+
+func TestToReflectZeroAlloc(t *testing.T) {
+	fn := func(a Value, b Opt[bool], c *testMethodOrd) Value {
+		if b.Ok && b.V && c != nil {
+			return a
+		}
+		return Undefined
+	}
+	obj := &testMethodOrd{n: 42}
+	res := CallDynamic(fn, "ok", true, obj)
+	if res != "ok" {
+		t.Fatalf("CallDynamic = %v, want ok", res)
+	}
+	// Adapted MakeFunc returning Value from concrete string via toReflect.
+	adapted := adaptFunc(func(x Value) Value { return x }, reflect.TypeOf((func(Value) Value)(nil)))
+	out := adapted.Call([]reflect.Value{toReflect("hi", valueType)})
+	if len(out) != 1 || out[0].Interface() != "hi" {
+		t.Fatalf("adapted call = %v, want [hi]", out)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		_ = toReflect(Undefined, valueType)
+		_ = toReflect(Null, valueType)
+		_ = toReflect(true, boolType)
+		_ = toReflect(true, optBoolType)
+		_ = toReflect(obj, valueType)
+	}); allocs != 0 {
+		t.Fatalf("toReflect fast paths allocated %v times, want 0", allocs)
 	}
 }

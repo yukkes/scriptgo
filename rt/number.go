@@ -7,8 +7,52 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 )
+
+// Lazy page table for small non-negative integers (0..32767): avoids repeated
+// strconv.FormatInt heap allocations when stringifying numeric IDs/indices,
+// while allocating zero memory for untouched pages.
+const (
+	numStrPageShift = 7
+	numStrPageSize  = 1 << numStrPageShift // 128
+	numStrNumPages  = 256                  // 256 * 128 = 32768 (0..32767)
+	numStrMaxCached = numStrNumPages * numStrPageSize
+)
+
+var numStrPages [numStrNumPages]atomic.Pointer[[numStrPageSize]string]
+
+//go:noinline
+func initNumStrPage(page int) *[numStrPageSize]string {
+	var p [numStrPageSize]string
+	base := page << numStrPageShift
+	var buf [numStrPageSize * 6]byte
+	b := buf[:0]
+	var offs [numStrPageSize + 1]uint16
+	for i := 0; i < numStrPageSize; i++ {
+		offs[i] = uint16(len(b))
+		b = strconv.AppendInt(b, int64(base+i), 10)
+	}
+	offs[numStrPageSize] = uint16(len(b))
+	s := string(b)
+	for i := 0; i < numStrPageSize; i++ {
+		p[i] = s[offs[i]:offs[i+1]]
+	}
+	if numStrPages[page].CompareAndSwap(nil, &p) {
+		return &p
+	}
+	return numStrPages[page].Load()
+}
+
+func cachedIntString(n int) string {
+	page := n >> numStrPageShift
+	p := numStrPages[page].Load()
+	if p == nil {
+		p = initNumStrPage(page)
+	}
+	return p[n&(numStrPageSize-1)]
+}
 
 // NumberToString is Number::toString with radix 10 (ECMA-262 6.1.6.1.20).
 func NumberToString(x float64) string {
@@ -25,7 +69,11 @@ func NumberToString(x float64) string {
 		return "-" + NumberToString(-x)
 	case x < 1e15 && x == math.Trunc(x):
 		// An integer below 10^15 prints as its digits (no exponent form).
-		return strconv.FormatInt(int64(x), 10)
+		n := int64(x)
+		if uint64(n) < numStrMaxCached {
+			return cachedIntString(int(n))
+		}
+		return strconv.FormatInt(n, 10)
 	}
 	// Shortest round-trip digits d1..dk and exponent n such that
 	// x = 0.d1..dk × 10^n.

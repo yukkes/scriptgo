@@ -461,6 +461,9 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	case obj.t == Dyn || e.isTypeParamName(obj.t) || hasPrefix(obj.t, "*rt.Generator[") || hasPrefix(obj.t, "*rt.AsyncGenerator["):
 		return expr{c: "rt.GetProp(" + obj.c + ", \"" + name + "\")", t: Dyn}
 	}
+	if hasPrefix(obj.t, "rt.Opt[") {
+		return expr{c: "rt.GetProp(" + e.coerce(obj, Dyn, object) + ", " + strconv.Quote(name) + ")", t: Dyn}
+	}
 	if hasPrefix(obj.t, "*rt.Array[") || hasPrefix(obj.t, "*rt.OrderedMap[") || hasPrefix(obj.t, "*rt.OrderedSet[") || obj.t == "string" {
 		// A member an interface adds to an array (NodeArray.pos), or a
 		// built-in method read as a value (array.fill): dynamic.
@@ -506,8 +509,10 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 			return expr{c: obj.c + ".AtOpt(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: want}
 		}
 		return expr{c: obj.c + ".At(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: el}
-	case e.m.isString(e.objectType(ea.Expression)):
+	case obj.t == "string" || e.m.isString(e.objectType(ea.Expression)):
 		return expr{c: "rt.StrCharAt(" + e.coerce(obj, "string", ea.Expression) + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: "string"}
+	case hasPrefix(obj.t, "rt.Opt["):
+		return expr{c: "rt.GetIndex(" + e.coerce(obj, Dyn, ea.Expression) + ", " + e.coerce(e.expr(arg), Dyn, arg) + ")", t: Dyn}
 	case hasPrefix(obj.t, "*rt.Record[") && e.chain.inChain[n]:
 		return expr{c: obj.c + ".Elem(" + e.coerce(e.expr(arg), "string", arg) + ")", t: Dyn}
 	case hasPrefix(obj.t, "*rt.Record["):
