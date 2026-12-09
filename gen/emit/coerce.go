@@ -416,7 +416,7 @@ func (e *Emitter) coerce(x expr, want string, n *ast.Node) string {
 
 func (e *Emitter) condition(n *ast.Node) string {
 	e.noteExpr(n)
-	if x, ok := e.preset[n]; ok {
+	if x, ok := e.chain.preset[n]; ok {
 		return e.truthy(x, n)
 	}
 	switch {
@@ -459,13 +459,9 @@ func (e *Emitter) optChainCondition(n *ast.Node) (string, bool) {
 	if !isGoIdent(obj.c) || (!nilable(obj.t) && e.plan.unionOf(obj.t) == nil) || hasPrefix(obj.t, "*rt.Record[") {
 		return "", false
 	}
-	e.preset[object] = expr{c: obj.c, t: obj.t}
-	e.plainRoot[n] = true
-	e.inChain[n] = true
+	leave := e.chain.enter(object, expr{c: obj.c, t: obj.t}, n, n)
 	inner := e.expr(n)
-	delete(e.preset, object)
-	delete(e.plainRoot, n)
-	delete(e.inChain, n)
+	leave()
 	if inner.t == "" {
 		return "", false
 	}

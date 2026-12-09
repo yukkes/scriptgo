@@ -185,7 +185,7 @@ func (e *Emitter) hoistIn(roots []*ast.Node, rootsAreStatement bool, emit func()
 		name := e.fresh(hoistName(c.hint))
 		e.line("var %s %s", name, probe.t)
 		e.assignLoweredTo(name, probe.t, c.node, true)
-		e.preset[c.node] = expr{c: name, t: probe.t}
+		e.chain.preset[c.node] = expr{c: name, t: probe.t}
 		st.nodes[c.node] = true
 	}
 	stmtStart := len(e.lines)
@@ -193,7 +193,7 @@ func (e *Emitter) hoistIn(roots []*ast.Node, rootsAreStatement bool, emit func()
 	emit()
 	e.hoist = outer
 	for n := range st.nodes {
-		delete(e.preset, n)
+		delete(e.chain.preset, n)
 	}
 	ok := !st.violated
 	for n := range st.nodes {

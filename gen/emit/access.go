@@ -60,7 +60,7 @@ func (e *Emitter) namespaceMember(n *ast.Node) (expr, bool) {
 
 func (e *Emitter) propertyAccess(n *ast.Node) expr {
 	pa := n.AsPropertyAccessExpression()
-	if pa.QuestionDotToken != nil && !e.plainRoot[n] {
+	if pa.QuestionDotToken != nil && !e.chain.plainRoot[n] {
 		e.fail(n, "optional chaining")
 	}
 	if x, ok := e.namespaceMember(n); ok {
@@ -472,7 +472,7 @@ func (e *Emitter) propertyAccess(n *ast.Node) expr {
 
 func (e *Emitter) elementAccess(n *ast.Node) expr {
 	ea := n.AsElementAccessExpression()
-	if ea.QuestionDotToken != nil && !e.plainRoot[n] {
+	if ea.QuestionDotToken != nil && !e.chain.plainRoot[n] {
 		e.fail(n, "optional chaining")
 	}
 	// E["A"] of a program enum, like E.A.
@@ -490,7 +490,7 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 		return expr{c: obj.c + ".At(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: "float64"}
 	case obj.t == ReadonlyArrayType:
 		return expr{c: obj.c + ".AtValue(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: Dyn}
-	case hasPrefix(obj.t, "*rt.Array[") && e.inChain[n]:
+	case hasPrefix(obj.t, "*rt.Array[") && e.chain.inChain[n]:
 		// The end of an optional chain yields undefined past the array's end.
 		// Pointer elements read as nil there, which is undefined already:
 		// the chain goes on typed.
@@ -508,7 +508,7 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 		return expr{c: obj.c + ".At(" + e.coerce(e.expr(arg), "float64", arg) + ")", t: el}
 	case e.m.isString(e.objectType(ea.Expression)):
 		return expr{c: "rt.StrCharAt(" + e.coerce(obj, "string", ea.Expression) + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: "string"}
-	case hasPrefix(obj.t, "*rt.Record[") && e.inChain[n]:
+	case hasPrefix(obj.t, "*rt.Record[") && e.chain.inChain[n]:
 		return expr{c: obj.c + ".Elem(" + e.coerce(e.expr(arg), "string", arg) + ")", t: Dyn}
 	case hasPrefix(obj.t, "*rt.Record["):
 		return expr{c: obj.c + ".Get(" + e.coerce(e.expr(arg), "string", arg) + ")", t: obj.t[len("*rt.Record[") : len(obj.t)-1]}

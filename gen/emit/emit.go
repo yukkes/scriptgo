@@ -48,6 +48,53 @@ type tryCtx struct {
 	inFinally     bool
 }
 
+// genScope tracks the enclosing generator function currently being emitted.
+type genScope struct {
+	yieldType string
+	async     bool
+}
+
+// chainState holds per-node state for optional chains and hoisted presets.
+type chainState struct {
+	preset    map[*ast.Node]expr
+	plainRoot map[*ast.Node]bool
+	inChain   map[*ast.Node]bool
+}
+
+func newChainState() chainState {
+	return chainState{
+		preset:    map[*ast.Node]expr{},
+		plainRoot: map[*ast.Node]bool{},
+		inChain:   map[*ast.Node]bool{},
+	}
+}
+
+func (c *chainState) enterPlain(chain *ast.Node) func() {
+	c.plainRoot[chain] = true
+	c.inChain[chain] = true
+	return func() {
+		delete(c.plainRoot, chain)
+		delete(c.inChain, chain)
+	}
+}
+
+func (c *chainState) enter(object *ast.Node, val expr, root, chain *ast.Node) func() {
+	c.preset[object] = val
+	c.plainRoot[root] = true
+	c.inChain[chain] = true
+	return func() {
+		delete(c.preset, object)
+		delete(c.plainRoot, root)
+		delete(c.inChain, chain)
+	}
+}
+
+func (e *Emitter) pushGenScope(yieldType string, async bool) func() {
+	saved := e.gen
+	e.gen = genScope{yieldType: yieldType, async: async}
+	return func() { e.gen = saved }
+}
+
 // Emitter translates one source file.
 type Emitter struct {
 	// labels are the enclosing labeled statements, innermost last (labels.go).
@@ -97,15 +144,11 @@ type Emitter struct {
 	tryStack          []*tryCtx
 	// openIters are the iterators of the enclosing for-of loops of the
 	// function being emitted, innermost last: a return closes them.
-	openIters    []openIter
-	genYieldType string
-	genAsync     bool
-	tmp          int
-	// preset holds the value an optional chain already evaluated for a node,
-	// and plainRoot the `?.` nodes inside the chain being translated.
-	preset      map[*ast.Node]expr
-	plainRoot   map[*ast.Node]bool
-	inChain     map[*ast.Node]bool
+	openIters []openIter
+	gen       genScope
+	tmp       int
+	// chain holds optional-chain evaluation state and hoisted expression presets.
+	chain       chainState
 	predeclared map[*ast.Node]bool
 	// hoistedFuncs are local function declarations already written at the
 	// top of their block (they are used before where they are written).
@@ -132,9 +175,7 @@ func New(plan *Plan, m *Module) *Emitter {
 		objThis:       map[*ast.Node]string{},
 		refs:          map[*ast.Symbol]int{},
 		topLevel:      map[*ast.Symbol]bool{},
-		preset:        map[*ast.Node]expr{},
-		plainRoot:     map[*ast.Node]bool{},
-		inChain:       map[*ast.Node]bool{},
+		chain:         newChainState(),
 		predeclared:   map[*ast.Node]bool{},
 		hoistedFuncs:  map[*ast.Node]bool{},
 		lazyField:     map[*ast.Node]string{},
@@ -1498,14 +1539,12 @@ func (e *Emitter) emitFuncBody(n, body *ast.Node, sig signature) {
 		}
 		innerSig := sig
 		innerSig.ret = ""
-		savedYield, savedAsync := e.genYieldType, e.genAsync
-		e.genYieldType, e.genAsync = el, isAsync
+		defer e.pushGenScope(el, isAsync)()
 		e.indent++
 		e.line("return %s[%s](func(_yield func(%s)) {", ctor, el, el)
 		e.functionBody(body, innerSig)
 		e.line("})")
 		e.indent--
-		e.genYieldType, e.genAsync = savedYield, savedAsync
 		return
 	}
 	if !isAsync {

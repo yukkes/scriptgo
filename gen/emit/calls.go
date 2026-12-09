@@ -323,7 +323,7 @@ func splitTopLevelComma(s string) (string, string) {
 
 func (e *Emitter) call(n *ast.Node) expr {
 	ce := n.AsCallExpression()
-	if ce.QuestionDotToken != nil && !e.plainRoot[n] {
+	if ce.QuestionDotToken != nil && !e.chain.plainRoot[n] {
 		e.fail(n, "optional call")
 	}
 	args := ce.Arguments.Nodes
@@ -395,7 +395,7 @@ func (e *Emitter) call(n *ast.Node) expr {
 		}
 	}
 	retType := func(sig *checker.Signature, fnType string) string {
-		if e.inChain[n] || ast.IsOptionalChain(n) {
+		if e.chain.inChain[n] || ast.IsOptionalChain(n) {
 			if fnType != "" {
 				if r, ok := funcReturnType(fnType); ok {
 					return r
@@ -488,8 +488,8 @@ func (e *Emitter) call(n *ast.Node) expr {
 		}
 		return e.goTypeOf(n)
 	}
-	if _, preset := e.preset[callee]; !preset && ast.IsPropertyAccessExpression(callee) {
-		if callee.AsPropertyAccessExpression().QuestionDotToken != nil && !e.plainRoot[callee] {
+	if _, preset := e.chain.preset[callee]; !preset && ast.IsPropertyAccessExpression(callee) {
+		if callee.AsPropertyAccessExpression().QuestionDotToken != nil && !e.chain.plainRoot[callee] {
 			e.fail(callee, "optional chaining")
 		}
 		if fn, ok := e.namespaceMember(callee); ok {
@@ -695,24 +695,16 @@ func (e *Emitter) call(n *ast.Node) expr {
 		}
 		if hasPrefix(obj.t, "*rt.Generator[") {
 			el := obj.t[len("*rt.Generator[") : len(obj.t)-1]
-			switch method {
-			case "next":
-				return expr{c: obj.c + ".Next()", t: "*rt.GenResult[" + el + "]"}
-			case "return":
-				return expr{c: obj.c + ".Return(" + e.variadicArgs(args, Dyn, n) + ")", t: "*rt.GenResult[" + el + "]"}
-			case "throw":
-				return expr{c: obj.c + ".Throw(" + e.variadicArgs(args, Dyn, n) + ")", t: "*rt.GenResult[" + el + "]"}
+			if res, ok := e.generatorMethodCall(obj.c, el, false, method, args, n); ok {
+				return res
 			}
 		}
 		if hasPrefix(obj.t, "*rt.AsyncGenerator[") {
 			el := obj.t[len("*rt.AsyncGenerator[") : len(obj.t)-1]
+			if res, ok := e.generatorMethodCall(obj.c, el, true, method, args, n); ok {
+				return res
+			}
 			switch method {
-			case "next":
-				return expr{c: obj.c + ".Next()", t: "*rt.Promise[*rt.GenResult[" + el + "]]"}
-			case "return":
-				return expr{c: obj.c + ".Return(" + e.variadicArgs(args, Dyn, n) + ")", t: "*rt.Promise[*rt.GenResult[" + el + "]]"}
-			case "throw":
-				return expr{c: obj.c + ".Throw(" + e.variadicArgs(args, Dyn, n) + ")", t: "*rt.Promise[*rt.GenResult[" + el + "]]"}
 			case "getReader":
 				return expr{c: obj.c + ".GetReader()", t: "*rt.StreamReader[" + el + "]"}
 			case "cancel":
