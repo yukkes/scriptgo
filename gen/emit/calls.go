@@ -2084,7 +2084,7 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 		}
 		ctor := e.expr(ne.Expression)
 		if ctor.t == Dyn {
-			return expr{c: "rt.Construct(" + ctor.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+			return e.emitDynConstruct(ctor.c, args, n)
 		}
 		if ast.IsPropertyAccessExpression(ne.Expression) {
 			obj := e.expr(ne.Expression.Expression())
@@ -2403,7 +2403,7 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 		}
 		ctor := e.expr(ne.Expression)
 		if ctor.t == Dyn {
-			return expr{c: "rt.Construct(" + ctor.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+			return e.emitDynConstruct(ctor.c, args, n)
 		}
 		e.fail(n, "new of "+name)
 	}
@@ -2498,6 +2498,44 @@ func (e *Emitter) directThisCtor(callee *ast.Node, args []*ast.Node) (expr, bool
 		c: "func() " + thisT + " { " + selfVar + " := &" + thisT[1:] + "{}; " + construct + "; return " + selfVar + " }()",
 		t: thisT,
 	}, true
+}
+
+// emitDynConstruct emits rt.Construct0..4 with concrete argument and result
+// types when constructing a dynamic value with <= 4 non-spread arguments,
+// avoiding []rt.Value variadic slice allocations and argument boxing on *rt.CtorFunc
+// and Go class constructor hits.
+func (e *Emitter) emitDynConstruct(ctorCode string, args []*ast.Node, n *ast.Node) expr {
+	if len(args) > 4 {
+		return expr{c: "rt.Construct(" + ctorCode + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+	}
+	for _, a := range args {
+		if ast.IsSpreadElement(a) {
+			return expr{c: "rt.Construct(" + ctorCode + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
+		}
+	}
+	retT := Dyn
+	if gt := e.goTypeOf(n); gt != "" && (e.plan.structOf(gt) != nil || isClassPointer(gt)) {
+		retT = gt
+	}
+	typeArgs := make([]string, 0, len(args)+1)
+	argCodes := make([]string, 0, len(args)+1)
+	argCodes = append(argCodes, ctorCode)
+	for _, a := range args {
+		ax := e.expr(a)
+		at := ax.t
+		ac := ax.c
+		if at == "" || at == "void" {
+			at = Dyn
+			ac = e.coerce(ax, Dyn, a)
+		}
+		typeArgs = append(typeArgs, at)
+		argCodes = append(argCodes, ac)
+	}
+	typeArgs = append(typeArgs, retT)
+	return expr{
+		c: "rt.Construct" + strconv.Itoa(len(args)) + "[" + strings.Join(typeArgs, ", ") + "](" + strings.Join(argCodes, ", ") + ")",
+		t: retT,
+	}
 }
 
 func (e *Emitter) varOverrideArguments(args []*ast.Node, sig *checker.Signature, baseCount int, n *ast.Node) string {

@@ -18,17 +18,18 @@ type Object struct {
 	// keys are the string keys in JavaScript's enumeration order: array
 	// indexes ("0", "7") first, ascending, then the others as added.
 	// When props == nil, keys aliases inK[:len(keys)] and values live in inV.
-	keys []string
+	keys  []string
+	props map[string]Value
+	// syms are the symbol-keyed properties, in order (not in keys: they
+	// are not in Object.keys, for...in or JSON). Allocated lazily since most
+	// objects never hold symbol properties.
+	syms *[]symProp
 	// nIdx is how many of keys are array indexes (they lead).
-	nIdx         int
+	nIdx         int32
 	constructing bool // true while Construct is running a constructor on this object
 	discarded    bool // set by IsNewTarget when a struct constructor replaces this object
-	props        map[string]Value
-	// syms are the symbol-keyed properties, in order (not in keys: they
-	// are not in Object.keys, for...in or JSON).
-	syms []symProp
-	inK  [objSmallCap]string
-	inV  [objSmallCap]Value
+	inK          [objSmallCap]string
+	inV          [objSmallCap]Value
 }
 
 type symProp struct {
@@ -37,7 +38,10 @@ type symProp struct {
 }
 
 func (o *Object) symIndex(s *Symbol) int {
-	for i, p := range o.syms {
+	if o.syms == nil {
+		return -1
+	}
+	for i, p := range *o.syms {
 		if p.sym == s {
 			return i
 		}
@@ -48,7 +52,7 @@ func (o *Object) symIndex(s *Symbol) int {
 // SymGet reads the property keyed by the symbol s.
 func (o *Object) SymGet(s *Symbol) (Value, bool) {
 	if i := o.symIndex(s); i >= 0 {
-		return o.syms[i].v, true
+		return (*o.syms)[i].v, true
 	}
 	return Undefined, false
 }
@@ -56,10 +60,15 @@ func (o *Object) SymGet(s *Symbol) (Value, bool) {
 // SymSet writes the property keyed by the symbol s.
 func (o *Object) SymSet(s *Symbol, v Value) {
 	if i := o.symIndex(s); i >= 0 {
-		o.syms[i].v = v
+		(*o.syms)[i].v = v
 		return
 	}
-	o.syms = append(o.syms, symProp{s, v})
+	if o.syms == nil {
+		sp := []symProp{{s, v}}
+		o.syms = &sp
+		return
+	}
+	*o.syms = append(*o.syms, symProp{s, v})
 }
 
 // NewObject builds an object from alternating keys and values.
@@ -287,10 +296,10 @@ func (o *Object) addKeyAt(k string) int {
 		return at
 	}
 	// Ascending insertion (the usual case) lands right after the last index.
-	at := o.nIdx
+	at := int(o.nIdx)
 	if at > 0 {
 		if last, _ := arrayIndex(o.keys[at-1]); last > idx {
-			at = sort.Search(o.nIdx, func(i int) bool {
+			at = sort.Search(int(o.nIdx), func(i int) bool {
 				v, _ := arrayIndex(o.keys[i])
 				return v > idx
 			})
@@ -304,7 +313,7 @@ func (o *Object) addKeyAt(k string) int {
 }
 
 func (o *Object) removeKeyAt(i int) {
-	if i < o.nIdx {
+	if i < int(o.nIdx) {
 		o.nIdx--
 	}
 	o.keys = append(o.keys[:i], o.keys[i+1:]...)
@@ -478,7 +487,7 @@ func inspect(v Value, depth int) string {
 		return quoteInspect(x)
 	case nil, UndefinedType, NullType, bool, float64:
 		return ToString(v)
-	case Func:
+	case Func, *CtorFunc:
 		return "[Function (anonymous)]"
 	case *Error:
 		return x.JSString()
@@ -536,15 +545,16 @@ func inspect(v Value, depth int) string {
 		}
 		return fmt.Sprintf("Map(%d) { %s }", len(ks), strings.Join(parts, ", "))
 	case *Object:
-		if len(x.syms) > 0 {
+		if x.syms != nil && len(*x.syms) > 0 {
+			syms := *x.syms
 			keys := append([]string(nil), x.keys...)
-			for _, p := range x.syms {
+			for _, p := range syms {
 				keys = append(keys, "\x00"+p.sym.JSString())
 			}
 			n := len(x.keys)
 			return inspectFields("", keys, func(i int) Value {
 				if i >= n {
-					return x.syms[i-n].v
+					return syms[i-n].v
 				}
 				return x.Get(x.keys[i])
 			}, depth)

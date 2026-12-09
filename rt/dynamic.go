@@ -31,6 +31,9 @@ func callWithThis(v, fn Value) Value {
 	if tf, ok := fn.(ThisFunc); ok {
 		return tf(v)
 	}
+	if cf, ok := fn.(*CtorFunc); ok && cf != nil {
+		return cf.CallFn(v)
+	}
 	return CallDynamic(fn)
 }
 
@@ -200,10 +203,10 @@ func AsArray[T any](v Value, conv func(Value) T) *Array[T] {
 	if v == nil || v == Undefined || v == Null || isNilPointer(v) {
 		return nil // undefined, also as a typed nil pointer
 	}
+	if a, ok := arrayViewOf[T](v, nil); ok {
+		return a
+	}
 	if vals, ok := asArrayValues(v); ok {
-		if a, ok := arrayViewOf[T](v, vals); ok {
-			return a
-		}
 		if vals == nil {
 			if isNilPointer(v) {
 				return nil
@@ -540,6 +543,11 @@ func CallDynamic(fn Value, args ...Value) Value {
 	switch f := fn.(type) {
 	case ThisFunc:
 		return f(takeThis(), args...)
+	case *CtorFunc:
+		if f != nil {
+			return f.CallFn(takeThis(), args...)
+		}
+		return Undefined
 	case func(...Value) Value:
 		return f(args...)
 	case func(...Value):
@@ -1339,6 +1347,9 @@ func SpreadRest[T any](xs Value, k int, conv func(Value) T) []T {
 // FuncLength is a function's length: the number of its Go parameters, not
 // counting a variadic (rest) one.
 func FuncLength(f Value) float64 {
+	if cf, ok := f.(*CtorFunc); ok && cf != nil && cf.New != nil {
+		f = cf.New
+	}
 	t := reflect.TypeOf(f)
 	if t == nil || t.Kind() != reflect.Func {
 		return 0

@@ -55,14 +55,8 @@ func arrayViewOf[T any](src Value, vals []Value) (*Array[T], bool) {
 	if o == nil {
 		return nil, false
 	}
-	if vals == nil {
-		var ok bool
-		if vals, ok = asArrayValues(src); !ok {
-			return nil, false
-		}
-	}
 	for range 8 {
-		if o == nil || !sameElements(o, nil, vals) {
+		if o == nil || !sameElements(o, src, vals) {
 			return nil, false
 		}
 		if a, ok := o.(*Array[T]); ok && a != nil {
@@ -81,13 +75,9 @@ func viewRoot(a Value) Value {
 	if o == nil {
 		return a
 	}
-	vals, ok := asArrayValues(a)
-	if !ok {
-		return a
-	}
 	root := a
 	for range 8 {
-		if o == nil || !sameElements(o, nil, vals) {
+		if o == nil || !sameElements(o, a, nil) {
 			break
 		}
 		root = o
@@ -119,8 +109,36 @@ func viewOriginOf(view Value) Value {
 }
 
 // sameElements reports whether array a holds the elements of src (vals,
-// or read from src when nil).
+// or read from src when nil). Uses goArray directly when available to avoid
+// allocating temporary []Value slices.
 func sameElements(a, src Value, vals []Value) bool {
+	if ga, ok := a.(goArray); ok && !isNilPointer(a) {
+		ga.ensureDense()
+		na := int(ga.Length())
+		if vals != nil {
+			if na != len(vals) {
+				return false
+			}
+			for i := 0; i < na; i++ {
+				if !StrictEquals(ga.atValueInt(i), vals[i]) {
+					return false
+				}
+			}
+			return true
+		}
+		if gb, ok := src.(goArray); ok && !isNilPointer(src) {
+			gb.ensureDense()
+			if na != int(gb.Length()) {
+				return false
+			}
+			for i := 0; i < na; i++ {
+				if !StrictEquals(ga.atValueInt(i), gb.atValueInt(i)) {
+					return false
+				}
+			}
+			return true
+		}
+	}
 	if vals == nil {
 		var ok bool
 		if vals, ok = asArrayValues(src); !ok {

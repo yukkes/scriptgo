@@ -1342,16 +1342,20 @@ func (e *Emitter) thisFuncValue(n, d *ast.Node, name string) (expr, bool) {
 		}
 		callArgs = append(callArgs, e.coerce(expr{c: "rt.ArgAt(args, " + strconv.Itoa(i) + ")", t: Dyn}, t, p))
 	}
+	retT := ""
+	if sig := e.c.GetSignatureFromDeclaration(d); sig != nil {
+		retT = e.m.goType(e.c.GetReturnTypeOfSignature(sig))
+	}
 	call := name + "(" + strings.Join(callArgs, ", ") + ")"
 	body := call + "; return rt.Undefined"
-	if sig := e.c.GetSignatureFromDeclaration(d); sig != nil {
-		if rt := e.m.goType(e.c.GetReturnTypeOfSignature(sig)); rt != "" {
-			body = "return " + e.coerce(expr{c: call, t: rt}, Dyn, n)
-		}
+	if retT != "" {
+		body = "return " + e.coerce(expr{c: call, t: retT}, Dyn, n)
 	}
+	isPure := false
 	if self == "self" {
 		conv := e.coerce(expr{c: "this", t: Dyn}, thisT, params[0])
 		if _, _, ok := e.pureThisCtor(d); ok {
+			isPure = true
 			body = "if rt.IsNewTarget(this) { return xnew_" + name + "(" + strings.Join(callArgs[1:], ", ") + ") }; self := " + conv + "; " + body
 		} else {
 			// this has a Go type: new allocates it; a call converts this to it.
@@ -1370,6 +1374,47 @@ func (e *Emitter) thisFuncValue(n, d *ast.Node, name string) (expr, bool) {
 				}
 			}
 			body = "var self " + thisT + "; if rt.IsNewTarget(this) { self = " + e.coerce(expr{c: alloc, t: allocT}, thisT, params[0]) + "; " + construct + "; return self }; self = " + conv + "; " + body
+		}
+	}
+	// Cache top-level struct constructors as *rt.CtorFunc so Construct0..4 can
+	// dispatch directly to the typed allocator without boxing or []Value slices.
+	if self == "self" && retT == "" && strings.HasPrefix(thisT, "*") && e.plan.structOf(thisT) != nil &&
+		e.plan.nameOf(d) == name && !strings.Contains(name, ".") && len(d.TypeParameters()) == 0 &&
+		!ast.HasSyntacticModifier(d, ast.ModifierFlagsAsync) && !isGeneratorNode(d) {
+		_, isOpt := e.optParamFuncType(d)
+		canTypedNew := !isOpt
+		var newParamDecls, newArgNames []string
+		for i, p := range params[1:] {
+			pd := p.AsParameterDeclaration()
+			if pd.DotDotDotToken != nil || !ast.IsIdentifier(p.Name()) {
+				canTypedNew = false
+				break
+			}
+			pt := e.paramType(p)
+			an := "_a" + strconv.Itoa(i)
+			newParamDecls = append(newParamDecls, an+" "+pt)
+			newArgNames = append(newArgNames, an)
+		}
+		if canTypedNew {
+			callFn := "func(this rt.Value, args ...rt.Value) rt.Value { " + body + " }"
+			var newFn string
+			if isPure {
+				newFn = "xnew_" + name
+			} else {
+				newCall := name + "(" + strings.Join(append([]string{"self"}, newArgNames...), ", ") + ")"
+				newConstruct := "rt.KeyFresh(self); " + newCall + "; rt.KeyDone(self)"
+				if b := d.Body(); b != nil && ast.IsBlock(b) && len(b.AsBlock().Statements.Nodes) == 0 {
+					newConstruct = newCall
+				}
+				newFn = "func(" + strings.Join(newParamDecls, ", ") + ") " + thisT + " { self := &" + thisT[1:] + "{}; " + newConstruct + "; return self }"
+			}
+			for alias, pkg := range e.importAliases {
+				if usesQualifier(callFn, alias) || usesQualifier(newFn, alias) {
+					e.plan.typesImports[alias] = pkg
+				}
+			}
+			vName := e.plan.ctorFuncVar(name, callFn, newFn)
+			return expr{c: "rt.Value(" + vName + ")", t: Dyn}, true
 		}
 	}
 	return expr{c: "rt.Value(rt.ThisFunc(func(this rt.Value, args ...rt.Value) rt.Value { " + body + " }))", t: Dyn}, true

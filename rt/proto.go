@@ -1,6 +1,7 @@
 package rt
 
 import (
+	"reflect"
 	"sync"
 	"sync/atomic"
 )
@@ -11,6 +12,22 @@ import (
 // f.apply(obj, args), f.bind(obj) and obj.m(...) for an object holding it
 // pass obj as this; a plain call passes undefined.
 type ThisFunc func(this Value, args ...Value) Value
+
+// CtorFunc wraps a constructor function that uses `this` (CallFn) together with
+// its typed allocation-and-init function (New: func(A1, ...) *Struct).
+// Typed Construct0..4 sites dispatch directly to New without allocating a
+// variadic []Value slice or boxing arguments; dynamic calls, .call/.apply/.bind,
+// and typeof use CallFn.
+type CtorFunc struct {
+	CallFn ThisFunc
+	New    any
+}
+
+// Call implements Callable so *CtorFunc is treated as a JS function by typeof
+// and dynamic adapters.
+func (c *CtorFunc) Call(args ...Value) Value {
+	return c.CallFn(takeThis(), args...)
+}
 
 // Proto is C.prototype for a class whose methods the program takes from the
 // prototype: its members are the methods, each a ThisFunc. Members assigned
@@ -53,6 +70,9 @@ func (p *Proto) JSString() string { return "[object Object]" }
 func callThis(fn Value, this Value, args []Value) Value {
 	if f, ok := fn.(ThisFunc); ok {
 		return f(this, args...)
+	}
+	if cf, ok := fn.(*CtorFunc); ok && cf != nil {
+		return cf.CallFn(this, args...)
 	}
 	pendingThis = this
 	defer func() { pendingThis = nil }()
@@ -109,6 +129,9 @@ var constructObjPool = sync.Pool{
 // object as this, which new yields unless the function returns an object;
 // anything else (a class's constructor function) is called.
 func Construct(ctor Value, args ...Value) Value {
+	if cf, ok := ctor.(*CtorFunc); ok && cf != nil {
+		ctor = cf.CallFn
+	}
 	if tf, ok := ctor.(ThisFunc); ok {
 		obj := constructObjCache.Swap(nil)
 		if obj == nil {
@@ -127,7 +150,7 @@ func Construct(ctor Value, args ...Value) Value {
 			}
 		}()
 		if r := tf(obj, args...); isConstructResult(r) {
-			poolBack = obj.discarded && len(obj.keys) == 0 && obj.props == nil && len(obj.syms) == 0
+			poolBack = obj.discarded && len(obj.keys) == 0 && obj.props == nil && (obj.syms == nil || len(*obj.syms) == 0)
 			return r
 		}
 		return obj
@@ -153,4 +176,113 @@ func isConstructResult(v Value) bool {
 		return false
 	}
 	return !IsNullish(v)
+}
+
+func fromConstructResult[R any](v Value) R {
+	if r, ok := v.(R); ok {
+		return r
+	}
+	return fromConstructResultSlow[R](v)
+}
+
+//go:noinline
+func fromConstructResultSlow[R any](v Value) R {
+	var zero R
+	if _, isOrd := any(zero).(Ordered); isOrd {
+		if IsNullish(v) {
+			return zero
+		}
+		return structFromDynReflect(v, reflect.TypeFor[R]()).Interface().(R)
+	}
+	return fromCallResultSlow[R](v)
+}
+
+// Typed constructor helpers. When new ctor(args...) targets a dynamic value
+// holding a *CtorFunc (or a Go class constructor func), Construct0..4 dispatch
+// directly to the typed allocator without allocating a variadic []Value slice
+// or boxing arguments.
+
+func Construct0[R any](ctor Value) R {
+	if cf, ok := ctor.(*CtorFunc); ok && cf != nil {
+		if fn, ok := cf.New.(func() R); ok {
+			return fn()
+		}
+	}
+	if fn, ok := ctor.(func() R); ok && fn != nil {
+		return fn()
+	}
+	return constructFallback0[R](ctor)
+}
+
+//go:noinline
+func constructFallback0[R any](ctor Value) R {
+	return fromConstructResult[R](Construct(ctor))
+}
+
+func Construct1[A1, R any](ctor Value, a1 A1) R {
+	if cf, ok := ctor.(*CtorFunc); ok && cf != nil {
+		if fn, ok := cf.New.(func(A1) R); ok {
+			return fn(a1)
+		}
+	}
+	if fn, ok := ctor.(func(A1) R); ok && fn != nil {
+		return fn(a1)
+	}
+	return constructFallback1[A1, R](ctor, a1)
+}
+
+//go:noinline
+func constructFallback1[A1, R any](ctor Value, a1 A1) R {
+	return fromConstructResult[R](Construct(ctor, callArg(a1)))
+}
+
+func Construct2[A1, A2, R any](ctor Value, a1 A1, a2 A2) R {
+	if cf, ok := ctor.(*CtorFunc); ok && cf != nil {
+		if fn, ok := cf.New.(func(A1, A2) R); ok {
+			return fn(a1, a2)
+		}
+	}
+	if fn, ok := ctor.(func(A1, A2) R); ok && fn != nil {
+		return fn(a1, a2)
+	}
+	return constructFallback2[A1, A2, R](ctor, a1, a2)
+}
+
+//go:noinline
+func constructFallback2[A1, A2, R any](ctor Value, a1 A1, a2 A2) R {
+	return fromConstructResult[R](Construct(ctor, callArg(a1), callArg(a2)))
+}
+
+func Construct3[A1, A2, A3, R any](ctor Value, a1 A1, a2 A2, a3 A3) R {
+	if cf, ok := ctor.(*CtorFunc); ok && cf != nil {
+		if fn, ok := cf.New.(func(A1, A2, A3) R); ok {
+			return fn(a1, a2, a3)
+		}
+	}
+	if fn, ok := ctor.(func(A1, A2, A3) R); ok && fn != nil {
+		return fn(a1, a2, a3)
+	}
+	return constructFallback3[A1, A2, A3, R](ctor, a1, a2, a3)
+}
+
+//go:noinline
+func constructFallback3[A1, A2, A3, R any](ctor Value, a1 A1, a2 A2, a3 A3) R {
+	return fromConstructResult[R](Construct(ctor, callArg(a1), callArg(a2), callArg(a3)))
+}
+
+func Construct4[A1, A2, A3, A4, R any](ctor Value, a1 A1, a2 A2, a3 A3, a4 A4) R {
+	if cf, ok := ctor.(*CtorFunc); ok && cf != nil {
+		if fn, ok := cf.New.(func(A1, A2, A3, A4) R); ok {
+			return fn(a1, a2, a3, a4)
+		}
+	}
+	if fn, ok := ctor.(func(A1, A2, A3, A4) R); ok && fn != nil {
+		return fn(a1, a2, a3, a4)
+	}
+	return constructFallback4[A1, A2, A3, A4, R](ctor, a1, a2, a3, a4)
+}
+
+//go:noinline
+func constructFallback4[A1, A2, A3, A4, R any](ctor Value, a1 A1, a2 A2, a3 A3, a4 A4) R {
+	return fromConstructResult[R](Construct(ctor, callArg(a1), callArg(a2), callArg(a3), callArg(a4)))
 }
