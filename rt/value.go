@@ -41,15 +41,22 @@ func unwrapOpt(v Value) Value {
 // IsNullish reports whether v is undefined or null. A nil interface or nil
 // pointer counts as undefined.
 func IsNullish(v Value) bool {
-	switch x := v.(type) {
-	case nil, UndefinedType, NullType:
+	if (*ifaceHeader)(unsafe.Pointer(&v)).data == nil {
 		return true
-	case string, float64, bool:
+	}
+	switch x := v.(type) {
+	case UndefinedType, NullType:
+		return true
+	case string, float64, bool, *Object:
 		return false
-	case *Object:
-		return x == nil
+	case Opt[string]:
+		return !x.Ok
+	case Opt[float64]:
+		return !x.Ok
+	case Opt[bool]:
+		return !x.Ok
 	case Ordered, goArray, mapCoreProvider, setCoreProvider:
-		return (*ifaceHeader)(unsafe.Pointer(&v)).data == nil
+		return false
 	case optValuer:
 		return IsNullish(x.OptValue())
 	}
@@ -58,8 +65,11 @@ func IsNullish(v Value) bool {
 
 // Truthy is ToBoolean.
 func Truthy(v Value) bool {
+	if (*ifaceHeader)(unsafe.Pointer(&v)).data == nil {
+		return false
+	}
 	switch x := v.(type) {
-	case nil, UndefinedType, NullType:
+	case UndefinedType, NullType:
 		return false
 	case bool:
 		return x
@@ -68,9 +78,15 @@ func Truthy(v Value) bool {
 	case string:
 		return x != ""
 	case *Object:
-		return x != nil
+		return true
+	case Opt[string]:
+		return x.Ok && x.V != ""
+	case Opt[float64]:
+		return x.Ok && x.V != 0 && x.V == x.V
+	case Opt[bool]:
+		return x.Ok && x.V
 	case Ordered, goArray, mapCoreProvider, setCoreProvider:
-		return (*ifaceHeader)(unsafe.Pointer(&v)).data != nil
+		return true
 	case optValuer:
 		return Truthy(x.OptValue())
 	}
@@ -302,7 +318,23 @@ func StrEq(v Value, s string) bool {
 	if x, ok := v.(string); ok {
 		return x == s
 	}
-	return StrictEquals(v, s)
+	return strEqSlow(v, s)
+}
+
+//go:noinline
+func strEqSlow(v Value, s string) bool {
+	switch x := v.(type) {
+	case nil, UndefinedType, NullType, float64, bool, *Object:
+		return false
+	case Opt[string]:
+		return x.Ok && x.V == s
+	case Opt[float64], Opt[bool]:
+		return false
+	}
+	if o, ok := v.(optValuer); ok {
+		return StrEq(o.OptValue(), s)
+	}
+	return false
 }
 
 // BoolEq reports whether dynamic value v strictly equals b (===),
@@ -311,11 +343,104 @@ func BoolEq(v Value, b bool) bool {
 	if x, ok := v.(bool); ok {
 		return x == b
 	}
-	return StrictEquals(v, b)
+	return boolEqSlow(v, b)
+}
+
+//go:noinline
+func boolEqSlow(v Value, b bool) bool {
+	switch x := v.(type) {
+	case nil, UndefinedType, NullType, float64, string, *Object:
+		return false
+	case Opt[bool]:
+		return x.Ok && x.V == b
+	case Opt[float64], Opt[string]:
+		return false
+	}
+	if o, ok := v.(optValuer); ok {
+		return BoolEq(o.OptValue(), b)
+	}
+	return false
 }
 
 // StrictEquals is ===.
 func StrictEquals(a, b Value) bool {
+	switch x := a.(type) {
+	case float64:
+		if y, ok := b.(float64); ok {
+			return x == y
+		}
+		if o, ok := b.(Opt[float64]); ok {
+			return o.Ok && x == o.V
+		}
+		if o, ok := b.(optValuer); ok {
+			return StrictEquals(a, o.OptValue())
+		}
+		return false
+	case string:
+		return StrEq(b, x)
+	case bool:
+		return BoolEq(b, x)
+	case nil, UndefinedType:
+		return isUndefined(b)
+	case NullType:
+		if _, ok := b.(NullType); ok {
+			return true
+		}
+		if o, ok := b.(optValuer); ok {
+			_, ok := unwrapOpt(o.OptValue()).(NullType)
+			return ok
+		}
+		return false
+	case *Object:
+		if x == nil {
+			return isUndefined(b)
+		}
+		if y, ok := b.(*Object); ok {
+			return x == y
+		}
+	case Opt[float64]:
+		if !x.Ok {
+			return isUndefined(b)
+		}
+		if y, ok := b.(float64); ok {
+			return x.V == y
+		}
+		if y, ok := b.(Opt[float64]); ok {
+			return y.Ok && x.V == y.V
+		}
+		if o, ok := b.(optValuer); ok {
+			return StrictEquals(x.V, o.OptValue())
+		}
+		return false
+	case Opt[string]:
+		if !x.Ok {
+			return isUndefined(b)
+		}
+		return StrEq(b, x.V)
+	case Opt[bool]:
+		if !x.Ok {
+			return isUndefined(b)
+		}
+		return BoolEq(b, x.V)
+	}
+	return strictEqualsSlow(a, b)
+}
+
+func strictEqualsSlow(a, b Value) bool {
+	ha := *(*ifaceHeader)(unsafe.Pointer(&a))
+	hb := *(*ifaceHeader)(unsafe.Pointer(&b))
+	if ha.tab == hb.tab {
+		if ha.data == nil {
+			return hb.data == nil
+		}
+		if ha.data == hb.data {
+			if _, ok := a.(optValuer); !ok {
+				return true
+			}
+		} else if _, ok := a.(Ordered); ok {
+			return false
+		}
+	}
 	a, b = unwrapOpt(a), unwrapOpt(b)
 	switch x := a.(type) {
 	case float64:
@@ -404,15 +529,22 @@ func LooseEquals(a, b Value) bool {
 }
 
 func isUndefined(v Value) bool {
-	switch x := v.(type) {
-	case nil, UndefinedType:
+	if (*ifaceHeader)(unsafe.Pointer(&v)).data == nil {
 		return true
-	case NullType, string, float64, bool:
+	}
+	switch x := v.(type) {
+	case UndefinedType:
+		return true
+	case NullType, string, float64, bool, *Object:
 		return false
-	case *Object:
-		return x == nil
+	case Opt[string]:
+		return !x.Ok
+	case Opt[float64]:
+		return !x.Ok
+	case Opt[bool]:
+		return !x.Ok
 	case Ordered, goArray, mapCoreProvider, setCoreProvider:
-		return (*ifaceHeader)(unsafe.Pointer(&v)).data == nil
+		return false
 	case optValuer:
 		return isUndefined(x.OptValue())
 	}

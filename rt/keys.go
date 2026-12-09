@@ -219,6 +219,32 @@ func (f *FieldOrder) internKeys(names []string, complete bool) *Keys {
 	return f.internKeysUnordered(names, complete)
 }
 
+func (f *FieldOrder) internKeysByIdx(idxs []int16) *Keys {
+	if len(idxs) > keyTrieMaxDepth {
+		names := make([]string, len(idxs))
+		for i, idx := range idxs {
+			names[i] = f.names[idx]
+		}
+		return &Keys{names: names, complete: true}
+	}
+	cur := &f.trieRoot
+	for _, idx := range idxs {
+		if cur.decl != f {
+			names := make([]string, len(idxs))
+			for i, di := range idxs {
+				names[i] = f.names[di]
+			}
+			return &Keys{names: names, complete: true}
+		}
+		if next := cur.stepIdx(int(idx)); next != nil {
+			cur = next
+		} else {
+			cur = f.addEdge(cur, f.names[idx])
+		}
+	}
+	return cur
+}
+
 func (f *FieldOrder) internKeysUnordered(names []string, complete bool) *Keys {
 	if !complete || len(names) > keyTrieMaxDepth {
 		return &Keys{names: append([]string(nil), names...), complete: complete}
@@ -406,22 +432,13 @@ func keyTouchWithKeys(keys **Keys, decl *FieldOrder, s Ordered, k *Keys, name st
 func keyTouchNilAt(keys **Keys, decl *FieldOrder, s Ordered, idx int) {
 	pt, base := decl.fastPres(s)
 	if pt == nil {
-		decl.init()
-		if _, isIns := s.(Inspectable); !isIns {
-			rv := reflect.ValueOf(s)
-			if rv.IsValid() && rv.Kind() == reflect.Pointer && !rv.IsNil() {
-				tab := (*ifaceHeader)(unsafe.Pointer(&s)).tab
-				pt = presenceTable(decl, rv.Elem().Type(), tab)
-				base = rv.UnsafePointer()
-			}
-		}
+		pt, base = initPres(decl, s)
 	}
 	if pt != nil {
 		if pt.present(base, s, decl, idx) {
 			runtime.KeepAlive(s)
 			return
 		}
-		n := len(decl.names)
 		firstAfter := -1
 		if idx < decl.lastReqIdx {
 			// A required declared field exists after idx, so this assignment
@@ -435,22 +452,57 @@ func keyTouchNilAt(keys **Keys, decl *FieldOrder, s Ordered, idx int) {
 			runtime.KeepAlive(s)
 			return
 		}
-		var buf [64]string
-		ks := pt.appendPresent(buf[:0], base, s, decl, 0, idx)
-		if firstAfter >= 0 {
-			ks = pt.appendPresent(ks, base, s, decl, firstAfter, n)
-		}
-		runtime.KeepAlive(s)
-		if rest != nil {
-			for _, rk := range rest.keys {
-				if rest.Get(rk) != Undefined {
-					ks = append(ks, rk)
-				}
-			}
-		}
-		*keys = decl.internKeysUnordered(append(ks, decl.names[idx]), true)
+		keyTouchNilBuild(keys, decl, s, pt, base, rest, idx, firstAfter)
 		return
 	}
+	keyTouchNilFallback(keys, decl, s, idx)
+}
+
+//go:noinline
+func initPres(decl *FieldOrder, s Ordered) (*presTable, unsafe.Pointer) {
+	decl.init()
+	if _, isIns := s.(Inspectable); !isIns {
+		rv := reflect.ValueOf(s)
+		if rv.IsValid() && rv.Kind() == reflect.Pointer && !rv.IsNil() {
+			tab := (*ifaceHeader)(unsafe.Pointer(&s)).tab
+			return presenceTable(decl, rv.Elem().Type(), tab), rv.UnsafePointer()
+		}
+	}
+	return nil, nil
+}
+
+//go:noinline
+func keyTouchNilBuild(keys **Keys, decl *FieldOrder, s Ordered, pt *presTable, base unsafe.Pointer, rest *Object, idx, firstAfter int) {
+	n := len(decl.names)
+	if rest == nil && n <= 32768 {
+		var idxBuf [64]int16
+		idxs := pt.appendPresentIdxs(idxBuf[:0], base, s, decl, 0, idx)
+		if firstAfter >= 0 {
+			idxs = pt.appendPresentIdxs(idxs, base, s, decl, firstAfter, n)
+		}
+		runtime.KeepAlive(s)
+		idxs = append(idxs, int16(idx))
+		*keys = decl.internKeysByIdx(idxs)
+		return
+	}
+	var buf [64]string
+	ks := pt.appendPresent(buf[:0], base, s, decl, 0, idx)
+	if firstAfter >= 0 {
+		ks = pt.appendPresent(ks, base, s, decl, firstAfter, n)
+	}
+	runtime.KeepAlive(s)
+	if rest != nil {
+		for _, rk := range rest.keys {
+			if rest.Get(rk) != Undefined {
+				ks = append(ks, rk)
+			}
+		}
+	}
+	*keys = decl.internKeysUnordered(append(ks, decl.names[idx]), true)
+}
+
+//go:noinline
+func keyTouchNilFallback(keys **Keys, decl *FieldOrder, s Ordered, idx int) {
 	name := decl.names[idx]
 	var buf [64]string
 	present := presentNamesInto(s, buf[:0])
@@ -613,6 +665,10 @@ func KeyDelete(s Ordered, name string) {
 	if k.fresh {
 		// Mutate in place while under construction so fresh stays true and
 		// the pooled Keys stays owned by s until KeyDone.
+		decl.init()
+		if idx, ok := decl.index[name]; ok && idx < 256 {
+			k.presentMask[idx>>6] &^= 1 << (uint(idx) & 63)
+		}
 		out := k.names[:0]
 		for _, n := range k.names {
 			if n != name {
@@ -823,6 +879,8 @@ func InspectOf(v Value) (string, []string, []Value) {
 	return "", ks, vs
 }
 
+var freshKeyCache atomic.Pointer[Keys]
+
 var freshKeyPool = sync.Pool{
 	New: func() any { return &Keys{names: make([]string, 0, 8), freshIdxs: make([]int16, 0, 16)} },
 }
@@ -832,13 +890,13 @@ var freshKeyPool = sync.Pool{
 // constructor assigns them, until KeyDone.
 func KeyFresh(s Ordered) {
 	keys, _ := s.XKeys()
-	k := freshKeyPool.Get().(*Keys)
-	k.names = k.names[:0]
-	k.freshIdxs = k.freshIdxs[:0]
+	k := freshKeyCache.Swap(nil)
+	if k == nil {
+		k = freshKeyPool.Get().(*Keys)
+	}
 	k.fresh = true
 	k.inOrder = true
 	k.lastIdx = -1
-	k.presentMask = [4]uint64{}
 	*keys = k
 }
 
@@ -857,7 +915,10 @@ func KeyDone(s Ordered) {
 			k.names = k.names[:0]
 		}
 		k.freshIdxs = k.freshIdxs[:0]
+		k.presentMask = [4]uint64{}
 		k.fresh = false
-		freshKeyPool.Put(k)
+		if !freshKeyCache.CompareAndSwap(nil, k) {
+			freshKeyPool.Put(k)
+		}
 	}
 }
