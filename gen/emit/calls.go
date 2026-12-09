@@ -2077,6 +2077,9 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 		}
 	}
 	if !ast.IsIdentifier(ne.Expression) {
+		if x, ok := e.directThisCtor(ne.Expression, args); ok {
+			return x
+		}
 		ctor := e.expr(ne.Expression)
 		if ctor.t == Dyn {
 			return expr{c: "rt.Construct(" + ctor.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
@@ -2393,6 +2396,9 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 	clsSym := e.c.GetSymbolAtLocation(ne.Expression)
 	cls := e.plan.className(clsSym)
 	if cls == "" {
+		if x, ok := e.directThisCtor(ne.Expression, args); ok {
+			return x
+		}
 		ctor := e.expr(ne.Expression)
 		if ctor.t == Dyn {
 			return expr{c: "rt.Construct(" + ctor.c + commaList(e.variadicArgs(args, Dyn, n)) + ")", t: Dyn}
@@ -2409,6 +2415,81 @@ func (e *Emitter) newExpression(n *ast.Node) expr {
 		return expr{c: "New" + cls + typeArgs + "()", t: t}
 	}
 	return expr{c: "New" + cls + typeArgs + "(" + e.arguments(args, sig, n) + ")", t: t}
+}
+
+// directThisCtor compiles `new Foo(args...)` directly when Foo is a top-level
+// void `function Foo(this: Struct, ...)` constructor, avoiding an rt.ThisFunc
+// closure allocation and rt.Construct/rt.AsStruct round-trip on every call.
+func (e *Emitter) directThisCtor(callee *ast.Node, args []*ast.Node) (expr, bool) {
+	for ast.IsParenthesizedExpression(callee) || ast.IsAsExpression(callee) || ast.IsTypeAssertion(callee) || ast.IsNonNullExpression(callee) || ast.IsSatisfiesExpression(callee) {
+		callee = callee.Expression()
+	}
+	if !ast.IsIdentifier(callee) {
+		return expr{}, false
+	}
+	s := e.c.GetSymbolAtLocation(callee)
+	d := e.plan.declarationOf(s)
+	if d == nil || !ast.IsFunctionDeclaration(d) {
+		return expr{}, false
+	}
+	d = e.implOrDecl(d)
+	if d.Body() == nil || len(d.TypeParameters()) > 0 {
+		return expr{}, false
+	}
+	if _, isOpt := e.optParamFuncType(d); isOpt {
+		return expr{}, false
+	}
+	name := e.plan.nameOf(d)
+	if name == "" {
+		return expr{}, false
+	}
+	params := d.Parameters()
+	if len(params) == 0 || !ast.IsIdentifier(params[0].Name()) || params[0].Name().Text() != "this" {
+		return expr{}, false
+	}
+	thisT := e.paramType(params[0])
+	if !strings.HasPrefix(thisT, "*") || e.plan.structOf(thisT) == nil {
+		return expr{}, false
+	}
+	if sig := e.c.GetSignatureFromDeclaration(d); sig != nil {
+		if e.m.goType(e.c.GetReturnTypeOfSignature(sig)) != "" {
+			return expr{}, false
+		}
+	}
+	if len(args) > len(params)-1 {
+		return expr{}, false
+	}
+	for _, a := range args {
+		if ast.IsSpreadElement(a) {
+			return expr{}, false
+		}
+	}
+	for i, p := range params[1:] {
+		pd := p.AsParameterDeclaration()
+		if pd.DotDotDotToken != nil || (i >= len(args) && pd.Initializer != nil) {
+			return expr{}, false
+		}
+	}
+	selfVar := e.fresh("self")
+	callArgs := make([]string, 0, len(params))
+	callArgs = append(callArgs, selfVar)
+	for i, p := range params[1:] {
+		t := e.paramType(p)
+		if i < len(args) {
+			callArgs = append(callArgs, e.coerce(e.expr(args[i]), t, args[i]))
+		} else {
+			callArgs = append(callArgs, zeroOf(t))
+		}
+	}
+	call := name + "(" + strings.Join(callArgs, ", ") + ")"
+	construct := call
+	if b := d.Body(); b == nil || !ast.IsBlock(b) || len(b.AsBlock().Statements.Nodes) > 0 {
+		construct = "rt.KeyFresh(" + selfVar + "); " + call + "; rt.KeyDone(" + selfVar + ")"
+	}
+	return expr{
+		c: "func() " + thisT + " { " + selfVar + " := &" + thisT[1:] + "{}; " + construct + "; return " + selfVar + " }()",
+		t: thisT,
+	}, true
 }
 
 func (e *Emitter) varOverrideArguments(args []*ast.Node, sig *checker.Signature, baseCount int, n *ast.Node) string {

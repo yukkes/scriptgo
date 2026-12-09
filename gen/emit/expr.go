@@ -1350,9 +1350,11 @@ func (e *Emitter) thisFuncValue(n, d *ast.Node, name string) (expr, bool) {
 	if self == "self" {
 		// this has a Go type: new allocates it; a call converts this to it.
 		alloc := "rt.NewObject()"
+		allocT := "*rt.Object"
 		construct := call
 		if strings.HasPrefix(thisT, "*") && e.plan.structOf(thisT) != nil {
 			alloc = "&" + thisT[1:] + "{}"
+			allocT = thisT
 			// An empty constructor body assigns no properties; otherwise track
 			// insertion order during construction without defer overhead.
 			if b := d.Body(); b != nil && ast.IsBlock(b) && len(b.AsBlock().Statements.Nodes) == 0 {
@@ -1362,7 +1364,7 @@ func (e *Emitter) thisFuncValue(n, d *ast.Node, name string) (expr, bool) {
 			}
 		}
 		conv := e.coerce(expr{c: "this", t: Dyn}, thisT, params[0])
-		body = "var self " + thisT + "; if rt.IsNewTarget(this) { self = " + e.coerce(expr{c: alloc, t: strings.TrimPrefix(alloc, "&")}, thisT, params[0]) + "; " + construct + "; return self }; self = " + conv + "; " + body
+		body = "var self " + thisT + "; if rt.IsNewTarget(this) { self = " + e.coerce(expr{c: alloc, t: allocT}, thisT, params[0]) + "; " + construct + "; return self }; self = " + conv + "; " + body
 	}
 	return expr{c: "rt.Value(rt.ThisFunc(func(this rt.Value, args ...rt.Value) rt.Value { " + body + " }))", t: Dyn}, true
 }

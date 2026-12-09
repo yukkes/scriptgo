@@ -180,6 +180,8 @@ func (a *Array[T]) setSparse(n int, v T) {
 }
 
 // sparseAt is a[n] for n past the dense prefix.
+//
+//go:noinline
 func (a *Array[T]) sparseAt(n int) (T, bool) {
 	var zero T
 	if a.sparse == nil {
@@ -246,51 +248,50 @@ func (a *Array[T]) SetLength(n float64) {
 // generator only allows where T has a nullish zero value.
 func (a *Array[T]) At(i float64) T {
 	n := int(i)
-	if float64(n) != i || n < 0 {
-		var zero T
-		return zero
+	if uint(n) < uint(len(a.Items)) && float64(n) == i {
+		return a.Items[n]
 	}
-	if n >= len(a.Items) {
-		v, _ := a.sparseAt(n)
+	var zero T
+	if a.sparse != nil && n >= 0 && float64(n) == i {
+		v, _ := a.sparse.m[n].(T)
 		return v
 	}
-	return a.Items[n]
+	return zero
 }
 
 // AtValue reads a[i] as a dynamic Value, returning Undefined out of range or on a hole.
 func (a *Array[T]) AtValue(i float64) Value {
 	n := int(i)
-	if float64(n) != i || n < 0 {
-		return Undefined
+	if uint(n) < uint(len(a.Items)) && float64(n) == i {
+		if a.holes != nil && a.holes.has(n) {
+			return Undefined
+		}
+		return a.Items[n]
 	}
-	if n >= len(a.Items) {
-		if v, ok := a.sparseAt(n); ok {
+	if a.sparse != nil && n >= 0 && float64(n) == i {
+		if v, ok := a.sparse.m[n]; ok {
 			return v
 		}
-		return Undefined
 	}
-	if a.holes != nil && a.holes.has(n) {
-		return Undefined
-	}
-	return a.Items[n]
+	return Undefined
 }
 
 // AtOpt reads a[i] as T | undefined: undefined (None) out of range or on a hole.
 func (a *Array[T]) AtOpt(i float64) Opt[T] {
 	n := int(i)
-	if float64(n) != i || n < 0 {
-		return Opt[T]{}
-	}
-	if n >= len(a.Items) {
-		if v, ok := a.sparseAt(n); ok {
-			return Some(v)
+	if uint(n) < uint(len(a.Items)) && float64(n) == i {
+		if a.holes != nil && a.holes.has(n) {
+			return Opt[T]{}
 		}
-		return Opt[T]{}
+		return Opt[T]{V: a.Items[n], Ok: true}
 	}
-	if a.holes != nil && a.holes.has(n) {
-		return Opt[T]{}
+	if a.sparse != nil && n >= 0 && float64(n) == i {
+		if v, ok := a.sparse.m[n]; ok {
+			tv, _ := v.(T)
+			return Opt[T]{V: tv, Ok: true}
+		}
 	}
-	return Some(a.Items[n])
+	return Opt[T]{}
 }
 
 // Set writes a[i], growing the array as JavaScript does.

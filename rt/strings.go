@@ -24,6 +24,14 @@ func isASCII(s string) bool {
 }
 
 func scanASCII(s string) bool {
+	for len(s) >= 8 {
+		w := uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+			uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+		if w&0x8080808080808080 != 0 {
+			return false
+		}
+		s = s[8:]
+	}
 	for i := 0; i < len(s); i++ {
 		if s[i] >= utf8.RuneSelf {
 			return false
@@ -35,7 +43,7 @@ func scanASCII(s string) bool {
 // Loops like `for (i < s.length) s.charCodeAt(i)` would rescan a string on
 // every call; a long string's ASCII-ness and UTF-16 units are cached, keyed
 // by its data pointer and length (Go strings are immutable).
-const strCacheMin = 64
+const strCacheMin = 256
 
 type strInfo struct {
 	p     *byte

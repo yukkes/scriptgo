@@ -1,6 +1,10 @@
 package rt
 
-import "testing"
+import (
+	"math"
+	"strings"
+	"testing"
+)
 
 func TestStrEqAndBoolEq(t *testing.T) {
 	if !StrEq("q", "q") {
@@ -193,5 +197,119 @@ func TestAdaptFuncCacheAndCallFunc(t *testing.T) {
 	// CallFunc fallback (signature mismatch) still returns right result.
 	if got := CallFunc2[Value, Value, float64](fn, 2, nd, 4.0); got != 11 {
 		t.Fatalf("CallFunc2 fallback = %v, want 11", got)
+	}
+}
+
+type testOrdStruct struct {
+	A      float64
+	B      Opt[float64]
+	C      *Object
+	X_keys *Keys
+}
+
+var testOrdOrder = &FieldOrder{Names: "a\x00b\x00c", Opts: "011"}
+
+func (s *testOrdStruct) XKeys() (**Keys, *FieldOrder) { return &s.X_keys, testOrdOrder }
+
+func TestStrictEqualsAndTruthyHotPaths(t *testing.T) {
+	nan := math.NaN()
+	if StrictEquals(nan, nan) {
+		t.Fatal("NaN === NaN must be false")
+	}
+	optNaN := Value(Opt[Value]{V: nan, Ok: true})
+	if StrictEquals(optNaN, optNaN) {
+		t.Fatal("Opt[Value](NaN) === Opt[Value](NaN) must be false")
+	}
+	if StrictEquals(Some(nan), Some(nan)) {
+		t.Fatal("Opt[float64](NaN) === Opt[float64](NaN) must be false")
+	}
+	if !StrictEquals(Some(3.0), 3.0) || !StrictEquals(3.0, Some(3.0)) {
+		t.Fatal("Opt[float64](3) === 3 must be true")
+	}
+	if !StrictEquals(Opt[float64]{}, Undefined) || !StrictEquals(Undefined, Opt[string]{}) {
+		t.Fatal("empty Opt === Undefined must be true")
+	}
+	var nilOrd1, nilOrd2 *testOrdStruct
+	var nilObj *Object
+	if !StrictEquals(nilOrd1, nilOrd2) || !StrictEquals(nilOrd1, Undefined) || !StrictEquals(nilOrd1, nilObj) {
+		t.Fatal("typed-nil pointers must strictly equal undefined")
+	}
+	s1 := &testOrdStruct{A: 1}
+	s2 := &testOrdStruct{A: 1}
+	if !StrictEquals(s1, s1) || StrictEquals(s1, s2) || StrictEquals(s1, nilOrd1) || StrictEquals(nilOrd1, s1) {
+		t.Fatal("Ordered struct pointer identity failed")
+	}
+	if !Truthy(s1) || Truthy(nilOrd1) || Truthy(Opt[string]{}) || Truthy(Some("")) || !Truthy(Some("x")) {
+		t.Fatal("Truthy fast path failed")
+	}
+	if Truthy(Some(0.0)) || Truthy(Some(nan)) || !Truthy(Some(1.0)) || Truthy(Some(false)) || !Truthy(Some(true)) {
+		t.Fatal("Truthy Opt primitive failed")
+	}
+	// StrEq miss must not allocate.
+	allocs := testing.AllocsPerRun(50, func() {
+		if StrEq(Undefined, "hello") || StrEq(s1, "hello") || BoolEq(s1, true) {
+			t.Fatal("unexpected match")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs for StrEq/BoolEq miss, got %v", allocs)
+	}
+}
+
+func TestScanASCIISWAR(t *testing.T) {
+	for n := 0; n <= 32; n++ {
+		s := strings.Repeat("a", n)
+		if !scanASCII(s) {
+			t.Fatalf("scanASCII(%d ASCII bytes) = false", n)
+		}
+		for pos := 0; pos < n; pos++ {
+			b := []byte(s)
+			b[pos] = 0x80
+			if scanASCII(string(b)) {
+				t.Fatalf("scanASCII(len=%d, non-ASCII at %d) = true", n, pos)
+			}
+		}
+	}
+}
+
+func TestKeyFreshAndOutOfOrderIdx(t *testing.T) {
+	s := &testOrdStruct{}
+	KeyFresh(s)
+	KeyTouchAt(s, 0)
+	s.A = 1
+	KeyTouchAt(s, 2)
+	s.C = NewObject()
+	KeyDelete(s, "c")
+	s.C = nil
+	KeyTouchAt(s, 1)
+	s.B = Some(2.0)
+	KeyTouchAt(s, 2)
+	s.C = NewObject()
+	KeyDone(s)
+
+	got := presentNamesInto(s, nil)
+	want := []string{"a", "b", "c"}
+	if len(got) != len(want) {
+		t.Fatalf("got keys %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got keys %v, want %v", got, want)
+		}
+	}
+
+	// Out-of-order assignment on nil X_keys exercises keyTouchNilBuild + internKeysByIdx.
+	s2 := &testOrdStruct{A: 1, C: NewObject()}
+	KeyTouchAt(s2, 1)
+	s2.B = Some(5.0)
+	got2 := presentNamesInto(s2, nil)
+	want2 := []string{"a", "c", "b"}
+	if len(got2) != len(want2) {
+		t.Fatalf("got2 keys %v, want %v", got2, want2)
+	}
+	for i := range want2 {
+		if got2[i] != want2[i] {
+			t.Fatalf("got2 keys %v, want %v", got2, want2)
+		}
 	}
 }
