@@ -15,6 +15,7 @@ type goArray interface {
 	isGoArray()
 	ensureDense() // Array[T].Items (arrayItemsField) is read directly below: a sparse array goes dense first
 	arrayBasePtr() *arrayBase
+	Length() float64
 }
 
 var arrayMethods = map[string]bool{

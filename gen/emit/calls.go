@@ -1607,6 +1607,8 @@ func (e *Emitter) arguments(args []*ast.Node, sig *checker.Signature, n *ast.Nod
 		t := e.m.goType(e.c.GetTypeOfSymbol(param))
 		if e.isReadonlyArrayParam(decl) {
 			t = ReadonlyArrayType
+		} else if e.isDynRecordParam(decl) {
+			t = Dyn
 		} else if it, ok := inst[i]; ok {
 			t = it
 		} else if gt, ok := e.goGenericParamFixed(decl); ok && pd.DotDotDotToken == nil {
@@ -2480,6 +2482,12 @@ func (e *Emitter) directThisCtor(callee *ast.Node, args []*ast.Node) (expr, bool
 		} else {
 			callArgs = append(callArgs, zeroOf(t))
 		}
+	}
+	if _, _, ok := e.pureThisCtor(d); ok {
+		return expr{
+			c: "xnew_" + name + "(" + strings.Join(callArgs[1:], ", ") + ")",
+			t: thisT,
+		}, true
 	}
 	call := name + "(" + strings.Join(callArgs, ", ") + ")"
 	construct := call

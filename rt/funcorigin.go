@@ -8,6 +8,30 @@ import (
 )
 
 var haveFuncOrigins atomic.Bool
+var funcOriginBits [16]atomic.Uint64 // 1024-bit Bloom filter over funcIdentity(fn)
+
+func funcOriginBit(p uintptr) (uint, uint64) {
+	h := (p >> 4) ^ (p >> 14)
+	return uint((h >> 6) & 15), uint64(1) << uint(h&63)
+}
+
+func hasFuncOrigin(v Value) bool {
+	if !haveFuncOrigins.Load() {
+		return false
+	}
+	p := funcIdentity(v)
+	if p == 0 {
+		return false
+	}
+	w, bit := funcOriginBit(p)
+	if funcOriginBits[w].Load()&bit == 0 {
+		return false
+	}
+	funcOrigins.Lock()
+	e, ok := funcOrigins.m[p]
+	funcOrigins.Unlock()
+	return ok && uintptr(unsafe.Pointer(e.fn.Value())) == p
+}
 
 // A callable object (a test spy, vi.fn()) converted to a Go func type, to sit
 // in a typed field or parameter, is still that object in JavaScript:
@@ -42,6 +66,8 @@ func noteFuncOrigin(fn any, origin Value) {
 			}
 		}
 	}
+	w, bit := funcOriginBit(p)
+	funcOriginBits[w].Or(bit)
 	haveFuncOrigins.Store(true)
 	funcOrigins.m[p] = funcOrigin{weak.Make((*uintptr)(unsafe.Pointer(p))), origin}
 }
@@ -52,6 +78,13 @@ func FuncOrigin(v Value) Value {
 		return v
 	}
 	p := funcIdentity(v)
+	if p == 0 {
+		return v
+	}
+	w, bit := funcOriginBit(p)
+	if funcOriginBits[w].Load()&bit == 0 {
+		return v
+	}
 	funcOrigins.Lock()
 	e, ok := funcOrigins.m[p]
 	funcOrigins.Unlock()
@@ -84,6 +117,10 @@ func NarrowedOrigin(fn Value) (Value, bool) {
 	}
 	p := funcIdentity(fn)
 	if p == 0 {
+		return nil, false
+	}
+	w, bit := funcOriginBit(p)
+	if funcOriginBits[w].Load()&bit == 0 {
 		return nil, false
 	}
 	funcOrigins.Lock()

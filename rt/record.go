@@ -124,6 +124,10 @@ func (*Record[V]) viewObject(o *Object) Value {
 // viewAny is a Record[Value] viewing any non-primitive JS object (array,
 // struct, etc.) without copying its properties (nil for other element types V).
 func (*Record[V]) viewAny(v Value) Value {
+	var probe any = (*Record[V])(nil)
+	if _, ok := probe.(*Record[Value]); !ok {
+		return nil
+	}
 	switch v.(type) {
 	case float64, string, bool:
 		return nil
@@ -135,11 +139,7 @@ func (*Record[V]) viewAny(v Value) Value {
 	} else if !fromArr {
 		src = v
 	}
-	var r any = &Record[Value]{recordCore: recordCore{view: v, fromArray: fromArr, src: src}}
-	if t, ok := r.(*Record[V]); ok {
-		return t
-	}
-	return nil
+	return &Record[Value]{recordCore: recordCore{view: v, fromArray: fromArr, src: src}}
 }
 
 // hasOwnPropView reports whether v has own property name without considering

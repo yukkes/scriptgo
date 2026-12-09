@@ -115,8 +115,11 @@ type Emitter struct {
 	missingLocals map[*ast.Node]bool
 	typeofLocals  map[*ast.Node]bool
 	// rawMissing: an identifier is read as the raw value (undefined test).
-	rawMissing  bool
-	Unsupported []Unsupported
+	rawMissing bool
+	// skipKeyTouch suppresses rt.KeyTouchAt while emitting a pure in-order
+	// constructor's xnew_<name> companion body.
+	skipKeyTouch bool
+	Unsupported  []Unsupported
 	TypedExprs  int
 	DynExprs    int
 
@@ -934,6 +937,9 @@ func (e *Emitter) paramType(p *ast.Node) string {
 	if e.isReadonlyArrayParam(p) {
 		return ReadonlyArrayType
 	}
+	if e.isDynRecordParam(p) {
+		return Dyn
+	}
 	if t := e.goTypeOf(p.Name()); t != "" {
 		return t
 	}
@@ -1226,6 +1232,219 @@ func (e *Emitter) computeReadonlyArrayParam(p *ast.Node) bool {
 	return ok && used
 }
 
+// isDynRecordParam reports whether parameter p of a function declaration
+// (typed as *rt.Record[rt.Value]) is only used with dynamic object operations
+// (Object.hasOwn, *.prototype.*.call(p, ...), Object.keys/values/entries, `in`,
+// `for..in`, nullish/truthiness checks). Taking rt.Value avoids RecordFromDyn
+// and struct/record conversions at call sites while preserving exact semantics.
+func (e *Emitter) isDynRecordParam(p *ast.Node) bool {
+	if p == nil || !ast.IsParameterDeclaration(p) || !ast.IsIdentifier(p.Name()) {
+		return false
+	}
+	if v, ok := e.plan.dynRecordParam[p]; ok {
+		return v
+	}
+	e.plan.dynRecordParam[p] = false
+	res := e.computeDynRecordParam(p)
+	e.plan.dynRecordParam[p] = res
+	return res
+}
+
+func (e *Emitter) hasDynRecordParam(fn *ast.Node) bool {
+	if fn == nil || !ast.IsFunctionDeclaration(fn) || fn.Body() == nil {
+		return false
+	}
+	for _, p := range fn.Parameters() {
+		if e.isDynRecordParam(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Emitter) computeDynRecordParam(p *ast.Node) bool {
+	if e.plan.Exported {
+		return false
+	}
+	pd := p.AsParameterDeclaration()
+	if pd.DotDotDotToken != nil || pd.Initializer != nil {
+		return false
+	}
+	if _, ov := e.paramTypeOverride[p]; ov {
+		return false
+	}
+	fn := p.Parent
+	if fn == nil || !ast.IsFunctionDeclaration(fn) || fn.Body() == nil || fn.Name() == nil {
+		return false
+	}
+	sf := ast.GetSourceFileOfNode(fn)
+	if sf == nil || sf.IsDeclarationFile {
+		return false
+	}
+	if fnSym := e.c.GetSymbolAtLocation(fn.Name()); fnSym == nil || len(fnSym.Declarations) > 1 || e.plan.isFnUsedAsValue(fnSym) {
+		return false
+	}
+	if len(fn.TypeParameters()) > 0 && e.keepsGoGenerics(fn) {
+		return false
+	}
+	savedErase := e.m.eraseTypeParams
+	if len(fn.TypeParameters()) > 0 {
+		e.m.eraseTypeParams = true
+	}
+	baseT := e.goTypeOf(p.Name())
+	e.m.eraseTypeParams = savedErase
+	if baseT != "*rt.Record[rt.Value]" {
+		return false
+	}
+	pSym := e.c.GetSymbolAtLocation(p.Name())
+	if pSym == nil {
+		return false
+	}
+
+	inBoolContext := func(node *ast.Node) bool {
+		for node != nil && node.Parent != nil {
+			par := node.Parent
+			switch {
+			case ast.IsParenthesizedExpression(par) || par.Kind == ast.KindNonNullExpression:
+				node = par
+				continue
+			case ast.IsPrefixUnaryExpression(par) && par.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken:
+				return true
+			case ast.IsIfStatement(par) && par.AsIfStatement().Expression == node:
+				return true
+			case ast.IsConditionalExpression(par) && par.AsConditionalExpression().Condition == node:
+				return true
+			case (par.Kind == ast.KindWhileStatement || par.Kind == ast.KindDoStatement) && par.Expression() == node:
+				return true
+			case ast.IsForStatement(par) && par.AsForStatement().Condition == node:
+				return true
+			case ast.IsBinaryExpression(par):
+				op := par.AsBinaryExpression().OperatorToken.Kind
+				if op == ast.KindAmpersandAmpersandToken || op == ast.KindBarBarToken {
+					node = par
+					continue
+				}
+				return false
+			default:
+				return false
+			}
+		}
+		return false
+	}
+
+	isNullishLit := func(x *ast.Node) bool {
+		x = ast.SkipParentheses(x)
+		return x.Kind == ast.KindNullKeyword || (ast.IsIdentifier(x) && x.Text() == "undefined")
+	}
+
+	ok := true
+	used := false
+	var walk func(x *ast.Node) bool
+	walk = func(x *ast.Node) bool {
+		if !ok {
+			return true
+		}
+		if ast.IsIdentifier(x) {
+			par := x.Parent
+			if par != nil {
+				if ast.IsPropertyAccessExpression(par) && par.Name() == x {
+					return false
+				}
+				if ast.IsPropertyAssignment(par) && par.Name() == x {
+					return false
+				}
+				if ast.IsBindingElement(par) && par.PropertyName() == x {
+					return false
+				}
+				if ast.IsTypeNode(par) || ast.IsTypeReferenceNode(par) {
+					return false
+				}
+			}
+			if e.c.GetSymbolAtLocation(x) == pSym {
+				used = true
+				cur := x
+				pnode := cur.Parent
+				for pnode != nil && (ast.IsParenthesizedExpression(pnode) || pnode.Kind == ast.KindNonNullExpression) {
+					cur = pnode
+					pnode = pnode.Parent
+				}
+				if pnode == nil {
+					ok = false
+					return true
+				}
+				switch {
+				case ast.IsCallExpression(pnode):
+					args := pnode.Arguments()
+					if len(args) > 0 && args[0] == cur {
+						callee := ast.SkipParentheses(pnode.Expression())
+						if ast.IsPropertyAccessExpression(callee) {
+							mName := callee.Name().Text()
+							if mName == "call" {
+								m := callee.Expression()
+								if d := e.plan.declarationOf(e.c.GetSymbolAtLocation(m)); ast.IsIdentifier(m) && d != nil && d.Parent != nil &&
+									d.Parent.Flags&ast.NodeFlagsConst != 0 && e.isLibProtoMethodInit(d) {
+									return false
+								}
+								if ast.IsPropertyAccessExpression(m) && ast.IsPropertyAccessExpression(m.Expression()) && m.Expression().Name().Text() == "prototype" {
+									return false
+								}
+							}
+							if e.libIdentifierIs(callee.Expression(), "Object") {
+								switch mName {
+								case "hasOwn", "keys", "values", "entries", "getOwnPropertyNames", "getPrototypeOf", "isFrozen", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors":
+									return false
+								}
+							}
+						}
+					}
+					ok = false
+					return true
+				case pnode.Kind == ast.KindForInStatement && pnode.Expression() == cur:
+					return false
+				case ast.IsIfStatement(pnode) && pnode.AsIfStatement().Expression == cur:
+					return false
+				case ast.IsConditionalExpression(pnode) && pnode.AsConditionalExpression().Condition == cur:
+					return false
+				case (pnode.Kind == ast.KindWhileStatement || pnode.Kind == ast.KindDoStatement) && pnode.Expression() == cur:
+					return false
+				case ast.IsForStatement(pnode) && pnode.AsForStatement().Condition == cur:
+					return false
+				case ast.IsPrefixUnaryExpression(pnode) && pnode.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken:
+					return false
+				case ast.IsBinaryExpression(pnode):
+					be := pnode.AsBinaryExpression()
+					op := be.OperatorToken.Kind
+					if op == ast.KindInKeyword && be.Right == cur {
+						return false
+					}
+					if (op == ast.KindAmpersandAmpersandToken || op == ast.KindBarBarToken) && be.Left == cur && inBoolContext(pnode) {
+						return false
+					}
+					if op == ast.KindEqualsEqualsEqualsToken || op == ast.KindExclamationEqualsEqualsToken ||
+						op == ast.KindEqualsEqualsToken || op == ast.KindExclamationEqualsToken {
+						other := be.Right
+						if be.Right == cur {
+							other = be.Left
+						}
+						if isNullishLit(other) {
+							return false
+						}
+					}
+					ok = false
+					return true
+				default:
+					ok = false
+					return true
+				}
+			}
+			return false
+		}
+		return x.ForEachChild(walk)
+	}
+	walk(fn.Body())
+	return ok && used
+}
+
 // isDeclaredFieldsOnlyParam reports whether parameter p of a function
 // declaration is a generated struct pointer whose body only reads its declared
 // fields (and nullish/truthiness checks), never observing X_rest, X_keys,
@@ -1486,6 +1705,175 @@ func (e *Emitter) functionDeclaration(n *ast.Node) {
 	}
 	e.line("func %s%s(%s)%s {", name, tp, sig.params, retSuffix(sig.ret))
 	e.emitFuncBody(n, n.Body(), sig)
+	e.line("}")
+	e.line("")
+	if tp == "" {
+		if st, fields, ok := e.pureThisCtor(n); ok {
+			e.emitPureThisCtor(n, name, st, sig, fields)
+		}
+	}
+}
+
+// pureThisCtor reports whether d is a top-level void constructor function
+// `function Foo(this: *Struct, ...)` whose body consists only of assignments
+// `this.<declaredField> = <no-this-expr>` and `if (<no-this-cond>)` over
+// declared fields of a local struct. When the assigned field sequence is in
+// non-decreasing FieldOrder order (checked at types-file emit time via
+// `const xctor_<name>_inOrder`), the companion `xnew_<name>` allocates and
+// initializes the struct with zero KeyFresh/KeyTouchAt/KeyDone overhead.
+func (e *Emitter) pureThisCtor(d *ast.Node) (*structInfo, []string, bool) {
+	if d == nil || !ast.IsFunctionDeclaration(d) {
+		return nil, nil, false
+	}
+	d = e.implOrDecl(d)
+	if d.Body() == nil || !ast.IsBlock(d.Body()) || len(d.TypeParameters()) > 0 {
+		return nil, nil, false
+	}
+	if ast.HasSyntacticModifier(d, ast.ModifierFlagsAsync) || isGeneratorNode(d) {
+		return nil, nil, false
+	}
+	if e.plan.hooks().funcs[d] || e.plan.readsArgc(d) {
+		return nil, nil, false
+	}
+	name := e.plan.nameOf(d)
+	if name == "" || strings.Contains(name, ".") {
+		return nil, nil, false
+	}
+	// Ensure d is emitted by functionDeclaration (top-level or non-merged flat namespace).
+	par := d.Parent
+	if par == nil || (!ast.IsSourceFile(par) && !(ast.IsModuleBlock(par) && flatNamespace(par.Parent) && !namespaceMerged(par.Parent))) {
+		return nil, nil, false
+	}
+	params := d.Parameters()
+	if len(params) == 0 || !ast.IsIdentifier(params[0].Name()) || params[0].Name().Text() != "this" {
+		return nil, nil, false
+	}
+	for _, p := range params[1:] {
+		pd := p.AsParameterDeclaration()
+		if !ast.IsIdentifier(p.Name()) || pd.DotDotDotToken != nil || pd.Initializer != nil {
+			return nil, nil, false
+		}
+	}
+	thisT := e.paramType(params[0])
+	if !strings.HasPrefix(thisT, "*") {
+		return nil, nil, false
+	}
+	st := e.plan.structOf(thisT)
+	if st == nil || st.src != nil || strings.Contains(st.name, ".") {
+		return nil, nil, false
+	}
+	if sig := e.c.GetSignatureFromDeclaration(d); sig == nil || e.m.goType(e.c.GetReturnTypeOfSignature(sig)) != "" {
+		return nil, nil, false
+	}
+
+	containsThis := func(root *ast.Node) bool {
+		found := false
+		var walk func(x *ast.Node) bool
+		walk = func(x *ast.Node) bool {
+			if found {
+				return true
+			}
+			if x.Kind == ast.KindThisKeyword {
+				found = true
+				return true
+			}
+			return x.ForEachChild(walk)
+		}
+		walk(root)
+		return found
+	}
+
+	var fields []string
+	var checkStmt func(s *ast.Node) bool
+	checkStmt = func(s *ast.Node) bool {
+		switch {
+		case s.Kind == ast.KindEmptyStatement:
+			return true
+		case ast.IsBlock(s):
+			for _, sub := range s.Statements() {
+				if !checkStmt(sub) {
+					return false
+				}
+			}
+			return true
+		case ast.IsIfStatement(s):
+			ifs := s.AsIfStatement()
+			if containsThis(ifs.Expression) || !checkStmt(ifs.ThenStatement) {
+				return false
+			}
+			if ifs.ElseStatement != nil && !checkStmt(ifs.ElseStatement) {
+				return false
+			}
+			return true
+		case ast.IsExpressionStatement(s):
+			ex := ast.SkipParentheses(s.Expression())
+			if !ast.IsBinaryExpression(ex) {
+				return false
+			}
+			be := ex.AsBinaryExpression()
+			if be.OperatorToken.Kind != ast.KindEqualsToken {
+				return false
+			}
+			if !ast.IsPropertyAccessExpression(be.Left) || be.Left.Expression().Kind != ast.KindThisKeyword {
+				return false
+			}
+			if cls, _ := e.hookedMethodAt(be.Left); cls != nil {
+				return false
+			}
+			prop := be.Left.Name().Text()
+			if _, ok := st.fieldMap[prop]; !ok {
+				return false
+			}
+			if containsThis(be.Right) {
+				return false
+			}
+			fields = append(fields, prop)
+			return true
+		default:
+			return false
+		}
+	}
+	if !checkStmt(d.Body()) || len(fields) == 0 {
+		return nil, nil, false
+	}
+	return st, fields, true
+}
+
+func (e *Emitter) emitPureThisCtor(n *ast.Node, name string, st *structInfo, sig signature, fields []string) {
+	constName := "xctor_" + localIdent(name) + "_inOrder"
+	if st.ctorOrderChecks == nil {
+		st.ctorOrderChecks = map[string][]string{}
+	}
+	st.ctorOrderChecks[constName] = fields
+
+	var paramDecls []string
+	for i := 1; i < len(sig.names); i++ {
+		paramDecls = append(paramDecls, sig.names[i]+" "+sig.types[i])
+	}
+	selfName := sig.names[0]
+	callArgs := append([]string{selfName}, sig.names[1:]...)
+
+	e.line("func xnew_%s(%s) *%s {", name, strings.Join(paramDecls, ", "), st.name)
+	e.indent++
+	e.line("%s := &%s{}", selfName, st.name)
+	e.line("if !%s {", constName)
+	e.indent++
+	e.line("rt.KeyFresh(%s)", selfName)
+	e.line("%s(%s)", name, strings.Join(callArgs, ", "))
+	e.line("rt.KeyDone(%s)", selfName)
+	e.line("return %s", selfName)
+	e.indent--
+	e.line("}")
+	savedSkip := e.skipKeyTouch
+	e.skipKeyTouch = true
+	e.returnType = append(e.returnType, "")
+	for _, s := range n.Body().Statements() {
+		e.statement(s)
+	}
+	e.returnType = e.returnType[:len(e.returnType)-1]
+	e.skipKeyTouch = savedSkip
+	e.line("return %s", selfName)
+	e.indent--
 	e.line("}")
 	e.line("")
 }

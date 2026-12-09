@@ -34,6 +34,21 @@ import "reflect"
 // CallMethod and converts the result to R.
 
 //go:noinline
+func methodProp(v Value, name string) Value {
+	switch x := v.(type) {
+	case *Object:
+		if x != nil {
+			return x.Get(name)
+		}
+	case Ordered:
+		if fn, ok := structGetField(x, name); ok {
+			return fn
+		}
+	}
+	return nil
+}
+
+//go:noinline
 func callArg(a Value) Value {
 	if o, ok := a.(optValuer); ok {
 		return o.OptValue()
@@ -115,8 +130,8 @@ func writeCallMethod(buf *bytes.Buffer, n int, void bool) {
 		if void {
 			buf.WriteString(`
 func CallMethodVoid0(v Value, name string) {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func()); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func()); ok && fn != nil {
 			pendingThis = v
 			fn()
 			pendingThis = nil
@@ -129,8 +144,8 @@ func CallMethodVoid0(v Value, name string) {
 		} else {
 			buf.WriteString(`
 func CallMethod0[R any](v Value, name string) R {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func() R); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func() R); ok && fn != nil {
 			pendingThis = v
 			r := fn()
 			pendingThis = nil
@@ -144,41 +159,88 @@ func CallMethod0[R any](v Value, name string) R {
 		return
 	}
 
+	shortMatch := ""
+	if n == 1 {
+		if void {
+			shortMatch = `
+		if !hasFuncOrigin(raw) {
+			if fn, ok := raw.(func()); ok && fn != nil {
+				pendingThis = v
+				fn()
+				pendingThis = nil
+				return
+			}
+		}`
+		} else {
+			shortMatch = `
+		if !hasFuncOrigin(raw) {
+			if fn, ok := raw.(func() R); ok && fn != nil {
+				pendingThis = v
+				r := fn()
+				pendingThis = nil
+				return r
+			}
+		}`
+		}
+	} else if n == 2 {
+		if void {
+			shortMatch = `
+		if nArgs >= 1 && !hasFuncOrigin(raw) {
+			if fn, ok := raw.(func(A1)); ok && fn != nil {
+				pendingThis = v
+				fn(a1)
+				pendingThis = nil
+				return
+			}
+		}`
+		} else {
+			shortMatch = `
+		if nArgs >= 1 && !hasFuncOrigin(raw) {
+			if fn, ok := raw.(func(A1) R); ok && fn != nil {
+				pendingThis = v
+				r := fn(a1)
+				pendingThis = nil
+				return r
+			}
+		}`
+		}
+	}
+
 	if void {
 		fmt.Fprintf(buf, `
 func CallMethodVoid%d[%s any](v Value, name string, nArgs int, %s) {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func(%s)); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func(%s)); ok && fn != nil {
 			pendingThis = v
 			fn(%s)
 			pendingThis = nil
 			return
-		}
+		}%s
 	}
 	callMethodVoidFallback%d(v, name, nArgs, %s)
 }
 
 //go:noinline
 func callMethodVoidFallback%d[%s any](v Value, name string, nArgs int, %s) {
-`, n, typeList, typedParams, typeList, callArgs, n, callArgs, n, typeList, typedParams)
+`, n, typeList, typedParams, typeList, callArgs, shortMatch, n, callArgs, n, typeList, typedParams)
 		writeFallbackBody(buf, n, "CallMethod(v, name", true)
 	} else {
 		fmt.Fprintf(buf, `
 func CallMethod%d[%s, R any](v Value, name string, nArgs int, %s) R {
-	if o, ok := v.(*Object); ok && o != nil {
-		if fn, ok := o.Get(name).(func(%s) R); ok && fn != nil {
+	if raw := methodProp(v, name); raw != nil {
+		if fn, ok := raw.(func(%s) R); ok && fn != nil {
 			pendingThis = v
 			r := fn(%s)
 			pendingThis = nil
 			return r
-		}
+		}%s
 	}
 	return callMethodFallback%d[%s, R](v, name, nArgs, %s)
 }
 
 //go:noinline
 func callMethodFallback%d[%s, R any](v Value, name string, nArgs int, %s) R {
-`, n, typeList, typedParams, typeList, callArgs, n, typeList, callArgs, n, typeList, typedParams)
+`, n, typeList, typedParams, typeList, callArgs, shortMatch, n, typeList, callArgs, n, typeList, typedParams)
 		writeFallbackBody(buf, n, "CallMethod(v, name", false)
 	}
 }

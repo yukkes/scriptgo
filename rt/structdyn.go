@@ -271,6 +271,40 @@ func structSetField(s Ordered, name string, v Value) bool {
 	return true
 }
 
+//go:noinline
+func structSetNumField(s Ordered, name string, n float64) bool {
+	a := any(s)
+	if a == nil {
+		return false
+	}
+	e := (*eface)(unsafe.Pointer(&a))
+	if e.data == nil {
+		return false
+	}
+	keys, decl := s.XKeys()
+	decl.init()
+	i, ok := decl.index[name]
+	if !ok {
+		return false
+	}
+	f := fastFieldsOf(s, decl, e.typ, len(decl.names))[i]
+	switch f.kind {
+	case fastF64:
+		if decl.optional(i) || (*keys != nil && (*keys).fresh) {
+			KeyTouchAt(s, i)
+		}
+		*(*float64)(unsafe.Add(e.data, f.off)) = n
+		return true
+	case fastOptF64:
+		if decl.optional(i) || (*keys != nil && (*keys).fresh) {
+			KeyTouchAt(s, i)
+		}
+		*(*Opt[float64])(unsafe.Add(e.data, f.off)) = Opt[float64]{V: n, Ok: true}
+		return true
+	}
+	return false
+}
+
 // setFieldFromDyn stores v in the addressable field fv as convertForField
 // converts it, writing the common field kinds in place: no reflect.Value is
 // boxed for a number, string, boolean, optional or same-typed pointer.

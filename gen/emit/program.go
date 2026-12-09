@@ -126,6 +126,7 @@ type Plan struct {
 	keepGeneric        map[*ast.Node]bool
 	classKeepGeneric   map[*ast.Node]bool
 	roArrayParam       map[*ast.Node]bool
+	dynRecordParam     map[*ast.Node]bool
 	fieldsOnlyParam    map[*ast.Node]bool
 	fnUsedAsVal        map[*ast.Symbol]bool
 }
@@ -187,6 +188,7 @@ func newEmptyPlan(program *compiler.Program, c *checker.Checker) *Plan {
 		keepGeneric:      map[*ast.Node]bool{},
 		classKeepGeneric: map[*ast.Node]bool{},
 		roArrayParam:     map[*ast.Node]bool{},
+		dynRecordParam:   map[*ast.Node]bool{},
 		fieldsOnlyParam:  map[*ast.Node]bool{},
 	}
 }

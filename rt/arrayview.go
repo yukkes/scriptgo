@@ -26,7 +26,7 @@ func noteArrayView(view, origin Value) {
 		return
 	}
 	if ga, ok := view.(goArray); ok {
-		if b := ga.arrayBasePtr(); b != nil && b.sparse == nil && arrayLenDyn(view) <= 64 {
+		if b := ga.arrayBasePtr(); b != nil && b.sparse == nil && ga.Length() <= 64 {
 			b.origin = origin
 			return
 		}
@@ -104,7 +104,7 @@ func viewOriginOf(view Value) Value {
 				return b.origin
 			}
 			// Small arrays always store origin directly; only large arrays use the ring.
-			if b.sparse == nil && arrayLenDyn(view) <= 64 {
+			if b.sparse == nil && ga.Length() <= 64 {
 				return nil
 			}
 		}
