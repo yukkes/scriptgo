@@ -95,7 +95,12 @@ func (e *Emitter) exprInner(n *ast.Node) expr {
 	case n.Kind == ast.KindRegularExpressionLiteral:
 		text := n.Text()
 		end := strings.LastIndexByte(text, '/')
-		return expr{c: "rt.NewRegExp(" + strconv.Quote(text[1:end]) + ", " + strconv.Quote(text[end+1:]) + ")", t: "*rt.RegExp"}
+		pat := text[1:end]
+		patLit := strconv.Quote(pat)
+		if strings.ContainsRune(pat, '\\') && strconv.CanBackquote(pat) {
+			patLit = "`" + pat + "`"
+		}
+		return expr{c: "rt.NewRegExp(" + patLit + ", " + strconv.Quote(text[end+1:]) + ")", t: "*rt.RegExp"}
 	case n.Kind == ast.KindTrueKeyword:
 		return expr{c: "true", t: "bool"}
 	case n.Kind == ast.KindFalseKeyword:

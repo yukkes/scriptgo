@@ -11,15 +11,47 @@ import (
 // value is evaluated once into a temporary. declare is false for module-level
 // bindings, which are package variables assigned in the module's init.
 func (e *Emitter) destructure(pattern *ast.Node, src expr, declare bool) {
-	tmp := e.fresh("d")
-	e.line("%s := %s", tmp, src.c)
 	bound := false
-	for _, el := range pattern.AsBindingPattern().Elements.Nodes {
-		bound = bound || !ast.IsOmittedExpression(el) && el.Name() != nil
+	hasInit := false
+	shadowsSrc := false
+	var scan func(pat *ast.Node)
+	scan = func(pat *ast.Node) {
+		for _, el := range pat.AsBindingPattern().Elements.Nodes {
+			if ast.IsOmittedExpression(el) || el.Name() == nil {
+				continue
+			}
+			bound = true
+			if el.AsBindingElement().Initializer != nil {
+				hasInit = true
+			}
+			nm := el.Name()
+			if ast.IsBindingPattern(nm) {
+				scan(nm)
+			} else {
+				goName := GoName(nm.Text())
+				if top := e.plan.nameOf(el); top != "" {
+					goName = top
+				}
+				if goName == src.c {
+					shadowsSrc = true
+				}
+			}
+		}
 	}
-	if !bound {
-		// ({} = x): the value is evaluated for its effects only.
-		e.line("_ = %s", tmp)
+	scan(pattern)
+	// Reuse src directly when it is already a plain identifier (e.g. a
+	// synthetic parameter `arg2` or an unshadowed local) and no initializer can
+	// mutate it during destructuring.
+	tmp := ""
+	if bound && isGoIdent(src.c) && !shadowsSrc && (!hasInit || strings.HasPrefix(src.c, "arg")) {
+		tmp = src.c
+	} else {
+		tmp = e.fresh("d")
+		e.line("%s := %s", tmp, src.c)
+		if !bound {
+			// ({} = x): the value is evaluated for its effects only.
+			e.line("_ = %s", tmp)
+		}
 	}
 	value := expr{c: tmp, t: src.t}
 	var seenKeys []string
@@ -75,7 +107,11 @@ func (e *Emitter) destructure(pattern *ast.Node, src expr, declare bool) {
 		if goName == "_" {
 			e.line("_ = %s", v)
 		} else if declare && !e.predeclared[el] {
-			e.line("var %s %s = %s", goName, t, v)
+			if e.canShortVarDecl(t, part, v) {
+				e.line("%s := %s", goName, v)
+			} else {
+				e.line("var %s %s = %s", goName, t, v)
+			}
 			if e.unused(name) {
 				e.line("_ = %s", goName)
 			}

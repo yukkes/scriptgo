@@ -973,14 +973,57 @@ func hasAccessors(n *ast.Node) bool {
 // object literal.
 func (e *Emitter) accessorDef(p *ast.Node) string {
 	name := strconv.Quote(p.Name().Text())
-	fn := e.functionLiteral(p, nil)
 	if ast.IsGetAccessorDeclaration(p) {
+		fn := e.functionLiteral(p, nil, Dyn)
+		if fn.t == "func() rt.Value" {
+			return ".DefineAccessor(" + name + ", " + fn.c + ", nil)"
+		}
 		retT := Dyn
 		if r, ok := funcReturnType(fn.t); ok && r != "" {
 			retT = r
 		}
 		get := "func() rt.Value { return " + e.coerce(expr{c: "(" + fn.c + ")()", t: retT}, Dyn, p) + " }"
 		return ".DefineAccessor(" + name + ", " + get + ", nil)"
+	}
+	if params := p.Parameters(); len(params) == 1 && ast.IsIdentifier(params[0].Name()) && params[0].AsParameterDeclaration().Initializer == nil && p.Body() != nil {
+		sig := e.signature(p)
+		if len(sig.types) == 1 && len(sig.names) == 1 && sig.ret == "" && len(sig.prologue) == 0 && sig.names[0] != "_v" {
+			if sig.types[0] == Dyn {
+				fn := e.functionLiteral(p, nil)
+				if fn.t == "func(rt.Value)" {
+					return ".DefineAccessor(" + name + ", nil, " + fn.c + ")"
+				}
+			} else if sig.names[0] != "_" {
+				saved, indent := e.lines, e.indent
+				e.lines, e.indent = nil, 0
+				e.indent++
+				val := e.coerce(expr{c: "_v", t: Dyn}, sig.types[0], p)
+				if e.canShortVarDecl(sig.types[0], expr{c: val, t: sig.types[0]}, val) {
+					e.line("%s := %s", sig.names[0], val)
+				} else {
+					e.line("var %s %s = %s", sig.names[0], sig.types[0], val)
+				}
+				if e.unused(params[0].Name()) {
+					e.line("_ = %s", sig.names[0])
+				}
+				e.indent--
+				e.emitFuncBody(p, p.Body(), sig)
+				inner := e.lines
+				e.lines, e.indent = saved, indent
+				pad := strings.Repeat("\t", indent)
+				var b strings.Builder
+				b.WriteString("func(_v rt.Value) {\n")
+				for _, l := range inner {
+					b.WriteString(pad + l + "\n")
+				}
+				b.WriteString(pad + "}")
+				return ".DefineAccessor(" + name + ", nil, " + b.String() + ")"
+			}
+		}
+	}
+	fn := e.functionLiteral(p, nil)
+	if fn.t == "func(rt.Value)" {
+		return ".DefineAccessor(" + name + ", nil, " + fn.c + ")"
 	}
 	params, _, _ := parseGoFuncSig(fn.t)
 	arg := "_v"
