@@ -961,6 +961,15 @@ func (e *Emitter) call(n *ast.Node) expr {
 						return call
 					}
 				}
+				if len(args) == 0 && len(fParams) == 0 && hasPrefix(fRet, "*rt.Promise[") {
+					if innerCallee := ast.SkipParentheses(callee); (ast.IsArrowFunction(innerCallee) || ast.IsFunctionExpression(innerCallee)) &&
+						ast.HasSyntacticModifier(innerCallee, ast.ModifierFlagsAsync) && !isGeneratorNode(innerCallee) &&
+						len(innerCallee.Parameters()) == 0 && !(ast.IsFunctionExpression(innerCallee) && innerCallee.Name() != nil && e.selfReferenced(innerCallee)) {
+						if unwrapped, ok := unwrapAsyncIIFE(target.c, fRet); ok {
+							return expr{c: unwrapped, t: fRet}
+						}
+					}
+				}
 				return expr{c: target.c + "(" + e.typedArguments(args, fParams, sig, n) + ")", t: fRet}
 			}
 		}
@@ -978,6 +987,31 @@ func (e *Emitter) call(n *ast.Node) expr {
 	}
 	e.fail(n, "call of "+callee.Kind.String())
 	return expr{}
+}
+
+// unwrapAsyncIIFE unwraps `func() *rt.Promise[T] {\n\treturn rt.RunAsync...(func() ...)\n}`
+// for a zero-parameter async IIFE, returning `rt.RunAsync...(func() ...)`.
+func unwrapAsyncIIFE(code, retT string) (string, bool) {
+	for strings.HasPrefix(code, "(") && strings.HasSuffix(code, ")") {
+		code = code[1 : len(code)-1]
+	}
+	prefix := "func() " + retT + " {\n"
+	if !strings.HasPrefix(code, prefix) {
+		return "", false
+	}
+	rest := strings.TrimSpace(code[len(prefix):])
+	if !strings.HasSuffix(rest, "}") {
+		return "", false
+	}
+	body := strings.TrimSpace(rest[:len(rest)-1])
+	body, ok := strings.CutPrefix(body, "return ")
+	if !ok {
+		return "", false
+	}
+	if (!strings.HasPrefix(body, "rt.RunAsync(") && !strings.HasPrefix(body, "rt.RunAsyncVoid(")) || !strings.HasSuffix(body, "})") {
+		return "", false
+	}
+	return body, true
 }
 
 // genericValueCall calls a function value held as rt.Value because its type

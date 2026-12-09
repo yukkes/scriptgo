@@ -1123,14 +1123,25 @@ func (e *Emitter) forOfStatement(n *ast.Node) {
 			if elemT == "" {
 				elemT = Dyn
 			}
-			v := e.fresh("it")
-			e.line("for _, %s := range rt.IterValues(%s) {", v, src.c)
-			if ast.IsIdentifier(target) {
-				e.line("\tvar %s %s = %s", GoName(target.Text()), elemT, e.coerce(expr{c: v, t: Dyn}, elemT, target))
+			if ast.IsIdentifier(target) && e.unused(target) {
+				e.line("for range rt.IterValues(%s) {", src.c)
+			} else if ast.IsIdentifier(target) && elemT == Dyn {
+				e.line("for _, %s := range rt.IterValues(%s) {", GoName(target.Text()), src.c)
 			} else {
-				e.indent++
-				e.destructure(target, expr{c: e.coerce(expr{c: v, t: Dyn}, elemT, target), t: elemT}, true)
-				e.indent--
+				v := e.fresh("it")
+				e.line("for _, %s := range rt.IterValues(%s) {", v, src.c)
+				if ast.IsIdentifier(target) {
+					val := e.coerce(expr{c: v, t: Dyn}, elemT, target)
+					if e.canShortVarDecl(elemT, expr{c: val, t: elemT}, val) {
+						e.line("\t%s := %s", GoName(target.Text()), val)
+					} else {
+						e.line("\tvar %s %s = %s", GoName(target.Text()), elemT, val)
+					}
+				} else {
+					e.indent++
+					e.destructure(target, expr{c: e.coerce(expr{c: v, t: Dyn}, elemT, target), t: elemT}, true)
+					e.indent--
+				}
 			}
 		}
 	}

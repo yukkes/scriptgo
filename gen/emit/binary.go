@@ -463,10 +463,19 @@ func (e *Emitter) binaryCode(op string, left, right expr, ln, rn, n *ast.Node) s
 }
 
 func unwrapBitwiseFloat64(code string, n *ast.Node) (string, bool, bool) {
-	if n == nil || !strings.HasPrefix(code, "float64(") || matchingClose(code, len("float64(")-1) != len(code)-1 {
+	if n == nil {
 		return "", false, false
 	}
-	cur := ast.SkipParentheses(n)
+	for len(code) >= 2 && code[0] == '(' && matchingClose(code, 0) == len(code)-1 {
+		code = code[1 : len(code)-1]
+	}
+	if !strings.HasPrefix(code, "float64(") || matchingClose(code, len("float64(")-1) != len(code)-1 {
+		return "", false, false
+	}
+	cur := n
+	for cur != nil && (ast.IsParenthesizedExpression(cur) || ast.IsAsExpression(cur) || cur.Kind == ast.KindTypeAssertionExpression || cur.Kind == ast.KindNonNullExpression) {
+		cur = cur.Expression()
+	}
 	if cur == nil {
 		return "", false, false
 	}
