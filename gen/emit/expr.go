@@ -604,7 +604,7 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 	if ast.IsOptionalChain(object) {
 		e.lastLogical = nil
 		obj = e.optionalChain(object)
-		if lp := e.lastLogical; lp != nil && lp.node == object && lp.t == obj.t {
+		if lp := e.lastLogical; lp != nil && lp.node == object && lp.t == obj.t && len(lp.arms) == 1 {
 			innerParts = lp
 		}
 	} else {
@@ -689,7 +689,7 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 	heads := []string{bind + present}
 	if innerParts != nil {
 		// a?.b?.c: the inner chain's conditions, then this one on its value.
-		heads = append(append([]string(nil), innerParts.heads...), v+" := "+innerParts.keep+"; "+present)
+		heads = append(append([]string(nil), innerParts.arms[0].heads...), v+" := "+innerParts.arms[0].keep+"; "+present)
 	}
 	if innerParts == nil && obj.t == Dyn && ast.IsPropertyAccessExpression(n) && n.Expression() == object {
 		propRead := "rt.GetProp(" + v + ", "
@@ -710,7 +710,13 @@ func (e *Emitter) optionalChain(n *ast.Node) expr {
 			}
 		}
 	}
-	e.lastLogical = &logicalParts{node: n, heads: heads, keep: keep, right: strings.TrimSpace(zero), t: t, zeroRight: true}
+	e.lastLogical = &logicalParts{
+		node:      n,
+		arms:      []logicalArm{{heads: heads, keep: keep}},
+		right:     strings.TrimSpace(zero),
+		t:         t,
+		zeroRight: true,
+	}
 	return expr{c: "func()" + ret + " { " + bind + "if " + test + " { return" + zero + " }; " + body + " }()", t: t}
 }
 
@@ -931,7 +937,9 @@ func (e *Emitter) exprReturn(body *ast.Node, ret string) {
 	if isLogicalExpr(x) {
 		v, lp := e.lowered(x)
 		if lp != nil {
-			e.ifHeads(lp.heads, func() { e.emitExprReturnVal(expr{c: lp.keep, t: lp.t}, x, ret) })
+			for _, arm := range lp.arms {
+				e.ifHeads(arm.heads, func() { e.emitExprReturnVal(expr{c: arm.keep, t: lp.t}, x, ret) })
+			}
 			e.emitExprReturnVal(expr{c: lp.right, t: lp.t}, x, ret)
 			return
 		}

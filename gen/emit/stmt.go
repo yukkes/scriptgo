@@ -29,7 +29,7 @@ func (e *Emitter) statement(n *ast.Node) {
 			break
 		}
 		_ = v
-		e.ifHeads(lp.heads, func() { e.line("%s", lp.keep) })
+		e.ifHeads(lp.arms[0].heads, func() { e.line("%s", lp.arms[0].keep) })
 	case ast.IsExpressionStatement(n) && e.lowerAssignment(n.Expression()):
 	case ast.IsExpressionStatement(n):
 		e.withHoisting([]*ast.Node{n.Expression()}, func() { e.line("%s", e.simpleStatement(n.Expression())) })
@@ -467,12 +467,29 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 			name = e.plan.nameOf(d)
 		}
 		if init := d.Initializer(); init != nil && e.lowersToIf(init) && !(t == Dyn && (e.missingElementLocal(d) || e.typeofTestedDynRead(d))) && !e.castWriteLocal(d) && !e.refersTo(init, sym) {
-			// cond ? a : b as statements: if cond { x = a } else { x = b }.
+			// cond ? a : b or logical/optional chain as statements: if cond { x = a } else { x = b }.
 			fresh := !top && !e.predeclared[d]
-			if fresh {
-				e.line("var %s %s", name, t)
+			x := ast.SkipParentheses(init)
+			if ast.IsConditionalExpression(x) {
+				if fresh {
+					e.line("var %s %s", name, t)
+				}
+				e.assignLoweredTo(name, t, x, fresh)
+			} else if v, lp := e.lowered(x); lp != nil {
+				if fresh {
+					e.line("var %s %s", name, t)
+				}
+				e.assignLoweredParts(name, t, x, v, lp, fresh)
+			} else {
+				code := e.coerce(v, t, init)
+				if !fresh {
+					e.line("%s = %s", name, code)
+				} else if e.canShortVarDecl(t, v, code) {
+					e.line("%s := %s", name, code)
+				} else {
+					e.line("var %s %s = %s", name, t, code)
+				}
 			}
-			e.assignLoweredTo(name, t, init, fresh)
 		} else if init != nil {
 			var v string
 			var initExpr expr
@@ -1193,7 +1210,10 @@ func (e *Emitter) emitReturn(n *ast.Node) {
 			val = e.returnExpr(v, x, n, ret)
 			break
 		}
-		e.ifHeads(lp.heads, func() { e.emitReturnValue(e.returnExpr(expr{c: lp.keep, t: lp.t}, x, n, ret)) })
+		for _, arm := range lp.arms {
+			k := e.returnExpr(expr{c: arm.keep, t: lp.t}, x, n, ret)
+			e.ifHeads(arm.heads, func() { e.emitReturnValue(k) })
+		}
 		val = e.returnExpr(expr{c: lp.right, t: lp.t}, x, n, ret)
 	default:
 		val = e.returnValue(x, n, ret)
@@ -2373,27 +2393,7 @@ func (e *Emitter) assignLoweredTo(target, t string, x *ast.Node, declared bool) 
 			e.line("%s = %s", target, e.coerce(v, t, x))
 			return
 		}
-		keep := e.coerce(expr{c: lp.keep, t: lp.t}, t, x)
-		right := e.coerce(expr{c: lp.right, t: lp.t}, t, x)
-		if lp.zeroRight && containsGoIdent(goStringLits.ReplaceAllString(strings.Join(lp.heads, " ")+" "+keep, `""`), target) {
-			// The chain reads the target (x = x?.next): storing its
-			// undefined first would lose it.
-			e.line("%s = %s", target, e.coerce(v, t, x))
-			return
-		}
-		if lp.zeroRight {
-			// The chain's undefined first, then the value where it is there.
-			if !declared || t == Dyn || right != zeroOf(t) {
-				e.line("%s = %s", target, right)
-			}
-			e.ifHeads(lp.heads, func() { e.line("%s = %s", target, keep) })
-			return
-		}
-		e.line("if %s {", lp.heads[0])
-		e.line("\t%s = %s", target, keep)
-		e.line("} else {")
-		e.line("\t%s = %s", target, right)
-		e.line("}")
+		e.assignLoweredParts(target, t, x, v, lp, declared)
 		return
 	}
 	kw := "if"
@@ -2411,6 +2411,103 @@ func (e *Emitter) assignLoweredTo(target, t string, x *ast.Node, declared bool) 
 	e.assignLoweredTo(target, t, x, false)
 	e.indent--
 	e.line("}")
+}
+
+func (e *Emitter) assignLoweredParts(target, t string, x *ast.Node, v expr, lp *logicalParts, declared bool) {
+	right := e.coerce(expr{c: lp.right, t: lp.t}, t, x)
+	if lp.zeroRight {
+		arm := lp.arms[0]
+		keep := e.coerce(expr{c: arm.keep, t: lp.t}, t, x)
+		if containsGoIdent(goStringLits.ReplaceAllString(strings.Join(arm.heads, " ")+" "+keep, `""`), target) {
+			// The chain reads the target (x = x?.next): storing its
+			// undefined first would lose it.
+			e.line("%s = %s", target, e.coerce(v, t, x))
+			return
+		}
+		// The chain's undefined first, then the value where it is there.
+		if !declared || t == Dyn || right != zeroOf(t) {
+			e.line("%s = %s", target, right)
+		}
+		e.ifHeads(arm.heads, func() { e.line("%s = %s", target, keep) })
+		return
+	}
+	singleHead := true
+	for _, arm := range lp.arms {
+		if len(arm.heads) != 1 {
+			singleHead = false
+			break
+		}
+	}
+	if singleHead {
+		for i, arm := range lp.arms {
+			kw := "if"
+			if i > 0 {
+				kw = "} else if"
+			}
+			e.line("%s %s {", kw, arm.heads[0])
+			e.line("\t%s = %s", target, e.coerce(expr{c: arm.keep, t: lp.t}, t, x))
+		}
+		e.line("} else {")
+		e.line("\t%s = %s", target, right)
+		e.line("}")
+		return
+	}
+	// Multi-head optional-chain ?? on a freshly declared nilable target:
+	//   var x *T
+	//   if a != nil { x = a.B }
+	//   if x == nil { x = right }
+	if lp.op == ast.KindQuestionQuestionToken && len(lp.arms) == 1 && (nilable(t) || e.plan.unionOf(t) != nil) && lp.t == t && declared {
+		arm := lp.arms[0]
+		lastHead := arm.heads[len(arm.heads)-1]
+		if rhs, ok := unwrapNilBindHead(lastHead, arm.keep); ok {
+			prior := arm.heads[:len(arm.heads)-1]
+			if !containsGoIdent(goStringLits.ReplaceAllString(strings.Join(prior, " ")+" "+rhs, `""`), target) {
+				e.ifHeads(prior, func() { e.line("%s = %s", target, rhs) })
+				e.line("if %s == nil {", target)
+				e.line("\t%s = %s", target, right)
+				e.line("}")
+				return
+			}
+		}
+	}
+	// General multi-head fallback: track whether any arm matched so right runs
+	// only on fallthrough.
+	okVar := e.fresh("ok")
+	e.line("%s := false", okVar)
+	for i, arm := range lp.arms {
+		keep := e.coerce(expr{c: arm.keep, t: lp.t}, t, x)
+		emitArm := func() {
+			e.ifHeads(arm.heads, func() {
+				e.line("%s = %s", target, keep)
+				e.line("%s = true", okVar)
+			})
+		}
+		if i == 0 {
+			emitArm()
+		} else {
+			e.line("if !%s {", okVar)
+			e.indent++
+			emitArm()
+			e.indent--
+			e.line("}")
+		}
+	}
+	e.line("if !%s {", okVar)
+	e.line("\t%s = %s", target, right)
+	e.line("}")
+}
+
+// unwrapNilBindHead matches `v := rhs; v != nil` where keep == v and returns rhs.
+func unwrapNilBindHead(head, keep string) (string, bool) {
+	if !isGoIdent(keep) {
+		return "", false
+	}
+	prefix := keep + " := "
+	suffix := "; " + keep + " != nil"
+	if !strings.HasPrefix(head, prefix) || !strings.HasSuffix(head, suffix) {
+		return "", false
+	}
+	return head[len(prefix) : len(head)-len(suffix)], true
 }
 
 // lowerAssignment writes x = c ? a : b (or a &&, || or ?? expression, or

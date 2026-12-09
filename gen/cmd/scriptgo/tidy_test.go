@@ -91,3 +91,32 @@ func TestFormatGoWrapParams(t *testing.T) {
 		t.Errorf("not wrapped:\n%s", out)
 	}
 }
+
+func TestFormatGoUnparenSelectorAndWrapNewObjectAndLogical(t *testing.T) {
+	src := `package p
+
+type N struct{ X int }
+
+func f(node *N, msg any, eq func(any, string) bool) bool {
+	_ = (node).X
+	_ = rt.NewObject("name", "find", "label", "find", "description", "Search for files by glob pattern across the entire workspace directory tree", "execute", func() {
+		_ = (node).X
+	})
+	return eq(msg, "system") || eq(msg, "user") || eq(msg, "assistant") || eq(msg, "toolResult") || eq(msg, "customMessage") || eq(msg, "somethingElseLong")
+}
+`
+	out, err := formatGo([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(out)
+	if strings.Contains(got, "(node).X") {
+		t.Errorf("selector parens not stripped:\n%s", got)
+	}
+	if !strings.Contains(got, "rt.NewObject(\n\t\t\"name\", \"find\",\n\t\t\"label\", \"find\",") {
+		t.Errorf("rt.NewObject not paired-wrapped:\n%s", got)
+	}
+	if !strings.Contains(got, "eq(msg, \"system\") ||\n\t\teq(msg, \"user\") ||") {
+		t.Errorf("logical chain not wrapped at ||:\n%s", got)
+	}
+}
