@@ -1399,6 +1399,60 @@ func (e *Emitter) localClassDeclaration(n *ast.Node) {
 	}
 }
 
+// emptyImplementedStruct returns the Go struct name `*S` (without `*`) when
+// class expression n has no runtime members and implements a single interface
+// that resolves to a generated Go struct.
+func (e *Emitter) emptyImplementedStruct(n *ast.Node, heritage *ast.NodeList) string {
+	if heritage == nil {
+		return ""
+	}
+	for _, m := range n.Members() {
+		if ast.HasSyntacticModifier(m, ast.ModifierFlagsStatic) {
+			return ""
+		}
+		if ast.HasSyntacticModifier(m, ast.ModifierFlagsAmbient|ast.ModifierFlagsAbstract) {
+			continue
+		}
+		if m.Kind == ast.KindSemicolonClassElement {
+			continue
+		}
+		return ""
+	}
+	var implNode *ast.Node
+	for _, hc := range heritage.Nodes {
+		if hc.AsHeritageClause().Token != ast.KindImplementsKeyword {
+			continue
+		}
+		for _, tn := range hc.AsHeritageClause().Types.Nodes {
+			if implNode != nil {
+				return ""
+			}
+			implNode = tn
+		}
+	}
+	if implNode == nil {
+		return ""
+	}
+	sym := e.c.GetSymbolAtLocation(implNode.Expression())
+	if sym == nil {
+		return ""
+	}
+	if sym.Flags&ast.SymbolFlagsAlias != 0 {
+		if t := e.c.GetAliasedSymbol(sym); t != nil {
+			sym = t
+		}
+	}
+	dt := e.c.GetDeclaredTypeOfSymbol(sym)
+	if dt == nil {
+		return ""
+	}
+	stName := e.plan.resolveStruct(dt, e.m)
+	if stName == "" || e.plan.structOf("*"+stName) == nil {
+		return ""
+	}
+	return stName
+}
+
 func (e *Emitter) localClassExpr(n *ast.Node, classVar string) string {
 	e.checkUnsupportedClassFeatures(n)
 	selfVar := e.fresh("self")
@@ -1434,6 +1488,16 @@ func (e *Emitter) localClassExpr(n *ast.Node, classVar string) string {
 		if ast.IsConstructorDeclaration(m) && m.Body() != nil {
 			ctor = m
 			break
+		}
+	}
+
+	// Fast path: an empty `class implements I { declare ... }` with no extends,
+	// no constructor, and no runtime members constructs `&S{}` directly when `I`
+	// maps to a generated Go struct `*S`, avoiding a throwaway `*rt.Object` and
+	// `reflect.New` in `rt.AsStruct` on every `new C()`.
+	if baseExpr == nil && !extendsEventTarget && ctor == nil && classVar == "" {
+		if stName := e.emptyImplementedStruct(n, heritage); stName != "" {
+			return fmt.Sprintf("&rt.CtorFunc{New: func() rt.Value { return &%s{} }, CallFn: func(_this rt.Value, _args ...rt.Value) rt.Value { return &%s{} }}", stName, stName)
 		}
 	}
 

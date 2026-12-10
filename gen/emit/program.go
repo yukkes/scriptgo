@@ -62,6 +62,7 @@ type Plan struct {
 	familyRoots     map[*ast.Symbol]*ast.Symbol
 	familyJoin      map[*ast.Symbol]*ast.Symbol
 	familyMembers   map[*ast.Symbol][]*ast.Symbol // chain root -> the family's shared root (nil until built)
+	ctorUndefWrites map[string]bool               // names constructor functions set to undefined (`this.x = undefined`); nil until built
 	argcFns         map[*ast.Node]bool
 	localRenames    map[*ast.Node]string
 	localFuncEnvs   map[*ast.Node]string // see localFuncEnvName

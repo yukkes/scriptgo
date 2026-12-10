@@ -207,6 +207,9 @@ func Construct0[R any](ctor Value) R {
 		if fn, ok := cf.New.(func() R); ok {
 			return fn()
 		}
+		if fn, ok := cf.New.(func() Value); ok {
+			return fromConstructResult[R](fn())
+		}
 	}
 	if fn, ok := ctor.(func() R); ok && fn != nil {
 		return fn()

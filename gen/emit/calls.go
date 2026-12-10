@@ -1153,6 +1153,14 @@ func (e *Emitter) boundCall(callee *ast.Node, args []*ast.Node, n *ast.Node, ret
 	}
 	objType := e.objectType(object)
 	goObjT := e.m.goType(objType)
+	if st := e.plan.structOf(goObjT); st != nil && isWorkspaceType(goObjT) {
+		if _, ok := st.fieldMap[method]; ok {
+			// A method field of another workspace package's struct (an
+			// interface with methods): called through the field like a local
+			// struct's, whose Go name and type may differ from the method's.
+			return expr{}, false
+		}
+	}
 	if spec := e.plan.isBoundType(goObjT); spec != nil {
 		obj := e.expr(object)
 		if isWorkspaceType(goObjT) && isClassInterface(obj.t) {

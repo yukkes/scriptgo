@@ -1894,9 +1894,12 @@ func (e *Emitter) assignment(x *ast.Node) string {
 }
 
 func (e *Emitter) isUndefinedLiteral(n *ast.Node) bool {
-	n = ast.SkipParentheses(n)
-	if n == nil || !ast.IsIdentifier(n) || n.Text() != "undefined" {
+	if !isUndefinedExpr(n) {
 		return false
+	}
+	for ast.IsParenthesizedExpression(n) || ast.IsAsExpression(n) ||
+		n.Kind == ast.KindNonNullExpression || n.Kind == ast.KindTypeAssertionExpression {
+		n = n.Expression()
 	}
 	sym := e.valueSymbolAt(n)
 	return sym == nil || e.m.isLib(sym)
@@ -1944,7 +1947,18 @@ func (e *Emitter) assignmentTouch(x *ast.Node, be *ast.BinaryExpression) (string
 				}
 				if !strings.ContainsAny(ox.c, "()") {
 					st.needReqConst = true
-					return "rt.KeyTouchHi(&" + ox.c + ".X_keys, &" + ox.c + ".X_hi, " + ox.c + ".X_rest, " + ox.c + ", " + cName + ", xreq_" + localIdent(st.name) + "); ", false
+					call := "rt.KeyTouchHi(&" + ox.c + ".X_keys, &" + ox.c + ".X_hi, " + ox.c + ".X_rest, " + ox.c + ", " + cName + ", xreq_" + localIdent(st.name) + ")"
+					if !ctorThis {
+						// An already-present optional field never changes JS key order;
+						// guard inline so re-assignments skip KeyTouchHi completely.
+						switch {
+						case strings.HasPrefix(f.typ, "rt.Opt["):
+							return "if !" + ox.c + "." + f.goName + ".Ok { " + call + " }; ", false
+						case strings.HasPrefix(f.typ, "*") || strings.HasPrefix(f.typ, "func(") || f.typ == Dyn:
+							return "if " + ox.c + "." + f.goName + " == nil { " + call + " }; ", false
+						}
+					}
+					return call + "; ", false
 				}
 				return "rt.KeyTouchAt(" + ox.c + ", " + cName + "); ", false
 			}

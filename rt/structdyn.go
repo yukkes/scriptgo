@@ -647,6 +647,14 @@ func structFromObjectReflect(o *Object, target reflect.Type) reflect.Value {
 			if idx > maxIdx {
 				maxIdx = idx
 			}
+			if a, isAcc := val.(*accessorProp); isAcc {
+				// A getter's value, as reading the property gives (a field
+				// cannot stay an accessor).
+				val = Undefined
+				if a.get != nil {
+					val = a.get()
+				}
+			}
 			if decl.optional(idx) && decl.Opts[idx] == '2' && val == nil {
 				val = Undefined
 			}

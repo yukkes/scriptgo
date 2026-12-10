@@ -1,4 +1,5 @@
 {
+  "methodStructs": true,
   "workspace": [
     {
       "name": "@demo/core",

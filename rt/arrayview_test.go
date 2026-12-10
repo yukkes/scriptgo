@@ -19,3 +19,14 @@ func TestEmptyArrayViewIdentity(t *testing.T) {
 		t.Fatalf("asArrayValues(empty *Array[Value]) = %v, %v; want a non-nil empty slice", vals, ok)
 	}
 }
+
+func TestArrayExpandoGetProp(t *testing.T) {
+	a := NewArray("a", "b")
+	SetProp(a, "pos", 12.0)
+	if got := GetProp(a, "pos"); got != 12.0 {
+		t.Fatalf("GetProp(array, \"pos\") = %#v, want 12.0", got)
+	}
+	if got := GetProp(a, "1"); got != "b" {
+		t.Fatalf("GetProp(array, \"1\") = %#v, want \"b\"", got)
+	}
+}

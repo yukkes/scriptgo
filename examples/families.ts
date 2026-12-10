@@ -50,3 +50,26 @@ interface HasLength { length: number }
 const anyStr: any = "hello";
 const hl: HasLength = anyStr;
 console.log("family-opts2", beforeKeys, "payload" in fromDyn, "payload" in vh, "payload" in spreadVh, hl.length);
+
+// A constructor function that sets a hoisted pointer-typed family field to
+// undefined: the key is present (a copy loop skips it), not absent.
+interface TNode extends Base { kind: number; parent: TNode; tag?: string }
+interface TLeaf extends TNode { kind: 5; value: string }
+interface TPair extends TNode { kind: 6; left: TNode & { tag: string }; right: TNode }
+function TokenCtor(this: any, kind: number) {
+	this.version = "t";
+	this.kind = kind;
+	this.parent = undefined!;
+}
+const mkTok = (kind: number): TNode => new (TokenCtor as any)(kind);
+const tokA = mkTok(5) as TLeaf;
+const tokP = mkTok(6) as TPair;
+tokA.parent = tokP;
+const ownProp = Object.prototype.hasOwnProperty;
+function hasOwnKey(o: object, k: string): boolean { return ownProp.call(o, k); }
+const cloneTok = mkTok(5) as any;
+for (const k in tokA) {
+	if (hasOwnKey(cloneTok, k)) continue;
+	cloneTok[k] = (tokA as any)[k];
+}
+console.log("family-ctor-undef", Object.keys(mkTok(5)).join(","), "parent" in mkTok(5), cloneTok.parent === undefined);

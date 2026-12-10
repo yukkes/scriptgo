@@ -518,6 +518,9 @@ func toInt32Expr(v expr, code string, n *ast.Node) string {
 	if f, ok := parseConstFloat(v, code); ok {
 		return fmt.Sprintf("int32(%d)", int32(jsnum.Number(f).BitwiseOR(0)))
 	}
+	if v.t == "rt.Opt[float64]" {
+		return "rt.OptToInt32(" + v.c + ")"
+	}
 	if inner, isU32, ok := unwrapBitwiseFloat64(code, n); ok {
 		if isU32 {
 			return "int32(" + inner + ")"
@@ -531,6 +534,9 @@ func toUint32Expr(v expr, code string, n *ast.Node) string {
 	if f, ok := parseConstFloat(v, code); ok {
 		return fmt.Sprintf("uint32(%d)", uint32(jsnum.Number(f).UnsignedRightShift(0)))
 	}
+	if v.t == "rt.Opt[float64]" {
+		return "rt.OptToUint32(" + v.c + ")"
+	}
 	if inner, isU32, ok := unwrapBitwiseFloat64(code, n); ok {
 		if isU32 {
 			return "(" + inner + ")"
@@ -543,6 +549,9 @@ func toUint32Expr(v expr, code string, n *ast.Node) string {
 func toUint32ShiftExpr(v expr, code string, n *ast.Node) string {
 	if f, ok := parseConstFloat(v, code); ok {
 		return fmt.Sprintf("uint32(%d)", uint32(jsnum.Number(f).UnsignedRightShift(0))&31)
+	}
+	if v.t == "rt.Opt[float64]" {
+		return "(rt.OptToUint32(" + v.c + ") & 31)"
 	}
 	if inner, isU32, ok := unwrapBitwiseFloat64(code, n); ok {
 		if isU32 {

@@ -374,6 +374,11 @@ func (m *typeMapper) goType(t *checker.Type) string {
 			}
 		}
 	}
+	if t.IsIntersection() && m.plan != nil && interfaceFamilies {
+		if st := m.named(func() string { return m.plan.familyMemberStruct(t, m) }); st != "" {
+			return "*" + st
+		}
+	}
 	if el := m.arrayElement(t); el != nil {
 		if !m.enter(t) {
 			return Dyn
