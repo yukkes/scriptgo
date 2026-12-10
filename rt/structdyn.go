@@ -152,8 +152,8 @@ func structGetField(s Ordered, name string) (Value, bool) {
 	if e.data == nil {
 		return nil, false
 	}
-	if _, decl := s.XKeys(); decl.init() != nil {
-		if i, ok := decl.index[name]; ok {
+	if _, decl := s.XKeys(); decl != nil {
+		if i, ok := decl.lookupIdx(name); ok {
 			if v, ok := fastGet(s, decl, e, i); ok {
 				return v, true
 			}
@@ -226,8 +226,7 @@ func structSetField(s Ordered, name string, v Value) bool {
 		return false
 	}
 	keys, decl := s.XKeys()
-	decl.init()
-	if i, ok := decl.index[name]; ok {
+	if i, ok := decl.lookupIdx(name); ok {
 		if decl.optional(i) || (*keys != nil && (*keys).fresh) {
 			KeyTouchAt(s, i)
 		}
@@ -282,8 +281,7 @@ func structSetNumField(s Ordered, name string, n float64) bool {
 		return false
 	}
 	keys, decl := s.XKeys()
-	decl.init()
-	i, ok := decl.index[name]
+	i, ok := decl.lookupIdx(name)
 	if !ok {
 		return false
 	}

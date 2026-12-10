@@ -686,6 +686,11 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 			return "rt.ConvertMap[" + fk + ", " + fv + ", " + tk + ", " + tv + "](" + src + ", func(_k " + fk + ") " + tk + " { return " + p.convertFieldExpr("_k", fk, tk) + " }, func(_v " + fv + ") " + tv + " { return " + p.convertFieldExpr("_v", fv, tv) + " })"
 		}
 	}
+	if strings.HasPrefix(fromType, "*rt.OrderedSet[") && strings.HasPrefix(toType, "*rt.OrderedSet[") {
+		fe := fromType[len("*rt.OrderedSet[") : len(fromType)-1]
+		te := toType[len("*rt.OrderedSet[") : len(toType)-1]
+		return "rt.ConvertSet[" + fe + ", " + te + "](" + src + ")"
+	}
 	if toType == Dyn {
 		if _, ok := isOptType(fromType); ok {
 			return src + ".OptValue()"

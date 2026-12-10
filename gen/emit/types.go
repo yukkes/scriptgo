@@ -86,14 +86,64 @@ func isOptType(t string) (string, bool) {
 	return "", false
 }
 
+// brandedPrimitive returns the underlying primitive TypeFlags (StringLike,
+// NumberLike, BooleanLike, or Void) when t is a branded-primitive intersection
+// such as `string & { __brand: any }` or `void & { __brand: void }`, or 0.
+// Every non-primitive constituent must be a pure object brand (no call or
+// construct signatures).
+func (m *typeMapper) brandedPrimitive(t *checker.Type) checker.TypeFlags {
+	if !t.IsIntersection() {
+		return 0
+	}
+	var prim checker.TypeFlags
+	hasBrand := false
+	for _, p := range t.Types() {
+		f := p.Flags()
+		switch {
+		case f&checker.TypeFlagsStringLike != 0:
+			if prim != 0 && prim != checker.TypeFlagsStringLike {
+				return 0
+			}
+			prim = checker.TypeFlagsStringLike
+		case f&checker.TypeFlagsNumberLike != 0:
+			if prim != 0 && prim != checker.TypeFlagsNumberLike {
+				return 0
+			}
+			prim = checker.TypeFlagsNumberLike
+		case f&checker.TypeFlagsBooleanLike != 0:
+			if prim != 0 && prim != checker.TypeFlagsBooleanLike {
+				return 0
+			}
+			prim = checker.TypeFlagsBooleanLike
+		case f&(checker.TypeFlagsVoid|checker.TypeFlagsUndefined) != 0:
+			if prim != 0 && prim != checker.TypeFlagsVoid {
+				return 0
+			}
+			prim = checker.TypeFlagsVoid
+		case f&checker.TypeFlagsObject != 0:
+			if len(m.c.GetSignaturesOfType(p, checker.SignatureKindCall)) != 0 ||
+				len(m.c.GetSignaturesOfType(p, checker.SignatureKindConstruct)) != 0 {
+				return 0
+			}
+			hasBrand = true
+		default:
+			return 0
+		}
+	}
+	if !hasBrand {
+		return 0
+	}
+	return prim
+}
+
 func (m *typeMapper) isNumber(t *checker.Type) bool {
-	return t.Flags()&checker.TypeFlagsNumberLike != 0
+	return t.Flags()&checker.TypeFlagsNumberLike != 0 || m.brandedPrimitive(t) == checker.TypeFlagsNumberLike
 }
 func (m *typeMapper) isString(t *checker.Type) bool {
-	return t.Flags()&checker.TypeFlagsStringLike != 0
+	return t.Flags()&checker.TypeFlagsStringLike != 0 || m.brandedPrimitive(t) == checker.TypeFlagsStringLike
 }
 func (m *typeMapper) isBoolean(t *checker.Type) bool {
-	return t.Flags()&checker.TypeFlagsBooleanLike != 0
+	return t.Flags()&checker.TypeFlagsBooleanLike != 0 || m.brandedPrimitive(t) == checker.TypeFlagsBooleanLike
 }
 
 // withoutNullish drops undefined and null from a union and reports whether
@@ -272,22 +322,44 @@ func (m *typeMapper) goType(t *checker.Type) string {
 		if !hasNull && (inner == "float64" || inner == "string" || inner == "bool") {
 			return "rt.Opt[" + inner + "]"
 		}
+		if !hasNull && strings.HasPrefix(inner, "rt.Opt[") {
+			return inner
+		}
 		return Dyn
 	}
 	if t.IsUnion() {
 		allBool, allStr, allNum := true, true, true
+		hasUndef, hasNonUndef := false, false
 		for _, p := range t.Types() {
+			if p.Flags()&checker.TypeFlagsUndefined != 0 || m.brandedPrimitive(p) == checker.TypeFlagsVoid {
+				hasUndef = true
+				continue
+			}
+			hasNonUndef = true
 			allBool = allBool && m.isBoolean(p)
 			allStr = allStr && m.isString(p)
 			allNum = allNum && m.isNumber(p)
 		}
-		switch {
-		case allBool:
-			return "bool"
-		case allStr:
-			return "string"
-		case allNum:
-			return "float64"
+		if hasNonUndef {
+			if hasUndef {
+				switch {
+				case allBool:
+					return "rt.Opt[bool]"
+				case allStr:
+					return "rt.Opt[string]"
+				case allNum:
+					return "rt.Opt[float64]"
+				}
+			} else {
+				switch {
+				case allBool:
+					return "bool"
+				case allStr:
+					return "string"
+				case allNum:
+					return "float64"
+				}
+			}
 		}
 		if m.plan != nil && interfaceFamilies {
 			// A union of interfaces of one family (Identifier | StringLiteral)

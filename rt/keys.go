@@ -49,6 +49,13 @@ func (k *Keys) syncFreshNames(decl *FieldOrder) {
 	k.freshIdxs = k.freshIdxs[:0]
 }
 
+type fieldIdxEntry struct {
+	key string
+	idx int32 // declared field index, or -1 for empty slot
+}
+
+var emptyFieldIdxTab = []fieldIdxEntry{{idx: -1}}
+
 // FieldOrder is the field order of a struct type. Generated code declares
 // it as static data (Names separated by NUL) and it is indexed on first use.
 type FieldOrder struct {
@@ -57,6 +64,7 @@ type FieldOrder struct {
 	once       sync.Once
 	names      []string
 	index      map[string]int
+	idxTab     atomic.Pointer[[]fieldIdxEntry]
 	numReq     int                       // count of non-hidden required declared fields
 	lastReqIdx int                       // highest index of a non-hidden required field, or -1
 	pres       atomic.Pointer[presTable] // field presence by offset (fieldpresence.go)
@@ -64,6 +72,42 @@ type FieldOrder struct {
 	trieMu     sync.Mutex
 	trieRoot   Keys
 	trieNodes  int
+}
+
+func fieldIdxHash(s string) uint {
+	n := len(s)
+	if n == 0 {
+		return 0
+	}
+	h := uint(n)*2654435761 ^ uint(s[0])*31 ^ uint(s[n-1])*131
+	if n > 2 {
+		h ^= uint(s[1])*17 ^ uint(s[n>>1])*65599
+	}
+	return h ^ (h >> 16)
+}
+
+// lookupIdx resolves a declared field name to its index via an immutable
+// open-addressing table built once in f.init(), with zero allocations on hits
+// or misses.
+func (f *FieldOrder) lookupIdx(name string) (int, bool) {
+	tp := f.idxTab.Load()
+	if tp == nil {
+		f.init()
+		tp = f.idxTab.Load()
+	}
+	tab := *tp
+	mask := uint(len(tab) - 1)
+	h := fieldIdxHash(name) & mask
+	for {
+		e := tab[h]
+		if e.idx < 0 {
+			return 0, false
+		}
+		if e.key == name {
+			return int(e.idx), true
+		}
+		h = (h + 1) & mask
+	}
 }
 
 const (
@@ -93,6 +137,27 @@ func (f *FieldOrder) init() *FieldOrder {
 		}
 		f.trieRoot.decl = f
 		f.trieRoot.complete = true
+		if len(f.names) == 0 {
+			f.idxTab.Store(&emptyFieldIdxTab)
+		} else {
+			size := 8
+			for size < len(f.names)*3 {
+				size <<= 1
+			}
+			tab := make([]fieldIdxEntry, size)
+			for i := range tab {
+				tab[i].idx = -1
+			}
+			mask := uint(size - 1)
+			for i, n := range f.names {
+				h := fieldIdxHash(n) & mask
+				for tab[h].idx >= 0 {
+					h = (h + 1) & mask
+				}
+				tab[h] = fieldIdxEntry{key: n, idx: int32(i)}
+			}
+			f.idxTab.Store(&tab)
+		}
 	})
 	return f
 }
@@ -370,8 +435,7 @@ func KeyTouch(s Ordered, name string) {
 		keyTouchWithKeys(keys, decl, s, k, name)
 		return
 	}
-	decl.init()
-	idx, declared := decl.index[name]
+	idx, declared := decl.lookupIdx(name)
 	if !declared {
 		// Undeclared properties live in X_rest after all declared fields.
 		return
@@ -385,8 +449,7 @@ func keyTouchWithKeys(keys **Keys, decl *FieldOrder, s Ordered, k *Keys, name st
 		if k.has(name) {
 			return
 		}
-		decl.init()
-		idx, ok := decl.index[name]
+		idx, ok := decl.lookupIdx(name)
 		if ok {
 			if idx < 256 {
 				k.presentMask[idx>>6] |= 1 << (uint(idx) & 63)

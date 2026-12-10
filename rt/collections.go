@@ -34,6 +34,8 @@ func mapKey(k any) any {
 		if x != nil {
 			return bigKey(x.V.String())
 		}
+	case optValuer:
+		return mapKey(x.OptValue())
 	}
 	if id := ObjectIdentity(k); id != nil {
 		return id
@@ -58,23 +60,63 @@ func NewMap[K any, V any]() *OrderedMap[K, V] {
 	return &OrderedMap[K, V]{}
 }
 
+// fromMapValue converts a stored JS Value to typed K or V, avoiding reflect
+// when T is Opt[string], Opt[float64], or Opt[bool].
+func fromMapValue[T any](v Value) T {
+	if tv, ok := v.(T); ok {
+		return tv
+	}
+	var zero T
+	switch any(zero).(type) {
+	case Opt[string]:
+		var o Opt[string]
+		if s, ok := v.(string); ok {
+			o = Opt[string]{V: s, Ok: true}
+		} else if !IsNullish(v) {
+			o = Opt[string]{V: ToString(v), Ok: true}
+		}
+		return *(*T)(unsafe.Pointer(&o))
+	case Opt[float64]:
+		var o Opt[float64]
+		if !IsNullish(v) {
+			o = Opt[float64]{V: ToNumber(v), Ok: true}
+		}
+		return *(*T)(unsafe.Pointer(&o))
+	case Opt[bool]:
+		var o Opt[bool]
+		if !IsNullish(v) {
+			o = Opt[bool]{V: Truthy(v), Ok: true}
+		}
+		return *(*T)(unsafe.Pointer(&o))
+	}
+	return As[T](v)
+}
+
 // Get is Map.prototype.get; a missing key yields the zero value.
 func (m *OrderedMap[K, V]) Get(k K) V {
 	if ks, ok := any(k).(string); ok {
 		if i := m.findStr(ks); i >= 0 {
-			if v, ok := m.entries[i].v.(V); ok {
-				return v
+			return fromMapValue[V](m.entries[i].v)
+		}
+		var zero V
+		return zero
+	}
+	if ko, ok := any(k).(Opt[string]); ok {
+		if ko.Ok {
+			if i := m.findStr(ko.V); i >= 0 {
+				return fromMapValue[V](m.entries[i].v)
 			}
-			return As[V](m.entries[i].v)
+			var zero V
+			return zero
+		}
+		if raw, ok := m.orderedMapCore.getOK(Undefined); ok {
+			return fromMapValue[V](raw)
 		}
 		var zero V
 		return zero
 	}
 	if raw, ok := m.orderedMapCore.getOK(k); ok {
-		if v, ok := raw.(V); ok {
-			return v
-		}
-		return As[V](raw)
+		return fromMapValue[V](raw)
 	}
 	var zero V
 	return zero
@@ -88,6 +130,15 @@ func (m *OrderedMap[K, V]) GetValue(k K) Value {
 			return m.entries[i].v
 		}
 		return Undefined
+	}
+	if ko, ok := any(k).(Opt[string]); ok {
+		if ko.Ok {
+			if i := m.findStr(ko.V); i >= 0 {
+				return m.entries[i].v
+			}
+			return Undefined
+		}
+		return m.orderedMapCore.getValue(Undefined)
 	}
 	return m.orderedMapCore.getValue(k)
 }
@@ -111,42 +162,76 @@ func (m *OrderedMap[K, V]) Has(k K) bool {
 	if ks, ok := any(k).(string); ok {
 		return m.findStr(ks) >= 0
 	}
+	if ko, ok := any(k).(Opt[string]); ok {
+		if ko.Ok {
+			return m.findStr(ko.V) >= 0
+		}
+		return m.orderedMapCore.hasKey(Undefined)
+	}
 	return m.orderedMapCore.hasKey(k)
 }
 
 // Set is Map.prototype.set.
 func (m *OrderedMap[K, V]) Set(k K, v V) *OrderedMap[K, V] {
+	if ks, ok := any(k).(string); ok {
+		m.orderedMapCore.setStr(ks, v)
+		return m
+	}
+	if ko, ok := any(k).(Opt[string]); ok {
+		if ko.Ok {
+			m.orderedMapCore.setStr(ko.V, v)
+		} else {
+			m.orderedMapCore.setKV(Undefined, v)
+		}
+		return m
+	}
 	m.orderedMapCore.setKV(k, v)
 	return m
 }
 
 // Delete is Map.prototype.delete.
 func (m *OrderedMap[K, V]) Delete(k K) bool {
+	if ks, ok := any(k).(string); ok {
+		return m.orderedMapCore.deleteStr(ks)
+	}
+	if ko, ok := any(k).(Opt[string]); ok {
+		if ko.Ok {
+			return m.orderedMapCore.deleteStr(ko.V)
+		}
+		return m.orderedMapCore.deleteKey(Undefined)
+	}
 	return m.orderedMapCore.deleteKey(k)
+}
+
+// fromMapStr converts a string key stored unboxed in mapEntry.ks to K without
+// boxing it into Value when K is string or Opt[string].
+func fromMapStr[T any](s string) T {
+	var zero T
+	switch any(zero).(type) {
+	case string:
+		return *(*T)(unsafe.Pointer(&s))
+	case Opt[string]:
+		o := Opt[string]{V: s, Ok: true}
+		return *(*T)(unsafe.Pointer(&o))
+	}
+	return fromMapValue[T](s)
 }
 
 // Entries visits the live entries in insertion order, including entries added
 // during the visit, as a for-of over a Map does.
 func (m *OrderedMap[K, V]) Entries(f func(K, V) bool) {
 	for i := 0; i < len(m.entries); i++ {
-		ek := m.entries[i].k
-		if ek == deletedMapKey {
+		e := &m.entries[i]
+		if e.k == deletedMapKey {
 			continue
 		}
 		var k K
-		if kv, ok := ek.(K); ok {
-			k = kv
+		if e.k == strMapKey {
+			k = fromMapStr[K](e.ks)
 		} else {
-			k = As[K](ek)
+			k = fromMapValue[K](e.k)
 		}
-		ev := m.entries[i].v
-		var v V
-		if vv, ok := ev.(V); ok {
-			v = vv
-		} else {
-			v = As[V](ev)
-		}
-		if !f(k, v) {
+		if !f(k, fromMapValue[V](e.v)) {
 			return
 		}
 	}
@@ -161,13 +246,25 @@ type OrderedSet[T any] struct {
 func NewSet[T any](values ...T) *OrderedSet[T] {
 	s := &OrderedSet[T]{}
 	for _, v := range values {
-		s.m.setKV(v, struct{}{})
+		s.Add(v)
 	}
 	return s
 }
 
 // Add is Set.prototype.add.
 func (s *OrderedSet[T]) Add(v T) *OrderedSet[T] {
+	if vs, ok := any(v).(string); ok {
+		s.m.setStr(vs, struct{}{})
+		return s
+	}
+	if vo, ok := any(v).(Opt[string]); ok {
+		if vo.Ok {
+			s.m.setStr(vo.V, struct{}{})
+		} else {
+			s.m.setKV(Undefined, struct{}{})
+		}
+		return s
+	}
 	s.m.setKV(v, struct{}{})
 	return s
 }
@@ -177,25 +274,42 @@ func (s *OrderedSet[T]) Has(v T) bool {
 	if vs, ok := any(v).(string); ok {
 		return s.m.findStr(vs) >= 0
 	}
+	if vo, ok := any(v).(Opt[string]); ok {
+		if vo.Ok {
+			return s.m.findStr(vo.V) >= 0
+		}
+		return s.m.hasKey(Undefined)
+	}
 	return s.m.hasKey(v)
 }
 
 // Delete is Set.prototype.delete.
-func (s *OrderedSet[T]) Delete(v T) bool { return s.m.deleteKey(v) }
+func (s *OrderedSet[T]) Delete(v T) bool {
+	if vs, ok := any(v).(string); ok {
+		return s.m.deleteStr(vs)
+	}
+	if vo, ok := any(v).(Opt[string]); ok {
+		if vo.Ok {
+			return s.m.deleteStr(vo.V)
+		}
+		return s.m.deleteKey(Undefined)
+	}
+	return s.m.deleteKey(v)
+}
 
 // All iterates the values in insertion order, as for-of over a Set does.
 func (s *OrderedSet[T]) All() func(yield func(T) bool) {
 	return func(yield func(T) bool) {
 		for i := 0; i < len(s.m.entries); i++ {
-			ek := s.m.entries[i].k
-			if ek == deletedMapKey {
+			e := &s.m.entries[i]
+			if e.k == deletedMapKey {
 				continue
 			}
 			var k T
-			if kv, ok := ek.(T); ok {
-				k = kv
+			if e.k == strMapKey {
+				k = fromMapStr[T](e.ks)
 			} else {
-				k = As[T](ek)
+				k = fromMapValue[T](e.k)
 			}
 			if !yield(k) {
 				return
@@ -239,7 +353,11 @@ func iterValuesReflect(v Value) []Value {
 	}
 	out := make([]Value, n-pos)
 	for i := pos; i < n; i++ {
-		out[i-pos] = s.Index(i).Interface()
+		val := s.Index(i).Interface()
+		if o, ok := val.(optValuer); ok {
+			val = o.OptValue()
+		}
+		out[i-pos] = val
 	}
 	return out
 }
@@ -275,8 +393,14 @@ func (m *OrderedMap[K, V]) Clone() *OrderedMap[K, V] {
 		out.entries = make([]mapEntry, 0, m.size)
 	}
 	for i := range m.entries {
-		if m.entries[i].k != deletedMapKey {
-			out.orderedMapCore.setKV(m.entries[i].k, m.entries[i].v)
+		e := &m.entries[i]
+		if e.k == deletedMapKey {
+			continue
+		}
+		if e.k == strMapKey {
+			out.orderedMapCore.setStr(e.ks, e.v)
+		} else {
+			out.orderedMapCore.setKV(e.k, e.v)
 		}
 	}
 	return out
@@ -304,6 +428,15 @@ func ConvertMap[K1 any, V1 any, K2 any, V2 any](m *OrderedMap[K1, V1], kc func(K
 	// has one Map): typed reads convert each value (Get).
 	_, _ = kc, vc
 	return (*OrderedMap[K2, V2])(unsafe.Pointer(&m.orderedMapCore))
+}
+
+// ConvertSet views a Set with another Go element type without copying
+// (matching JS identity semantics: mutations through either view are shared).
+func ConvertSet[T1 any, T2 any](s *OrderedSet[T1]) *OrderedSet[T2] {
+	if s == nil {
+		return nil
+	}
+	return (*OrderedSet[T2])(unsafe.Pointer(&s.orderedSetCore))
 }
 
 // valueIter is a DynIter over a fixed list (a non-generic Iter, for
@@ -348,6 +481,10 @@ func (it *Iter[T]) nextValue() (Value, bool) {
 	if it.pos >= len(it.Items) {
 		return nil, false
 	}
+	v := it.Items[it.pos]
 	it.pos++
-	return it.Items[it.pos-1], true
+	if o, ok := any(v).(optValuer); ok {
+		return o.OptValue(), true
+	}
+	return v, true
 }

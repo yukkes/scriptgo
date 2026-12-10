@@ -26,10 +26,20 @@ var optValuerType = reflect.TypeOf((*optValuer)(nil)).Elem()
 
 var bytesType = reflect.TypeOf((*Bytes)(nil))
 
-var undefReflectVal = func() reflect.Value {
-	var u Value = Undefined
-	return reflect.ValueOf(&u).Elem()
-}()
+var (
+	undefReflectVal = func() reflect.Value {
+		var u Value = Undefined
+		return reflect.ValueOf(&u).Elem()
+	}()
+	nullReflectVal = func() reflect.Value {
+		var n Value = Null
+		return reflect.ValueOf(&n).Elem()
+	}()
+	trueReflectVal     = reflect.ValueOf(true)
+	falseReflectVal    = reflect.ValueOf(false)
+	optTrueReflectVal  = reflect.ValueOf(Opt[bool]{V: true, Ok: true})
+	optFalseReflectVal = reflect.ValueOf(Opt[bool]{V: false, Ok: true})
+)
 
 // fromReflect converts a Go result back to a dynamic value.
 func fromReflect(r reflect.Value) Value {
@@ -50,17 +60,23 @@ func fromReflect(r reflect.Value) Value {
 // code would at a typed boundary.
 func toReflect(v Value, t reflect.Type) reflect.Value {
 	if v == nil || v == Undefined || v == Null {
-		if t.Kind() == reflect.Interface && valueType.AssignableTo(t) {
-			if v == nil {
-				v = Undefined
+		if t == valueType {
+			if v == Null {
+				return nullReflectVal
 			}
-			return reflect.ValueOf(&v).Elem().Convert(t)
+			return undefReflectVal
+		}
+		if t.Kind() == reflect.Interface && valueType.AssignableTo(t) {
+			if v == Null {
+				return nullReflectVal.Convert(t)
+			}
+			return undefReflectVal.Convert(t)
 		}
 		return reflect.Zero(t)
 	}
 	rv := reflect.ValueOf(v)
-	if rv.Type().AssignableTo(t) {
-		return rv.Convert(t)
+	if rv.Type() == t || rv.Type().AssignableTo(t) {
+		return rv
 	}
 	if c, ok := v.(ViewAs); ok {
 		// A value standing in for another (a Proxy forwarding to an object).
@@ -80,7 +96,10 @@ func toReflect(v Value, t reflect.Type) reflect.Value {
 	case reflect.String:
 		return reflect.ValueOf(ToString(v))
 	case reflect.Bool:
-		return reflect.ValueOf(Truthy(v))
+		if Truthy(v) {
+			return trueReflectVal
+		}
+		return falseReflectVal
 	case reflect.Func:
 		if _, ok := v.(Callable); (rv.Kind() == reflect.Func && !rv.IsNil()) || ok {
 			return adaptFunc(v, t)
@@ -114,6 +133,17 @@ func toReflect(v Value, t reflect.Type) reflect.Value {
 		}
 	case reflect.Struct:
 		// rt.Opt[T]: { V T; Ok bool }
+		switch t {
+		case optBoolType:
+			if Truthy(v) {
+				return optTrueReflectVal
+			}
+			return optFalseReflectVal
+		case optF64Type:
+			return reflect.ValueOf(Opt[float64]{V: ToNumber(v), Ok: true})
+		case optStringType:
+			return reflect.ValueOf(Opt[string]{V: ToString(v), Ok: true})
+		}
 		if strings.HasPrefix(t.Name(), "Opt[") {
 			out := reflect.New(t).Elem()
 			out.Field(0).Set(toReflect(v, t.Field(0).Type))

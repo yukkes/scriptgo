@@ -234,3 +234,31 @@ export function walk(items: Item[]): number {
 		t.Errorf("recursive union array field degraded to rt.Value:\n%s", typesCode)
 	}
 }
+
+func TestBrandedPrimitiveTypes(t *testing.T) {
+	src := `
+type Path = string & { __pathBrand: any };
+type Millis = number & { readonly __unit: "ms" };
+type Escaped = (string & { __escaped: void }) | (void & { __escaped: void }) | "__call";
+export function normPath(p: Path): Path { return p; }
+export function addMs(a: Millis, b: Millis): Millis { return (a + b) as Millis; }
+export function esc(s: string): Escaped { return s as Escaped; }
+export function optLit(flag: boolean): "a" | "b" | undefined { return flag ? "a" : undefined; }
+export function nullLit(flag: boolean): "a" | "b" | null { return flag ? "a" : null; }
+`
+	code, _, unsup := emitSnippet(t, src)
+	if len(unsup) > 0 {
+		t.Fatalf("unexpected unsupported: %+v", unsup)
+	}
+	for _, want := range []string{
+		"func normPath(p string) string",
+		"func addMs(a float64, b float64) float64",
+		"func esc(s string) rt.Opt[string]",
+		"func optLit(flag bool) rt.Opt[string]",
+		"func nullLit(flag bool) rt.Value",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("expected %q in generated code:\n%s", want, code)
+		}
+	}
+}

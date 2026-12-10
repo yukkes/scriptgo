@@ -1157,49 +1157,56 @@ func (e *Emitter) builtinNumberCall(object *ast.Node, method string, args []*ast
 func (e *Emitter) builtinArrayCall(object *ast.Node, arrGoT, method string, args []*ast.Node, n *ast.Node) (expr, bool) {
 	arrObj := e.expr(object)
 	if arrObj.t != arrGoT {
-		switch method {
-		case "push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin":
-			// Mutating methods act on the array itself, in its own Go type.
-			if hasPrefix(arrObj.t, "*rt.Array[") {
-				arrGoT = arrObj.t
-			} else if arrObj.t == Dyn && method != "copyWithin" {
-				// A dynamic array (e.g. a prototype method's this.items)
-				// must be mutated in place rather than copied by rt.AsArray.
-				hasSpread := false
-				for _, a := range args {
-					if ast.IsSpreadElement(a) {
-						hasSpread = true
-						break
-					}
-				}
-				var call string
-				if hasSpread {
-					var parts []string
+		if arrGoT == "*rt.Array[rt.Void]" && hasPrefix(arrObj.t, "*rt.Array[") {
+			// An expression narrowed to never[] (e.g. after an empty-array
+			// assertion) keeps its real Go array type; converting to rt.Void
+			// would discard its elements.
+			arrGoT = arrObj.t
+		} else {
+			switch method {
+			case "push", "pop", "shift", "unshift", "splice", "sort", "reverse", "fill", "copyWithin":
+				// Mutating methods act on the array itself, in its own Go type.
+				if hasPrefix(arrObj.t, "*rt.Array[") {
+					arrGoT = arrObj.t
+				} else if arrObj.t == Dyn && method != "copyWithin" {
+					// A dynamic array (e.g. a prototype method's this.items)
+					// must be mutated in place rather than copied by rt.AsArray.
+					hasSpread := false
 					for _, a := range args {
 						if ast.IsSpreadElement(a) {
-							parts = append(parts, "rt.IterValues("+e.coerce(e.expr(a.Expression()), Dyn, a.Expression())+")")
-						} else {
-							parts = append(parts, "[]rt.Value{"+e.coerce(e.expr(a), Dyn, a)+"}")
+							hasSpread = true
+							break
 						}
 					}
-					call = "rt.CallMethod(" + arrObj.c + ", " + strconv.Quote(method) + ", rt.Concat(" + strings.Join(parts, ", ") + ").Items...)"
-				} else {
-					dynArgs := []string{arrObj.c, strconv.Quote(method)}
-					for _, a := range args {
-						dynArgs = append(dynArgs, e.coerce(e.expr(a), Dyn, a))
+					var call string
+					if hasSpread {
+						var parts []string
+						for _, a := range args {
+							if ast.IsSpreadElement(a) {
+								parts = append(parts, "rt.IterValues("+e.coerce(e.expr(a.Expression()), Dyn, a.Expression())+")")
+							} else {
+								parts = append(parts, "[]rt.Value{"+e.coerce(e.expr(a), Dyn, a)+"}")
+							}
+						}
+						call = "rt.CallMethod(" + arrObj.c + ", " + strconv.Quote(method) + ", rt.Concat(" + strings.Join(parts, ", ") + ").Items...)"
+					} else {
+						dynArgs := []string{arrObj.c, strconv.Quote(method)}
+						for _, a := range args {
+							dynArgs = append(dynArgs, e.coerce(e.expr(a), Dyn, a))
+						}
+						call = "rt.CallMethod(" + strings.Join(dynArgs, ", ") + ")"
 					}
-					call = "rt.CallMethod(" + strings.Join(dynArgs, ", ") + ")"
+					if method == "push" || method == "unshift" {
+						return expr{c: "rt.ToNumber(" + call + ")", t: "float64"}, true
+					}
+					return expr{c: call, t: Dyn}, true
+				} else {
+					arrObj = expr{c: e.coerce(arrObj, arrGoT, object), t: arrGoT}
 				}
-				if method == "push" || method == "unshift" {
-					return expr{c: "rt.ToNumber(" + call + ")", t: "float64"}, true
-				}
-				return expr{c: call, t: Dyn}, true
-			} else {
+			default:
+				// A narrowed view (e.g. after a type-guard filter) is converted.
 				arrObj = expr{c: e.coerce(arrObj, arrGoT, object), t: arrGoT}
 			}
-		default:
-			// A narrowed view (e.g. after a type-guard filter) is converted.
-			arrObj = expr{c: e.coerce(arrObj, arrGoT, object), t: arrGoT}
 		}
 	}
 	arr := arrObj.c
@@ -1231,22 +1238,22 @@ func (e *Emitter) builtinArrayCall(object *ast.Node, arrGoT, method string, args
 	case "unshift":
 		return expr{c: arr + ".Unshift(" + e.variadicArgs(args, elem, n) + ")", t: "float64"}, true
 	case "reverse":
-		return expr{c: arr + ".Reverse()", t: result}, true
+		return expr{c: arr + ".Reverse()", t: arrGoT}, true
 	case "sort":
 		if len(args) == 0 {
-			return expr{c: arr + ".Sort()", t: result}, true
+			return expr{c: arr + ".Sort()", t: arrGoT}, true
 		}
-		return expr{c: arr + ".Sort(" + e.callback(args[0], []string{elem, elem}, "float64") + ")", t: result}, true
+		return expr{c: arr + ".Sort(" + e.callback(args[0], []string{elem, elem}, "float64") + ")", t: arrGoT}, true
 	case "splice":
 		voidStmt := n.Parent != nil && ast.IsExpressionStatement(n.Parent)
 		if len(args) == 0 {
 			if voidStmt {
 				return expr{c: "_ = " + arr, t: ""}, true
 			}
-			return expr{c: "rt.NewArray[" + elem + "]()", t: result}, true
+			return expr{c: "rt.NewArray[" + elem + "]()", t: arrGoT}, true
 		}
 		goMethod := ".Splice("
-		resT := result
+		resT := arrGoT
 		if voidStmt {
 			goMethod = ".SpliceVoid("
 			resT = ""
@@ -1269,13 +1276,13 @@ func (e *Emitter) builtinArrayCall(object *ast.Node, arrGoT, method string, args
 				parts = append(parts, "[]"+elem+"{"+e.coerce(ax, elem, a)+"}")
 			}
 		}
-		return expr{c: "rt.Concat(" + strings.Join(parts, ", ") + ")", t: result}, true
+		return expr{c: "rt.Concat(" + strings.Join(parts, ", ") + ")", t: arrGoT}, true
 	case "copyWithin":
-		return expr{c: arr + ".CopyWithin(" + strings.Join(e.numArgs(args), ", ") + ")", t: e.goTypeOf(n)}, true
+		return expr{c: arr + ".CopyWithin(" + strings.Join(e.numArgs(args), ", ") + ")", t: arrGoT}, true
 	case "fill":
 		extra := []string{e.coerce(e.expr(args[0]), elem, args[0])}
 		extra = append(extra, e.numArgs(args[1:])...)
-		return expr{c: arr + ".Fill(" + strings.Join(extra, ", ") + ")", t: result}, true
+		return expr{c: arr + ".Fill(" + strings.Join(extra, ", ") + ")", t: arrGoT}, true
 	case "join":
 		sep := ""
 		if len(args) > 0 {
@@ -1288,7 +1295,7 @@ func (e *Emitter) builtinArrayCall(object *ast.Node, arrGoT, method string, args
 		return expr{c: arr + ".Includes(" + e.coerce(e.expr(args[0]), elem, args[0]) + ")", t: "bool"}, true
 	case "slice":
 		return e.optTailCall(args, 0, numArg, func(c []string) expr {
-			return expr{c: arr + ".Slice(" + strings.Join(c, ", ") + ")", t: result}
+			return expr{c: arr + ".Slice(" + strings.Join(c, ", ") + ")", t: arrGoT}
 		}), true
 	case "map":
 		out := result[len("*rt.Array[") : len(result)-1]
