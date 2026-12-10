@@ -386,6 +386,29 @@ func GetIndex(v Value, k Value) Value {
 	return GetProp(v, ToString(k))
 }
 
+// GetIndexStr reads v[k] for a string key without boxing k into Value.
+func GetIndexStr(v Value, k string) Value {
+	if o, ok := v.(*Object); ok && o != nil {
+		return o.Get(k)
+	}
+	if IsNullish(v) {
+		Throw(NewTypeError("Cannot read properties of " + ToString(v)))
+	}
+	if _, ok := v.(goArray); ok {
+		return arrayGetIndex(v, k)
+	}
+	if x, ok := v.(indexedValue); ok {
+		return x.getIndexDyn(k)
+	}
+	if hasDynMethod(v, k) {
+		return func(args ...Value) Value {
+			res, _ := callDynMethod(v, k, args)
+			return res
+		}
+	}
+	return GetProp(v, k)
+}
+
 // SetIndex writes v[k] = val on a dynamic value.
 func SetIndex(v Value, k Value, val Value) {
 	if IsNullish(v) {
@@ -412,6 +435,26 @@ func SetIndex(v Value, k Value, val Value) {
 		}
 	}
 	SetProp(v, ToString(k), val)
+}
+
+// SetIndexStr writes v[k] = val for a string key without boxing k into Value.
+func SetIndexStr(v Value, k string, val Value) {
+	if o, ok := v.(*Object); ok && o != nil {
+		o.Put(k, val)
+		return
+	}
+	if IsNullish(v) {
+		Throw(NewTypeError("Cannot set properties of " + ToString(v)))
+	}
+	if _, ok := v.(goArray); ok {
+		arraySetIndex(v, k, val)
+		return
+	}
+	if x, ok := v.(indexedValue); ok {
+		x.setIndexDyn(k, val)
+		return
+	}
+	SetProp(v, k, val)
 }
 
 // HasMethod reports whether v has a callable method named name.
@@ -933,12 +976,13 @@ func GetProp(v Value, name string) Value {
 	if name == selfKey {
 		return v
 	}
+	if o, ok := v.(*Object); ok && o != nil {
+		return o.Get(name)
+	}
 	if IsNullish(v) {
 		Throw(NewTypeError("Cannot read properties of " + ToString(v) + " (reading '" + name + "')"))
 	}
 	switch x := v.(type) {
-	case *Object:
-		return x.Get(name)
 	case *MatchArray:
 		switch name {
 		case "index":
@@ -1014,13 +1058,14 @@ func GetProp(v Value, name string) Value {
 
 // SetProp writes v[name] = value on a dynamic value.
 func SetProp(v Value, name string, value Value) {
+	if o, ok := v.(*Object); ok && o != nil {
+		o.Put(name, value)
+		return
+	}
 	if IsNullish(v) {
 		Throw(NewTypeError("Cannot set properties of " + ToString(v) + " (setting '" + name + "')"))
 	}
 	switch x := v.(type) {
-	case *Object:
-		x.Put(name, value)
-		return
 	case Ordered:
 		if structSetField(x, name, value) {
 			return

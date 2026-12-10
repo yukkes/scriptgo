@@ -512,7 +512,11 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 	case obj.t == "string" || e.m.isString(e.objectType(ea.Expression)):
 		return expr{c: "rt.StrCharAt(" + e.coerce(obj, "string", ea.Expression) + ", " + e.coerce(e.expr(arg), "float64", arg) + ")", t: "string"}
 	case hasPrefix(obj.t, "rt.Opt["):
-		return expr{c: "rt.GetIndex(" + e.coerce(obj, Dyn, ea.Expression) + ", " + e.coerce(e.expr(arg), Dyn, arg) + ")", t: Dyn}
+		argExpr := e.expr(arg)
+		if argExpr.t == "string" {
+			return expr{c: "rt.GetIndexStr(" + e.coerce(obj, Dyn, ea.Expression) + ", " + argExpr.c + ")", t: Dyn}
+		}
+		return expr{c: "rt.GetIndex(" + e.coerce(obj, Dyn, ea.Expression) + ", " + e.coerce(argExpr, Dyn, arg) + ")", t: Dyn}
 	case hasPrefix(obj.t, "*rt.Record[") && e.chain.inChain[n]:
 		return expr{c: obj.c + ".Elem(" + e.coerce(e.expr(arg), "string", arg) + ")", t: Dyn}
 	case hasPrefix(obj.t, "*rt.Record["):
@@ -520,10 +524,18 @@ func (e *Emitter) elementAccess(n *ast.Node) expr {
 	case obj.t == Dyn && ast.IsStringLiteral(arg):
 		return expr{c: "rt.GetProp(" + obj.c + ", \"" + arg.Text() + "\")", t: Dyn}
 	case obj.t == Dyn || e.plan.structOf(obj.t) != nil || isClassPointer(obj.t) || isClassInterface(obj.t) || e.plan.unionOf(obj.t) != nil || e.isTypeParamName(obj.t):
-		return expr{c: "rt.GetIndex(" + obj.c + ", " + e.coerce(e.expr(arg), Dyn, arg) + ")", t: Dyn}
+		argExpr := e.expr(arg)
+		if argExpr.t == "string" {
+			return expr{c: "rt.GetIndexStr(" + obj.c + ", " + argExpr.c + ")", t: Dyn}
+		}
+		return expr{c: "rt.GetIndex(" + obj.c + ", " + e.coerce(argExpr, Dyn, arg) + ")", t: Dyn}
 	case hasPrefix(obj.t, "*rt.OrderedMap[") || hasPrefix(obj.t, "*rt.OrderedSet[") || hasPrefix(obj.t, "*rt.Iter["):
 		// m[Symbol.toStringTag], m[Symbol.iterator], ...: read dynamically.
-		return expr{c: "rt.GetIndex(" + obj.c + ", " + e.coerce(e.expr(arg), Dyn, arg) + ")", t: Dyn}
+		argExpr := e.expr(arg)
+		if argExpr.t == "string" {
+			return expr{c: "rt.GetIndexStr(" + obj.c + ", " + argExpr.c + ")", t: Dyn}
+		}
+		return expr{c: "rt.GetIndex(" + obj.c + ", " + e.coerce(argExpr, Dyn, arg) + ")", t: Dyn}
 	}
 	e.fail(n, "element access on "+obj.t)
 	return expr{}

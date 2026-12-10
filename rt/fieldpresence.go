@@ -29,6 +29,7 @@ type presTable struct {
 	typ          reflect.Type
 	ifaceTab     uintptr // Ordered itab for *T when T is not Inspectable (0 if unset)
 	fields       []presField
+	skip64       []uint16 // when >0 for optional tail field i: next field idx past [off, off+64)
 	hasRest      bool
 	fastZeroTail bool // declared fields are contiguous at the tail with no presReflect
 	restOff      uintptr
@@ -102,6 +103,9 @@ func presenceTable(decl *FieldOrder, st reflect.Type, tab uintptr) *presTable {
 			pf.kind = presReflect
 			pt.fastZeroTail = false
 		}
+		if pf.kind == presAlways && i > decl.lastReqIdx {
+			pt.fastZeroTail = false
+		}
 		if i > 0 && pf.off < prevOff {
 			pt.fastZeroTail = false
 		}
@@ -111,6 +115,39 @@ func presenceTable(decl *FieldOrder, st reflect.Type, tab uintptr) *presTable {
 	if restIdx >= 0 {
 		pt.hasRest = true
 		pt.restOff = st.Field(restIdx).Offset
+	}
+	if pt.fastZeroTail && len(decl.names) >= 16 && len(decl.names) <= math.MaxUint16 {
+		skip64 := make([]uint16, len(decl.names))
+		anySkip := false
+		for i := decl.lastReqIdx + 1; i < len(decl.names); i++ {
+			p := uintptr(pt.fields[i].off)
+			if p&7 != 0 || p+64 > pt.size {
+				continue
+			}
+			j := i
+			for j < len(decl.names) {
+				pf := pt.fields[j]
+				if pf.kind == presNever {
+					j++
+					continue
+				}
+				if pf.kind == presOptOk {
+					if uintptr(pf.off) >= p+64 {
+						break
+					}
+				} else if uintptr(pf.off)+8 > p+64 {
+					break
+				}
+				j++
+			}
+			if j-i >= 4 {
+				skip64[i] = uint16(j)
+				anySkip = true
+			}
+		}
+		if anySkip {
+			pt.skip64 = skip64
+		}
 	}
 	decl.pres.Store(pt)
 	return pt
@@ -230,7 +267,26 @@ func (pt *presTable) firstPresentAfter(base unsafe.Pointer, s Ordered, decl *Fie
 func (pt *presTable) appendPresent(dst []string, base unsafe.Pointer, s Ordered, decl *FieldOrder, lo, hi int) []string {
 	fields := pt.fields
 	names := decl.names
+	skip64 := pt.skip64
+	noSkipUntil := 0
 	for i := lo; i < hi; i++ {
+		if skip64 != nil && i >= noSkipUntil {
+			if next := int(skip64[i]); next > 0 && next <= hi {
+				p := uintptr(fields[i].off)
+				if (*(*uint64)(unsafe.Add(base, p)) |
+					*(*uint64)(unsafe.Add(base, p+8)) |
+					*(*uint64)(unsafe.Add(base, p+16)) |
+					*(*uint64)(unsafe.Add(base, p+24)) |
+					*(*uint64)(unsafe.Add(base, p+32)) |
+					*(*uint64)(unsafe.Add(base, p+40)) |
+					*(*uint64)(unsafe.Add(base, p+48)) |
+					*(*uint64)(unsafe.Add(base, p+56))) == 0 {
+					i = next - 1
+					continue
+				}
+				noSkipUntil = next
+			}
+		}
 		pf := fields[i]
 		switch pf.kind {
 		case presWord:
@@ -264,7 +320,26 @@ func (pt *presTable) appendPresent(dst []string, base unsafe.Pointer, s Ordered,
 // appendPresentIdxs appends the indices of all present declared fields in [lo, hi) to dst.
 func (pt *presTable) appendPresentIdxs(dst []int16, base unsafe.Pointer, s Ordered, decl *FieldOrder, lo, hi int) []int16 {
 	fields := pt.fields
+	skip64 := pt.skip64
+	noSkipUntil := 0
 	for i := lo; i < hi; i++ {
+		if skip64 != nil && i >= noSkipUntil {
+			if next := int(skip64[i]); next > 0 && next <= hi {
+				p := uintptr(fields[i].off)
+				if (*(*uint64)(unsafe.Add(base, p)) |
+					*(*uint64)(unsafe.Add(base, p+8)) |
+					*(*uint64)(unsafe.Add(base, p+16)) |
+					*(*uint64)(unsafe.Add(base, p+24)) |
+					*(*uint64)(unsafe.Add(base, p+32)) |
+					*(*uint64)(unsafe.Add(base, p+40)) |
+					*(*uint64)(unsafe.Add(base, p+48)) |
+					*(*uint64)(unsafe.Add(base, p+56))) == 0 {
+					i = next - 1
+					continue
+				}
+				noSkipUntil = next
+			}
+		}
 		pf := fields[i]
 		switch pf.kind {
 		case presWord:

@@ -639,28 +639,32 @@ func TestArrayViewZeroAlloc(t *testing.T) {
 	}
 }
 
-func TestAdaptCache4Slots(t *testing.T) {
+func TestAdaptCache8Slots(t *testing.T) {
 	var cache AdaptCache
-	fns := [4]func(float64) float64{
+	fns := [8]func(float64) float64{
 		func(x float64) float64 { return x + 1 },
 		func(x float64) float64 { return x + 2 },
 		func(x float64) float64 { return x + 3 },
 		func(x float64) float64 { return x + 4 },
+		func(x float64) float64 { return x + 5 },
+		func(x float64) float64 { return x + 6 },
+		func(x float64) float64 { return x + 7 },
+		func(x float64) float64 { return x + 8 },
 	}
 	mk := func(f func(float64) float64) func(Value) Value {
 		return func(v Value) Value { return BoxNum(f(ToNumber(v))) }
 	}
-	// Warm up 4 slots
+	// Warm up 8 slots
 	for _, f := range fns {
 		_ = Adapt(&cache, f, mk)
 	}
-	// All 4 alternating functions must now hit the cache with 0 allocs
+	// All 8 alternating functions must now hit the cache with 0 allocs
 	if allocs := testing.AllocsPerRun(20, func() {
 		for _, f := range fns {
 			_ = Adapt(&cache, f, mk)
 		}
 	}); allocs != 0 {
-		t.Fatalf("Adapt 4-slot cache allocated %v times, want 0", allocs)
+		t.Fatalf("Adapt 8-slot cache allocated %v times, want 0", allocs)
 	}
 }
 
@@ -866,5 +870,164 @@ func TestBoxNumCache(t *testing.T) {
 		_ = BoxNum(1 << 30)
 	}); allocs != 0 {
 		t.Fatalf("BoxNum cached ints/flags allocated %v times, want 0", allocs)
+	}
+}
+
+func TestArrayIndexOfIncludesZeroAlloc(t *testing.T) {
+	sa := NewArray("a", "b", "c", "d")
+	if sa.IndexOf("c") != 2 || sa.IndexOf("z") != -1 || !sa.Includes("b") || sa.Includes("z") {
+		t.Fatal("Array[string] IndexOf/Includes mismatch")
+	}
+	arrayDeleteIndex(sa, 1)
+	if sa.IndexOf("b") != -1 || sa.Includes("b") || sa.IndexOf("c") != 2 {
+		t.Fatal("Array[string] with hole mismatch")
+	}
+
+	na := NewArray(1.0, math.Copysign(0, -1), math.NaN(), 4.0)
+	if na.IndexOf(0) != 1 || na.IndexOf(math.NaN()) != -1 || !na.Includes(math.NaN()) || !na.Includes(0) {
+		t.Fatal("Array[float64] IndexOf/Includes mismatch")
+	}
+	arrayDeleteIndex(na, 2)
+	if na.Includes(math.NaN()) {
+		t.Fatal("Array[float64] deleted NaN should not match")
+	}
+
+	oa := NewArray(Some("x"), Opt[string]{}, Some("y"))
+	if oa.IndexOf(Opt[string]{}) != 1 || !oa.Includes(Opt[string]{}) || oa.IndexOf(Some("y")) != 2 {
+		t.Fatal("Array[Opt[string]] IndexOf/Includes mismatch")
+	}
+	arrayDeleteIndex(oa, 1)
+	if oa.IndexOf(Opt[string]{}) != -1 || !oa.Includes(Opt[string]{}) {
+		t.Fatal("Array[Opt[string]] hole semantics mismatch")
+	}
+
+	// Array[Value] holding string/float64/NaN must use the Value path cleanly without unsafe aliasing.
+	va := NewArray[Value]("foo", float64(42), math.NaN(), true)
+	if va.IndexOf("foo") != 0 || va.IndexOf(float64(42)) != 1 || va.IndexOf(math.NaN()) != -1 || !va.Includes(math.NaN()) || !va.Includes("foo") {
+		t.Fatal("Array[Value] IndexOf/Includes mismatch")
+	}
+	arrayDeleteIndex(va, 0)
+	if va.IndexOf("foo") != -1 || !va.Includes(Undefined) {
+		t.Fatal("Array[Value] hole semantics mismatch")
+	}
+
+	saDense := NewArray("alpha", "beta", "gamma", "delta")
+	naDense := NewArray(1.0, 2.0, 3.0, 4.0)
+	oaDense := NewArray(Some("a"), Some("b"), Some("c"))
+	if allocs := testing.AllocsPerRun(50, func() {
+		if saDense.IndexOf("delta") != 3 || !saDense.Includes("gamma") {
+			t.Fatal("string mismatch")
+		}
+		if naDense.IndexOf(4.0) != 3 || !naDense.Includes(2.0) {
+			t.Fatal("float64 mismatch")
+		}
+		if oaDense.IndexOf(Some("c")) != 2 || !oaDense.Includes(Some("b")) {
+			t.Fatal("Opt[string] mismatch")
+		}
+	}); allocs != 0 {
+		t.Fatalf("Array typed IndexOf/Includes allocated %v times, want 0", allocs)
+	}
+}
+
+func TestGetSetIndexStr(t *testing.T) {
+	o := NewObject()
+	SetIndexStr(o, "a", "hello")
+	if got := GetIndexStr(o, "a"); got != "hello" {
+		t.Fatalf("GetIndexStr(o, \"a\") = %v, want hello", got)
+	}
+	arr := NewArray("x", "y")
+	if got := GetIndexStr(arr, "1"); got != "y" {
+		t.Fatalf("GetIndexStr(arr, \"1\") = %v, want y", got)
+	}
+	SetIndexStr(arr, "0", "z")
+	if arr.At(0) != "z" {
+		t.Fatalf("SetIndexStr(arr, \"0\", \"z\") got %q", arr.At(0))
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		SetIndexStr(o, "a", "hello")
+		if GetIndexStr(o, "a") != "hello" {
+			t.Fatal("mismatch")
+		}
+	}); allocs != 0 {
+		t.Fatalf("GetIndexStr/SetIndexStr on *Object allocated %v times, want 0", allocs)
+	}
+}
+
+func TestCallMethodGenericFuncZeroAlloc(t *testing.T) {
+	o := NewObject()
+	o.Put("id", func(v Value) Value { return v })
+	o.Put("first", func(a, _ Value) Value { return a })
+	node := &testMethodOrd{n: 7}
+	if got := CallMethod1[*testMethodOrd, *testMethodOrd](o, "id", 1, node); got != node {
+		t.Fatalf("CallMethod1 id = %v, want node", got)
+	}
+	if got := CallMethod2[*testMethodOrd, float64, *testMethodOrd](o, "first", 2, node, 1.0); got != node {
+		t.Fatalf("CallMethod2 first = %v, want node", got)
+	}
+	if got := CallMethod2[*testMethodOrd, float64, *testMethodOrd](o, "id", 2, node, 1.0); got != node {
+		t.Fatalf("CallMethod2 id (1-arg generic) = %v, want node", got)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if CallMethod1[*testMethodOrd, *testMethodOrd](o, "id", 1, node) != node {
+			t.Fatal("id mismatch")
+		}
+		if CallMethod2[*testMethodOrd, float64, *testMethodOrd](o, "first", 2, node, 1.0) != node {
+			t.Fatal("first mismatch")
+		}
+		if CallMethod2[*testMethodOrd, float64, *testMethodOrd](o, "id", 2, node, 1.0) != node {
+			t.Fatal("id2 mismatch")
+		}
+	}); allocs != 0 {
+		t.Fatalf("CallMethod1/2 generic func(Value) Value allocated %v times, want 0", allocs)
+	}
+}
+
+type testSkip64Struct struct {
+	X_keys *Keys
+	X_rest *Object
+	Req    float64
+	F01, F02, F03, F04, F05, F06, F07, F08 *Object
+	F09, F10, F11, F12, F13, F14, F15, F16 *Object
+	F17, F18, F19, F20, F21, F22, F23, F24 *Object
+}
+
+var testSkip64Order = &FieldOrder{
+	Names: "req\x00f01\x00f02\x00f03\x00f04\x00f05\x00f06\x00f07\x00f08\x00f09\x00f10\x00f11\x00f12\x00f13\x00f14\x00f15\x00f16\x00f17\x00f18\x00f19\x00f20\x00f21\x00f22\x00f23\x00f24",
+	Opts:  "0111111111111111111111111",
+}
+
+func (s *testSkip64Struct) XKeys() (**Keys, *FieldOrder) { return &s.X_keys, testSkip64Order }
+
+func TestPresTableSkip64(t *testing.T) {
+	mark := NewObject()
+	s := &testSkip64Struct{Req: 1, F10: mark, F23: mark}
+	// First presentKeys initializes presTable; second call exercises skip64 in appendPresent.
+	_ = presentKeys(s)
+	keys := presentKeys(s)
+	want := []string{"req", "f10", "f23"}
+	if len(keys) != len(want) {
+		t.Fatalf("presentKeys = %v, want %v", keys, want)
+	}
+	for i := range want {
+		if keys[i] != want[i] {
+			t.Fatalf("presentKeys[%d] = %q, want %q", i, keys[i], want[i])
+		}
+	}
+	if pt := testSkip64Order.pres.Load(); pt == nil || pt.skip64 == nil {
+		t.Fatalf("expected skip64 table to be built for testSkip64Struct")
+	}
+	// Trigger keyTouchNilBuild (exercises appendPresentIdxs with skip64): set F02 after F20 is already present.
+	s2 := &testSkip64Struct{Req: 2, F20: mark}
+	KeyTouchAt(s2, 2)
+	s2.F02 = mark
+	keys2 := presentKeys(s2)
+	want2 := []string{"req", "f20", "f02"}
+	if len(keys2) != len(want2) {
+		t.Fatalf("presentKeys after KeyTouchAt = %v, want %v", keys2, want2)
+	}
+	for i := range want2 {
+		if keys2[i] != want2[i] {
+			t.Fatalf("presentKeys2[%d] = %q, want %q", i, keys2[i], want2[i])
+		}
 	}
 }

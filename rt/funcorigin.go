@@ -132,10 +132,10 @@ func NarrowedOrigin(fn Value) (Value, bool) {
 	return nil, false
 }
 
-// AdaptCache is one adapter site's 4-slot cache of recent adapters and the
+// AdaptCache is one adapter site's 8-slot cache of recent adapters and the
 // functions they adapt.
 type AdaptCache struct {
-	slots [4]atomic.Pointer[adaptEntry]
+	slots [8]atomic.Pointer[adaptEntry]
 	next  atomic.Uint32
 }
 
@@ -167,7 +167,7 @@ func Adapt[F, G any](c *AdaptCache, fn F, mk func(F) G) G {
 		}
 	}
 	g := mk(fn)
-	idx := (c.next.Add(1) - 1) & 3
+	idx := (c.next.Add(1) - 1) & 7
 	c.slots[idx].Store(&adaptEntry{id, fn, g})
 	return g
 }

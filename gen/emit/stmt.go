@@ -663,7 +663,7 @@ func (e *Emitter) canShortVarDecl(t string, initExpr expr, v string) bool {
 			return false
 		}
 		switch callee {
-		case "rt.GetProp", "rt.OptGetProp", "rt.GetIndex", "rt.CallMethod", "rt.CallDynamic", "rt.AwaitValue", "rt.NullishOr",
+		case "rt.GetProp", "rt.OptGetProp", "rt.GetIndex", "rt.GetIndexStr", "rt.CallMethod", "rt.CallDynamic", "rt.AwaitValue", "rt.NullishOr",
 			"rt.JSONParse", "rt.BoxNum", "rt.OptNumValue", "rt.Construct", "rt.ArrayElem", "rt.StrMatch", "rt.Value":
 			return true
 		case "rt.Await":
@@ -2211,7 +2211,13 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 		}
 		if obj.t == Dyn || e.plan.structOf(obj.t) != nil || isClassPointer(obj.t) || isClassInterface(obj.t) || e.isTypeParamName(obj.t) || e.plan.unionOf(obj.t) != nil {
 			arg := target.AsElementAccessExpression().ArgumentExpression
-			key := e.coerce(e.expr(arg), Dyn, arg)
+			argExpr := e.expr(arg)
+			if argExpr.t == "string" {
+				return e.storeElemOnce(obj.c, argExpr.c, func(o, k string) (string, string) {
+					return "rt.SetIndexStr(" + o + ", " + k + ", ", "rt.GetIndexStr(" + o + ", " + k + ")"
+				}, ")", e.withStoreT(Dyn, value))
+			}
+			key := e.coerce(argExpr, Dyn, arg)
 			return e.storeElemOnce(obj.c, key, func(o, k string) (string, string) {
 				return "rt.SetIndex(" + o + ", " + k + ", ", "rt.GetIndex(" + o + ", " + k + ")"
 			}, ")", e.withStoreT(Dyn, value))

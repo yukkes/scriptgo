@@ -49,7 +49,28 @@ func methodProp(v Value, name string) Value {
 }
 
 //go:noinline
-func callArg(a Value) Value {
+func callArg[T any](a T) Value {
+	switch p := any(&a).(type) {
+	case *float64:
+		return BoxNum(*p)
+	case *bool:
+		return *p
+	case *Opt[float64]:
+		if !p.Ok {
+			return Undefined
+		}
+		return BoxNum(p.V)
+	case *Opt[bool]:
+		if !p.Ok {
+			return Undefined
+		}
+		return p.V
+	}
+	return callArgAny(a)
+}
+
+//go:noinline
+func callArgAny(a Value) Value {
 	if o, ok := a.(optValuer); ok {
 		return o.OptValue()
 	}
@@ -57,6 +78,42 @@ func callArg(a Value) Value {
 		return BoxNum(f)
 	}
 	return a
+}
+
+//go:noinline
+func callMethod1Val(v Value, name string, raw Value, a1 Value) Value {
+	if raw != nil && !hasFuncOrigin(raw) {
+		if fn, ok := raw.(func(Value) Value); ok && fn != nil {
+			pendingThis = v
+			r := fn(a1)
+			pendingThis = nil
+			return r
+		}
+	}
+	return CallMethod(v, name, a1)
+}
+
+//go:noinline
+func callMethod2Val(v Value, name string, raw Value, a1, a2 Value) Value {
+	if raw != nil && !hasFuncOrigin(raw) {
+		switch fn := raw.(type) {
+		case func(Value, Value) Value:
+			if fn != nil {
+				pendingThis = v
+				r := fn(a1, a2)
+				pendingThis = nil
+				return r
+			}
+		case func(Value) Value:
+			if fn != nil {
+				pendingThis = v
+				r := fn(a1)
+				pendingThis = nil
+				return r
+			}
+		}
+	}
+	return CallMethod(v, name, a1, a2)
 }
 
 func fromCallResult[R any](v Value) R {
@@ -224,6 +281,29 @@ func CallMethodVoid%d[%s any](v Value, name string, nArgs int, %s) {
 func callMethodVoidFallback%d[%s any](v Value, name string, nArgs int, %s) {
 `, n, typeList, typedParams, typeList, callArgs, shortMatch, n, callArgs, n, typeList, typedParams)
 		writeFallbackBody(buf, n, "CallMethod(v, name", true)
+	} else if n == 1 || n == 2 {
+		fmt.Fprintf(buf, `
+func CallMethod%d[%s, R any](v Value, name string, nArgs int, %s) R {
+	raw := methodProp(v, name)
+	if raw != nil {
+		if fn, ok := raw.(func(%s) R); ok && fn != nil {
+			pendingThis = v
+			r := fn(%s)
+			pendingThis = nil
+			return r
+		}%s
+	}
+	return callMethodFallback%d[%s, R](v, name, raw, nArgs, %s)
+}
+
+//go:noinline
+func callMethodFallback%d[%s, R any](v Value, name string, raw Value, nArgs int, %s) R {
+`, n, typeList, typedParams, typeList, callArgs, shortMatch, n, typeList, callArgs, n, typeList, typedParams)
+		if n == 1 {
+			buf.WriteString("\tif nArgs == 0 {\n\t\treturn fromCallResult[R](CallMethod(v, name))\n\t}\n\treturn fromCallResult[R](callMethod1Val(v, name, raw, callArg(a1)))\n}\n")
+		} else {
+			buf.WriteString("\tif nArgs == 2 {\n\t\treturn fromCallResult[R](callMethod2Val(v, name, raw, callArg(a1), callArg(a2)))\n\t}\n\tif nArgs == 1 {\n\t\treturn fromCallResult[R](callMethod1Val(v, name, raw, callArg(a1)))\n\t}\n\treturn fromCallResult[R](CallMethod(v, name))\n}\n")
+		}
 	} else {
 		fmt.Fprintf(buf, `
 func CallMethod%d[%s, R any](v Value, name string, nArgs int, %s) R {

@@ -757,11 +757,30 @@ func (a *Array[T]) Join(sep ...string) string {
 // IndexOf is Array.prototype.indexOf.
 func (a *Array[T]) IndexOf(v T) float64 {
 	a.dense()
+	if len(a.Items) == 0 {
+		return -1
+	}
+	holes := a.holes
+	switch xs := any(&a.Items).(type) {
+	case *[]string:
+		return indexOfString(*xs, holes, any(v).(string))
+	case *[]float64:
+		return indexOfFloat(*xs, holes, any(v).(float64))
+	case *[]bool:
+		return indexOfBool(*xs, holes, any(v).(bool))
+	case *[]Opt[string]:
+		return indexOfOptString(*xs, holes, any(v).(Opt[string]))
+	case *[]Opt[float64]:
+		return indexOfOptFloat(*xs, holes, any(v).(Opt[float64]))
+	case *[]Opt[bool]:
+		return indexOfOptBool(*xs, holes, any(v).(Opt[bool]))
+	}
+	target := any(v)
 	for i, x := range a.Items {
-		if a.holes != nil && a.holes.has(i) {
+		if holes != nil && holes.has(i) {
 			continue
 		}
-		if StrictEquals(any(x), any(v)) {
+		if StrictEquals(any(x), target) {
 			return float64(i)
 		}
 	}
@@ -771,11 +790,29 @@ func (a *Array[T]) IndexOf(v T) float64 {
 // Includes is Array.prototype.includes.
 func (a *Array[T]) Includes(v T) bool {
 	a.dense()
+	if len(a.Items) == 0 {
+		return false
+	}
+	holes := a.holes
+	switch xs := any(&a.Items).(type) {
+	case *[]string:
+		return indexOfString(*xs, holes, any(v).(string)) >= 0
+	case *[]float64:
+		return includesFloat(*xs, holes, any(v).(float64))
+	case *[]bool:
+		return indexOfBool(*xs, holes, any(v).(bool)) >= 0
+	case *[]Opt[string]:
+		return includesOptString(*xs, holes, any(v).(Opt[string]))
+	case *[]Opt[float64]:
+		return includesOptFloat(*xs, holes, any(v).(Opt[float64]))
+	case *[]Opt[bool]:
+		return includesOptBool(*xs, holes, any(v).(Opt[bool]))
+	}
 	target := any(v)
 	targetUndef := IsUndefined(target)
 	targetNaN := isNaNValue(target)
 	for i, x := range a.Items {
-		if a.holes != nil && a.holes.has(i) {
+		if holes != nil && holes.has(i) {
 			if targetUndef {
 				return true
 			}
@@ -783,6 +820,149 @@ func (a *Array[T]) Includes(v T) bool {
 		}
 		xv := any(x)
 		if StrictEquals(xv, target) || (targetNaN && isNaNValue(xv)) {
+			return true
+		}
+	}
+	return false
+}
+
+func indexOfString(xs []string, holes *holeBits, tv string) float64 {
+	if holes == nil {
+		for i, x := range xs {
+			if x == tv {
+				return float64(i)
+			}
+		}
+		return -1
+	}
+	for i, x := range xs {
+		if !holes.has(i) && x == tv {
+			return float64(i)
+		}
+	}
+	return -1
+}
+
+func indexOfFloat(xs []float64, holes *holeBits, tv float64) float64 {
+	if tv != tv {
+		return -1
+	}
+	if holes == nil {
+		for i, x := range xs {
+			if x == tv {
+				return float64(i)
+			}
+		}
+		return -1
+	}
+	for i, x := range xs {
+		if !holes.has(i) && x == tv {
+			return float64(i)
+		}
+	}
+	return -1
+}
+
+func includesFloat(xs []float64, holes *holeBits, tv float64) bool {
+	if tv != tv {
+		for i, x := range xs {
+			if (holes == nil || !holes.has(i)) && x != x {
+				return true
+			}
+		}
+		return false
+	}
+	return indexOfFloat(xs, holes, tv) >= 0
+}
+
+func indexOfBool(xs []bool, holes *holeBits, tv bool) float64 {
+	for i, x := range xs {
+		if (holes == nil || !holes.has(i)) && x == tv {
+			return float64(i)
+		}
+	}
+	return -1
+}
+
+func indexOfOptString(xs []Opt[string], holes *holeBits, tv Opt[string]) float64 {
+	for i, x := range xs {
+		if holes != nil && holes.has(i) {
+			continue
+		}
+		if x.Ok == tv.Ok && (!tv.Ok || x.V == tv.V) {
+			return float64(i)
+		}
+	}
+	return -1
+}
+
+func includesOptString(xs []Opt[string], holes *holeBits, tv Opt[string]) bool {
+	for i, x := range xs {
+		if holes != nil && holes.has(i) {
+			if !tv.Ok {
+				return true
+			}
+			continue
+		}
+		if x.Ok == tv.Ok && (!tv.Ok || x.V == tv.V) {
+			return true
+		}
+	}
+	return false
+}
+
+func indexOfOptFloat(xs []Opt[float64], holes *holeBits, tv Opt[float64]) float64 {
+	if tv.Ok && tv.V != tv.V {
+		return -1
+	}
+	for i, x := range xs {
+		if holes != nil && holes.has(i) {
+			continue
+		}
+		if x.Ok == tv.Ok && (!tv.Ok || x.V == tv.V) {
+			return float64(i)
+		}
+	}
+	return -1
+}
+
+func includesOptFloat(xs []Opt[float64], holes *holeBits, tv Opt[float64]) bool {
+	nan := tv.Ok && tv.V != tv.V
+	for i, x := range xs {
+		if holes != nil && holes.has(i) {
+			if !tv.Ok {
+				return true
+			}
+			continue
+		}
+		if x.Ok == tv.Ok && (!tv.Ok || x.V == tv.V || (nan && x.V != x.V)) {
+			return true
+		}
+	}
+	return false
+}
+
+func indexOfOptBool(xs []Opt[bool], holes *holeBits, tv Opt[bool]) float64 {
+	for i, x := range xs {
+		if holes != nil && holes.has(i) {
+			continue
+		}
+		if x.Ok == tv.Ok && (!tv.Ok || x.V == tv.V) {
+			return float64(i)
+		}
+	}
+	return -1
+}
+
+func includesOptBool(xs []Opt[bool], holes *holeBits, tv Opt[bool]) bool {
+	for i, x := range xs {
+		if holes != nil && holes.has(i) {
+			if !tv.Ok {
+				return true
+			}
+			continue
+		}
+		if x.Ok == tv.Ok && (!tv.Ok || x.V == tv.V) {
 			return true
 		}
 	}

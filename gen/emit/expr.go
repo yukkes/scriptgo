@@ -1059,7 +1059,12 @@ func (e *Emitter) rawDynRead(n *ast.Node) string {
 	var read string
 	if ast.IsElementAccessExpression(n) {
 		arg := n.AsElementAccessExpression().ArgumentExpression
-		read = "rt.GetIndex(" + o + ", " + e.coerce(e.expr(arg), Dyn, arg) + ")"
+		argExpr := e.expr(arg)
+		if argExpr.t == "string" {
+			read = "rt.GetIndexStr(" + o + ", " + argExpr.c + ")"
+		} else {
+			read = "rt.GetIndex(" + o + ", " + e.coerce(argExpr, Dyn, arg) + ")"
+		}
 	} else {
 		return "rt.OptGetProp(" + obj + ", " + strconv.Quote(n.Name().Text()) + ")"
 	}
