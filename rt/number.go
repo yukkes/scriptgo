@@ -151,9 +151,10 @@ func parseNumberLiteral(t string) float64 {
 }
 
 // ToInt32 is the ToInt32 abstract operation, used by the bitwise operators.
-// The common 32-bit range stays tiny so Go inlines it at bitwise ops.
+// Covers both signed and unsigned 32-bit integers ([-2^31, 2^32-1]) inline
+// so high-bit flags (e.g. 1<<31) do not fall through to toInt32Slow.
 func ToInt32(x float64) int32 {
-	if i := int64(x); int64(int32(i)) == i {
+	if i := int64(x); uint64(i+0x80000000) <= 0x17fffffff {
 		return int32(i) // truncates toward zero, as ToInt32 does
 	}
 	return toInt32Slow(x)
@@ -170,6 +171,22 @@ func toInt32Slow(x float64) int32 {
 // ToUint32 is the ToUint32 abstract operation.
 func ToUint32(x float64) uint32 {
 	return uint32(ToInt32(x))
+}
+
+// OptToInt32 is ToInt32 on an optional number (undefined -> NaN -> 0).
+func OptToInt32(o Opt[float64]) int32 {
+	if !o.Ok {
+		return 0
+	}
+	return ToInt32(o.V)
+}
+
+// OptToUint32 is ToUint32 on an optional number (undefined -> NaN -> 0).
+func OptToUint32(o Opt[float64]) uint32 {
+	if !o.Ok {
+		return 0
+	}
+	return uint32(ToInt32(o.V))
 }
 
 // Mod is the % operator on numbers.

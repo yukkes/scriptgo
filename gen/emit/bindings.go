@@ -30,6 +30,13 @@ type Config struct {
 	// Identifier) keeps its identity; members the root does not declare are
 	// held dynamically.
 	InterfaceFamilies bool `json:"interfaceFamilies,omitempty"`
+	// MethodStructs (opt-in) maps a named, non-generic interface with at
+	// least two methods (mostly methods) to a Go struct of function fields,
+	// so its methods are called directly instead of looked up dynamically.
+	// It assumes callers respect the interface's types: a value an untyped
+	// caller passes (a JS extension) is converted to the declared parameter
+	// types, so an ill-typed argument is coerced rather than kept as is.
+	MethodStructs bool `json:"methodStructs,omitempty"`
 	BaseDir         string          `json:"-"`
 }
 
@@ -104,6 +111,7 @@ func LoadConfig(path string) (*Config, error) {
 	cfg.BaseDir = filepath.Dir(abs)
 	cfg.normalize()
 	interfaceFamilies = cfg.InterfaceFamilies
+	methodStructs = cfg.MethodStructs
 	return &cfg, nil
 }
 

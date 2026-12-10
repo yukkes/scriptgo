@@ -345,3 +345,123 @@ export function outer(base: number): number {
 		}
 	}
 }
+
+// withConfig loads a scriptgo.json with the given contents for one test and
+// restores the default options afterwards.
+func withConfig(t *testing.T, json string) {
+	t.Helper()
+	load := func(s string) {
+		p := filepath.Join(t.TempDir(), "scriptgo.json")
+		if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := emit.LoadConfig(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	load(json)
+	t.Cleanup(func() { load("{}") })
+}
+
+func TestMethodBearingInterfaceStructAndStructuralView(t *testing.T) {
+	withConfig(t, `{"methodStructs": true}`)
+	src := `
+function identity<T>(x: T): T { return x; }
+
+export interface Service {
+	getValue(): number;
+	transform(x: number): number;
+}
+
+export interface FileLike {
+	readonly text: string;
+	lineMap?: number[];
+	getPos?(line: number): number;
+}
+
+export function makeService(): Service {
+	return {
+		getValue() { return 42; },
+		transform: identity,
+	};
+}
+
+export function useService(s: Service): number {
+	return s.transform(s.getValue());
+}
+
+export function getLines(f: FileLike): number[] {
+	return f.lineMap || (f.lineMap = [0]);
+}
+`
+	code, typesCode, unsup := emitSnippet(t, src)
+	if len(unsup) > 0 {
+		t.Fatalf("unexpected unsupported: %+v", unsup)
+	}
+	if !strings.Contains(typesCode, "type Service struct") {
+		t.Errorf("expected Service to become a typed Go struct, got:\n%s", typesCode)
+	}
+	if strings.Contains(typesCode, "type FileLike struct") {
+		t.Errorf("expected small/data-heavy structural view FileLike to stay dynamic, got:\n%s", typesCode)
+	}
+	if !strings.Contains(code, "s.transform(s.getValue())") {
+		t.Errorf("expected direct method field calls on *Service, got:\n%s", code)
+	}
+	if !strings.Contains(code, "identity[float64]") {
+		t.Errorf("expected generic function initializer to be instantiated as identity[float64], got:\n%s", code)
+	}
+	if !strings.Contains(code, "func getLines(f rt.Value)") {
+		t.Errorf("expected getLines parameter f to stay rt.Value, got:\n%s", code)
+	}
+}
+
+func TestEmptyImplementedStructFastPathAndBitwiseOpt(t *testing.T) {
+	src := `
+export interface Box {
+	x: number;
+	flag?: number;
+}
+
+export function makeCtor() {
+	return class implements Box {
+		declare x: number;
+		declare flag?: number;
+	};
+}
+
+export function updateAndMask(b: Box, mask: number): number {
+	b.flag = 1;
+	b.flag = undefined as any;
+	return (b.flag | mask) >>> 0;
+}
+`
+	code, _, unsup := emitSnippet(t, src)
+	if len(unsup) > 0 {
+		t.Fatalf("unexpected unsupported: %+v", unsup)
+	}
+	if !strings.Contains(code, "return &Box{}") {
+		t.Errorf("expected emptyImplementedStruct fast path returning &Box{}, got:\n%s", code)
+	}
+	if !strings.Contains(code, "if !b.flag.Ok { rt.KeyTouchHi(") {
+		t.Errorf("expected inline KeyTouchHi presence guard on optional field, got:\n%s", code)
+	}
+	if !strings.Contains(code, "rt.OptToInt32(b.flag)") {
+		t.Errorf("expected rt.OptToInt32 for bitwise op on optional number, got:\n%s", code)
+	}
+}
+
+func TestMethodStructsOptIn(t *testing.T) {
+	src := `
+export interface Service {
+	getValue(): number;
+	transform(x: number): number;
+}
+export function useService(s: Service): number {
+	return s.transform(s.getValue());
+}
+`
+	_, typesCode, _ := emitSnippet(t, src)
+	if strings.Contains(typesCode, "type Service struct") {
+		t.Errorf("without methodStructs an interface with methods must stay dynamic, got:\n%s", typesCode)
+	}
+}

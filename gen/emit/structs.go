@@ -299,19 +299,20 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 	if len(props) == 0 {
 		return ""
 	}
+	methodCount, reqMethodCount := 0, 0
 	for _, prop := range props {
 		if strings.HasPrefix(prop.Name, "__@") {
-			return ""
-		}
-		if prop.Flags&ast.SymbolFlagsMethod != 0 {
 			return ""
 		}
 		if m.isLib(prop) {
 			return ""
 		}
-		// Reject callable properties if the property declaration itself is a method signature.
-		if prop.ValueDeclaration != nil && prop.ValueDeclaration.Kind == ast.KindMethodSignature {
-			return ""
+		if prop.Flags&ast.SymbolFlagsMethod != 0 ||
+			(prop.ValueDeclaration != nil && prop.ValueDeclaration.Kind == ast.KindMethodSignature) {
+			methodCount++
+			if prop.Flags&ast.SymbolFlagsOptional == 0 {
+				reqMethodCount++
+			}
 		}
 	}
 
@@ -346,6 +347,24 @@ func (p *Plan) resolveStruct(t *checker.Type, m *typeMapper) string {
 		}
 	}
 
+	if methodCount > 0 {
+		// Method-bearing named interfaces (e.g. Scanner, BaseNodeFactory, TypeChecker)
+		// become typed Go structs with direct function fields, eliminating dynamic
+		// rt.CallMethod map lookups on every method call. Keep anonymous shapes,
+		// generic interfaces, class-implemented interfaces, multi-interface families,
+		// and small/data-heavy structural view interfaces (e.g. SourceFileLike,
+		// SourceMapSource, HasCurrentDirectory) dynamic so passing larger structs
+		// never allocates a copy or drops mutations.
+		if !methodStructs || namedSym == nil || generic || p.implemented[namedSym] ||
+			methodCount < 2 || reqMethodCount == 0 || methodCount < len(props)-methodCount {
+			return ""
+		}
+		if interfaceFamilies {
+			if p.familyRoot(namedSym) != namedSym || len(p.getFamilyMembers(namedSym)) > 1 {
+				return ""
+			}
+		}
+	}
 	if namedSym != nil && interfaceFamilies {
 		if root := p.familyRoot(namedSym); root != namedSym {
 			return p.resolveStruct(p.c.GetDeclaredTypeOfSymbol(root), m)
@@ -832,6 +851,13 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 			return "rt.As[" + toType + "](" + src + ")"
 		}
 		return src + ".(" + toType + ")"
+	}
+	if fromType != "" && toType != "" && fromType != toType {
+		dynSrc := "rt.Value(" + src + ")"
+		if _, isOpt := isOptType(fromType); isOpt {
+			dynSrc = src + ".OptValue()"
+		}
+		return p.convertFieldExpr(dynSrc, Dyn, toType)
 	}
 	return src
 }
@@ -1674,6 +1700,34 @@ func (p *Plan) collectAccessorTargets() {
 			}
 		}
 	}
+	// An interface extending an accessor target gets its values from such a
+	// literal too (spread into, or its descriptors copied onto, an object
+	// with the extra members), whose getters must stay live.
+	for changed := true; changed; {
+		changed = false
+		for _, d := range decls {
+			if !ast.IsInterfaceDeclaration(d) || p.accessorTargets[declKey(d)] {
+				continue
+			}
+			hcs := d.AsInterfaceDeclaration().HeritageClauses
+			if hcs == nil {
+				continue
+			}
+			for _, hc := range hcs.Nodes {
+				for _, tn := range hc.AsHeritageClause().Types.Nodes {
+					bs := p.c.GetSymbolAtLocation(tn.Expression())
+					if bs != nil && bs.Flags&ast.SymbolFlagsAlias != 0 {
+						bs = p.c.GetAliasedSymbol(bs)
+					}
+					if bs == nil || len(bs.Declarations) == 0 || !p.accessorTargets[declKey(bs.Declarations[0])] {
+						continue
+					}
+					p.accessorTargets[declKey(d)] = true
+					changed = true
+				}
+			}
+		}
+	}
 }
 
 // isAccessorTarget reports whether t is a named type an accessor object
@@ -1786,6 +1840,9 @@ func hasNullMember(t *checker.Type) bool {
 
 // interfaceFamilies is Config.InterfaceFamilies for this run.
 var interfaceFamilies bool
+
+// methodStructs is Config.MethodStructs for this run.
+var methodStructs bool
 
 // familyRoot follows the extends clauses of program interface s to the
 // ancestor whose struct the whole family shares (the first base that is a
@@ -2088,7 +2145,7 @@ func (p *Plan) typeRefsOf(f *ast.SourceFile) map[string]bool {
 // declared by an interface at least two family members extend directly, its
 // name is not a brand (_x), and every family member that has it gives it the
 // same Go type. Not every object of the family has it, so it is optional.
-func (p *Plan) addFamilyFields(root *ast.Symbol, st *structInfo, m *typeMapper) {
+func (p *Plan) getFamilyMembers(root *ast.Symbol) []*ast.Symbol {
 	if p.familyMembers == nil {
 		p.familyMembers = map[*ast.Symbol][]*ast.Symbol{}
 		seen := map[*ast.Symbol]bool{}
@@ -2108,7 +2165,47 @@ func (p *Plan) addFamilyFields(root *ast.Symbol, st *structInfo, m *typeMapper) 
 			mod.File.AsNode().ForEachChild(visit)
 		}
 	}
-	members := p.familyMembers[root]
+	return p.familyMembers[root]
+}
+
+// ctorUndefined reports whether some constructor function of the program
+// assigns undefined to this.<name> (`this.parent = undefined!`). Such a
+// property is present but undefined on every object the constructor builds,
+// which a nil pointer or func field cannot tell from absent.
+func (p *Plan) ctorUndefined(name string) bool {
+	if p.ctorUndefWrites == nil {
+		p.ctorUndefWrites = map[string]bool{}
+		for _, mod := range p.Modules {
+			var visit func(n *ast.Node) bool
+			visit = func(n *ast.Node) bool {
+				if ast.IsBinaryExpression(n) {
+					be := n.AsBinaryExpression()
+					if be.OperatorToken.Kind == ast.KindEqualsToken && ast.IsPropertyAccessExpression(be.Left) &&
+						be.Left.Expression().Kind == ast.KindThisKeyword && isUndefinedExpr(be.Right) && inPlainFunction(n) {
+						p.ctorUndefWrites[be.Left.Name().Text()] = true
+					}
+				}
+				n.ForEachChild(visit)
+				return false
+			}
+			mod.File.AsNode().ForEachChild(visit)
+		}
+	}
+	return p.ctorUndefWrites[name]
+}
+
+// isUndefinedExpr is the identifier undefined under parentheses, `!`, `as`
+// and `<T>` assertions.
+func isUndefinedExpr(n *ast.Node) bool {
+	for n != nil && (ast.IsParenthesizedExpression(n) || ast.IsAsExpression(n) ||
+		n.Kind == ast.KindNonNullExpression || n.Kind == ast.KindTypeAssertionExpression) {
+		n = n.Expression()
+	}
+	return n != nil && isUndefinedLiteral(n)
+}
+
+func (p *Plan) addFamilyFields(root *ast.Symbol, st *structInfo, m *typeMapper) {
+	members := p.getFamilyMembers(root)
 	if len(members) < 3 {
 		return
 	}
@@ -2197,6 +2294,9 @@ func (p *Plan) addFamilyFields(root *ast.Symbol, st *structInfo, m *typeMapper) 
 			typ = "rt.Opt[" + typ + "]"
 		case strings.HasPrefix(typ, "*") && nullable:
 			typ = Dyn
+		case (strings.HasPrefix(typ, "*") || strings.HasPrefix(typ, "func(")) && p.ctorUndefined(name):
+			// Present but undefined needs a dynamic (keepsUndefined) field.
+			typ = Dyn
 		case typ == Dyn || strings.HasPrefix(typ, "*") || strings.HasPrefix(typ, "func("):
 		default:
 			continue
@@ -2215,6 +2315,78 @@ func (p *Plan) addFamilyFields(root *ast.Symbol, st *structInfo, m *typeMapper) 
 	}
 }
 
+// isPlainObjectRefinement reports whether t is a non-class, non-lib anonymous
+// object type literal (or union of them) that only narrows/refines properties
+// when intersected with an interface family member.
+func (p *Plan) isPlainObjectRefinement(t *checker.Type, m *typeMapper) bool {
+	if t == nil {
+		return false
+	}
+	if t.IsUnion() {
+		for _, b := range t.Types() {
+			if !p.isPlainObjectRefinement(b, m) {
+				return false
+			}
+		}
+		return len(t.Types()) > 0
+	}
+	if t.Flags()&checker.TypeFlagsObject == 0 {
+		return false
+	}
+	if len(p.c.GetSignaturesOfType(t, checker.SignatureKindCall)) > 0 ||
+		len(p.c.GetSignaturesOfType(t, checker.SignatureKindConstruct)) > 0 ||
+		len(p.c.GetIndexInfosOfType(t)) > 0 {
+		return false
+	}
+	if s := t.Symbol(); s != nil {
+		if s.Flags&ast.SymbolFlagsClass != 0 || m.isLib(s) {
+			return false
+		}
+		if d := p.declarationOf(s); d != nil && ast.IsInterfaceDeclaration(d) {
+			return false
+		}
+	}
+	return true
+}
+
+// familyMemberStruct returns the shared family struct name when t is a program
+// interface (or an intersection of interfaces of one family, optionally with
+// plain object property refinements), else "".
+func (p *Plan) familyMemberStruct(t *checker.Type, m *typeMapper) string {
+	if t == nil {
+		return ""
+	}
+	if t.IsIntersection() {
+		fam := ""
+		for _, c := range t.Types() {
+			if c.Flags()&checker.TypeFlagsNullable != 0 {
+				continue
+			}
+			if st := p.familyMemberStruct(c, m); st != "" {
+				if fam != "" && fam != st {
+					return ""
+				}
+				fam = st
+				continue
+			}
+			if p.isPlainObjectRefinement(c, m) {
+				continue
+			}
+			return ""
+		}
+		return fam
+	}
+	s := t.Symbol()
+	if s == nil || t.Flags()&checker.TypeFlagsObject == 0 {
+		return ""
+	}
+	d := p.declarationOf(s)
+	if d == nil || !ast.IsInterfaceDeclaration(d) || p.byFile[ast.GetSourceFileOfNode(d)] == nil {
+		return ""
+	}
+	return p.resolveStruct(t, m)
+}
+
 // familyUnionStruct is the struct every non-nullish member of union t maps
 // to, when they are interfaces of one family; "" otherwise.
 func (p *Plan) familyUnionStruct(t *checker.Type, m *typeMapper) string {
@@ -2224,15 +2396,7 @@ func (p *Plan) familyUnionStruct(t *checker.Type, m *typeMapper) string {
 		if b.Flags()&checker.TypeFlagsNullable != 0 {
 			continue
 		}
-		s := b.Symbol()
-		if s == nil || b.Flags()&checker.TypeFlagsObject == 0 {
-			return ""
-		}
-		d := p.declarationOf(s)
-		if d == nil || !ast.IsInterfaceDeclaration(d) || p.byFile[ast.GetSourceFileOfNode(d)] == nil {
-			return ""
-		}
-		st := p.resolveStruct(b, m)
+		st := p.familyMemberStruct(b, m)
 		if st == "" || (name != "" && st != name) {
 			return ""
 		}

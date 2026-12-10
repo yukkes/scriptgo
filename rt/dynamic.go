@@ -1031,6 +1031,9 @@ func GetProp(v Value, name string) Value {
 		if idx, ok := arrayIndex(name); ok && int(idx) < arrayLenDyn(x) {
 			return arrayAtDyn(x, int(idx))
 		}
+		if ev, ok := expandoGet(x, name); ok {
+			return ev
+		}
 	case Ordered:
 		if f, ok := structGetField(x, name); ok {
 			return f

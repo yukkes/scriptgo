@@ -1,4 +1,4 @@
-import { CORE_VERSION, formatTag, Bucket } from "../core/index.ts";
+import { CORE_VERSION, formatTag, Bucket, makeTerminal, makeApi, type Terminal, type Api } from "../core/index.ts";
 
 console.log("app start", CORE_VERSION);
 console.log(formatTag("pi", 42));
@@ -15,3 +15,14 @@ class FancyBucket extends Bucket {
 const fb = new FancyBucket("sub");
 fb.add("x");
 console.log("ws-override", fb.summary());
+
+function report(t: Terminal): void {
+  t.write("hello");
+  t.error("oops");
+}
+report(makeTerminal());
+function listen(api: Api): void {
+  api.on("start", (n) => console.log("ws-on", n));
+  api.emit(7);
+}
+listen(makeApi());

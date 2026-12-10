@@ -44,7 +44,7 @@ cat >"$work/scriptgo.json" <<EOF
 {"compilerOptions": {"lib": ["es2020"], "target": "es2020", "strict": true, "strictBindCallApply": false,
  "useUnknownInCatchVariables": false, "noImplicitOverride": true, "preserveConstEnums": true,
  "types": ["node", "source-map-support"], "typeRoots": ["$work/types"]},
- "interfaceFamilies": true}
+ "interfaceFamilies": true, "methodStructs": true}
 EOF
 gov=$(awk '/^go /{print $2; exit}' "$root/go.mod")
 {

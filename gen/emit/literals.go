@@ -380,6 +380,14 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 		}
 	}
 	if !hasSpread {
+		selfName := ""
+		for _, p := range props {
+			if (ast.IsMethodDeclaration(p) || ast.IsGetAccessorDeclaration(p) || ast.IsSetAccessorDeclaration(p)) && usesObjectThis(p) {
+				selfName = e.fresh("self")
+				e.objThis[n] = selfName
+				break
+			}
+		}
 		var keys []string
 		for _, p := range props {
 			if nm := p.Name(); nm != nil && (ast.IsIdentifier(nm) || ast.IsStringLiteral(nm)) {
@@ -391,13 +399,16 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 		for _, p := range props {
 			var name string
 			var val expr
+			valNode := p
 			switch {
 			case ast.IsPropertyAssignment(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name()) || p.Name().Kind == ast.KindNumericLiteral):
 				name = p.Name().Text()
-				val = e.expr(p.Initializer())
+				valNode = p.Initializer()
+				val = e.expr(valNode)
 			case ast.IsShorthandPropertyAssignment(p):
 				name = p.Name().Text()
-				val = e.identifier(p.Name())
+				valNode = p.Name()
+				val = e.identifier(valNode)
 			case ast.IsMethodDeclaration(p) && (ast.IsIdentifier(p.Name()) || ast.IsStringLiteral(p.Name())):
 				name = p.Name().Text()
 				val = e.functionLiteral(p, nil)
@@ -418,10 +429,10 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 			if !ok {
 				// A property the struct does not declare (the literal's type
 				// is a sub-interface sharing its family's struct).
-				rest = append(rest, strconv.Quote(name), e.coerce(val, Dyn, p))
+				rest = append(rest, strconv.Quote(name), e.coerce(val, Dyn, valNode))
 				continue
 			}
-			v := e.coerce(val, f.typ, p)
+			v := e.coerce(val, f.typ, valNode)
 			if f.keepsUndefined {
 				v = "rt.OrUndefined(" + v + ")"
 			}
@@ -455,6 +466,11 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 			inits = append(inits, "X_rest: rt.NewObject("+strings.Join(rest, ", ")+")")
 		}
 		lit := "&" + st.name + "{" + strings.Join(inits, ", ") + "}"
+		if selfName != "" {
+			delete(e.objThis, n)
+			tmp := e.fresh("obj")
+			lit = "func() *" + st.name + " { var " + selfName + " rt.Value; " + tmp + " := " + lit + "; " + selfName + " = " + tmp + "; return " + tmp + " }()"
+		}
 		var fieldKeys []string
 		for _, k := range keys {
 			if _, ok := st.fieldMap[k]; ok {
