@@ -7,7 +7,9 @@ package rt
 import (
 	"math"
 	"math/big"
+	"math/bits"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -599,24 +601,95 @@ func OrUndefined(v Value) Value {
 }
 
 const (
-	smallNumMin = -1
-	smallNumMax = 1024
+	smallNumMax     = 1024
+	boxNumPageShift = 7
+	boxNumPageSize  = 1 << boxNumPageShift // 128
+	boxNumNumPages  = 512                  // 512 * 128 = 65536 (0..65535)
+	boxNumMaxCached = boxNumNumPages * boxNumPageSize
 )
 
-var smallNums [smallNumMax - smallNumMin + 1]Value
+type boxNumPage struct {
+	vals [boxNumPageSize]Value
+	nums [boxNumPageSize]float64
+}
+
+var (
+	float64EfaceTyp = func() unsafe.Pointer {
+		var v Value = float64(0)
+		return (*eface)(unsafe.Pointer(&v)).typ
+	}()
+	smallNumsBuf [smallNumMax + 1]float64
+	smallNums    [smallNumMax + 1]Value
+	negOneBuf    = float64(-1)
+	negOneVal    Value
+	pow2NumsBuf  [31]float64
+	pow2NumVals  [31]Value
+	boxNumPages  [boxNumNumPages]atomic.Pointer[boxNumPage]
+)
+
+func makeFloat64Value(p *float64) Value {
+	var v Value
+	e := (*eface)(unsafe.Pointer(&v))
+	e.typ = float64EfaceTyp
+	e.data = unsafe.Pointer(p)
+	return v
+}
 
 func init() {
-	for i := smallNumMin; i <= smallNumMax; i++ {
-		smallNums[i-smallNumMin] = float64(i)
+	negOneVal = makeFloat64Value(&negOneBuf)
+	for i := 0; i <= smallNumMax; i++ {
+		smallNumsBuf[i] = float64(i)
+		smallNums[i] = makeFloat64Value(&smallNumsBuf[i])
+	}
+	for b := 0; b < len(pow2NumVals); b++ {
+		pow2NumsBuf[b] = float64(int(1) << uint(b))
+		pow2NumVals[b] = makeFloat64Value(&pow2NumsBuf[b])
 	}
 }
 
+//go:noinline
+func initBoxNumPage(page int) *boxNumPage {
+	p := new(boxNumPage)
+	base := page << boxNumPageShift
+	for i := range p.nums {
+		p.nums[i] = float64(base + i)
+		p.vals[i] = makeFloat64Value(&p.nums[i])
+	}
+	if boxNumPages[page].CompareAndSwap(nil, p) {
+		return p
+	}
+	return boxNumPages[page].Load()
+}
+
 // BoxNum boxes a float64 into a dynamic Value, reusing pre-boxed values for
-// small integers (-1..1024, excluding -0.0) to avoid heap allocations.
+// common integers (-1..65535, excluding -0.0, and single-bit flags up to 1<<30)
+// to avoid heap allocations.
 func BoxNum(x float64) Value {
 	i := int(x)
-	if i >= smallNumMin && i <= smallNumMax && float64(i) == x && (i != 0 || !math.Signbit(x)) {
-		return smallNums[i-smallNumMin]
+	if uint(i) <= smallNumMax && float64(i) == x && (i != 0 || !math.Signbit(x)) {
+		return smallNums[i]
+	}
+	return boxNumSlow(x)
+}
+
+//go:noinline
+func boxNumSlow(x float64) Value {
+	i := int(x)
+	if float64(i) == x {
+		if i == -1 {
+			return negOneVal
+		}
+		if uint(i) < boxNumMaxCached && (i != 0 || !math.Signbit(x)) {
+			page := i >> boxNumPageShift
+			p := boxNumPages[page].Load()
+			if p == nil {
+				p = initBoxNumPage(page)
+			}
+			return p.vals[i&(boxNumPageSize-1)]
+		}
+		if i > 0 && i&(i-1) == 0 && i <= 1<<30 {
+			return pow2NumVals[bits.TrailingZeros(uint(i))]
+		}
 	}
 	return x
 }

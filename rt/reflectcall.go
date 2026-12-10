@@ -358,12 +358,12 @@ func buildDirectAdaptFunc(rv reflect.Value, srcType, t reflect.Type) reflect.Val
 						callIn[i] = in[i]
 					}
 				case adaptParamAssign:
-					callIn[i] = in[i].Convert(srcIns[i])
+					callIn[i] = in[i]
 				case adaptParamUnboxVal:
 					if !in[i].IsNil() {
 						el := in[i].Elem()
 						if el.Type().AssignableTo(srcIns[i]) {
-							callIn[i] = el.Convert(srcIns[i])
+							callIn[i] = el
 							continue
 						}
 					}
@@ -389,7 +389,6 @@ func buildDirectAdaptFunc(rv reflect.Value, srcType, t reflect.Type) reflect.Val
 			}
 			return out
 		case adaptRetAssign:
-			out[0] = out[0].Convert(dstOutT)
 			return out
 		default:
 			out[0] = toReflect(fromReflect(out[0]), dstOutT)

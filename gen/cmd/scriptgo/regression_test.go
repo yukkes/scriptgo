@@ -262,3 +262,38 @@ export function nullLit(flag: boolean): "a" | "b" | null { return flag ? "a" : n
 		}
 	}
 }
+
+func TestLocalFuncEnvPacksCapturedVars(t *testing.T) {
+	src := `
+export function run(n: number): number {
+	let count = 0;
+	let flag = false;
+	let label: string | undefined;
+	function f1(): number { count += 1; return f2(); }
+	function f2(): number { flag = true; label = "ok"; return f3(); }
+	function f3(): number { return flag && label ? count + n : 0; }
+	return f1();
+}
+`
+	code, _, unsup := emitSnippet(t, src)
+	if len(unsup) > 0 {
+		t.Fatalf("unexpected unsupported: %+v", unsup)
+	}
+	for _, want := range []string{
+		"fns1.count",
+		"fns1.flag",
+		"fns1.label",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("expected %q in generated code:\n%s", want, code)
+		}
+	}
+	for _, forbid := range []string{
+		"\tvar count float64",
+		"\tvar flag bool",
+	} {
+		if strings.Contains(code, forbid) {
+			t.Errorf("unexpected separate local %q in generated code:\n%s", forbid, code)
+		}
+	}
+}

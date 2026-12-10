@@ -443,6 +443,8 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			name = top
 		} else if ast.IsFunctionDeclaration(d) {
 			name = e.localFuncName(d)
+		} else if r := e.plan.localRenames[d]; r != "" {
+			name = r
 		} else if e.plan.external(d) {
 			e.fail(n, "value from a package or Node module")
 		}
