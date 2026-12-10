@@ -119,6 +119,10 @@ type Emitter struct {
 	// skipKeyTouch suppresses rt.KeyTouchAt while emitting a pure in-order
 	// constructor's xnew_<name> companion body.
 	skipKeyTouch bool
+	// touchedAssignment is true when the current store() call is already
+	// covered by assignmentTouch (or skipKeyTouch), so store() does not need
+	// to bump X_hi defensively.
+	touchedAssignment bool
 	Unsupported  []Unsupported
 	TypedExprs  int
 	DynExprs    int
@@ -1872,6 +1876,7 @@ func (e *Emitter) emitPureThisCtor(n *ast.Node, name string, st *structInfo, sig
 	}
 	e.returnType = e.returnType[:len(e.returnType)-1]
 	e.skipKeyTouch = savedSkip
+	e.line("%s.X_hi = xctor_%s_maxIdx", selfName, localIdent(name))
 	e.line("return %s", selfName)
 	e.indent--
 	e.line("}")

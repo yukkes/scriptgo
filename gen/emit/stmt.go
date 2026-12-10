@@ -1874,24 +1874,37 @@ func (e *Emitter) simpleStatement(x *ast.Node) string {
 func (e *Emitter) assignment(x *ast.Node) string {
 	be := x.AsBinaryExpression()
 	kind := be.OperatorToken.Kind
-	touch := e.assignmentTouch(x, be)
+	touch, skippedUndef := e.assignmentTouch(x, be)
+	savedTouched := e.touchedAssignment
+	e.touchedAssignment = touch != "" || skippedUndef || e.skipKeyTouch
+	stmt := e.assignmentStore(x, be, kind)
+	e.touchedAssignment = savedTouched
 	if touch != "" {
-		return touch + e.assignmentStore(x, be, kind)
+		return touch + stmt
 	}
-	return e.assignmentStore(x, be, kind)
+	return stmt
 }
 
-func (e *Emitter) assignmentTouch(x *ast.Node, be *ast.BinaryExpression) string {
+func (e *Emitter) isUndefinedLiteral(n *ast.Node) bool {
+	n = ast.SkipParentheses(n)
+	if n == nil || !ast.IsIdentifier(n) || n.Text() != "undefined" {
+		return false
+	}
+	sym := e.valueSymbolAt(n)
+	return sym == nil || e.m.isLib(sym)
+}
+
+func (e *Emitter) assignmentTouch(x *ast.Node, be *ast.BinaryExpression) (string, bool) {
 	if e.skipKeyTouch {
-		return ""
+		return "", false
 	}
 	if !ast.IsPropertyAccessExpression(be.Left) {
-		return ""
+		return "", false
 	}
 	obj := be.Left.Expression()
 	st := e.plan.structOf(e.goTypeOf(obj))
 	if st == nil {
-		return ""
+		return "", false
 	}
 	name := be.Left.Name().Text()
 	ctorThis := obj.Kind == ast.KindThisKeyword && inPlainFunction(x)
@@ -1906,6 +1919,11 @@ func (e *Emitter) assignmentTouch(x *ast.Node, be *ast.BinaryExpression) string 
 	// reference. A constructor function's this records required
 	// properties too: new builds it from no properties.
 	if f, ok := st.fieldMap[name]; ok && (f.optional || ctorThis) && isPlainRef(obj) {
+		if be.OperatorToken.Kind == ast.KindEqualsToken && f.optional && !f.keepsUndefined && !ctorThis && e.isUndefinedLiteral(be.Right) {
+			// Writing undefined to a non-keepsUndefined optional field leaves
+			// it absent in Go (nil pointer / !Opt.Ok), so KeyTouch is a no-op.
+			return "", true
+		}
 		if ox := e.expr(obj); ox.t == "*"+st.name {
 			if st.src == nil && !strings.Contains(st.name, ".") {
 				if st.keyTouchConst == nil {
@@ -1916,12 +1934,16 @@ func (e *Emitter) assignmentTouch(x *ast.Node, be *ast.BinaryExpression) string 
 					cName = "xk_" + localIdent(st.name) + "_" + f.goName
 					st.keyTouchConst[name] = cName
 				}
-				return "rt.KeyTouchAt(" + ox.c + ", " + cName + "); "
+				if !strings.ContainsAny(ox.c, "()") {
+					st.needReqConst = true
+					return "rt.KeyTouchHi(&" + ox.c + ".X_keys, &" + ox.c + ".X_hi, " + ox.c + ".X_rest, " + ox.c + ", " + cName + ", xreq_" + localIdent(st.name) + "); ", false
+				}
+				return "rt.KeyTouchAt(" + ox.c + ", " + cName + "); ", false
 			}
-			return "rt.KeyTouch(" + ox.c + ", " + strconv.Quote(name) + "); "
+			return "rt.KeyTouch(" + ox.c + ", " + strconv.Quote(name) + "); ", false
 		}
 	}
-	return ""
+	return "", false
 }
 
 // isPlainRef reports whether n is a name, this, or a property chain on one.
@@ -2086,15 +2108,23 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 		}
 		if st := e.plan.structOf(obj.t); st != nil {
 			if f, ok := st.fieldMap[prop]; ok {
+				bumpHi := !e.touchedAssignment && f.optional
+				e.touchedAssignment = false
+				hiPrefix := func(o string) string {
+					if bumpHi {
+						return o + ".X_hi = 0xffff; "
+					}
+					return ""
+				}
 				if f.keepsUndefined {
 					return e.storePropOnce(obj.c, func(o string) (string, string) {
 						ref := o + "." + f.goName
-						return ref + " = rt.OrUndefined(", ref
+						return hiPrefix(o) + ref + " = rt.OrUndefined(", ref
 					}, ")", e.withStoreT(f.typ, value))
 				}
 				return e.storePropOnce(obj.c, func(o string) (string, string) {
 					ref := o + "." + f.goName
-					return ref + " = ", ref
+					return hiPrefix(o) + ref + " = ", ref
 				}, "", e.withStoreT(f.typ, value))
 			}
 			// A member the struct does not declare (one a sub-interface of
@@ -3113,7 +3143,7 @@ func (e *Emitter) logicalAssignIf(x *ast.Node) (lhs, t, stmt string, ok bool) {
 	if !ok {
 		return "", "", "", false
 	}
-	touch := e.assignmentTouch(x, be)
+	touch, _ := e.assignmentTouch(x, be)
 	test := e.logicalAssignTest(kind, t, lhs, be.Left)
 	rhs := e.coerce(e.expr(be.Right), t, be.Right)
 	return lhs, t, "if " + test + " { " + touch + lhs + " = " + rhs + " }", true
@@ -3176,7 +3206,7 @@ func (e *Emitter) lowerAssignment(x *ast.Node) bool {
 		if !ok {
 			return false
 		}
-		touch := e.assignmentTouch(x, be)
+		touch, _ := e.assignmentTouch(x, be)
 		test := e.logicalAssignTest(kind, t, lhs, be.Left)
 		e.line("if %s {", test)
 		e.indent++
@@ -3199,7 +3229,7 @@ func (e *Emitter) lowerAssignment(x *ast.Node) bool {
 	if !ast.IsIdentifier(be.Left) && e.assignsToRoot(be.Right, be.Left) {
 		return false
 	}
-	touch := e.assignmentTouch(x, be)
+	touch, _ := e.assignmentTouch(x, be)
 	e.assignLoweredWithTouch(lhs, t, touch, be.Right, false)
 	return true
 }

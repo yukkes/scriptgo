@@ -427,6 +427,30 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 			}
 			inits = append(inits, f.goName+": "+v)
 		}
+		var optHi []string
+		for _, k := range keys {
+			if f, ok := st.fieldMap[k]; ok && f.optional {
+				if st.src == nil && !strings.Contains(st.name, ".") {
+					if st.keyTouchConst == nil {
+						st.keyTouchConst = map[string]string{}
+					}
+					cName, ok := st.keyTouchConst[k]
+					if !ok {
+						cName = "xk_" + localIdent(st.name) + "_" + f.goName
+						st.keyTouchConst[k] = cName
+					}
+					optHi = append(optHi, cName)
+				} else {
+					optHi = []string{"0xffff"}
+					break
+				}
+			}
+		}
+		if len(optHi) == 1 {
+			inits = append(inits, "X_hi: "+optHi[0])
+		} else if len(optHi) > 1 {
+			inits = append(inits, "X_hi: max("+strings.Join(optHi, ", ")+")")
+		}
 		if len(rest) > 0 {
 			inits = append(inits, "X_rest: rt.NewObject("+strings.Join(rest, ", ")+")")
 		}

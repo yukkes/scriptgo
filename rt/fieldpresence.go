@@ -31,8 +31,10 @@ type presTable struct {
 	fields       []presField
 	skip64       []uint16 // when >0 for optional tail field i: next field idx past [off, off+64)
 	hasRest      bool
+	hasHi        bool
 	fastZeroTail bool // declared fields are contiguous at the tail with no presReflect
 	restOff      uintptr
+	hiOff        uintptr
 	size         uintptr
 }
 
@@ -70,12 +72,12 @@ func presenceTable(decl *FieldOrder, st reflect.Type, tab uintptr) *presTable {
 		typ:          st,
 		ifaceTab:     tab,
 		fields:       make([]presField, len(decl.names)),
-		fastZeroTail: fieldBase == 2 && st.Size() <= math.MaxUint32,
+		fastZeroTail: len(decl.GoIdx) == 0 && fieldBase == 2 && st.Size() <= math.MaxUint32,
 		size:         st.Size(),
 	}
 	var prevOff uint32
 	for i, name := range decl.names {
-		f := st.Field(fieldBase + i)
+		f := st.Field(decl.goFieldIdx(fieldBase, i))
 		if f.Offset > math.MaxUint32 {
 			return nil
 		}
@@ -115,6 +117,10 @@ func presenceTable(decl *FieldOrder, st reflect.Type, tab uintptr) *presTable {
 	if restIdx >= 0 {
 		pt.hasRest = true
 		pt.restOff = st.Field(restIdx).Offset
+	}
+	if hiIdx := fieldBase + len(decl.names); hiIdx < st.NumField() && st.Field(hiIdx).Name == "X_hi" {
+		pt.hasHi = true
+		pt.hiOff = st.Field(hiIdx).Offset
 	}
 	if pt.fastZeroTail && len(decl.names) >= 16 && len(decl.names) <= math.MaxUint16 {
 		skip64 := make([]uint16, len(decl.names))
@@ -160,6 +166,40 @@ func (pt *presTable) rest(base unsafe.Pointer) *Object {
 	return *(**Object)(unsafe.Add(base, pt.restOff))
 }
 
+func (pt *presTable) hiPtr(base unsafe.Pointer) *uint16 {
+	if !pt.hasHi {
+		return nil
+	}
+	return (*uint16)(unsafe.Add(base, pt.hiOff))
+}
+
+func (pt *presTable) scanLimit(base unsafe.Pointer, decl *FieldOrder) int {
+	n := len(pt.fields)
+	if !pt.hasHi {
+		return n
+	}
+	hi := int(*(*uint16)(unsafe.Add(base, pt.hiOff)))
+	if decl.lastReqIdx > hi {
+		hi = decl.lastReqIdx
+	}
+	if hi+1 < n {
+		return hi + 1
+	}
+	return n
+}
+
+func (pt *presTable) bumpHi(base unsafe.Pointer, idx int) {
+	if !pt.hasHi || idx < 0 {
+		return
+	}
+	p := (*uint16)(unsafe.Add(base, pt.hiOff))
+	if idx > math.MaxUint16 {
+		*p = math.MaxUint16
+	} else if uint16(idx) > *p {
+		*p = uint16(idx)
+	}
+}
+
 // present reports whether declared field i of the struct at base is an own
 // property.
 func (pt *presTable) present(base unsafe.Pointer, s Ordered, decl *FieldOrder, i int) bool {
@@ -189,11 +229,19 @@ func (pt *presTable) present(base unsafe.Pointer, s Ordered, decl *FieldOrder, i
 
 // firstPresentAfter returns the lowest index >= start that is present, or -1.
 func (pt *presTable) firstPresentAfter(base unsafe.Pointer, s Ordered, decl *FieldOrder, start int) int {
+	return pt.firstPresentAfterLimit(base, s, decl, start, len(pt.fields))
+}
+
+// firstPresentAfterLimit returns the lowest index in [start, limit) that is present, or -1.
+func (pt *presTable) firstPresentAfterLimit(base unsafe.Pointer, s Ordered, decl *FieldOrder, start, limit int) int {
 	fields := pt.fields
-	if start >= len(fields) {
+	if limit > len(fields) {
+		limit = len(fields)
+	}
+	if start >= limit {
 		return -1
 	}
-	if pt.fastZeroTail && start > decl.lastReqIdx && len(fields)-start >= 8 {
+	if pt.fastZeroTail && limit == len(fields) && start > decl.lastReqIdx && len(fields)-start >= 8 {
 		// All declared fields from start onward are optional/hidden and live
 		// contiguously in [startOff, pt.size): an all-zero memory tail proves
 		// none of them is present without switching per field.
@@ -228,11 +276,11 @@ func (pt *presTable) firstPresentAfter(base unsafe.Pointer, s Ordered, decl *Fie
 		}
 		return -1
 	scanFields:
-		for start < len(fields) && uintptr(fields[start].off)+8 <= p {
+		for start < limit && uintptr(fields[start].off)+8 <= p {
 			start++
 		}
 	}
-	for i := start; i < len(fields); i++ {
+	for i := start; i < limit; i++ {
 		pf := fields[i]
 		switch pf.kind {
 		case presWord:
