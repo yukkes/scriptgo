@@ -62,7 +62,8 @@ var emptyFieldIdxTab = []fieldIdxEntry{{idx: -1}}
 // it as static data (Names separated by NUL) and it is indexed on first use.
 type FieldOrder struct {
 	Names      string
-	Opts       string // '1' at index i when declared field i is optional ('2': an rt.Value field whose undefined is present); "" if none
+	Opts       string   // '1' at index i when declared field i is optional ('2': an rt.Value field whose undefined is present); "" if none
+	GoIdx      []uint16 // optional: GoIdx[i] is the Go struct field offset from fieldBase for JS field i (nil => identity)
 	once       sync.Once
 	names      []string
 	index      map[string]int
@@ -74,6 +75,13 @@ type FieldOrder struct {
 	trieMu     sync.Mutex
 	trieRoot   Keys
 	trieNodes  int
+}
+
+func (f *FieldOrder) goFieldIdx(fieldBase, i int) int {
+	if i < len(f.GoIdx) {
+		return fieldBase + int(f.GoIdx[i])
+	}
+	return fieldBase + i
 }
 
 func fieldIdxHash(s string) uint {
@@ -378,6 +386,20 @@ func restHasDefined(rest *Object) bool {
 	return false
 }
 
+// KeyTouchHi is KeyTouchAt with a direct pointer to the struct's X_keys, X_hi
+// high-water mark, and X_rest. When no keys are out of order, no undeclared
+// properties exist, idx is after the last required field, and idx > *hi,
+// field idx is guaranteed to be a new in-order property with zero scanning.
+//
+//go:noinline
+func KeyTouchHi(keys **Keys, hi *uint16, rest *Object, s Ordered, idx, lastReq int) {
+	if *keys == nil && rest == nil && idx > lastReq && int(*hi) < idx {
+		*hi = uint16(idx)
+		return
+	}
+	KeyTouchAt(s, idx)
+}
+
 // KeyTouchAt is KeyTouch when the caller knows the declared field index in
 // s's FieldOrder, avoiding string map lookup on every assignment.
 //
@@ -515,7 +537,8 @@ func keyTouchNilAt(keys **Keys, decl *FieldOrder, s Ordered, idx int) {
 		pt, base = initPres(decl, s)
 	}
 	if pt != nil {
-		if pt.present(base, s, decl, idx) {
+		limit := pt.scanLimit(base, decl)
+		if idx < limit && pt.present(base, s, decl, idx) {
 			runtime.KeepAlive(s)
 			return
 		}
@@ -524,15 +547,17 @@ func keyTouchNilAt(keys **Keys, decl *FieldOrder, s Ordered, idx int) {
 			// A required declared field exists after idx, so this assignment
 			// is guaranteed to break field order; skip scanning for firstAfter.
 			firstAfter = idx + 1
-		} else {
-			firstAfter = pt.firstPresentAfter(base, s, decl, idx+1)
+		} else if idx+1 < limit {
+			firstAfter = pt.firstPresentAfterLimit(base, s, decl, idx+1, limit)
 		}
 		rest := pt.rest(base)
 		if firstAfter < 0 && !restHasDefined(rest) {
+			pt.bumpHi(base, idx)
 			runtime.KeepAlive(s)
 			return
 		}
-		keyTouchNilBuild(keys, decl, s, pt, base, rest, idx, firstAfter)
+		pt.bumpHi(base, idx)
+		keyTouchNilBuild(keys, decl, s, pt, base, rest, idx, firstAfter, limit)
 		return
 	}
 	keyTouchNilFallback(keys, decl, s, idx)
@@ -552,13 +577,20 @@ func initPres(decl *FieldOrder, s Ordered) (*presTable, unsafe.Pointer) {
 }
 
 //go:noinline
-func keyTouchNilBuild(keys **Keys, decl *FieldOrder, s Ordered, pt *presTable, base unsafe.Pointer, rest *Object, idx, firstAfter int) {
+func keyTouchNilBuild(keys **Keys, decl *FieldOrder, s Ordered, pt *presTable, base unsafe.Pointer, rest *Object, idx, firstAfter, limit int) {
 	n := len(decl.names)
+	if limit > n {
+		limit = n
+	}
+	loEnd := idx
+	if loEnd > limit {
+		loEnd = limit
+	}
 	if rest == nil && n <= 32768 {
 		var idxBuf [64]int16
-		idxs := pt.appendPresentIdxs(idxBuf[:0], base, s, decl, 0, idx)
-		if firstAfter >= 0 {
-			idxs = pt.appendPresentIdxs(idxs, base, s, decl, firstAfter, n)
+		idxs := pt.appendPresentIdxs(idxBuf[:0], base, s, decl, 0, loEnd)
+		if firstAfter >= 0 && firstAfter < limit {
+			idxs = pt.appendPresentIdxs(idxs, base, s, decl, firstAfter, limit)
 		}
 		runtime.KeepAlive(s)
 		idxs = append(idxs, int16(idx))
@@ -566,9 +598,9 @@ func keyTouchNilBuild(keys **Keys, decl *FieldOrder, s Ordered, pt *presTable, b
 		return
 	}
 	var buf [64]string
-	ks := pt.appendPresent(buf[:0], base, s, decl, 0, idx)
-	if firstAfter >= 0 {
-		ks = pt.appendPresent(ks, base, s, decl, firstAfter, n)
+	ks := pt.appendPresent(buf[:0], base, s, decl, 0, loEnd)
+	if firstAfter >= 0 && firstAfter < limit {
+		ks = pt.appendPresent(ks, base, s, decl, firstAfter, limit)
 	}
 	runtime.KeepAlive(s)
 	if rest != nil {
@@ -603,7 +635,11 @@ func presentNamesInto(s Ordered, dst []string) []string {
 	}
 	pt, base := decl.fastPres(s)
 	if pt != nil {
-		ks := pt.appendPresent(dst, base, s, decl, 0, len(decl.names))
+		limit := len(decl.names)
+		if *keys == nil {
+			limit = pt.scanLimit(base, decl)
+		}
+		ks := pt.appendPresent(dst, base, s, decl, 0, limit)
 		rest := pt.rest(base)
 		runtime.KeepAlive(s)
 		if rest != nil {
@@ -720,7 +756,7 @@ func fieldPresent(sv reflect.Value, decl *FieldOrder, i int) bool {
 		return true
 	}
 	fieldBase, _ := structLayout(sv.Type(), len(decl.names))
-	fv := fieldVal(sv, fieldBase+i)
+	fv := fieldVal(sv, decl.goFieldIdx(fieldBase, i))
 	if fv.Kind() == reflect.Struct && fv.Type().PkgPath() == "scriptgo/rt" && strings.HasPrefix(fv.Type().Name(), "Opt[") {
 		return fv.Field(1).Bool()
 	}
@@ -812,6 +848,7 @@ func KeysFrom[T Ordered](s T, src Value) T {
 			// src is in its type's field order: s is in its own unless
 			// the two orders differ.
 			if _, sd := s.XKeys(); sameOrder(o, sd) {
+				setOrderedHiMax(s, sd)
 				return s
 			}
 		}
@@ -819,7 +856,21 @@ func KeysFrom[T Ordered](s T, src Value) T {
 	keys, decl := s.XKeys()
 	ks := keysOf(src)
 	*keys = decl.internKeys(ks, hasAllRequired(ks, decl))
+	if *keys == nil {
+		setOrderedHiMax(s, decl)
+	}
 	return s
+}
+
+func setOrderedHiMax(s Ordered, decl *FieldOrder) {
+	pt, base := decl.fastPres(s)
+	if pt == nil {
+		pt, base = initPres(decl, s)
+	}
+	if pt != nil && pt.hasHi {
+		*pt.hiPtr(base) = 0xffff
+		runtime.KeepAlive(s)
+	}
 }
 
 var orderCompat sync.Map // [2]*FieldOrder -> bool
@@ -958,6 +1009,9 @@ func (l *KeyList) AddFrom(src Value) {
 func (l *KeyList) Apply(s Ordered) {
 	keys, decl := s.XKeys()
 	*keys = decl.internKeys(l.names, hasAllRequired(l.names, decl))
+	if *keys == nil {
+		setOrderedHiMax(s, decl)
+	}
 }
 
 // InspectOf lists the own properties of any object value (InspectFields of
@@ -1004,9 +1058,22 @@ func KeyDone(s Ordered) {
 	if k := *keys; k != nil && k.fresh {
 		if k.inOrder {
 			*keys = nil
+			if k.lastIdx > 0 {
+				pt, base := decl.fastPres(s)
+				if pt == nil {
+					pt, base = initPres(decl, s)
+				}
+				if pt != nil {
+					pt.bumpHi(base, k.lastIdx)
+					runtime.KeepAlive(s)
+				}
+			}
 		} else {
 			k.syncFreshNames(decl)
 			*keys = decl.internKeys(k.names, hasAllRequired(k.names, decl))
+			if *keys == nil {
+				setOrderedHiMax(s, decl)
+			}
 		}
 		if len(k.names) > 0 {
 			clear(k.names)

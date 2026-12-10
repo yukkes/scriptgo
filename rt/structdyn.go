@@ -89,7 +89,7 @@ func structInspect(s Ordered) (string, []string, []Value) {
 		if strings.HasPrefix(name, "\xfe") {
 			continue
 		}
-		fv := fieldVal(sv, fieldBase+i)
+		fv := fieldVal(sv, decl.goFieldIdx(fieldBase, i))
 		opt := decl.optional(i)
 		if opt {
 			if fv.Kind() == reflect.Struct && fv.Type().PkgPath() == "scriptgo/rt" && strings.HasPrefix(fv.Type().Name(), "Opt[") {
@@ -170,7 +170,7 @@ func structGetField(s Ordered, name string) (Value, bool) {
 	sv := rv.Elem()
 	fieldBase, restIdx := structLayout(sv.Type(), len(decl.names))
 	if i, ok := decl.index[name]; ok {
-		fv := fieldVal(sv, fieldBase+i)
+		fv := fieldVal(sv, decl.goFieldIdx(fieldBase, i))
 		switch fv.Kind() {
 		case reflect.Float64:
 			if fv.Type() == float64Type {
@@ -242,7 +242,7 @@ func structSetField(s Ordered, name string, v Value) bool {
 		}
 		sv := rv.Elem()
 		fieldBase, _ := structLayout(sv.Type(), len(decl.names))
-		setFieldFromDyn(fieldVal(sv, fieldBase+i), v)
+		setFieldFromDyn(fieldVal(sv, decl.goFieldIdx(fieldBase, i)), v)
 		return true
 	}
 	// Undeclared properties sit in X_rest after all declared fields, so when
@@ -587,6 +587,7 @@ func structFromDynReflect(v Value, target reflect.Type) reflect.Value {
 	}
 	sv := out.Elem()
 	fillFieldsFromDyn(sv, decl, v)
+	setStructHiReflect(sv, decl, 0xffff)
 	rest := UndeclaredProps(v, ord)
 	if rest != nil {
 		if _, restIdx := structLayout(sv.Type(), len(decl.names)); restIdx >= 0 {
@@ -617,6 +618,7 @@ func structFromObjectReflect(o *Object, target reflect.Type) reflect.Value {
 	if !tmpl.allZero {
 		if !tmpl.shareable {
 			fillFieldsFromDyn(sv, decl, o)
+			setStructHiReflect(sv, decl, 0xffff)
 			if rest := UndeclaredProps(o, ord); rest != nil {
 				if _, restIdx := structLayout(sv.Type(), len(decl.names)); restIdx >= 0 {
 					sv.Field(restIdx).Set(reflect.ValueOf(rest))
@@ -633,6 +635,7 @@ func structFromObjectReflect(o *Object, target reflect.Type) reflect.Value {
 	ef := (*eface)(unsafe.Pointer(&a))
 	fieldBase, restIdx := -1, -1
 	var rest *Object
+	maxIdx := 0
 	for i, k := range o.keys {
 		var val Value
 		if o.props == nil {
@@ -641,6 +644,9 @@ func structFromObjectReflect(o *Object, target reflect.Type) reflect.Value {
 			val = o.props[k]
 		}
 		if idx, declared := decl.lookupIdx(k); declared {
+			if idx > maxIdx {
+				maxIdx = idx
+			}
 			if decl.optional(idx) && decl.Opts[idx] == '2' && val == nil {
 				val = Undefined
 			}
@@ -648,7 +654,7 @@ func structFromObjectReflect(o *Object, target reflect.Type) reflect.Value {
 				if fieldBase < 0 {
 					fieldBase, restIdx = structLayout(sv.Type(), len(decl.names))
 				}
-				setFieldFromDyn(fieldVal(sv, fieldBase+idx), val)
+				setFieldFromDyn(fieldVal(sv, decl.goFieldIdx(fieldBase, idx)), val)
 			}
 		} else {
 			if rest == nil {
@@ -656,6 +662,12 @@ func structFromObjectReflect(o *Object, target reflect.Type) reflect.Value {
 			}
 			rest.Put(k, val)
 		}
+	}
+	if maxIdx > 0 {
+		if maxIdx > 0xffff {
+			maxIdx = 0xffff
+		}
+		setStructHiReflect(sv, decl, uint16(maxIdx))
 	}
 	if rest != nil {
 		if restIdx < 0 {
@@ -689,7 +701,7 @@ func emptyStructInfo(target reflect.Type, decl *FieldOrder) emptyStructTmpl {
 	allZero := true
 	shareable := true
 	for i := range decl.names {
-		fv := sv.Field(fieldBase + i)
+		fv := sv.Field(decl.goFieldIdx(fieldBase, i))
 		if !fv.IsZero() {
 			allZero = false
 			if !shareableField(fv) {
@@ -720,6 +732,15 @@ func shareableField(fv reflect.Value) bool {
 	return false
 }
 
+// setStructHiReflect sets the X_hi high-water mark field on sv when present.
+func setStructHiReflect(sv reflect.Value, decl *FieldOrder, v uint16) {
+	fieldBase, _ := structLayout(sv.Type(), len(decl.names))
+	hiIdx := fieldBase + len(decl.names)
+	if hiIdx < sv.NumField() && sv.Type().Field(hiIdx).Name == "X_hi" {
+		sv.Field(hiIdx).SetUint(uint64(v))
+	}
+}
+
 // fillFieldsFromDyn sets each declared field of struct sv from v's property.
 func fillFieldsFromDyn(sv reflect.Value, decl *FieldOrder, v Value) {
 	fieldBase, _ := structLayout(sv.Type(), len(decl.names))
@@ -727,7 +748,7 @@ func fillFieldsFromDyn(sv reflect.Value, decl *FieldOrder, v Value) {
 		if decl.optional(i) && decl.Opts[i] == '2' && !HasProp(v, name) {
 			continue
 		}
-		fv := fieldVal(sv, fieldBase+i)
+		fv := fieldVal(sv, decl.goFieldIdx(fieldBase, i))
 		val := GetProp(v, name)
 		if decl.optional(i) && decl.Opts[i] == '2' && val == nil {
 			val = Undefined

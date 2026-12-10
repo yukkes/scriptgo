@@ -42,8 +42,10 @@ type structInfo struct {
 	// src is the owner package's struct when this is another workspace
 	// package's struct seen from here (foreignStruct): its field order.
 	src *structInfo
-	// keyTouchConst maps TS field name -> Go const name for rt.KeyTouchAt.
+	// keyTouchConst maps TS field name -> Go const name for rt.KeyTouchAt / rt.KeyTouchHi.
 	keyTouchConst map[string]string
+	// needReqConst marks that xreq_<name> is referenced by rt.KeyTouchHi.
+	needReqConst bool
 	// ctorOrderChecks maps Go const name (xctor_<fn>_inOrder) -> declared field
 	// names assigned in AST order by pure this-constructor <fn>.
 	ctorOrderChecks map[string][]string
@@ -580,6 +582,7 @@ func (p *Plan) structConv(from, to *structInfo) string {
 		val := p.convertFieldExpr("v."+ff.goName, ff.typ, tf.typ)
 		b.WriteString(fmt.Sprintf("\t\t%s: %s,\n", tf.goName, val))
 	}
+	b.WriteString("\t\tX_hi: 0xffff,\n")
 	b.WriteString("\t}\n")
 	// The object keeps every property: fields only the source declares go
 	// to the target's X_rest, and the source's undeclared properties are
@@ -642,6 +645,7 @@ func (p *Plan) structConvShallow(from, to *structInfo) (string, bool) {
 		val := p.convertFieldExpr("v."+ff.goName, ff.typ, tf.typ)
 		b.WriteString(fmt.Sprintf("\t\t%s: %s,\n", tf.goName, val))
 	}
+	b.WriteString("\t\tX_hi: 0xffff,\n")
 	b.WriteString("\t}\n}\n")
 	p.convOrder = append(p.convOrder, key)
 	p.convBodies[key] = b.String()
@@ -832,6 +836,20 @@ func (p *Plan) convertFieldExpr(src, fromType, toType string) string {
 	return src
 }
 
+// structFieldRank orders generated struct fields so pointer-containing fields
+// come first (shrinking Go GC ptrdata), followed by 8-byte scalars, then small
+// scalars (eliminating alignment padding).
+func structFieldRank(typ string) int {
+	switch typ {
+	case "float64", "rt.Opt[float64]", "int64", "uint64":
+		return 1
+	case "bool", "rt.Opt[bool]", "rt.Void":
+		return 2
+	default:
+		return 0
+	}
+}
+
 // EmitTypesFile returns the generated Go source for shared data structs,
 // discriminated unions, structural conversion helpers, and (for library
 // workspace packages) the exported Init() function, or "" if none exist.
@@ -860,21 +878,42 @@ func (p *Plan) EmitTypesFile() string {
 	for _, name := range p.structOrder {
 		st := p.structs[name]
 		st.fields = st.orderedFields()
+		// Lay out Go struct fields pointer-first, then 8-byte scalars, then
+		// small scalars, followed by X_hi uint16: minimizes GC ptrdata and
+		// alignment padding while FieldOrder.GoIdx preserves JS key order.
+		goOrder := make([]int, len(st.fields))
+		for i := range st.fields {
+			goOrder[i] = i
+		}
+		sort.SliceStable(goOrder, func(a, b int) bool {
+			return structFieldRank(st.fields[goOrder[a]].typ) < structFieldRank(st.fields[goOrder[b]].typ)
+		})
+		reordered := false
+		goIdx := make([]uint16, len(st.fields))
+		for k, jsIdx := range goOrder {
+			goIdx[jsIdx] = uint16(k)
+			if jsIdx != k {
+				reordered = true
+			}
+		}
 		for _, l := range st.doc {
 			b.WriteString(l + "\n")
 		}
 		b.WriteString(fmt.Sprintf("type %s struct {\n", st.name))
 		b.WriteString("\tX_keys *rt.Keys   // property order when not the field order (rt/keys.go)\n")
 		b.WriteString("\tX_rest *rt.Object // properties the type does not declare (rt/rest.go)\n")
-		for _, f := range st.fields {
+		for _, jsIdx := range goOrder {
+			f := st.fields[jsIdx]
 			b.WriteString(fmt.Sprintf("\t%s %s\n", f.goName, f.typ))
 			// Dynamic property reads (rt.GetProp via FieldOrder) box a
 			// class-typed field into rt.Value, where its methods are called dynamically.
 			p.markDynClass(f.typ)
 		}
+		b.WriteString("\tX_hi uint16 // conservative max optional field idx set when X_keys == nil\n")
 		b.WriteString("}\n\n")
 		var names []string
 		hasOpt := false
+		lastReqIdx := -1
 		optBuf := make([]byte, len(st.fields))
 		for i, f := range st.fields {
 			names = append(names, f.tsName)
@@ -886,19 +925,33 @@ func (p *Plan) EmitTypesFile() string {
 				hasOpt = true
 			} else {
 				optBuf[i] = '0'
+				if !strings.HasPrefix(f.tsName, "\xfe") {
+					lastReqIdx = i
+				}
 			}
 		}
 		// Static data: no init code. InspectFields/GetField/SetField/AsStruct
 		// are handled generically by rt via XKeys() + FieldOrder.
 		orderVar := "xorder_" + localIdent(st.name)
+		var foParts []string
+		foParts = append(foParts, "Names: "+strconv.Quote(strings.Join(names, "\x00")))
 		if hasOpt {
-			b.WriteString(fmt.Sprintf("var %s = rt.FieldOrder{Names: %s, Opts: %s}\n\n", orderVar, strconv.Quote(strings.Join(names, "\x00")), strconv.Quote(string(optBuf))))
-		} else {
-			b.WriteString(fmt.Sprintf("var %s = rt.FieldOrder{Names: %s}\n\n", orderVar, strconv.Quote(strings.Join(names, "\x00"))))
+			foParts = append(foParts, "Opts: "+strconv.Quote(string(optBuf)))
 		}
+		if reordered {
+			idxStrs := make([]string, len(goIdx))
+			for i, gi := range goIdx {
+				idxStrs[i] = strconv.Itoa(int(gi))
+			}
+			foParts = append(foParts, "GoIdx: []uint16{"+strings.Join(idxStrs, ", ")+"}")
+		}
+		b.WriteString(fmt.Sprintf("var %s = rt.FieldOrder{%s}\n\n", orderVar, strings.Join(foParts, ", ")))
 		b.WriteString(fmt.Sprintf("func (s *%s) XKeys() (**rt.Keys, *rt.FieldOrder) { return &s.X_keys, &%s }\n\n", st.name, orderVar))
-		if len(st.keyTouchConst) > 0 {
+		if len(st.keyTouchConst) > 0 || st.needReqConst {
 			b.WriteString("const (\n")
+			if st.needReqConst {
+				b.WriteString(fmt.Sprintf("\txreq_%s = %d\n", localIdent(st.name), lastReqIdx))
+			}
 			for i, f := range st.fields {
 				if cName, ok := st.keyTouchConst[f.tsName]; ok {
 					b.WriteString(fmt.Sprintf("\t%s = %d\n", cName, i))
@@ -920,15 +973,25 @@ func (p *Plan) EmitTypesFile() string {
 			for _, cName := range cNames {
 				inOrder := true
 				last := -1
+				maxIdx := 0
 				for _, fn := range st.ctorOrderChecks[cName] {
 					idx, ok := idxOf[fn]
 					if !ok || idx < last {
 						inOrder = false
-						break
 					}
-					last = idx
+					if ok {
+						last = idx
+						if idx > maxIdx {
+							maxIdx = idx
+						}
+					}
 				}
+				if maxIdx > 0xffff {
+					maxIdx = 0xffff
+				}
+				maxName := strings.TrimSuffix(cName, "_inOrder") + "_maxIdx"
 				b.WriteString(fmt.Sprintf("\t%s = %v\n", cName, inOrder))
+				b.WriteString(fmt.Sprintf("\t%s uint16 = %d\n", maxName, maxIdx))
 			}
 			b.WriteString(")\n\n")
 		}

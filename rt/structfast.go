@@ -70,7 +70,7 @@ func fastFieldsOfSlow(s Ordered, decl *FieldOrder, t unsafe.Pointer, n int) []fa
 		ff[n] = fastField{off: st.Field(restIdx).Offset, kind: fastRest}
 	}
 	for i := 0; i < n && fieldBase+i < st.NumField(); i++ {
-		f := st.Field(fieldBase + i)
+		f := st.Field(decl.goFieldIdx(fieldBase, i))
 		ff[i].off = f.Offset
 		switch f.Type {
 		case float64Type:

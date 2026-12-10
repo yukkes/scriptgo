@@ -1031,3 +1031,74 @@ func TestPresTableSkip64(t *testing.T) {
 		}
 	}
 }
+
+type testReorderedHiStruct struct {
+	X_keys *Keys
+	X_rest *Object
+	// Pointer-first Go layout vs JS order: [reqNum(0), ptrA(1), optNum(2), ptrB(3), optFlag(4)]
+	PtrA    *Object
+	PtrB    *Object
+	ReqNum  float64
+	OptNum  Opt[float64]
+	OptFlag Opt[bool]
+	X_hi    uint16
+}
+
+var testReorderedHiOrder = &FieldOrder{
+	Names: "reqNum\x00ptrA\x00optNum\x00ptrB\x00optFlag",
+	Opts:  "01111",
+	GoIdx: []uint16{2, 0, 3, 1, 4},
+}
+
+func (s *testReorderedHiStruct) XKeys() (**Keys, *FieldOrder) {
+	return &s.X_keys, testReorderedHiOrder
+}
+
+func TestReorderedGoIdxAndKeyTouchHi(t *testing.T) {
+	mark := NewObject()
+	s := &testReorderedHiStruct{ReqNum: 7}
+	// In-order optional writes hit KeyTouchHi fast path with 0 allocs and leave X_keys == nil.
+	KeyTouchHi(&s.X_keys, &s.X_hi, s.X_rest, s, 1, 0)
+	s.PtrA = mark
+	KeyTouchHi(&s.X_keys, &s.X_hi, s.X_rest, s, 3, 0)
+	s.PtrB = mark
+	if s.X_keys != nil || s.X_hi != 3 {
+		t.Fatalf("in-order KeyTouchHi: X_keys=%v X_hi=%d, want nil, 3", s.X_keys, s.X_hi)
+	}
+	if ks := presentKeys(s); len(ks) != 3 || ks[0] != "reqNum" || ks[1] != "ptrA" || ks[2] != "ptrB" {
+		t.Fatalf("in-order presentKeys = %v, want [reqNum ptrA ptrB]", ks)
+	}
+	// Out-of-order write (optNum idx=2 < X_hi=3) materializes X_keys with exact JS order.
+	KeyTouchHi(&s.X_keys, &s.X_hi, s.X_rest, s, 2, 0)
+	s.OptNum = Some(42.0)
+	if ks := presentKeys(s); len(ks) != 4 || ks[0] != "reqNum" || ks[1] != "ptrA" || ks[2] != "ptrB" || ks[3] != "optNum" {
+		t.Fatalf("out-of-order presentKeys = %v, want [reqNum ptrA ptrB optNum]", ks)
+	}
+	// Dynamic struct get/set respects GoIdx.
+	if got := GetProp(s, "optNum"); got != 42.0 {
+		t.Fatalf("GetProp(optNum) = %v, want 42", got)
+	}
+	SetProp(s, "optFlag", true)
+	if !s.OptFlag.Ok || !s.OptFlag.V {
+		t.Fatalf("SetProp(optFlag) failed: %+v", s.OptFlag)
+	}
+	// structFromObjectReflect respects GoIdx and initializes X_hi cleanly.
+	o := NewObject("reqNum", 9.0, "ptrB", mark)
+	conv := AsStruct[*testReorderedHiStruct](o)
+	if conv.ReqNum != 9.0 || conv.PtrB != mark || conv.X_hi != 3 {
+		t.Fatalf("AsStruct reordered = %+v", conv)
+	}
+	// Fast path must allocate 0 times.
+	s2 := &testReorderedHiStruct{ReqNum: 1}
+	if allocs := testing.AllocsPerRun(50, func() {
+		s2.X_hi = 0
+		s2.PtrA = nil
+		s2.OptNum = Opt[float64]{}
+		KeyTouchHi(&s2.X_keys, &s2.X_hi, s2.X_rest, s2, 1, 0)
+		s2.PtrA = mark
+		KeyTouchHi(&s2.X_keys, &s2.X_hi, s2.X_rest, s2, 2, 0)
+		s2.OptNum = Some(3.0)
+	}); allocs != 0 {
+		t.Fatalf("KeyTouchHi fast path allocated %v times, want 0", allocs)
+	}
+}
