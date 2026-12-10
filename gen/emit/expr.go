@@ -443,6 +443,9 @@ func (e *Emitter) identifier(n *ast.Node) expr {
 			name = top
 		} else if ast.IsFunctionDeclaration(d) {
 			name = e.localFuncName(d)
+			if valGetter, ok := e.liftedValGetter[d]; ok && !isDirectCallCallee(n) {
+				name = valGetter
+			}
 		} else if r := e.plan.localRenames[d]; r != "" {
 			name = r
 		} else if e.plan.external(d) {

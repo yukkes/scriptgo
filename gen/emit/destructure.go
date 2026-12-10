@@ -102,6 +102,8 @@ func (e *Emitter) destructure(pattern *ast.Node, src expr, declare bool) {
 		goName := GoName(name.Text())
 		if top := e.plan.nameOf(el); top != "" {
 			goName = top
+		} else if r := e.plan.localRenames[el]; r != "" {
+			goName = r
 		}
 		v := e.coerce(part, t, el)
 		if goName == "_" {

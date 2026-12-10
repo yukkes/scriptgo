@@ -297,3 +297,51 @@ export function run(n: number): number {
 		}
 	}
 }
+
+func TestLiftedFuncEnv(t *testing.T) {
+	src := `
+function apply(fn: (x: number) => number, v: number): number {
+	return fn(v);
+}
+export function outer(base: number): number {
+	let acc = base;
+	function add(x: number): number { acc += x; return acc; }
+	function mul(x: number): number { acc *= x; return inner(x); }
+	function inner(y: number): number {
+		let factor = y + 1;
+		function g1(): number { return add(factor); }
+		function g2(): number { return g1() + acc; }
+		function g3(): number { return g2(); }
+		return g3();
+	}
+	const cb = add;
+	return apply(cb, 2) + mul(3);
+}
+`
+	code, _, unsup := emitSnippet(t, src)
+	if len(unsup) > 0 {
+		t.Fatalf("unexpected unsupported: %+v", unsup)
+	}
+	for _, want := range []string{
+		"type xenv_fns1 struct",
+		"func (fns1 *xenv_fns1) add(",
+		"func (e *xenv_fns1) _fv_add()",
+		"fns1._fv_add()",
+		"fns1.mul(",
+		"type xenv_fns2 struct",
+		"_up0 *xenv_fns1",
+		"fns2.g3()",
+	} {
+		if !strings.Contains(code, want) {
+			t.Errorf("expected %q in generated code:\n%s", want, code)
+		}
+	}
+	for _, forbid := range []string{
+		"rt.Lazy(",
+		"_mk func(int)",
+	} {
+		if strings.Contains(code, forbid) {
+			t.Errorf("unexpected %q in lifted generated code:\n%s", forbid, code)
+		}
+	}
+}

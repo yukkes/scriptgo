@@ -799,7 +799,7 @@ func (e *Emitter) isSingleUseLocalClosure(n *ast.Node) bool {
 }
 
 // (or a block's local function, made once: rt.Lazy)
-var adaptCachable = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$|^rt\.Lazy\(&[A-Za-z_][A-Za-z0-9_.]*, [A-Za-z_][A-Za-z0-9_.]*, [0-9]+\)$`)
+var adaptCachable = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$|^[A-Za-z_][A-Za-z0-9_]*\._fv_[A-Za-z0-9_]+\(\)$|^rt\.Lazy\(&[A-Za-z_][A-Za-z0-9_.]*, [A-Za-z_][A-Za-z0-9_.]*, [0-9]+\)$`)
 
 // canInferOptType reports whether Go infers type want from rt.Some(code) without
 // needing an explicit type argument.

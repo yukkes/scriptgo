@@ -1540,7 +1540,9 @@ func (e *Emitter) localClassExpr(n *ast.Node, classVar string) string {
 			}
 		}
 		stmts := ctor.Body().Statements()
-		e.predeclareClosures(stmts)
+		if pop := e.predeclareClosures(stmts); pop != nil {
+			defer pop()
+		}
 		for _, s := range stmts {
 			if isSuperCall(s) {
 				call := ast.SkipParentheses(s.Expression())
