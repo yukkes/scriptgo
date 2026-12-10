@@ -30,7 +30,28 @@ func methodProp(v Value, name string) Value {
 }
 
 //go:noinline
-func callArg(a Value) Value {
+func callArg[T any](a T) Value {
+	switch p := any(&a).(type) {
+	case *float64:
+		return BoxNum(*p)
+	case *bool:
+		return *p
+	case *Opt[float64]:
+		if !p.Ok {
+			return Undefined
+		}
+		return BoxNum(p.V)
+	case *Opt[bool]:
+		if !p.Ok {
+			return Undefined
+		}
+		return p.V
+	}
+	return callArgAny(a)
+}
+
+//go:noinline
+func callArgAny(a Value) Value {
 	if o, ok := a.(optValuer); ok {
 		return o.OptValue()
 	}
@@ -38,6 +59,42 @@ func callArg(a Value) Value {
 		return BoxNum(f)
 	}
 	return a
+}
+
+//go:noinline
+func callMethod1Val(v Value, name string, raw Value, a1 Value) Value {
+	if raw != nil && !hasFuncOrigin(raw) {
+		if fn, ok := raw.(func(Value) Value); ok && fn != nil {
+			pendingThis = v
+			r := fn(a1)
+			pendingThis = nil
+			return r
+		}
+	}
+	return CallMethod(v, name, a1)
+}
+
+//go:noinline
+func callMethod2Val(v Value, name string, raw Value, a1, a2 Value) Value {
+	if raw != nil && !hasFuncOrigin(raw) {
+		switch fn := raw.(type) {
+		case func(Value, Value) Value:
+			if fn != nil {
+				pendingThis = v
+				r := fn(a1, a2)
+				pendingThis = nil
+				return r
+			}
+		case func(Value) Value:
+			if fn != nil {
+				pendingThis = v
+				r := fn(a1)
+				pendingThis = nil
+				return r
+			}
+		}
+	}
+	return CallMethod(v, name, a1, a2)
 }
 
 func fromCallResult[R any](v Value) R {
@@ -74,7 +131,8 @@ func CallMethod0[R any](v Value, name string) R {
 }
 
 func CallMethod1[A1, R any](v Value, name string, nArgs int, a1 A1) R {
-	if raw := methodProp(v, name); raw != nil {
+	raw := methodProp(v, name)
+	if raw != nil {
 		if fn, ok := raw.(func(A1) R); ok && fn != nil {
 			pendingThis = v
 			r := fn(a1)
@@ -90,19 +148,20 @@ func CallMethod1[A1, R any](v Value, name string, nArgs int, a1 A1) R {
 			}
 		}
 	}
-	return callMethodFallback1[A1, R](v, name, nArgs, a1)
+	return callMethodFallback1[A1, R](v, name, raw, nArgs, a1)
 }
 
 //go:noinline
-func callMethodFallback1[A1, R any](v Value, name string, nArgs int, a1 A1) R {
+func callMethodFallback1[A1, R any](v Value, name string, raw Value, nArgs int, a1 A1) R {
 	if nArgs == 0 {
 		return fromCallResult[R](CallMethod(v, name))
 	}
-	return fromCallResult[R](CallMethod(v, name, callArg(a1)))
+	return fromCallResult[R](callMethod1Val(v, name, raw, callArg(a1)))
 }
 
 func CallMethod2[A1, A2, R any](v Value, name string, nArgs int, a1 A1, a2 A2) R {
-	if raw := methodProp(v, name); raw != nil {
+	raw := methodProp(v, name)
+	if raw != nil {
 		if fn, ok := raw.(func(A1, A2) R); ok && fn != nil {
 			pendingThis = v
 			r := fn(a1, a2)
@@ -118,19 +177,18 @@ func CallMethod2[A1, A2, R any](v Value, name string, nArgs int, a1 A1, a2 A2) R
 			}
 		}
 	}
-	return callMethodFallback2[A1, A2, R](v, name, nArgs, a1, a2)
+	return callMethodFallback2[A1, A2, R](v, name, raw, nArgs, a1, a2)
 }
 
 //go:noinline
-func callMethodFallback2[A1, A2, R any](v Value, name string, nArgs int, a1 A1, a2 A2) R {
-	var buf [2]Value
-	if nArgs >= 1 {
-		buf[0] = callArg(a1)
+func callMethodFallback2[A1, A2, R any](v Value, name string, raw Value, nArgs int, a1 A1, a2 A2) R {
+	if nArgs == 2 {
+		return fromCallResult[R](callMethod2Val(v, name, raw, callArg(a1), callArg(a2)))
 	}
-	if nArgs >= 2 {
-		buf[1] = callArg(a2)
+	if nArgs == 1 {
+		return fromCallResult[R](callMethod1Val(v, name, raw, callArg(a1)))
 	}
-	return fromCallResult[R](CallMethod(v, name, buf[:nArgs]...))
+	return fromCallResult[R](CallMethod(v, name))
 }
 
 func CallMethod3[A1, A2, A3, R any](v Value, name string, nArgs int, a1 A1, a2 A2, a3 A3) R {
