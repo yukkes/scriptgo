@@ -206,6 +206,27 @@ func AsArray[T any](v Value, conv func(Value) T) *Array[T] {
 	if a, ok := arrayViewOf[T](v, nil); ok {
 		return a
 	}
+	if src, ok := v.(*Array[Value]); ok {
+		if src == nil {
+			return nil
+		}
+		vals := src.Dense()
+		var out []T
+		if len(vals) > 0 {
+			out = make([]T, len(vals))
+			for i, x := range vals {
+				out[i] = conv(x)
+			}
+		}
+		a := &Array[T]{Items: out}
+		a.expando = src.expando
+		if src.sparse == nil && len(vals) <= 64 {
+			a.origin = src
+		} else {
+			noteArrayView(a, src)
+		}
+		return a
+	}
 	if vals, ok := asArrayValues(v); ok {
 		if vals == nil {
 			if isNilPointer(v) {

@@ -136,49 +136,15 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 	env := ""
 	if len(fns) >= localFuncEnvMin && !slices.ContainsFunc(fns, func(s *ast.Node) bool { return GoName(s.Name().Text()) == lazyMakeField }) {
 		env = e.localFuncEnvName(fns[0].Parent)
-		e.line("var %s struct {", env)
-		e.line("\t%s func(int)", lazyMakeField)
-	}
-	var lazy []*ast.Node
-	for _, s := range fns {
-		savedErase := e.m.eraseTypeParams
-		if len(s.TypeParameters()) > 0 {
-			e.m.eraseTypeParams = true
-		}
-		sig := e.signature(s)
-		e.m.eraseTypeParams = savedErase
-		if env != "" {
-			name := e.localFuncName(s)
-			if i := strings.LastIndexByte(name, '.'); i >= 0 {
-				name = name[i+1:]
-			}
-			e.line("\t%s func(%s)%s", name, strings.Join(sig.types, ", "), retSuffix(sig.ret))
-			// Made at its first use (lazyLocalFunctions): a call that
-			// returns early does not pay for the closures it never calls.
-			e.lazyField[s] = env + "." + name
-			e.plan.localRenames[s] = "rt.Lazy(&" + env + "." + name + ", " + env + "." + lazyMakeField + ", " + strconv.Itoa(len(lazy)) + ")"
-			lazy = append(lazy, s)
-			e.predeclared[s] = true
-			continue
-		}
-		e.line("var %s func(%s)%s", e.localFuncName(s), strings.Join(sig.types, ", "), retSuffix(sig.ret))
-		if e.unused(s.Name()) {
-			e.line("_ = %s", e.localFuncName(s))
-		}
-		e.predeclared[s] = true
-	}
-	if env != "" {
-		e.line("}")
-		e.line("_ = %s", env)
 	}
 	early := e.earlyLocalFunctions(stmts)
-	if len(lazy) > 0 {
+	if env != "" {
 		// Written at the top of the block, in the factory: every block
 		// variable they read is declared before it.
 		if early == nil {
 			early = map[*ast.Node]bool{}
 		}
-		for _, s := range lazy {
+		for _, s := range fns {
 			early[s] = true
 		}
 	}
@@ -219,7 +185,8 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 	// Mark any variable referenced before its declaration (including inside its own
 	// initializer, e.g. `const { runner } = await setup(() => runner.emit())`).
 	forwardUsed := map[*ast.Node]bool{}
-	markFrom := func(root *ast.Node, minPos int) {
+	lazyUsed := map[*ast.Node]bool{}
+	markFrom := func(root *ast.Node, minPos int, into map[*ast.Node]bool) {
 		if root == nil {
 			return
 		}
@@ -228,7 +195,11 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 			if ast.IsIdentifier(n) {
 				if sym := e.valueSymbolAt(n); sym != nil {
 					if dp, ok := declPos[sym]; ok && dp >= minPos {
-						forwardUsed[declNode[sym]] = true
+						dn := declNode[sym]
+						forwardUsed[dn] = true
+						if into != nil {
+							into[dn] = true
+						}
 					}
 				}
 			}
@@ -236,24 +207,128 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 		}
 		walk(root)
 	}
+	lazyFnSet := map[*ast.Node]bool{}
+	if env != "" {
+		for _, s := range fns {
+			lazyFnSet[s] = true
+		}
+	}
 	for idx, s := range stmts {
 		if early[s] {
 			// Written at the top of the block: every block variable it
 			// reads is declared before it.
-			markFrom(s, 0)
+			var into map[*ast.Node]bool
+			if lazyFnSet[s] {
+				into = lazyUsed
+			}
+			markFrom(s, 0, into)
 			continue
 		}
 		if !ast.IsVariableStatement(s) {
-			markFrom(s, stmtPos[idx]+1)
+			markFrom(s, stmtPos[idx]+1, nil)
 			continue
 		}
 		for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
-			markFrom(d.Initializer(), declFirstPos[d])
+			markFrom(d.Initializer(), declFirstPos[d], nil)
 			if !ast.IsIdentifier(d.Name()) {
 				for _, el := range bindingElements(d.Name()) {
-					markFrom(el.Initializer(), declFirstPos[el])
+					markFrom(el.Initializer(), declFirstPos[el], nil)
 				}
 			}
+		}
+	}
+	var lazy []*ast.Node
+	packedInEnv := map[*ast.Node]bool{}
+	if env != "" {
+		e.line("var %s struct {", env)
+		e.line("\t%s func(int)", lazyMakeField)
+		usedField := map[string]bool{lazyMakeField: true}
+		for _, s := range fns {
+			savedErase := e.m.eraseTypeParams
+			if len(s.TypeParameters()) > 0 {
+				e.m.eraseTypeParams = true
+			}
+			sig := e.signature(s)
+			e.m.eraseTypeParams = savedErase
+			name := e.localFuncName(s)
+			if i := strings.LastIndexByte(name, '.'); i >= 0 {
+				name = name[i+1:]
+			}
+			usedField[name] = true
+			e.line("\t%s func(%s)%s", name, strings.Join(sig.types, ", "), retSuffix(sig.ret))
+			// Made at its first use (lazyLocalFunctions): a call that
+			// returns early does not pay for the closures it never calls.
+			e.lazyField[s] = env + "." + name
+			e.plan.localRenames[s] = "rt.Lazy(&" + env + "." + name + ", " + env + "." + lazyMakeField + ", " + strconv.Itoa(len(lazy)) + ")"
+			lazy = append(lazy, s)
+			e.predeclared[s] = true
+		}
+		// Pack block-local variables captured by the lazy function factory
+		// into the same struct so they share one allocation instead of
+		// escaping individually (scalar fields last so GC ptrdata skips them).
+		type envVar struct {
+			decl *ast.Node
+			name string
+			typ  string
+		}
+		var ptrVars, scalarVars []envVar
+		for _, s := range stmts {
+			if !ast.IsVariableStatement(s) {
+				continue
+			}
+			dl := s.AsVariableStatement().DeclarationList
+			if dl.Flags&ast.NodeFlagsUsing != 0 {
+				continue
+			}
+			for _, d := range dl.AsVariableDeclarationList().Declarations.Nodes {
+				if !lazyUsed[d] || !ast.IsIdentifier(d.Name()) {
+					continue
+				}
+				sym := e.c.GetSymbolAtLocation(d.Name())
+				if sym == nil || e.topLevel[sym] || len(sym.Declarations) != 1 || e.plan.declarationOf(sym) != d {
+					continue
+				}
+				name := GoName(d.Name().Text())
+				if name == "_" || usedField[name] {
+					continue
+				}
+				t := e.declaredType(d)
+				if t == "" {
+					continue
+				}
+				usedField[name] = true
+				ev := envVar{decl: d, name: name, typ: t}
+				if t == "float64" || t == "bool" {
+					scalarVars = append(scalarVars, ev)
+				} else {
+					ptrVars = append(ptrVars, ev)
+				}
+			}
+		}
+		if e.plan.localRenames == nil && (len(ptrVars) > 0 || len(scalarVars) > 0) {
+			e.plan.localRenames = map[*ast.Node]string{}
+		}
+		for _, ev := range append(ptrVars, scalarVars...) {
+			e.line("\t%s %s", ev.name, ev.typ)
+			e.plan.localRenames[ev.decl] = env + "." + ev.name
+			e.predeclared[ev.decl] = true
+			packedInEnv[ev.decl] = true
+		}
+		e.line("}")
+		e.line("_ = %s", env)
+	} else {
+		for _, s := range fns {
+			savedErase := e.m.eraseTypeParams
+			if len(s.TypeParameters()) > 0 {
+				e.m.eraseTypeParams = true
+			}
+			sig := e.signature(s)
+			e.m.eraseTypeParams = savedErase
+			e.line("var %s func(%s)%s", e.localFuncName(s), strings.Join(sig.types, ", "), retSuffix(sig.ret))
+			if e.unused(s.Name()) {
+				e.line("_ = %s", e.localFuncName(s))
+			}
+			e.predeclared[s] = true
 		}
 	}
 	for _, s := range stmts {
@@ -280,6 +355,9 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 					}
 					e.predeclared[el] = true
 				}
+				continue
+			}
+			if packedInEnv[d] {
 				continue
 			}
 			sym := e.c.GetSymbolAtLocation(d.Name())
@@ -475,6 +553,8 @@ func (e *Emitter) variableStatement(n *ast.Node) {
 		top := sym != nil && e.topLevel[sym]
 		if top {
 			name = e.plan.nameOf(d)
+		} else if r := e.plan.localRenames[d]; r != "" {
+			name = r
 		}
 		if init := d.Initializer(); init != nil && e.lowersToIf(init) && !(t == Dyn && (e.missingElementLocal(d) || e.typeofTestedDynRead(d))) && !e.castWriteLocal(d) && !e.refersTo(init, sym) {
 			// cond ? a : b or logical/optional chain as statements: if cond { x = a } else { x = b }.
@@ -1966,9 +2046,14 @@ func (e *Emitter) store(target *ast.Node, value func(current string) string) str
 	case ast.IsIdentifier(target):
 		name := GoName(target.Text())
 		if d := e.plan.declarationOf(e.c.GetSymbolAtLocation(target)); d != nil {
-			// A module variable renamed to stay unique in its Go package.
+			// A module variable renamed to stay unique in its Go package, or a
+			// local variable packed into a block's fnsN struct.
 			if top := e.plan.nameOf(d); top != "" {
 				name = top
+			} else if lf := e.lazyField[d]; lf != "" {
+				name = lf
+			} else if r := e.plan.localRenames[d]; r != "" && !ast.IsFunctionDeclaration(d) {
+				name = r
 			}
 		}
 		// The variable keeps its declared Go type whatever narrowing says.
@@ -2387,6 +2472,13 @@ func (e *Emitter) forInStatement(n *ast.Node) {
 		declVar = true
 	} else if ast.IsIdentifier(fi.Initializer) {
 		targetName = GoName(fi.Initializer.Text())
+		if d := e.plan.declarationOf(e.c.GetSymbolAtLocation(fi.Initializer)); d != nil {
+			if top := e.plan.nameOf(d); top != "" {
+				targetName = top
+			} else if r := e.plan.localRenames[d]; r != "" && !ast.IsFunctionDeclaration(d) {
+				targetName = r
+			}
+		}
 	} else {
 		e.fail(fi.Initializer, "for-in target")
 	}

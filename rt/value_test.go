@@ -842,3 +842,29 @@ func TestToReflectZeroAlloc(t *testing.T) {
 		t.Fatalf("toReflect fast paths allocated %v times, want 0", allocs)
 	}
 }
+
+func TestBoxNumCache(t *testing.T) {
+	if !math.Signbit(BoxNum(math.Copysign(0, -1)).(float64)) {
+		t.Fatal("BoxNum(-0.0) lost negative zero signbit")
+	}
+	for _, x := range []float64{-1, 0, 1, 1024, 1025, 12345, 65535, 1 << 20, 1 << 30, 1.5} {
+		got, ok := BoxNum(x).(float64)
+		if !ok || got != x {
+			t.Fatalf("BoxNum(%v) = %v (%T), want %v", x, got, got, x)
+		}
+	}
+	// Warm pages for 12345 and 65535.
+	_ = BoxNum(12345)
+	_ = BoxNum(65535)
+	if allocs := testing.AllocsPerRun(50, func() {
+		_ = BoxNum(-1)
+		_ = BoxNum(0)
+		_ = BoxNum(1024)
+		_ = BoxNum(12345)
+		_ = BoxNum(65535)
+		_ = BoxNum(1 << 20)
+		_ = BoxNum(1 << 30)
+	}); allocs != 0 {
+		t.Fatalf("BoxNum cached ints/flags allocated %v times, want 0", allocs)
+	}
+}

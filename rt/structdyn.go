@@ -640,7 +640,7 @@ func structFromObjectReflect(o *Object, target reflect.Type) reflect.Value {
 		} else {
 			val = o.props[k]
 		}
-		if idx, declared := decl.index[k]; declared {
+		if idx, declared := decl.lookupIdx(k); declared {
 			if decl.optional(idx) && decl.Opts[idx] == '2' && val == nil {
 				val = Undefined
 			}

@@ -49,9 +49,11 @@ func (k *Keys) syncFreshNames(decl *FieldOrder) {
 	k.freshIdxs = k.freshIdxs[:0]
 }
 
+// fieldIdxEntry is an 8-byte pointer-free hash slot referencing f.Names[off:off+n].
 type fieldIdxEntry struct {
-	key string
-	idx int32 // declared field index, or -1 for empty slot
+	off uint32
+	n   uint16
+	idx int16 // declared field index, or -1 for empty slot
 }
 
 var emptyFieldIdxTab = []fieldIdxEntry{{idx: -1}}
@@ -87,23 +89,29 @@ func fieldIdxHash(s string) uint {
 }
 
 // lookupIdx resolves a declared field name to its index via an immutable
-// open-addressing table built once in f.init(), with zero allocations on hits
-// or misses.
+// pointer-free open-addressing table built once in f.init(), with zero
+// allocations on hits or misses.
 func (f *FieldOrder) lookupIdx(name string) (int, bool) {
 	tp := f.idxTab.Load()
 	if tp == nil {
 		f.init()
 		tp = f.idxTab.Load()
+		if tp == nil {
+			i, ok := f.index[name]
+			return i, ok
+		}
 	}
 	tab := *tp
 	mask := uint(len(tab) - 1)
 	h := fieldIdxHash(name) & mask
+	nl := len(name)
+	names := f.Names
 	for {
 		e := tab[h]
 		if e.idx < 0 {
 			return 0, false
 		}
-		if e.key == name {
+		if int(e.n) == nl && names[e.off:e.off+uint32(e.n)] == name {
 			return int(e.idx), true
 		}
 		h = (h + 1) & mask
@@ -139,9 +147,9 @@ func (f *FieldOrder) init() *FieldOrder {
 		f.trieRoot.complete = true
 		if len(f.names) == 0 {
 			f.idxTab.Store(&emptyFieldIdxTab)
-		} else {
+		} else if len(f.names) <= 32767 && len(f.Names) <= 0x7fffffff {
 			size := 8
-			for size < len(f.names)*3 {
+			for size < len(f.names)*2 {
 				size <<= 1
 			}
 			tab := make([]fieldIdxEntry, size)
@@ -149,14 +157,23 @@ func (f *FieldOrder) init() *FieldOrder {
 				tab[i].idx = -1
 			}
 			mask := uint(size - 1)
+			off := 0
+			fits := true
 			for i, n := range f.names {
+				if len(n) > 0xffff {
+					fits = false
+					break
+				}
 				h := fieldIdxHash(n) & mask
 				for tab[h].idx >= 0 {
 					h = (h + 1) & mask
 				}
-				tab[h] = fieldIdxEntry{key: n, idx: int32(i)}
+				tab[h] = fieldIdxEntry{off: uint32(off), n: uint16(len(n)), idx: int16(i)}
+				off += len(n) + 1 // +1 for NUL separator in f.Names
 			}
-			f.idxTab.Store(&tab)
+			if fits {
+				f.idxTab.Store(&tab)
+			}
 		}
 	})
 	return f
