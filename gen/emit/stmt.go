@@ -115,7 +115,7 @@ func (e *Emitter) statement(n *ast.Node) {
 	}
 }
 
-func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
+func (e *Emitter) predeclareClosures(stmts []*ast.Node) func() {
 	// A local function declaration is hoisted in JS: declare its variable
 	// before the block's statements so code above it (in closures) can
 	// refer to it; localFunction assigns it where it is written.
@@ -238,8 +238,13 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 		}
 	}
 	var lazy []*ast.Node
+	var popLifted func()
+	lifted := false
 	packedInEnv := map[*ast.Node]bool{}
 	if env != "" {
+		popLifted, lifted = e.tryLiftFuncEnv(env, fns[0].Parent, fns, stmts)
+	}
+	if env != "" && !lifted {
 		e.line("var %s struct {", env)
 		e.line("\t%s func(int)", lazyMakeField)
 		usedField := map[string]bool{lazyMakeField: true}
@@ -316,7 +321,7 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 		}
 		e.line("}")
 		e.line("_ = %s", env)
-	} else {
+	} else if !lifted {
 		for _, s := range fns {
 			savedErase := e.m.eraseTypeParams
 			if len(s.TypeParameters()) > 0 {
@@ -338,7 +343,7 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 		for _, d := range s.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
 			if !ast.IsIdentifier(d.Name()) {
 				for _, el := range bindingElements(d.Name()) {
-					if !forwardUsed[el] {
+					if !forwardUsed[el] || e.predeclared[el] {
 						continue
 					}
 					name := GoName(el.Name().Text())
@@ -357,7 +362,7 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 				}
 				continue
 			}
-			if packedInEnv[d] {
+			if packedInEnv[d] || (lifted && e.predeclared[d]) {
 				continue
 			}
 			sym := e.c.GetSymbolAtLocation(d.Name())
@@ -395,6 +400,7 @@ func (e *Emitter) predeclareClosures(stmts []*ast.Node) {
 			e.hoistedFuncs[s] = true
 		}
 	}
+	return popLifted
 }
 
 // lazyMakeField is the field of a block's local function struct that makes
@@ -499,7 +505,9 @@ func (e *Emitter) earlyLocalFunctions(stmts []*ast.Node) map[*ast.Node]bool {
 func (e *Emitter) block(n *ast.Node) {
 	e.indent++
 	stmts := n.Statements()
-	e.predeclareClosures(stmts)
+	if pop := e.predeclareClosures(stmts); pop != nil {
+		defer pop()
+	}
 	for _, s := range stmts {
 		e.statement(s)
 	}

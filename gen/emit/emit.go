@@ -163,6 +163,13 @@ type Emitter struct {
 	// lazyField is the struct field a local function made by rt.Lazy is
 	// stored in.
 	lazyField map[*ast.Node]string
+	// liftedEnvs is the active stack of lifted nested-function env scopes.
+	liftedEnvs []*liftedEnvScope
+	// liftedValGetter maps a lifted local FunctionDeclaration used as a value
+	// to its lazy method-value getter expression (e.g. "fns37._fv_foo()").
+	liftedValGetter map[*ast.Node]string
+	// liftedBlocks prevents lifting the same AST block twice.
+	liftedBlocks map[*ast.Node]bool
 	// nsObjs names the cached namespace object of each module used as a
 	// value in this file (one object per module, as in JS).
 	nsObjs map[*ast.Symbol]string
@@ -185,7 +192,9 @@ func New(plan *Plan, m *Module) *Emitter {
 		chain:         newChainState(),
 		predeclared:   map[*ast.Node]bool{},
 		hoistedFuncs:  map[*ast.Node]bool{},
-		lazyField:     map[*ast.Node]string{},
+		lazyField:       map[*ast.Node]string{},
+		liftedValGetter: map[*ast.Node]string{},
+		liftedBlocks:    map[*ast.Node]bool{},
 	}
 	e.m = &typeMapper{
 		c:         plan.c,
@@ -2019,7 +2028,9 @@ func (e *Emitter) functionBody(body *ast.Node, sig signature) {
 	e.tryStack, e.openIters = nil, nil
 	e.indent++
 	e.paramPrologue(sig)
-	e.predeclareClosures(body.Statements())
+	if pop := e.predeclareClosures(body.Statements()); pop != nil {
+		defer pop()
+	}
 	for _, s := range body.Statements() {
 		e.statement(s)
 	}
