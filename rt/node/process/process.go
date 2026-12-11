@@ -43,6 +43,9 @@ func init() {
 		}
 	}
 	Env = env
+	// globalThis.process, as in Node (code reads it through globalThis to
+	// stay loadable in browsers).
+	rt.GlobalThis.Put("process", Self())
 	rt.LookupEnv = func(k string) (string, bool) {
 		if v := Env.Get(k); v.Ok {
 			return v.V, true

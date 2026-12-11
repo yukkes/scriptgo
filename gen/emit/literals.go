@@ -515,8 +515,10 @@ func (e *Emitter) structLiteral(n *ast.Node, st *structInfo) expr {
 			start := ""
 			end := "; " + kl + ".AddFrom(" + sv + ")"
 			if srcSt := e.plan.structOf(src.t); srcSt != nil {
-				if srcSt == st && len(stmts) == 2 { // stmts: o := ..., s := ...
-					// The first spread of an object of the same type: a copy.
+				if srcSt == st && startIdx == 0 && len(stmts) == 2 { // stmts: o := &S{}, s := ...
+					// The first spread into the new, empty object, of an object
+					// of the same type: a copy. (After an earlier spread it is
+					// not: only the properties it has replace the object's.)
 					stmts = append(stmts, "if "+sv+" != nil { x := *"+sv+"; x.X_rest = rt.MergeRest(nil, x.X_rest); *"+o+" = x; "+kl+".AddFrom("+sv+") }")
 				} else {
 					var copies []string

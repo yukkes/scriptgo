@@ -1670,6 +1670,9 @@ func (p *Plan) collectAccessorTargets() {
 		if lt == nil {
 			continue
 		}
+		// The literal's own (anonymous) type, e.g. an inferred return
+		// type: its symbol's declaration is the literal.
+		p.accessorTargets[declKey(lit)] = true
 		var accNames []string
 		for _, m := range lit.AsObjectLiteralExpression().Properties.Nodes {
 			if (ast.IsGetAccessorDeclaration(m) || ast.IsSetAccessorDeclaration(m)) && m.Name() != nil && !ast.IsComputedPropertyName(m.Name()) {
