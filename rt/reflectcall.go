@@ -552,6 +552,9 @@ func asSlow(v Value, target reflect.Type) (any, bool) {
 	if r, ok := generatorOf(v, target); ok {
 		return r.Interface(), true
 	}
+	if r, ok := convertArrayReflect(v, target); ok {
+		return r.Interface(), true
+	}
 	if r, ok := reshape(v, target); ok {
 		return r.Interface(), true
 	}
@@ -570,6 +573,10 @@ func asValueReflect(v Value, target reflect.Type) reflect.Value {
 	if v != nil {
 		if rv := reflect.ValueOf(v); rv.Type().AssignableTo(target) {
 			return rv.Convert(target)
+		} else if rv.Kind() == reflect.Pointer && rv.IsNil() {
+			// A nil struct pointer (an absent optional result) stays absent
+			// when converted to another struct type, not an empty struct.
+			return reflect.Zero(target)
 		}
 	}
 	if r, ok := asSlow(v, target); ok && r != nil {
@@ -722,4 +729,34 @@ func embeddedBase(v Value, t reflect.Type) (reflect.Value, bool) {
 		}
 	}
 	return reflect.Value{}, false
+}
+
+// convertArrayReflect converts an array to an array of another element type
+// (an Array[*Model] where an Array[Value] or Array[*Other] is wanted): a new
+// array whose elements are the source's, each converted to the element type.
+func convertArrayReflect(v Value, target reflect.Type) (reflect.Value, bool) {
+	if target.Kind() != reflect.Pointer || isNilPointer(v) {
+		return reflect.Value{}, false
+	}
+	if _, ok := reflect.Zero(target).Interface().(goArray); !ok {
+		return reflect.Value{}, false
+	}
+	src, ok := v.(goArray)
+	if !ok {
+		return reflect.Value{}, false
+	}
+	itemsField, ok := target.Elem().FieldByName("Items")
+	if !ok || itemsField.Type.Kind() != reflect.Slice {
+		return reflect.Value{}, false
+	}
+	src.ensureDense()
+	n := int(src.Length())
+	elem := itemsField.Type.Elem()
+	items := reflect.MakeSlice(itemsField.Type, n, n)
+	for i := 0; i < n; i++ {
+		items.Index(i).Set(asValueReflect(src.atValueInt(i), elem))
+	}
+	out := reflect.New(target.Elem())
+	out.Elem().FieldByName("Items").Set(items)
+	return out, true
 }
