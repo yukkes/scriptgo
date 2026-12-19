@@ -517,3 +517,36 @@ console.log(current.indexOf(5), a.includes(0), a.includes(5));
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   expect(runGo(output, entry, "array-search-order")).toBe("3\n0 false true\n");
 });
+
+test("dynamic array presence preserves holes, invalid numeric keys and operand order", () => {
+  const entry = put(
+    "array-presence.ts",
+    `
+const a: (number | undefined)[] = [1, , undefined, 9];
+function probe(a: (number | undefined)[], index: number): void {
+  console.log(index in a);
+}
+probe(a, -0);
+probe(a, 1);
+probe(a, 2);
+probe(a, 3);
+probe(a, 3.5);
+probe(a, -1);
+probe(a, 0 / 0);
+probe(a, 1 / 0);
+probe(a, 4294967295);
+const first: (number | undefined)[] = [1, , ,];
+const second: (number | undefined)[] = [1, , undefined];
+let selected = first;
+function left(): number { console.log(1); selected = second; return 2; }
+function right(): (number | undefined)[] { console.log(2); return selected; }
+console.log(left() in right());
+`,
+  );
+  const output = join(dir, "array-presence.go");
+  const result = cli("build", entry, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, entry, "array-presence")).toBe(
+    "true\nfalse\ntrue\ntrue\nfalse\nfalse\nfalse\nfalse\nfalse\n1\n2\ntrue\n",
+  );
+});

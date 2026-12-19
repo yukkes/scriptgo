@@ -36,7 +36,9 @@ not a format string or is proven percent-free; runtime substitution is
 still unsupported. Typed one-argument array indexOf/includes handle
 number, boolean, text, and supported reference needles; their equality
 distinguishes the two methods' treatment of NaN. The undefined-needle and
-explicit-start overloads are not in this lane.
+explicit-start overloads are not in this lane. Numeric array presence
+queries accept computed keys and distinguish holes from present undefined;
+value loads still require a present-slot proof.
 
 A small regression lane includes the unmodified upstream `101-arithmetic.ts`,
 `300-if-else.ts`, `301-while.ts`, `303-break-continue.ts`, `305-truthiness.ts`,

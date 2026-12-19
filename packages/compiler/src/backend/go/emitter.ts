@@ -774,6 +774,30 @@ export function emitGoModule(mod: IrModule): string {
         }
         case "seqExpr": {
           const type = goType(e.type, e.loc);
+          const [heldIndex] = e.stmts;
+          if (
+            e.type.kind === "bool" &&
+            !e.generatorDelegate &&
+            !e.diverges &&
+            e.stmts.length === 1 &&
+            heldIndex?.kind === "varDecl" &&
+            heldIndex.localId.startsWith("%inIndex.") &&
+            heldIndex.init?.type.kind === "f64" &&
+            e.result.kind === "arrayHas" &&
+            e.result.type.kind === "bool" &&
+            e.result.arr.type.kind === "array" &&
+            e.result.index.kind === "varRef" &&
+            e.result.index.localId === heldIndex.localId
+          ) {
+            // 'index in array' evaluates its left operand first, unlike
+            // an array access. Substitute only the pinned held-index form.
+            return ordered(
+              [heldIndex.init, e.result.arr],
+              e.type,
+              e.loc,
+              ([index, array]) => `${array}.Has(${index})`,
+            );
+          }
           if (
             ["f64", "bool", "string"].includes(e.type.kind) &&
             e.result.type.kind === e.type.kind &&
@@ -907,22 +931,22 @@ export function emitGoModule(mod: IrModule): string {
           return fail(`array method ${e.method}`, e.loc);
         }
         case "arrayHas":
-          if (!ordinaryIndex(e.index))
-            return fail("an array presence query at a nonliteral canonical index", e.loc);
-          return ordered([e.arr, e.index], e.type, e.loc, ([a, i]) => `${a}.Has(${i})`);
-        case "arrayState":
-        case "arrayGet":
+        case "arrayState": {
           if (
-            validatedArrayRead === 0 &&
-            !(e.kind === "arrayGet" && (denseReads ??= proveDenseArrayReads(mod)).has(e))
+            e.arr.type.kind !== "array" ||
+            e.index.type.kind !== "f64" ||
+            e.type.kind !== (e.kind === "arrayHas" ? "bool" : "f64")
           )
+            return fail("an array state query with incompatible operands", e.loc);
+          // Probing an absent/hole/noncanonical slot cannot trap. Only
+          // the subsequent present-slot load requires an IR witness.
+          const method = e.kind === "arrayHas" ? "Has" : "State";
+          return ordered([e.arr, e.index], e.type, e.loc, ([a, i]) => `${a}.${method}(${i})`);
+        }
+        case "arrayGet":
+          if (validatedArrayRead === 0 && !(denseReads ??= proveDenseArrayReads(mod)).has(e))
             return fail("an array read without a state-1 or dense cursor proof", e.loc);
-          return ordered(
-            [e.arr, e.index],
-            e.type,
-            e.loc,
-            ([a, i]) => `${a}.${e.kind === "arrayState" ? "State" : "GetPresent"}(${i})`,
-          );
+          return ordered([e.arr, e.index], e.type, e.loc, ([a, i]) => `${a}.GetPresent(${i})`);
         case "unionWrap": {
           const u = union(e.unionId, e.loc);
           const arm = u.def.arms[e.tag] ?? fail("unknown union tag", e.loc);
