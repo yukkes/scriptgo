@@ -214,6 +214,7 @@ export function emitGoModule(mod: IrModule): string {
   const output: string[] = [];
   let needsConsole = false;
   let needsCore = false;
+  let needsMicrotasks = false;
   const numberHelpers = new Map<string, string>([
     ["%", "Remainder"],
     ["**", "Exponentiate"],
@@ -466,6 +467,19 @@ export function emitGoModule(mod: IrModule): string {
           return e.args.length === 0 ? newValue([]) : ordered(e.args, e.type, e.loc, newValue);
         }
         case "libCall":
+          if (e.fn === "timers.queueMicrotask") {
+            const callback = e.args[0];
+            if (
+              e.type.kind !== "void" ||
+              e.args.length !== 1 ||
+              callback?.type.kind !== "func" ||
+              callback.type.params.length !== 0 ||
+              callback.type.ret.kind !== "void"
+            )
+              return fail("queueMicrotask outside a void zero-parameter callback", e.loc);
+            needsMicrotasks = true;
+            return `sgMicrotasks.Enqueue(${expr(callback)})`;
+          }
           if (e.fn === "error.new" && e.type.kind === "object" && e.type.className === "%Error") {
             if (e.args.length === 0) return core("NewError");
             if (e.args.length === 1 && e.args[0]?.type.kind === "string")
@@ -1138,6 +1152,7 @@ export function emitGoModule(mod: IrModule): string {
               e.kind === "call" ||
               e.kind === "callValue" ||
               e.kind === "assignExpr" ||
+              (e.kind === "libCall" && e.fn === "timers.queueMicrotask") ||
               e.kind === "mapIntrinsic" ||
               e.kind === "setIntrinsic"
             ) {
@@ -1209,6 +1224,7 @@ export function emitGoModule(mod: IrModule): string {
   const importPaths = [
     ...(needsConsole ? ['\t"os"'] : []),
     ...(needsCore ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/core"'] : []),
+    ...(needsMicrotasks ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/eventloop"'] : []),
   ];
   const imports =
     importPaths.length > 0 ? ["", "import (", ...importPaths, ")", ""].join("\n") : "";
@@ -1220,8 +1236,9 @@ export function emitGoModule(mod: IrModule): string {
     ...classDeclarations,
     ...unionDeclarations,
     ...recordDeclarations,
+    ...(needsMicrotasks ? ["var sgMicrotasks eventloop.Microtasks"] : []),
     ...output,
-    `func main() { ${entry}() }`,
+    `func main() { ${entry}()${needsMicrotasks ? "; sgMicrotasks.Drain()" : ""} }`,
     "",
   ].join("\n");
 }

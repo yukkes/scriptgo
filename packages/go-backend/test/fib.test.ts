@@ -76,6 +76,7 @@ test("official CLI lowers real TypeScript to IR 17 and a reproducible Go program
     expect.arrayContaining([expect.objectContaining({ name: "fib", returnType: { kind: "f64" } })]),
   );
   expect(readFileSync(first)).toEqual(readFileSync(second));
+  expect(readFileSync(first, "utf8")).not.toContain("go-runtime/eventloop");
 
   expect(runGo(first, entry, "fib")).toBe("55\n");
 });
@@ -769,6 +770,41 @@ while (j < 3) {
   const result = cli("build", entry, "--emit=go", "-o", source);
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   expect(runGo(source, entry, "finally-loop")).toBe("4\n144\n21\n1\n22\n3\n");
+});
+
+test("queueMicrotask drains after synchronous work and appended jobs stay FIFO", () => {
+  const entry = put(
+    "microtasks.ts",
+    `
+function schedule(): void {
+  let captured = 1;
+  queueMicrotask(() => {
+    console.log(captured);
+    queueMicrotask(() => console.log(3));
+  });
+  captured = 2;
+}
+schedule();
+queueMicrotask(() => {
+  console.log(4);
+  queueMicrotask(() => console.log(5));
+});
+console.log(0);
+`,
+  );
+  const source = join(dir, "microtasks.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "microtasks")).toBe("0\n2\n4\n3\n5\n");
+});
+
+test("queueMicrotask rejects throwing callbacks rather than dropping their exceptions", () => {
+  const entry = put("throwing-microtask.ts", "queueMicrotask(() => { throw 3; });");
+  const source = put("throwing-microtask.go", "unchanged\n");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(source, "utf8")).toBe("unchanged\n");
 });
 
 test("source labels target the correct loop, switch and block across finally", () => {

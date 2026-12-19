@@ -13,7 +13,9 @@ name, message and identity, basic UTF-16 text, and plain classes with direct
 methods. Error stack, options and subclasses are outside this subset. The Go runtime does not depend on a JavaScript engine.
 The unsupported surface includes the upstream dynamic tier, general
 `any`/`unknown` object semantics, class inheritance and prototype mutation, regular expressions,
-async functions and the Node host API. The backend rejects unsupported IR
+async functions and most Node host APIs. A standalone queueMicrotask subset
+runs nonthrowing callbacks in FIFO order after synchronous entry. Promises,
+nextTick, timers and I/O ordering are not provided. The backend rejects unsupported IR
 rather than falling back to another runtime. This is not a replacement for
 the upstream compiler or a general TypeScript compatibility claim. Numeric
 exponentiation uses ECMAScript special values and Go’s finite approximation;
