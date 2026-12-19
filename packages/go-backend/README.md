@@ -183,8 +183,11 @@ UTF-16 expansion can be statically bounded. It preserves well-formed JSON
 escaping of lone surrogate units without HTML escaping. Unbounded text,
 composite objects and replacers remain outside this lane. Primitive
 multi-argument console.log joins operands only when the first operand is
-not a format string or is proven percent-free; runtime substitution is
-still unsupported. Typed one-argument array indexOf/includes handle
+not a format string or is proven percent-free. Indexed optional text
+from an immutable percent-free literal array may use this plain path,
+including out-of-bounds undefined. The original argument snapshots remain
+ordered, and arrays that may gain format text are refused. Runtime
+substitution is still unsupported. Typed one-argument array indexOf/includes handle
 number, boolean, text, and supported reference needles; their equality
 distinguishes their treatment of NaN. The official scalar search loops
 also cover computed starting positions, lastIndexOf, and numeric arrays

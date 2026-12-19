@@ -1,10 +1,11 @@
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
 import { dualRun } from "../../experimental/dual-run.js";
 import { makeHarness } from "./harness.js";
 
-const { dir, put, root } = makeHarness();
+const { dir, put, root, cli, runGo } = makeHarness();
 const env = {
   SCRIPTC_BIN: fileURLToPath(new URL("dual-run-compiler.mjs", import.meta.url)),
   SCRIPTGO_DUAL_RUN_SCRATCH: dir,
@@ -111,4 +112,46 @@ show("%s");
     name: "DualRunBuildError",
     stderr: expect.stringMatching(/SC3002.*potential format string/),
   });
+});
+
+test("closed percent-free array strings log optional indices in original argument order", () => {
+  const input = put(
+    "plain-array-console.ts",
+    `
+const labels = ["n1", "n2"];
+console.log(labels[0], labels[2]);
+console.log(labels[2], labels[1]);
+`,
+  );
+  const output = join(dir, "plain-array-console.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const go = readFileSync(output, "utf8");
+  expect(go).not.toContain("formatPrimitives");
+  expect(runGo(output, input, "plain-array-console")).toBe("n1 undefined\nundefined n2\n");
+});
+
+test.each([
+  [
+    "direct-format",
+    `
+const labels = ["%s", "word"];
+console.log(labels[0], labels[1]);
+`,
+  ],
+  [
+    "changed-format",
+    `
+const labels = ["n1", "n2"];
+labels[0] = "%s";
+console.log(labels[0], labels[1]);
+`,
+  ],
+])("unproved array text formatting preserves existing output: %s", (name, ts) => {
+  const input = put("unsafe-array-console-" + name + ".ts", ts);
+  const output = put("unsafe-array-console-" + name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*potential format string/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });

@@ -2764,6 +2764,8 @@ export function emitGoModule(mod: IrModule): string {
             const consoleArgs =
               e.kind === "intrinsic" && e.name === "console.log" ? e.args : heldConsole?.args;
             if (consoleArgs !== undefined) {
+              if (heldConsole?.snapshots !== undefined)
+                lines.push(...stmts(heldConsole.snapshots, indent));
               const first = consoleArgs[0];
               if (
                 (first?.kind === "libCall" && first.fn.startsWith("insp.")) ||

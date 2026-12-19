@@ -49,6 +49,184 @@ export function makeConsoleProof(mod: IrModule) {
     fn.body.every(visitStatement);
   }
 
+  // A pinned indexed read either returns a plain text member or
+  // undefined. Match its actual guard and typed projector before using
+  // it to certify the console formatter's unformatted branch.
+  const unions = new Map((mod.unions ?? []).map((u) => [u.id, u]));
+  const optionalText = (e: IrExpr) => {
+    if (e.type.kind !== "union") return;
+    const u = unions.get(e.type.unionId);
+    if (u?.discriminant || u?.arms.length !== 2) return;
+    const text = u.arms.findIndex((a) => a.kind === "string");
+    if (text >= 0 && u.arms[1 - text]?.kind === "undefinedT") return { u, text };
+  };
+  function readsOptionalText(e: IrExpr): e is Extract<IrExpr, { kind: "call" }> {
+    if (e.kind !== "call" || e.args.length !== 2 || !e.callee.startsWith("%arr.idxOr."))
+      return false;
+    const tags = optionalText(e);
+    const f = definitions.get(e.callee);
+    const a = f?.params[0];
+    const i = f?.params[1];
+    const b = f?.body[0];
+    if (
+      !tags ||
+      !f ||
+      !a ||
+      !i ||
+      f.params.length !== 2 ||
+      f.body.length !== 1 ||
+      f.async ||
+      f.generator ||
+      f.captures?.length ||
+      f.classCaptures?.length ||
+      b?.kind !== "return" ||
+      b.awaited ||
+      a.type.kind !== "array" ||
+      a.type.elem.kind !== "string" ||
+      i.type.kind !== "f64" ||
+      b.value?.kind !== "ternary" ||
+      b.value.cond.kind !== "bin" ||
+      b.value.cond.op !== "===" ||
+      b.value.cond.left.kind !== "arrayState" ||
+      !ref(b.value.cond.left.arr, a.localId) ||
+      !ref(b.value.cond.left.index, i.localId) ||
+      b.value.cond.right.kind !== "numLit" ||
+      b.value.cond.right.value !== 1 ||
+      b.value.then.kind !== "unionWrap" ||
+      b.value.then.unionId !== tags.u.id ||
+      b.value.then.tag !== tags.text ||
+      b.value.then.value.kind !== "arrayGet" ||
+      !ref(b.value.then.value.arr, a.localId) ||
+      !ref(b.value.then.value.index, i.localId) ||
+      b.value.else_.kind !== "unionWrap" ||
+      b.value.else_.unionId !== tags.u.id ||
+      b.value.else_.tag !== 1 - tags.text ||
+      b.value.else_.value.kind !== "unitLit" ||
+      b.value.else_.value.unit !== "undefined"
+    )
+      return false;
+    return true;
+  }
+
+  function plainFormatter(e: IrExpr, source: string): boolean {
+    if (
+      e.kind !== "call" ||
+      !e.callee.startsWith("%util.fmtv.") ||
+      e.type.kind !== "string" ||
+      e.args.length !== 1 ||
+      !ref(e.args[0], source)
+    )
+      return false;
+    const inner = e.args[0]!;
+    const tags = optionalText(inner);
+    const f = definitions.get(e.callee);
+    const param = f?.params[0];
+    if (
+      !tags ||
+      !f ||
+      !param ||
+      f.body.length !== 3 ||
+      f.params.length !== 1 ||
+      f.async ||
+      f.generator ||
+      f.captures?.length ||
+      f.classCaptures?.length ||
+      f.returnType.kind !== "string"
+    )
+      return false;
+    const yes = f.body[0],
+      no = f.body[1],
+      def = f.body[2];
+    const branch = (s: IrStmt | undefined, tag: number) => {
+      if (
+        s?.kind !== "if" ||
+        s.cond.kind !== "unionIsTag" ||
+        s.cond.unionId !== tags.u.id ||
+        s.cond.tag !== tag ||
+        s.cond.negated ||
+        !ref(s.cond.value, param.localId) ||
+        s.then.length !== 1 ||
+        s.else_ !== null ||
+        s.then[0]?.kind !== "return"
+      )
+        return;
+      return s.then[0].value ?? undefined;
+    };
+    const hit = branch(yes, tags.text),
+      miss = branch(no, 1 - tags.text);
+    return (
+      hit?.kind === "unionNarrow" &&
+      hit.unionId === tags.u.id &&
+      hit.tag === tags.text &&
+      hit.type.kind === "string" &&
+      ref(hit.value, param.localId) &&
+      miss?.kind === "strLit" &&
+      miss.value === "undefined" &&
+      def?.kind === "return" &&
+      def.value?.kind === "strLit" &&
+      def.value.value === ""
+    );
+  }
+
+  const safeArrayMemo = new Map<string, boolean>();
+  function textArrayNoPercent(e: IrExpr, owner: IrFunction, use: IrExpr): boolean {
+    if (mod.prototypeOverrideArrayKinds?.length) return false;
+    if (e.kind === "arrayLit")
+      return (
+        !e.spreads?.length &&
+        e.type.kind === "array" &&
+        e.type.elem.kind === "string" &&
+        e.elems.every((v) => v.kind === "strLit" && !v.value.includes("%"))
+      );
+    if (e.kind !== "varRef") return false;
+    const id = e.localId,
+      global = globals.get(id),
+      init = globalUse.get(id);
+    if (
+      !global ||
+      global.mutable ||
+      global.tdz ||
+      global.initFlag !== undefined ||
+      init?.first === undefined ||
+      init.later.length !== 0 ||
+      init.fn !== owner
+    )
+      return false;
+    const initAt = owner.body.findIndex((s) => {
+      const t = s.kind === "block" && s.body.length === 1 && !s.labels?.length ? s.body[0] : s;
+      return t?.kind === "assign" && t.localId === id && t.value === init.first;
+    });
+    const useAt = owner.body.findIndex((s) => s.kind === "exprStmt" && s.expr === use);
+    if (initAt < 0 || useAt <= initAt) return false;
+    const existing = safeArrayMemo.get(id);
+    if (existing !== undefined) return existing;
+    if (!textArrayNoPercent(init.first, owner, use)) return false;
+    function walk(v: IrExpr): boolean {
+      if (readsOptionalText(v) && ref(v.args[0], id)) return v.args.slice(1).every(walk);
+      if (
+        v.kind === "arrIntrinsic" &&
+        v.method === "length" &&
+        ref(v.receiver, id) &&
+        v.args.length === 0
+      )
+        return true;
+      if (
+        (v.kind === "varRef" || v.kind === "assignExpr" || v.kind === "incDec") &&
+        v.localId === id
+      )
+        return false;
+      if ((v.kind === "closure" || v.kind === "classRef") && v.captures?.includes(id)) return false;
+      return everyExprChild(v, walk, stmt);
+    }
+    function stmt(t: IrStmt): boolean {
+      return everyStmtChild(t, walk, stmt);
+    }
+    const safe = mod.functions.every((f) => f.body.every(stmt));
+    safeArrayMemo.set(id, safe);
+    return safe;
+  }
+  const safeOptionalText = (e: IrExpr, owner: IrFunction, use: IrExpr): boolean =>
+    readsOptionalText(e) && textArrayNoPercent(e.args[0]!, owner, use);
   const active = new Set<string>();
   const safeReturns = new Map<string, boolean>();
   let remaining = 0;
@@ -159,7 +337,10 @@ export function makeConsoleProof(mod: IrModule) {
   /** The pinned frontend snapshots all operands and then branches on
    * insp.formatSpecifies. Take only the exact plain arm, and only when the
    * first snapshot is proven percent-free. */
-  return (e: IrExpr, fn: IrFunction): { args: IrExpr[]; percentFree: boolean } | undefined => {
+  return (
+    e: IrExpr,
+    fn: IrFunction,
+  ): { args: IrExpr[]; percentFree: boolean; snapshots?: IrStmt[] } | undefined => {
     if (
       e.kind !== "seqExpr" ||
       e.type.kind !== "void" ||
@@ -186,9 +367,12 @@ export function makeConsoleProof(mod: IrModule) {
       new Set(initializers.map((s) => s.localId)).size !== initializers.length ||
       branch?.kind !== "if" ||
       branch.cond.kind !== "libCall" ||
-      branch.cond.fn !== "insp.formatSpecifies" ||
+      (branch.cond.fn !== "insp.formatSpecifies" && branch.cond.fn !== "insp.formatSpecifiesDyn") ||
       branch.cond.args.length !== 1 ||
-      !ref(branch.cond.args[0], first.localId) ||
+      !(branch.cond.fn === "insp.formatSpecifies"
+        ? ref(branch.cond.args[0], first.localId)
+        : branch.cond.args[0]?.kind === "dynFrom" &&
+          ref(branch.cond.args[0].value, first.localId)) ||
       branch.else_?.length !== 1 ||
       branch.then.length !== 1
     )
@@ -206,9 +390,32 @@ export function makeConsoleProof(mod: IrModule) {
       plain.expr.kind !== "intrinsic" ||
       plain.expr.name !== "console.log" ||
       plain.expr.args.length !== initializers.length ||
-      !plain.expr.args.every((arg, i) => ref(arg, initializers[i]!.localId))
+      !plain.expr.args.every((arg, i) =>
+        branch.cond.kind === "libCall" && branch.cond.fn === "insp.formatSpecifies"
+          ? ref(arg, initializers[i]!.localId)
+          : plainFormatter(arg, initializers[i]!.localId),
+      )
     )
       return;
+    if (branch.cond.fn === "insp.formatSpecifiesDyn") {
+      const packet = formatted.expr.args[0].args;
+      if (
+        packet.length !== 1 ||
+        packet[0]?.kind !== "arrayLit" ||
+        packet[0].spreads?.length ||
+        packet[0].elems.length !== initializers.length ||
+        !packet[0].elems.every(
+          (v, i) => v.kind === "dynFrom" && ref(v.value, initializers[i]!.localId),
+        )
+      )
+        return;
+      remaining = 512;
+      return {
+        args: plain.expr.args,
+        percentFree: safeOptionalText(first.init!, fn, e),
+        snapshots: initializers,
+      };
+    }
     const args = initializers.map((s) => s.init!);
     // Conservatively refuse if an unusually large expression exhausts the
     // proof budget; this can change only what is accepted, not stdout.
