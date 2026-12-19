@@ -31,6 +31,7 @@ import { closedAwaitRejections } from "./direct-rejected-await.js";
 import { freshArraySpread } from "./fresh-array-spread.js";
 import { linearAsyncSegments } from "./linear-async.js";
 import { literalRegexTest } from "./literal-regex.js";
+import { boundedLiveTextJoin } from "./bounded-live-text-join.js";
 import { boundedScalarJoin } from "./literal-array-join.js";
 import { typedParsedPath } from "./posix-parsed-path.js";
 import { isValidLiteralCodePoint, proveNonliteralCodePoints } from "./proven-code-points.js";
@@ -241,6 +242,7 @@ export function emitGoModule(mod: IrModule): string {
       (parts) => parts?.flatMap((p) => (p.rejection ? [p.rejection.producer] : [])) ?? [],
     ),
   );
+  const boundedLiveJoins = boundedLiveTextJoin(mod);
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
     if (primitiveRejectionInspections.has(e)) {
@@ -297,6 +299,17 @@ export function emitGoModule(mod: IrModule): string {
         loc: e.loc,
       };
     }
+    const liveJoin = boundedLiveJoins.get(e);
+    if (liveJoin !== undefined)
+      return {
+        kind: "seqExpr",
+        stmts: [
+          { kind: "exprStmt", expr: effectExpr(liveJoin.receiver), loc: liveJoin.receiver.loc },
+        ],
+        result: { kind: "strLit", value: "", type: e.type, loc: e.loc },
+        type: e.type,
+        loc: e.loc,
+      };
     const join = boundedScalarJoin(e);
     if (join !== undefined) {
       // The bounded fresh array has no escaping reference or conversion
@@ -1856,10 +1869,17 @@ export function emitGoModule(mod: IrModule): string {
             return `(${expr(e.receiver)}).Reverse()`;
           }
           if (e.method === "join") {
+            const liveJoin = boundedLiveJoins.get(e);
+            if (liveJoin !== undefined)
+              return core(
+                "JoinBoundedTextArray",
+                expr(liveJoin.receiver),
+                expr(liveJoin.separator),
+              );
             const join = boundedScalarJoin(e);
             if (join === undefined)
               return fail(
-                "Array.join without a bounded fresh scalar receiver and literal separator",
+                "Array.join without a bounded scalar receiver and literal separator",
                 e.loc,
               );
             const constants = join.parts.map((p) =>

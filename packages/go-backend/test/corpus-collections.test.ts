@@ -880,3 +880,52 @@ console.log("nullish", pick(null), pick(input));
     "text false true\nnumber false false false true true\nbool false true\nnullish false false\n",
   );
 });
+
+test("closed arrays returned from bounded string producers can join without dynamic coercion", () => {
+  const input = put(
+    "bounded-closed-join.ts",
+    `
+function build(value: string | undefined): string[] {
+  return [...(value ? [value] : []), "last"];
+}
+const text = build("😀");
+const miss = build(undefined);
+console.log("joined", text.length, text.join("|"));
+console.log("empty", miss.length, miss.join("|"));
+console.log("direct", build("x").join());
+`,
+  );
+  const output = join(dir, "bounded-closed-join.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain("JoinBoundedTextArray");
+  expect(runGo(output, input, "bounded-closed-join")).toBe(
+    "joined 2 \ud83d\ude00|last\nempty 1 last\ndirect x,last\n",
+  );
+});
+
+test.each([
+  [
+    "condition",
+    `
+function make(s: string): string[] { return [...((s = "changed") ? [s] : [])]; }
+console.log(make("a").join(","));
+`,
+  ],
+  [
+    "mutation",
+    `
+function make(s: string): string[] { return [s]; }
+const made=make("x");
+made[0]="changed";
+console.log(made.join(","));
+`,
+  ],
+])("a text join with invalidated bounds does not replace output: %s", (name, ts) => {
+  const input = put("invalid-bounded-join-" + name + ".ts", ts);
+  const output = put("invalid-bounded-join-" + name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*(?:arrIntrinsic join|Array\.join)/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

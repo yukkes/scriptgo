@@ -185,8 +185,11 @@ as the loop bound. Mutation, aliasing and unproved bounds still refuse. Fresh sc
 can use Array.join with a literal separator (including the comma default)
 when the compiler bounds the result size. This preserves evaluation and
 holes or undefined as empty fields without allocating the temporary JS
-array. Live receivers, dynamic separators, and reentrant coercions remain
-outside this lane.
+array. A returned text array may also join if its size and UTF-16 units
+are bounded by literal arguments and pure branches. A module-level name
+can hold that result only with one dominating initializer and no
+observations except length and supported joins. General mutable receivers,
+dynamic separators, and reentrant coercions remain outside this lane.
 
 A small regression lane includes the unmodified upstream `101-arithmetic.ts`,
 `300-if-else.ts`, `301-while.ts`, `303-break-continue.ts`, `305-truthiness.ts`,
