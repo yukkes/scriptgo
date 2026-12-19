@@ -1430,3 +1430,47 @@ test.each([
   expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("shared integer ranges prove valid code points without constant arguments", () => {
+  const input = put(
+    "proven-code-points.ts",
+    `
+function text(n: number): string {
+ return String.fromCodePoint(65 + (n & 31), 0x1f600 + (n & 15), 0x100000 + (n & 65535), 0xd800 + (n & 15));
+}
+for (const n of [0, 1, 15, 31, 65535, -1, NaN, Infinity]) {
+ const s = text(n);
+ console.log("units", s.length, s.codePointAt(0) ?? -1, s.codePointAt(1) ?? -1,
+   s.codePointAt(3) ?? -1, s.charCodeAt(5));
+}
+let seen = 0;
+function tap(n: number): number { seen = seen * 10 + n; return n; }
+const value = String.fromCodePoint(65 + (tap(3) & 7), 0x1F600 + (tap(2) & 7));
+console.log("ordered", value, seen);
+try {
+ console.log("known", String.fromCodePoint(0x10ff00 + (tap(1) & 255)).codePointAt(0) ?? -1);
+} catch {
+ console.log("unexpected range error");
+}
+`,
+  );
+  const output = join(dir, "proven-code-points.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain("core.FromValidCodePoints");
+  const actual = runGo(output, input, "proven-code-points");
+  expect(actual.split("\n")).toHaveLength(11);
+  expect(actual.endsWith("ordered D😂 32\nknown 1113857\n")).toBe(true);
+});
+
+test("a mask with a potentially invalid code point preserves existing output", () => {
+  const input = put(
+    "possible-code-point-error.ts",
+    "function f(n: number): string { return String.fromCodePoint(n & 0x7fffffff); } console.log(f(65));",
+  );
+  const output = put("possible-code-point-error.go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*proven valid code points/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

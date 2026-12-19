@@ -23,6 +23,7 @@ import {
 import { linearAsyncSegments } from "./linear-async.js";
 import { boundedScalarJoin } from "./literal-array-join.js";
 import { typedParsedPath } from "./posix-parsed-path.js";
+import { isValidLiteralCodePoint, proveNonliteralCodePoints } from "./proven-code-points.js";
 import { nativeExecutor, resolverCaptureProof } from "./promise-executor.js";
 import { isPromiseArrayPayload, isPromiseScalar, pureThenAdapter } from "./promise-then.js";
 import { proveDenseSetSeeds } from "./set-array-seed.js";
@@ -131,9 +132,16 @@ export function emitGoModule(mod: IrModule): string {
     )
       return e.args[0];
   }
+  let safeCodePoints: ReturnType<typeof proveNonliteralCodePoints> | undefined;
   function provenCharacterCodes(
     e: IrExpr,
-  ): { values: IrExpr[]; constant: string | undefined } | undefined {
+  ):
+    | {
+        values: IrExpr[];
+        constant: string | undefined;
+        helper: "FromCharCodes" | "FromValidCodePoints";
+      }
+    | undefined {
     if (
       e.kind !== "libCall" ||
       (e.fn !== "string.fromCharCode" && e.fn !== "string.fromCodePoint") ||
@@ -154,16 +162,29 @@ export function emitGoModule(mod: IrModule): string {
     const values = pack.elems;
     const literal = values.every((val) => val.kind === "numLit");
     if (e.fn === "string.fromCodePoint") {
+      const helper = "FromValidCodePoints";
+      if (literal) {
+        if (!values.every((val) => isValidLiteralCodePoint(val.value))) return;
+        return {
+          values,
+          constant: String.fromCodePoint(...values.map((val) => val.value)),
+          helper,
+        };
+      }
       if (
-        !literal ||
-        values.some((val) => !Number.isInteger(val.value) || val.value < 0 || val.value > 0x10ffff)
+        !values.every((val) =>
+          val.kind === "numLit"
+            ? isValidLiteralCodePoint(val.value)
+            : (safeCodePoints ??= proveNonliteralCodePoints(mod)).has(val),
+        )
       )
         return;
-      return { values, constant: String.fromCodePoint(...values.map((val) => val.value)) };
+      return { values, constant: undefined, helper };
     }
     return {
       values,
       constant: literal ? String.fromCharCode(...values.map((val) => val.value)) : undefined,
+      helper: "FromCharCodes",
     };
   }
   function boundedTextRepeat(e: IrExpr): { count: number; receiver: IrExpr } | undefined {
@@ -239,7 +260,7 @@ export function emitGoModule(mod: IrModule): string {
     const characterCodes = provenCharacterCodes(e);
     const denseCodes = characterCodes === undefined ? denseCharacterCodeSource(e) : undefined;
     if (characterCodes !== undefined || denseCodes !== undefined) {
-      // Bounded numeric packs and proven valid literal code points have
+      // Bounded numeric packs and proven valid code points have
       // no conversion hooks or length overflow; retain operand effects.
       return {
         kind: "seqExpr",
@@ -1177,12 +1198,12 @@ export function emitGoModule(mod: IrModule): string {
               const source = denseCharacterCodeSource(e);
               if (source !== undefined) return core("FromDenseCharCodes", expr(source));
               return fail(
-                "character codes outside a bounded numeric pack or valid literal code points",
+                "character codes outside a bounded numeric pack or proven valid code points",
                 e.loc,
               );
             }
             if (codes.constant !== undefined) return literalText(codes.constant);
-            return ordered(codes.values, e.type, e.loc, (args) => core("FromCharCodes", ...args));
+            return ordered(codes.values, e.type, e.loc, (args) => core(codes.helper, ...args));
           }
           if (e.fn === "fs.existsSync") {
             const path = e.args[0];

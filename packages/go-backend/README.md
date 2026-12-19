@@ -92,8 +92,9 @@ a small tree of numeric literals or plain reads keep intermediate 32-bit values
 without changing signed shifts or effectful operand order. Unimplemented
 transcendentals still produce diagnostics. Typed numeric
 String.fromCharCode accepts bounded direct packs and proved dense,
-non-escaping numeric array spreads. String.fromCodePoint accepts only
-statically valid literal code points. General spreads and runtime
+non-escaping numeric array spreads. String.fromCodePoint accepts
+bounded direct packs of literals and expressions proved to have valid
+integer code-point ranges. General spreads and runtime
 RangeError behavior remain outside that lane. Typed string repeat
 uses a statically bounded count and, for multiple copies, a proved
 UTF-16 output length. Zero repeats still evaluate the receiver. Typed string

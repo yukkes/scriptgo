@@ -26,3 +26,11 @@ func TestFromDenseCharCodesMatchesPrimitivePack(t *testing.T) {
 		t.Fatalf("dense code units %x", string(out))
 	}
 }
+
+func TestFromValidCodePointsPreservesJSUTF16(t *testing.T) {
+	out := FromValidCodePoints(-0.0, 0x41, 0xffff, 0x10000, 0x10ffff, 0xd800, 0xdc00)
+	want := Text("\x00\x00\x00A\xff\xff\xd8\x00\xdc\x00\xdb\xff\xdf\xff\xd8\x00\xdc\x00")
+	if out != want {
+		t.Fatalf("code point units %x, want %x", string(out), string(want))
+	}
+}
