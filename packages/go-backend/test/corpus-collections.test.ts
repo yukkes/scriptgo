@@ -1124,3 +1124,49 @@ test("a forEach read loses its proof when the immediate presence guard is remove
   check.cond = { kind: "boolLit", value: true, type: { kind: "bool" }, loc: check.loc };
   expect(() => emitGoModule(mod)).toThrow(/array read without a state-1 or dense cursor proof/);
 });
+
+test("bounded numeric spread preserves empty, signed zero, NaN and operand effects", () => {
+  const input = put(
+    "dense-minmax.ts",
+    `
+const empty: number[] = [];
+const finite: number[] = [1, 7, -3, 0];
+const signed: number[] = [-0, 0];
+const negative: number[] = [NaN, -Infinity];
+console.log("empty", Math.max(...empty), Math.min(...empty));
+console.log("finite", Math.min(...finite), Math.max(...finite));
+console.log("signed zero", 1 / Math.min(...signed), 1 / Math.max(...signed));
+console.log("poison", Math.min(...negative), Math.max(...negative));
+function fresh(): number[] { return [1e300, 3, -Infinity]; }
+console.log(Math.min(...fresh()), Math.max(...fresh()));
+function side(n: number): number { console.log("argument", n); return n; }
+function effects(): number[] { return [side(NaN), side(-0), side(5)]; }
+console.log("end", Math.max(...effects()));
+`,
+  );
+  const output = join(dir, "dense-minmax.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "dense-minmax")).toBe(
+    "empty -Infinity Infinity\nfinite -3 7\nsigned zero -Infinity Infinity\npoison NaN NaN\n-Infinity 1e+300\nargument NaN\nargument -0\nargument 5\nend NaN\n",
+  );
+});
+
+test.each([
+  ["sparse-minmax.ts", "const a: number[] = [1, 2]; a.length = 4; console.log(Math.min(...a));"],
+  [
+    "borrowed-minmax.ts",
+    "function f(a: number[]): number { return Math.max(...a); } console.log(f([1]));",
+  ],
+  [
+    "large-minmax.ts",
+    `const a: number[] = [${Array.from({ length: 257 }, (_, i) => i).join(",")}]; console.log(Math.max(...a));`,
+  ],
+])("unproved numeric spread preserves output: %s", (name, code) => {
+  const input = put(name, code);
+  const output = put(name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002:.*without a bounded dense numeric source/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

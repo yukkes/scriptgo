@@ -135,8 +135,8 @@ func ArrayFromDense[T any](values []T) *Array[T] {
 	return out
 }
 
-// eachDense is used after the emitter proves that a seed is freshly
-// allocated or borrowed immediately after a dense literal. Holes and
+// eachDense is used only for seeds and spreads that the emitter proves
+// originate from a dense literal without aliased mutation. Holes and
 // present undefined are not silently read as zero or omitted.
 func (a *Array[T]) eachDense(visit func(T)) {
 	for i := uint32(0); i < a.length; i++ {

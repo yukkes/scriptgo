@@ -10,6 +10,7 @@ import { proveBoundedArrayPush } from "./array-bounded-push.js";
 import { proveDenseForEach } from "./array-foreach-proof.js";
 import { proveImmediateArrayStateReads } from "./array-state-reads.js";
 import { boundedJSONScalar } from "./bounded-json-scalar.js";
+import { proveBoundedMathSpreads } from "./bounded-math-spread.js";
 import { paddingHelpers, provenPad } from "./bounded-string-padding.js";
 import { makeConsoleProof } from "./console-proof.js";
 import { proveDenseArrayReads } from "./dense-array-reads.js";
@@ -458,6 +459,7 @@ export function emitGoModule(mod: IrModule): string {
   let needsFSRead = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
   let forEachReads: ReadonlySet<IrExpr> | undefined;
+  let mathSpreads: ReturnType<typeof proveBoundedMathSpreads> | undefined;
   let stateReads: ReadonlySet<IrExpr> | undefined;
   const textSearchHelpers = new Map([
     ["indexOf", "IndexOf"],
@@ -1072,6 +1074,14 @@ export function emitGoModule(mod: IrModule): string {
             return pack.elems.length === 0
               ? "pathposix.Join()"
               : ordered(pack.elems, e.type, e.loc, (args) => `pathposix.Join(${args.join(", ")})`);
+          }
+          if (e.fn === "math.maxArr" || e.fn === "math.minArr") {
+            if (!(mathSpreads ??= proveBoundedMathSpreads(mod)).has(e))
+              return fail("Math.min/max spread without a bounded dense numeric source", e.loc);
+            return core(
+              e.fn === "math.maxArr" ? "MaximumDenseNumbers" : "MinimumDenseNumbers",
+              expr(e.args[0]!),
+            );
           }
           const math = numericLibraries.get(e.fn);
           if (math !== undefined) {
