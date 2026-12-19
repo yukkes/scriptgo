@@ -68,6 +68,8 @@ The lexical [node:path subset](https://nodejs.org/download/release/v24.22.1/docs
 covers basename, dirname, extname and isAbsolute for POSIX and Win32,
 and normalize and join for POSIX only. These calls do not consult the
 working directory or filesystem. Resolve and relative remain unsupported.
+Typed string existsSync follows links and answers false on path errors.
+General Buffer and URL path dispatch is not included.
 UTF-8 readFileSync with a string path is supported
 in a local bindingless catch; observable file-error objects and other file
 operations remain unsupported. The backend rejects unsupported IR

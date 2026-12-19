@@ -1004,6 +1004,13 @@ export function emitGoModule(mod: IrModule): string {
           }
           return fail(`expression intrinsic ${e.name}`, e.loc);
         case "libCall": {
+          if (e.fn === "fs.existsSync") {
+            const path = e.args[0];
+            if (e.type.kind !== "bool" || e.args.length !== 1 || path?.type.kind !== "string")
+              return fail("a non-string file existence check", e.loc);
+            needsFSRead = true;
+            return `fsread.Exists(${expr(path)})`;
+          }
           if (e.fn === "string.lastIndexOf" || e.fn === "string.lastIndexOfFrom") {
             const explicit = e.fn === "string.lastIndexOfFrom";
             if (
@@ -2143,7 +2150,8 @@ export function emitGoModule(mod: IrModule): string {
                 (e.fn === "timers.queueMicrotask" ||
                   e.fn === "timers.setTimeout" ||
                   e.fn === "process.nextTick" ||
-                  e.fn === "fs.readFileEncoded")) ||
+                  e.fn === "fs.readFileEncoded" ||
+                  e.fn === "fs.existsSync")) ||
               e.kind === "mapIntrinsic" ||
               e.kind === "setIntrinsic"
             ) {

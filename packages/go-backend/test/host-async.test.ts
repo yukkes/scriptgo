@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { makeHarness } from "./harness.js";
@@ -878,5 +878,63 @@ test("typed POSIX path.format refuses an unrepresented optional shell", () => {
   const result = cli("build", input, "--emit=go", "-o", output);
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(/SC3002:.*non-scalar record/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
+
+test("typed existsSync agrees with Node on files, directories, and missing paths", () => {
+  const file = put("regular file.txt", "unchanged fixture bytes");
+  const subdir = join(dir, "exists-subdir");
+  mkdirSync(subdir);
+  const cases: [string, boolean][] = [
+    ["", false],
+    [file, true],
+    [subdir, true],
+    [join(subdir, "missing"), false],
+    [file + "\0extra", false],
+  ];
+  if (process.platform !== "win32") {
+    const link = join(dir, "exists-link");
+    const dangling = join(dir, "exists-dangling");
+    const loop = join(dir, "exists-loop");
+    symlinkSync(file, link);
+    symlinkSync(join(dir, "absent-for-link"), dangling);
+    symlinkSync(loop, loop);
+    cases.push(
+      [link, true],
+      [dangling, false],
+      [loop, false],
+      [file + "/", false],
+      [subdir + "/", true],
+    );
+  }
+  const entry = put(
+    "typed-exists.ts",
+    [
+      'import { existsSync as exists } from "node:fs";',
+      ...cases.map(([path]) => `console.log("exists", exists(${JSON.stringify(path)}));`),
+    ].join("\n"),
+  );
+  const output = join(dir, "typed-exists.go");
+  const result = cli("build", entry, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, entry, "typed-exists")).toBe(
+    cases.map(([, expected]) => `exists ${expected}\n`).join(""),
+  );
+  expect(readFileSync(file, "utf8")).toBe("unchanged fixture bytes");
+});
+
+test("an untyped fs.existsSync path is not silently coerced to a string", () => {
+  const entry = put(
+    "untyped-exists.ts",
+    `
+import { existsSync } from "node:fs";
+function check(p: any): boolean { return existsSync(p); }
+console.log(check(123));
+`,
+  );
+  const output = put("untyped-exists.go", "unchanged\n");
+  const result = cli("build", entry, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
