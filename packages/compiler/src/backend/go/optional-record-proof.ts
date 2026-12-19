@@ -31,25 +31,7 @@ export function optionalPlainReferenceTag(arms: readonly IrType[]): number | und
   return optionalRecordTag(arms) ?? optionalArrayTag(arms);
 }
 
-/** The nil sentinel can never be projected as a reference. Only an immutable
- * unboxed binding tested along every path reaching this read is admitted.
- * Calls can alter the referenced data, but cannot rebind this noncaptured binding. */
-export function proveOptionalPlainReferenceReads(mod: IrModule): {
-  reads: ReadonlySet<IrExpr>;
-  selected: ReadonlyMap<IrExpr, IrExpr>;
-} {
-  const accepted = new Set<IrExpr>();
-  const denied = new Set<IrExpr>();
-  const unions = new Map<string, { tag: number; reference: IrType }>();
-  for (const u of mod.unions ?? []) {
-    if (u.discriminant) continue;
-    const tag = optionalPlainReferenceTag(u.arms);
-    if (tag !== undefined) unions.set(u.id, { tag, reference: u.arms[tag]! });
-  }
-  const selected = new Map<IrExpr, IrExpr>();
-  const unselected = new Set<IrExpr>();
-  if (unions.size === 0) return { reads: accepted, selected };
-
+export function onceEnteredInitializer(mod: IrModule): IrFunction | undefined {
   // A candidate module initializer is the sole direct call of the entry
   // thunk, and neither can be called through another IR occurrence.
   const entry = mod.functions.find((fn) => fn.name === mod.entry);
@@ -90,6 +72,29 @@ export function proveOptionalPlainReferenceReads(mod: IrModule): {
         initializer = candidate;
     }
   }
+  return initializer;
+}
+
+/** The nil sentinel can never be projected as a reference. Only an immutable
+ * unboxed binding tested along every path reaching this read is admitted.
+ * Calls can alter the referenced data, but cannot rebind this noncaptured binding. */
+export function proveOptionalPlainReferenceReads(mod: IrModule): {
+  reads: ReadonlySet<IrExpr>;
+  selected: ReadonlyMap<IrExpr, IrExpr>;
+} {
+  const accepted = new Set<IrExpr>();
+  const denied = new Set<IrExpr>();
+  const unions = new Map<string, { tag: number; reference: IrType }>();
+  for (const u of mod.unions ?? []) {
+    if (u.discriminant) continue;
+    const tag = optionalPlainReferenceTag(u.arms);
+    if (tag !== undefined) unions.set(u.id, { tag, reference: u.arms[tag]! });
+  }
+  const selected = new Map<IrExpr, IrExpr>();
+  const unselected = new Set<IrExpr>();
+  if (unions.size === 0) return { reads: accepted, selected };
+
+  const initializer = onceEnteredInitializer(mod);
   const globalIds = new Set<string>();
   const globalWrites = new Map<string, number>();
   if (initializer) {

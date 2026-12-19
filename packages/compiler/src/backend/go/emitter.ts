@@ -44,6 +44,7 @@ import { freshArraySpread } from "./fresh-array-spread.js";
 import { linearAsyncSegments } from "./linear-async.js";
 import { literalRegexTest } from "./literal-regex.js";
 import { boundedFreshJoin, boundedLiveTextJoin } from "./bounded-live-text-join.js";
+import { proveBoundedMapNumberArrays } from "./bounded-map-number-array.js";
 import { boundedScalarJoin } from "./literal-array-join.js";
 import { typedParsedPath } from "./posix-parsed-path.js";
 import { isValidLiteralCodePoint, proveNonliteralCodePoints } from "./proven-code-points.js";
@@ -268,6 +269,7 @@ export function emitGoModule(mod: IrModule): string {
   }
   const guardedRetags = guardedUnionRetags(mod);
   const guardedReferences = proveOptionalPlainReferenceReads(mod);
+  const mapArrays = proveBoundedMapNumberArrays(mod, guardedReferences);
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
     const retag = guardedRetags.proven.get(e) ?? guardedReferences.selected.get(e);
@@ -326,7 +328,7 @@ export function emitGoModule(mod: IrModule): string {
         loc: e.loc,
       };
     }
-    const liveJoin = boundedLiveJoins.get(e) ?? freshJoin(e);
+    const liveJoin = boundedLiveJoins.get(e) ?? mapArrays.joins.get(e) ?? freshJoin(e);
     if (liveJoin !== undefined)
       return {
         kind: "seqExpr",
@@ -2065,6 +2067,9 @@ export function emitGoModule(mod: IrModule): string {
             return `(${expr(e.receiver)}).Reverse()`;
           }
           if (e.method === "join") {
+            const mapJoin = mapArrays.joins.get(e);
+            if (mapJoin !== undefined)
+              return core("JoinBoundedNumberArray", expr(mapJoin.receiver), expr(mapJoin.separator));
             const liveJoin = boundedLiveJoins.get(e);
             if (liveJoin !== undefined)
               return core(
@@ -2118,7 +2123,8 @@ export function emitGoModule(mod: IrModule): string {
               )).has(e) &&
               !(monotoneGrowth ??= proveMonotoneArrayGrowth(mod)).pushes.has(e) &&
               !(closedMaps ??= proveClosedScalarMaps(mod)).growthPushes.has(e) &&
-              !(fromBounds ??= proveBoundedArrayFrom(mod)).pushes.has(e)
+              !(fromBounds ??= proveBoundedArrayFrom(mod)).pushes.has(e) &&
+              !mapArrays.pushes.has(e)
             )
               return fail(
                 fn.name.startsWith("%arr.fromLen.")
