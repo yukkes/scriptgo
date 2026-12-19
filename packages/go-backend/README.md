@@ -69,9 +69,12 @@ name, message and identity, UTF-16 text indexing, ranges, forward and
 reverse search, whitespace trimming, surrogate checks and repair, and plain
 classes with direct methods. Plain optional record parameters represent
 undefined with a nil pointer, keeping object identity and field writes.
-Narrowing such a parameter requires a matching guard and an unboxed,
-unreassigned parameter that is not captured. Other record shapes and
-unguarded narrowing are outside this lane. Required plain-record fields
+Narrowing such a value requires a matching guard over an unreassigned
+parameter or a directly initialized local constant, neither boxed nor
+captured. A typed Map with string or number keys can hold plain record
+values; get and iteration preserve aliases. A scalar field may be read
+via optional chaining with the receiver evaluated once. Other record
+shapes and unguarded narrowing remain outside this lane. Required plain-record fields
 can hold native string or number Sets. Field assignment preserves
 aliasing, and Set equality compares object identity independently of
 SameValueZero membership. Error stack, options and subclasses are outside

@@ -7,6 +7,7 @@ import {
   typeEquals,
 } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+import { unwrapStraightStatement } from "./set-array-seed.js";
 
 export function optionalRecordTag(arms: readonly IrType[]): number | undefined {
   if (arms.length !== 2) return;
@@ -15,8 +16,8 @@ export function optionalRecordTag(arms: readonly IrType[]): number | undefined {
 }
 
 /** The nil sentinel can never be projected as a record. Only an immutable
- * unboxed parameter tested along every path reaching this read is admitted.
- * Calls can alter the record's fields, but cannot rebind this parameter. */
+ * unboxed binding tested along every path reaching this read is admitted.
+ * Calls can alter the record's fields, but cannot rebind this noncaptured binding. */
 export function proveOptionalRecordReads(mod: IrModule): ReadonlySet<IrExpr> {
   const accepted = new Set<IrExpr>();
   const denied = new Set<IrExpr>();
@@ -38,6 +39,26 @@ export function proveOptionalRecordReads(mod: IrModule): ReadonlySet<IrExpr> {
         !f.locals.find((l) => l.id === p.localId)?.boxed
       )
         stable.set(p.localId, p.type.unionId);
+    const initialized = new Set(stable.keys());
+    const locals = new Map<string, IrStmt>();
+    if (eligible) {
+      const declarations = new Map(f.locals.map((l) => [l.id, l]));
+      for (const root of f.body) {
+        const init = unwrapStraightStatement(root);
+        if (init.kind !== "varDecl" || init.init?.type.kind !== "union") continue;
+        const decl = declarations.get(init.localId);
+        if (
+          decl?.mutable === false &&
+          !decl.boxed &&
+          !initialized.has(init.localId) &&
+          typeEquals(init.init.type, decl.type) &&
+          unions.has(init.init.type.unionId)
+        ) {
+          stable.set(init.localId, init.init.type.unionId);
+          locals.set(init.localId, init);
+        }
+      }
+    }
     const checkWrites = (e: IrExpr): boolean => {
       if (e.kind === "assignExpr" || e.kind === "incDec") stable.delete(e.localId);
       if (e.kind === "closure" || e.kind === "classRef")
@@ -45,7 +66,7 @@ export function proveOptionalRecordReads(mod: IrModule): ReadonlySet<IrExpr> {
       return everyExprChild(e, checkWrites, scanWrites);
     };
     const scanWrites = (s: IrStmt): boolean => {
-      if ("localId" in s) stable.delete(s.localId);
+      if ("localId" in s && locals.get(s.localId) !== s) stable.delete(s.localId);
       if (s.kind === "tryCatch" && s.catchLocalId !== null) stable.delete(s.catchLocalId);
       return everyStmtChild(s, checkWrites, scanWrites);
     };
@@ -56,7 +77,8 @@ export function proveOptionalRecordReads(mod: IrModule): ReadonlySet<IrExpr> {
         e.value.kind !== "varRef" ||
         e.value.type.kind !== "union" ||
         e.value.type.unionId !== e.unionId ||
-        stable.get(e.value.localId) !== e.unionId
+        stable.get(e.value.localId) !== e.unionId ||
+        !initialized.has(e.value.localId)
       )
         return;
       const u = unions.get(e.unionId);
@@ -80,6 +102,7 @@ export function proveOptionalRecordReads(mod: IrModule): ReadonlySet<IrExpr> {
             x.value.type.kind === "union" &&
             x.value.type.unionId === x.unionId &&
             present.has(x.value.localId) &&
+            initialized.has(x.value.localId) &&
             typeEquals(x.type, u.record)
           )
             accepted.add(x);
@@ -128,16 +151,25 @@ export function proveOptionalRecordReads(mod: IrModule): ReadonlySet<IrExpr> {
         (child) => s(child, present),
       );
     }
-    function statements(body: readonly IrStmt[], prior: ReadonlySet<string>) {
+    function statements(body: readonly IrStmt[], prior: ReadonlySet<string>, outer = false) {
       const present = new Set(prior);
       for (const x of body) {
         s(x, present);
+        if (outer) {
+          const init = unwrapStraightStatement(x);
+          if (
+            init.kind === "varDecl" &&
+            locals.get(init.localId) === init &&
+            stable.has(init.localId)
+          )
+            initialized.add(init.localId);
+        }
         if (x.kind !== "if") continue;
         const g = guard(x.cond);
         if (g && (g.onTrue ? ends(x.else_ ?? []) : ends(x.then))) present.add(g.id);
       }
     }
-    statements(f.body, new Set());
+    statements(f.body, new Set(), true);
   }
   for (const f of mod.functions) prove(f);
   // A shared IR read must be guarded at every occurrence.

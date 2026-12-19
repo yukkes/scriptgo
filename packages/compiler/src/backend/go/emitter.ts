@@ -675,8 +675,8 @@ export function emitGoModule(mod: IrModule): string {
         return `*core.Array[${goType(type.elem, loc)}]`;
       case "map": {
         const kind = collectionKeyKind(type.key, loc);
-        if (!["f64", "bool", "string"].includes(type.value.kind))
-          return fail("a Map outside scalar values", loc);
+        if (!["f64", "bool", "string", "record"].includes(type.value.kind))
+          return fail("a Map outside scalar and plain record values", loc);
         needsCore = true;
         return `*core.${kind}Map[${goType(type.value, loc)}]`;
       }
@@ -1838,6 +1838,15 @@ export function emitGoModule(mod: IrModule): string {
           const kind = collectionKeyKind(e.type.key, e.loc);
           const create = `core.New${kind}Map[${goType(e.type.value, e.loc)}]()`;
           if (!e.seed?.length) return create;
+          const mapType = e.type;
+          if (
+            mapType.value.kind === "record" &&
+            e.seed.some(
+              ({ key, value }) =>
+                !typeEquals(key.type, mapType.key) || !typeEquals(value.type, mapType.value),
+            )
+          )
+            return fail("a Map record seed with a different key or value type", e.loc);
           const sets = e.seed.map(
             ({ key, value }, i) =>
               `sgKey${i} := ${expr(key)}; sgValue${i} := ${expr(value)}; sgMap.Set(sgKey${i}, sgValue${i})`,
@@ -1868,6 +1877,16 @@ export function emitGoModule(mod: IrModule): string {
         }
         case "mapIntrinsic":
         case "setIntrinsic": {
+          if (
+            e.kind === "mapIntrinsic" &&
+            e.method === "set" &&
+            e.receiver.type.kind === "map" &&
+            e.receiver.type.value.kind === "record" &&
+            (e.args.length !== 2 ||
+              !typeEquals(e.args[0]!.type, e.receiver.type.key) ||
+              !typeEquals(e.args[1]!.type, e.receiver.type.value))
+          )
+            return fail("a Map record write with a different key or value type", e.loc);
           const method = new Map([
             ["set", "Set"],
             ["add", "Add"],
@@ -1896,6 +1915,21 @@ export function emitGoModule(mod: IrModule): string {
             const miss = u.def.arms.findIndex((arm) => arm.kind === "undefinedT");
             if (hit < 0 || miss < 0) return fail("unexpected Map.get result union", e.loc);
             const arm = u.def.arms[hit] ?? fail("unknown Map.get hit tag", e.loc);
+            if (valueKind === "record") {
+              if (
+                optionalRecordTag(u.def.arms) !== hit ||
+                !typeEquals(arm, e.receiver.type.value) ||
+                !typeEquals(e.args[0]!.type, e.receiver.type.key)
+              )
+                return fail("unexpected plain record Map.get result", e.loc);
+              return ordered(
+                [e.receiver, ...e.args],
+                e.type,
+                e.loc,
+                ([m, key]) =>
+                  `func() ${u.name} { if sgHit, sgPresent := ${m}.Get(${key}); sgPresent { return sgHit }; return nil }()`,
+              );
+            }
             const payload = unionField(arm) ?? fail("non-scalar Map.get payload", e.loc);
             return ordered(
               [e.receiver, ...e.args],
@@ -2339,6 +2373,41 @@ export function emitGoModule(mod: IrModule): string {
             return fail("optional chaining outside a scalar optional union", e.loc);
           const source = union(e.receiver.type.unionId, e.loc);
           const result = union(e.type.unionId, e.loc);
+          const recordTag = optionalRecordTag(source.def.arms);
+          if (recordTag !== undefined) {
+            const shape = source.def.arms[recordTag];
+            const projected = e.body;
+            const miss = result.def.arms.findIndex((arm) => arm.kind === "undefinedT");
+            if (
+              shape?.kind !== "record" ||
+              result.def.arms.length !== 2 ||
+              miss < 0 ||
+              projected.kind !== "unionWrap" ||
+              projected.unionId !== e.type.unionId ||
+              projected.tag !== 1 - miss ||
+              projected.value.kind !== "recordGet" ||
+              projected.value.shapeId !== shape.shapeId ||
+              projected.value.obj.kind !== "chainRecv" ||
+              projected.value.obj.id !== e.id ||
+              !typeEquals(projected.value.obj.type, shape)
+            )
+              return fail("optional record chaining outside a plain scalar field", e.loc);
+            const fieldRead = projected.value;
+            const stored = record(shape.shapeId, e.loc).shape.fields.find(
+              (f) => f.name === fieldRead.field,
+            );
+            const arm = result.def.arms[projected.tag]!;
+            const payload = unionField(arm);
+            if (
+              stored === undefined ||
+              payload === undefined ||
+              !typeEquals(arm, fieldRead.type) ||
+              !typeEquals(stored.type, fieldRead.type)
+            )
+              return fail("optional record chaining with a different field type", e.loc);
+            const goField = field(shape.shapeId, fieldRead.field, e.loc);
+            return `func() ${result.name} { sgChain := ${expr(e.receiver)}; if sgChain == nil { return ${result.name}{Tag:${miss}} }; return ${result.name}{Tag:${projected.tag}, ${payload}: sgChain.${goField}} }()`;
+          }
           const callbackTag = optionalVoidCallbackTag(source.def.arms);
           if (callbackTag !== undefined) {
             const callback = source.def.arms[callbackTag];
