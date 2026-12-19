@@ -46,18 +46,32 @@ func NumberIsSafeInteger(n float64) bool {
 	return math.Abs(n) <= 9007199254740991 && math.Trunc(n) == n
 }
 
-// uint32FromNumber implements ECMAScript ToUint32. Reduce the truncated
-// magnitude before converting: Go's out-of-range float-to-int conversion
-// is implementation-specific. Reapply the sign in the modulo-2^32 ring.
+// uint32FromNumber implements ECMAScript ToUint32. In range, Go truncates
+// the fraction toward zero and drops the high bits in the modulo conversion.
 func uint32FromNumber(n float64) uint32 {
-	if n == 0 || math.IsNaN(n) || math.IsInf(n, 0) {
+	if n >= -0x1p63 && n < 0x1p63 {
+		return uint32(int64(n))
+	}
+	return uint32FromLargeNumber(n)
+}
+
+func uint32FromLargeNumber(n float64) uint32 {
+	// This path receives |n| >= 2^63 and non-finite values. At 2^84 the
+	// binary64 step is 2^32, so every representable integer is zero modulo
+	// 2^32. NaN and infinities also have an exponent above this limit.
+	const mantissaBits = 52
+	const bias = 1023
+	bits := math.Float64bits(n)
+	exponent := int(bits>>mantissaBits&0x7ff) - bias
+	if exponent >= mantissaBits+32 {
 		return 0
 	}
-	a := uint32(math.Mod(math.Trunc(math.Abs(n)), 0x1p32))
-	if n < 0 {
-		return -a
+	// The implicit leading bit is already above the lower 32 bits.
+	low := uint32(bits) << uint(exponent-mantissaBits)
+	if bits>>63 != 0 {
+		return -low
 	}
-	return a
+	return low
 }
 
 func BitAnd(a, b float64) float64 {

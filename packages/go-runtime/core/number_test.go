@@ -18,6 +18,16 @@ func TestNumberConversions(t *testing.T) {
 		{-4294967297, 4294967295},
 		{4294967297, 1},
 		{9007199254740991, 4294967295},
+		{math.Nextafter(-0x1p63, math.Inf(-1)), 0xfffff800},
+		{-0x1p63, 0},
+		{math.Nextafter(-0x1p63, 0), 1024},
+		{math.Nextafter(0x1p63, 0), 0xfffffc00},
+		{0x1p63, 0},
+		{math.Nextafter(0x1p63, math.Inf(1)), 2048},
+		{math.Nextafter(0x1p84, 0), 0x80000000},
+		{0x1p84, 0},
+		{-0x1p84, 0},
+		{math.Inf(1), 0},
 		{math.MaxFloat64, 0},
 	} {
 		if got := uint32FromNumber(c.number); got != c.want {
