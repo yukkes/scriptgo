@@ -82,7 +82,7 @@ test("official CLI lowers real TypeScript to IR 17 and a reproducible Go program
 
 test.each([
   ["type-error.ts", 'const n: number = "wrong"; console.log(n);', /TS2322|SC\d+/],
-  ["unsupported.ts", 'console.log("unsupported");', /SC3002/],
+  ["unsupported.ts", 'const pattern = /x/; if (pattern.test("x")) console.log(1);', /SC3002/],
   ["labeled.ts", "outer: while (true) { break outer; }", /SC3002/],
   ["uncaught.ts", "throw 1;", /SC3002.*escape the program entry/],
 ])("refusal preserves an existing output: %s", (name, source, error) => {
@@ -391,4 +391,32 @@ console.log(sum);
   const result = cli("build", entry, "--emit=go", "-o", source);
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   expect(runGo(source, entry, "array-loop")).toBe("4\n8\n");
+});
+
+test("text indexing, ordering and output follow UTF-16 code units", () => {
+  const entry = put(
+    "text.ts",
+    `
+function emit(input: string): void {
+  const high = input.charAt(0);
+  const low = input.charAt(1);
+  console.log(input.length);
+  console.log(high.length);
+  console.log(high.charCodeAt(0));
+  console.log(low.charCodeAt(0));
+  console.log(high);
+  console.log(low);
+  console.log(high + low);
+  console.log(input.charCodeAt(2));
+  if (input.charAt(-0) === high) console.log(1);
+  if (input < "") console.log(2);
+  console.log(String(-0));
+}
+emit("😀");
+`,
+  );
+  const source = join(dir, "text.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "text")).toBe("2\n1\n55357\n56832\n�\n�\n😀\nNaN\n1\n2\n0\n");
 });

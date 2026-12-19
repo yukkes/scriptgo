@@ -91,6 +91,9 @@ export function emitGoModule(mod: IrModule): string {
         return "float64";
       case "bool":
         return "bool";
+      case "string":
+        needsCore = true;
+        return "core.Text";
       case "void":
         return "";
       case "record":
@@ -242,6 +245,15 @@ export function emitGoModule(mod: IrModule): string {
         state.index.localId === read.index.localId
       );
     }
+    function literalText(text: string): string {
+      needsCore = true;
+      let bytes = "";
+      for (let i = 0; i < text.length; i++) {
+        const unit = text.charCodeAt(i);
+        bytes += `\\x${(unit >>> 8).toString(16).padStart(2, "0")}\\x${(unit & 255).toString(16).padStart(2, "0")}`;
+      }
+      return `core.Text("${bytes}")`;
+    }
     function expr(e: IrExpr): string {
       goType(e.type, e.loc);
       switch (e.kind) {
@@ -254,6 +266,37 @@ export function emitGoModule(mod: IrModule): string {
           return `sgNumber(${String(e.value)})`;
         case "boolLit":
           return String(e.value);
+        case "strLit":
+          return literalText(e.value);
+        case "strConcat":
+          return ordered([e.left, e.right], e.type, e.loc, ([a, b]) => `(${a} + ${b})`);
+        case "strEq":
+          return ordered(
+            [e.left, e.right],
+            e.type,
+            e.loc,
+            ([a, b]) => `(${a} ${e.negated ? "!=" : "=="} ${b})`,
+          );
+        case "strCmp":
+          return ordered([e.left, e.right], e.type, e.loc, ([a, b]) => `(${a} ${e.op} ${b})`);
+        case "toString":
+          if (e.operand.type.kind === "f64") return core("NumberText", expr(e.operand));
+          if (e.operand.type.kind === "bool") return core("BooleanText", expr(e.operand));
+          return fail(`string conversion of ${e.operand.type.kind}`, e.loc);
+        case "strIntrinsic": {
+          if (e.method === "length" && !e.args.length) return `(${expr(e.receiver)}).Length()`;
+          if ((e.method === "charAt" || e.method === "charCodeAt") && e.args.length <= 1) {
+            const method = e.method === "charAt" ? "CharAt" : "CharCodeAt";
+            if (!e.args.length) return `(${expr(e.receiver)}).${method}(0)`;
+            return ordered(
+              [e.receiver, ...e.args],
+              e.type,
+              e.loc,
+              ([value, index]) => `${value}.${method}(${index})`,
+            );
+          }
+          return fail(`string method ${e.method}`, e.loc);
+        }
         case "varRef":
           return slot(e.localId, e.loc);
         case "call": {
@@ -646,10 +689,11 @@ export function emitGoModule(mod: IrModule): string {
               e.kind === "intrinsic" &&
               e.name === "console.log" &&
               e.args.length === 1 &&
-              e.args[0]?.type.kind === "f64"
+              (e.args[0]?.type.kind === "f64" || e.args[0]?.type.kind === "string")
             ) {
               needsConsole = true;
-              const call = core("ConsoleNumber", "os.Stdout", valueAt(e.args[0], add));
+              const fn = e.args[0].type.kind === "f64" ? "ConsoleNumber" : "ConsoleText";
+              const call = core(fn, "os.Stdout", valueAt(e.args[0], add));
               add(`if err := ${call}; err != nil { os.Exit(1) }`);
             } else if (e.kind === "call" || e.kind === "callValue") {
               const evaluated = evaluate(e, add, true);
