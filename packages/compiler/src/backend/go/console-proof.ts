@@ -15,7 +15,7 @@ function ref(e: IrExpr | undefined, localId: string) {
 
 /** Inspect only a bounded static language of strings that cannot produce
  * a percent code unit. No runtime guard can lose formatting semantics. */
-export function makeConsoleProof(mod: IrModule) {
+export function makeConsoleProof(mod: IrModule, isClosedMap: (callee: string) => boolean) {
   const definitions = new Map(mod.functions.map((f) => [f.name, f]));
   const globals = new Map((mod.globals ?? []).map((g) => [g.id, g]));
   const globalUse: Usage = new Map();
@@ -168,6 +168,60 @@ export function makeConsoleProof(mod: IrModule) {
     );
   }
 
+  function boundedTextMapReturns(e: Extract<IrExpr, { kind: "call" }>): boolean {
+    if (!isClosedMap(e.callee)) return false;
+    const target = definitions.get(e.callee);
+    const param = target?.params[0];
+    const last = target?.body.at(-1);
+    if (
+      !e.callee.startsWith("%arr.loop.") ||
+      !target ||
+      !param ||
+      target.params.length !== 1 ||
+      target.async ||
+      target.generator ||
+      target.captures?.length ||
+      target.classCaptures?.length ||
+      param.type.kind !== "array" ||
+      !["f64", "bool"].includes(param.type.elem.kind) ||
+      target.returnType.kind !== "array" ||
+      target.returnType.elem.kind !== "string" ||
+      last?.kind !== "return" ||
+      last.value?.kind !== "varRef"
+    )
+      return false;
+    const id = last.value.localId;
+    const init = target.body.find((s) => s.kind === "varDecl" && s.localId === id);
+    if (
+      init?.kind !== "varDecl" ||
+      init.init?.kind !== "arrayLit" ||
+      init.init.elems.length !== 0 ||
+      init.init.spreads?.length ||
+      init.init.type.kind !== "array" ||
+      init.init.type.elem.kind !== "string"
+    )
+      return false;
+    function stmt(node: IrStmt): boolean {
+      if (node.kind === "return") return node === last;
+      if ("localId" in node && node.localId === id && node !== init) return false;
+      if (node.kind === "arraySet" && ref(node.arr, id))
+        return expr(node.index) && expr(node.value) && noPercent(node.value, target!, new Set());
+      if (node.kind === "arraySetLength" && ref(node.arr, id)) return expr(node.length);
+      if (node.kind === "arraySetUndefined" && ref(node.arr, id)) return expr(node.index);
+      return everyStmtChild(node, expr, stmt);
+    }
+    function expr(node: IrExpr): boolean {
+      if (
+        (node.kind === "varRef" || node.kind === "assignExpr" || node.kind === "incDec") &&
+        node.localId === id
+      )
+        return false;
+      if ((node.kind === "closure" || node.kind === "classRef") && node.captures?.includes(id))
+        return false;
+      return everyExprChild(node, expr, stmt);
+    }
+    return target.body.every(stmt);
+  }
   const safeArrayMemo = new Map<string, boolean>();
   function textArrayNoPercent(e: IrExpr, owner: IrFunction, use: IrExpr): boolean {
     if (mod.prototypeOverrideArrayKinds?.length) return false;
@@ -178,6 +232,7 @@ export function makeConsoleProof(mod: IrModule) {
         e.type.elem.kind === "string" &&
         e.elems.every((v) => v.kind === "strLit" && !v.value.includes("%"))
       );
+    if (e.kind === "call") return boundedTextMapReturns(e);
     if (e.kind !== "varRef") return false;
     const id = e.localId,
       global = globals.get(id),

@@ -20,6 +20,7 @@ import { proveImmediateArrayStateReads } from "./array-state-reads.js";
 import { boundedJSONScalar, boundedTextUnits } from "./bounded-json-scalar.js";
 import { proveBoundedNumberSpreads } from "./bounded-math-spread.js";
 import { paddingHelpers, provenPad } from "./bounded-string-padding.js";
+import { proveClosedScalarMaps } from "./closed-scalar-map.js";
 import { makeConsoleProof } from "./console-proof.js";
 import { proveDenseArrayReads } from "./dense-array-reads.js";
 import { proveDenseIndexedScalarReads, requiredDenseRead } from "./dense-indexed-scalar-reads.js";
@@ -681,6 +682,7 @@ export function emitGoModule(mod: IrModule): string {
   let needsFSHex = false;
   let needsFSBase64 = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
+  let closedMaps: ReturnType<typeof proveClosedScalarMaps> | undefined;
   let monotoneGrowth: ReturnType<typeof proveMonotoneArrayGrowth> | undefined;
   let forEachReads: ReadonlySet<IrExpr> | undefined;
   let stateReads: ReadonlySet<IrExpr> | undefined;
@@ -1997,6 +1999,7 @@ export function emitGoModule(mod: IrModule): string {
           if (
             validatedArrayRead === 0 &&
             !(denseReads ??= proveDenseArrayReads(mod)).has(e) &&
+            !(closedMaps ??= proveClosedScalarMaps(mod)).reads.has(e) &&
             !(monotoneGrowth ??= proveMonotoneArrayGrowth(mod)).reads.has(e) &&
             !(stateReads ??= proveImmediateArrayStateReads(mod)).has(e) &&
             !(forEachReads ??= proveDenseForEach(mod)).has(e)
@@ -2700,7 +2703,11 @@ export function emitGoModule(mod: IrModule): string {
           case "arraySet":
           case "arraySetUndefined":
           case "arrayDelete": {
-            if (!ordinaryIndex(s.index) && !builderLength(s.arr, s.index))
+            if (
+              !ordinaryIndex(s.index) &&
+              !builderLength(s.arr, s.index) &&
+              !(closedMaps ??= proveClosedScalarMaps(mod)).writes.has(s)
+            )
               fail("an array mutation at a noncanonical or unchecked index", s.loc);
             const method =
               s.kind === "arraySet"
@@ -2715,6 +2722,7 @@ export function emitGoModule(mod: IrModule): string {
             break;
           }
           case "arraySetLength": {
+            if ((closedMaps ??= proveClosedScalarMaps(mod)).skipResizes.has(s)) break;
             const len = s.length;
             const validConstant =
               len.kind === "numLit" &&
@@ -2758,7 +2766,11 @@ export function emitGoModule(mod: IrModule): string {
           case "exprStmt": {
             const e = s.expr;
             const heldConsole =
-              e.kind === "seqExpr" ? (consoleProof ??= makeConsoleProof(mod))(e, fn) : undefined;
+              e.kind === "seqExpr"
+                ? (consoleProof ??= makeConsoleProof(mod, (callee) =>
+                    (closedMaps ??= proveClosedScalarMaps(mod)).maps.has(callee),
+                  ))(e, fn)
+                : undefined;
             if (heldConsole !== undefined && !heldConsole.percentFree)
               fail("a multi-argument console.log with a potential format string", e.loc);
             const consoleArgs =

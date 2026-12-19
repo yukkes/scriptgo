@@ -1,0 +1,68 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, test } from "vitest";
+import { makeHarness } from "./harness.js";
+
+const { dir, cli, put, runGo } = makeHarness();
+
+test("a closed dense scalar map preserves order and supports proven plain mapped text", () => {
+  const input = put(
+    "closed-map.ts",
+    `
+const numbers = [1, 2, 3];
+const labels = numbers.map((n) => "n" + n);
+console.log(labels[0], labels[2]);
+console.log(labels[7], labels[1]);
+`,
+  );
+  const output = join(dir, "closed-map.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const go = readFileSync(output, "utf8");
+  expect(go).toContain(".GetPresent(");
+  expect(go).not.toContain(".ResizeValid(");
+  expect(runGo(output, input, "closed-map")).toBe("n1 n3\nundefined n2\n");
+});
+
+test.each([
+  [
+    "borrowed-map",
+    `
+function transform(source: number[]): number[] { return source.map((n) => n * 2); }
+console.log("n", transform([1]).length);
+`,
+  ],
+  [
+    "aliased-map",
+    `
+const values = [1, 2, 3];
+const alias = values;
+alias[0] = 5;
+const result = values.map((n) => n * 2);
+console.log("n", result[0]);
+`,
+  ],
+  [
+    "optional-map",
+    `
+const values: (number | undefined)[] = [1, undefined, 3];
+const result = values.map((n) => n === undefined ? 0 : n * 2);
+console.log("n", result.length);
+`,
+  ],
+  [
+    "format-labels",
+    `
+const numbers = [1, 2, 3];
+const labels = numbers.map((n) => "n%s" + n);
+console.log(labels[0], labels[2]);
+`,
+  ],
+])("a non-closed map or real format text preserves the previous output: %s", (name, ts) => {
+  const input = put("unproved-" + name + ".ts", ts);
+  const output = put("unproved-" + name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*(?:validated length|potential format string)/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
