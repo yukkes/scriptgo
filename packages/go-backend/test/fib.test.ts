@@ -576,6 +576,29 @@ emit("😀");
   expect(runGo(source, entry, "text")).toBe("2\n1\n55357\n56832\n�\n�\n😀\nNaN\n1\n2\n0\n");
 });
 
+test("UTF-16 range and search helpers preserve code units, infinities and omitted bounds", () => {
+  const entry = put(
+    "text-search.ts",
+    `
+const s = "a😀b";
+console.log("ranges", s.slice(1, 3), s.slice(-1), s.substring(3, 1), s.slice(3, 1).length);
+console.log("units", s.slice(1, 2) === "\\uD83D", s.substring(2, 3) === "\\uDE00");
+console.log("search", s.indexOf("b"), s.indexOf("", Infinity), s.indexOf("a", -Infinity));
+console.log("bounds", s.includes("😀", NaN), s.startsWith("😀", 1), s.endsWith("😀", 3), s.endsWith("b"));
+console.log("odd-byte", "\\u0001\\u0200".indexOf("\\u0102"), "\\u0001\\u0200\\u0102".indexOf("\\u0102"));
+let original = "old";
+function move(): number { original = "new"; return 3; }
+console.log("receiver", original.slice(0, move()), original);
+`,
+  );
+  const source = join(dir, "text-search.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "text-search")).toBe(
+    "ranges 😀 b 😀 0\nunits true true\nsearch 3 4 0\nbounds true true true true\nodd-byte -1 2\nreceiver old new\n",
+  );
+});
+
 test("catch snapshots preserve thrown null, undefined, rethrows and scalar values", () => {
   const entry = put(
     "catch-bound.ts",

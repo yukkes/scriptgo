@@ -217,6 +217,12 @@ export function emitGoModule(mod: IrModule): string {
   let needsCore = false;
   let needsMicrotasks = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
+  const textSearchHelpers = new Map([
+    ["indexOf", "IndexOf"],
+    ["includes", "Includes"],
+    ["startsWith", "StartsWith"],
+    ["endsWith", "EndsWith"],
+  ]);
   const numericLibraries = new Map([
     ["math.max", { helper: "Maximum", arity: 2, result: "f64" }],
     ["math.min", { helper: "Minimum", arity: 2, result: "f64" }],
@@ -420,6 +426,32 @@ export function emitGoModule(mod: IrModule): string {
               e.loc,
               ([value, index]) => `${value}.${method}(${index})`,
             );
+          }
+          if (
+            (e.method === "slice" || e.method === "substring") &&
+            e.args.length <= 2 &&
+            e.args.every((arg) => arg.type.kind === "f64")
+          ) {
+            const method = e.method === "slice" ? "Slice" : "Substring";
+            return ordered(
+              [e.receiver, ...e.args],
+              e.type,
+              e.loc,
+              ([value, start, end]) =>
+                `${value}.${method}(${start ?? "0"}, ${end ?? `${value}.Length()`})`,
+            );
+          }
+          const lookup = textSearchHelpers.get(e.method);
+          if (
+            lookup !== undefined &&
+            e.args.length <= 2 &&
+            e.args[0]?.type.kind === "string" &&
+            (e.args[1] === undefined || e.args[1].type.kind === "f64")
+          ) {
+            return ordered([e.receiver, ...e.args], e.type, e.loc, ([value, needle, position]) => {
+              const fallback = e.method === "endsWith" ? `${value}.Length()` : "0";
+              return `${value}.${lookup}(${needle}, ${position ?? fallback})`;
+            });
           }
           return fail(`string method ${e.method}`, e.loc);
         }

@@ -9,8 +9,8 @@ Go toolchain or link an executable.
 The currently tested subset includes scalar arithmetic, scalar control flow,
 typed records and scalar tagged unions, canonical sparse scalar array indices,
 simple closures over scalar cells, caught scalar exceptions, plain Errors with
-name, message and identity, basic UTF-16 text, and plain classes with direct
-methods. Error stack, options and subclasses are outside this subset. The Go runtime does not depend on a JavaScript engine.
+name, message and identity, UTF-16 text indexing/ranges/search, and plain
+classes with direct methods. Error stack, options and subclasses are outside this subset. The Go runtime does not depend on a JavaScript engine.
 The unsupported surface includes the upstream dynamic tier, general
 `any`/`unknown` object semantics, class inheritance and prototype mutation, regular expressions,
 async functions and most Node host APIs. A standalone queueMicrotask subset
