@@ -4,13 +4,14 @@ package core
 // backend returns it along its explicit throwing ABI. A non-nil payload
 // always represents a throw independently of the JavaScript value it holds.
 type Thrown struct {
-	kind   uint8
-	number float64
-	flag   bool
+	Value   Val
+	Dynamic bool
 }
 
-func ThrowNumber(n float64) *Thrown { return &Thrown{kind: 1, number: n} }
-func ThrowBoolean(b bool) *Thrown   { return &Thrown{kind: 2, flag: b} }
+func ThrowNumber(n float64) *Thrown { return &Thrown{Value: Number(n)} }
+func ThrowBoolean(b bool) *Thrown   { return &Thrown{Value: Boolean(b)} }
+func ThrowText(s Text) *Thrown      { return &Thrown{Value: TextValue(s)} }
+func ThrowValue(v Val) *Thrown      { return &Thrown{Value: v, Dynamic: true} }
 
 // Flow snapshots a function's return or throw across a try/finally region.
 // Its zero value means normal fallthrough. Finally overrides only when it

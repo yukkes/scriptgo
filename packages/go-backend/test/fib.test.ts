@@ -420,3 +420,47 @@ emit("😀");
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   expect(runGo(source, entry, "text")).toBe("2\n1\n55357\n56832\n�\n�\n😀\nNaN\n1\n2\n0\n");
 });
+
+test("catch snapshots preserve thrown null, undefined, rethrows and scalar values", () => {
+  const entry = put(
+    "catch-bound.ts",
+    `
+function work(n: number): void {
+  if (n === 0) throw undefined;
+  if (n === 1) throw null;
+  throw 45;
+}
+function test(n: number): void {
+  try {
+    try { work(n); }
+    catch (inner) { throw inner; }
+  } catch (e) {
+    if (typeof e === "number") console.log(e + 2);
+    if (e === undefined) console.log(100);
+    if (e === null) console.log(200);
+  }
+}
+test(0); test(1); test(2);
+`,
+  );
+  const source = join(dir, "catch-bound.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "catch-bound")).toBe("100\n200\n47\n");
+});
+
+test("a general unknown function does not silently become a scalar-only program", () => {
+  const entry = put(
+    "unknown-support-boundary.ts",
+    `
+function equal(a: unknown, b: unknown): number { return a === b ? 1 : 0; }
+console.log(equal(NaN, NaN));
+console.log(equal(null, undefined));
+`,
+  );
+  const source = put("unknown-support-boundary.go", "unchanged\n");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*dynamic-tier function/);
+  expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});

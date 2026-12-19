@@ -94,6 +94,12 @@ export function emitGoModule(mod: IrModule): string {
       case "string":
         needsCore = true;
         return "core.Text";
+      case "caught":
+        needsCore = true;
+        return "*core.Thrown";
+      case "dyn":
+        needsCore = true;
+        return "core.Val";
       case "void":
         return "";
       case "record":
@@ -142,7 +148,8 @@ export function emitGoModule(mod: IrModule): string {
     output.push(`var ${globals.get(g.id)} ${goType(g.type, entryLoc)}`);
   }
   for (const fn of mod.functions) {
-    if (fn.tier === "dynamic" || fn.jsEntry || fn.classCaptures?.length || fn.async || fn.generator)
+    if (fn.tier === "dynamic" || fn.jsEntry) fail(`a dynamic-tier function (${fn.name})`, fn.loc);
+    if (fn.classCaptures?.length || fn.async || fn.generator)
       fail(`non-scalar function ${fn.name}`, fn.loc);
     const locals = new Map(fn.locals.map((local, i) => [local.id, `sgLocal${i}`]));
     const local = (id: string, loc: SrcLoc) =>
@@ -253,6 +260,19 @@ export function emitGoModule(mod: IrModule): string {
         bytes += `\\x${(unit >>> 8).toString(16).padStart(2, "0")}\\x${(unit & 255).toString(16).padStart(2, "0")}`;
       }
       return `core.Text("${bytes}")`;
+    }
+    function scalarTest(value: string, kind: string, loc: SrcLoc): string {
+      const tag = new Map([
+        ["number", "NumberTag"],
+        ["boolean", "BooleanTag"],
+        ["string", "TextTag"],
+        ["null", "NullTag"],
+        ["undefined", "UndefinedTag"],
+      ]).get(kind);
+      if (tag !== undefined) return `((${value}).Tag == core.${tag})`;
+      if (kind === "nullish") return `(${value}).Nullish()`;
+      if (kind === "truthy") return `(${value}).Truthy()`;
+      return fail(`dynamic test ${kind}`, loc);
     }
     function expr(e: IrExpr): string {
       goType(e.type, e.loc);
@@ -408,6 +428,42 @@ export function emitGoModule(mod: IrModule): string {
           if (!u.def.arms[e.tag]) return fail("unknown union tag", e.loc);
           return `((${expr(e.value)}).Tag ${e.negated ? "!=" : "=="} ${e.tag})`;
         }
+        case "dynFrom":
+          if (e.value.kind === "unitLit")
+            return core(e.value.unit === "null" ? "Null" : "Undefined");
+          if (e.value.type.kind === "f64") return core("Number", expr(e.value));
+          if (e.value.type.kind === "bool") return core("Boolean", expr(e.value));
+          if (e.value.type.kind === "string") return core("TextValue", expr(e.value));
+          return fail(`dynamic value from ${e.value.type.kind}`, e.loc);
+        case "dynTest": {
+          const tested = scalarTest(expr(e.value), e.test, e.loc);
+          return e.negated ? `(!${tested})` : tested;
+        }
+        case "dynScalarEq": {
+          const compare = ordered([e.left, e.right], e.type, e.loc, (args) =>
+            core("ScalarEqual", ...args),
+          );
+          return e.negated ? `(!${compare})` : compare;
+        }
+        case "caughtToDyn":
+          return `(${expr(e.value)}).Value`;
+        case "caughtTest": {
+          const v = expr(e.value);
+          const tested =
+            e.test === "dynamic" ? `(${v}).Dynamic` : scalarTest(`(${v}).Value`, e.test, e.loc);
+          return e.negated ? `(!${tested})` : tested;
+        }
+        case "caughtNarrow": {
+          const name =
+            e.type.kind === "f64"
+              ? "NarrowNumber"
+              : e.type.kind === "bool"
+                ? "NarrowBoolean"
+                : e.type.kind === "string"
+                  ? "NarrowText"
+                  : fail(`caught payload ${e.type.kind}`, e.loc);
+          return `(${expr(e.value)}).Value.${name}()`;
+        }
         case "recordLit": {
           if (e.type.kind !== "record" || e.nullProto)
             return fail("non-scalar record literal", e.loc);
@@ -514,6 +570,20 @@ export function emitGoModule(mod: IrModule): string {
       }
     }
 
+    function eThrowName(e: IrExpr): string {
+      switch (e.type.kind) {
+        case "f64":
+          return "ThrowNumber";
+        case "bool":
+          return "ThrowBoolean";
+        case "string":
+          return "ThrowText";
+        case "dyn":
+          return "ThrowValue";
+        default:
+          return fail(`throw payload of type ${e.type.kind}`, e.loc);
+      }
+    }
     function stmts(body: readonly IrStmt[], indent: string): string[] {
       const lines: string[] = [];
       for (const s of body) {
@@ -589,25 +659,23 @@ export function emitGoModule(mod: IrModule): string {
             if (s.awaited) fail("awaited return", s.loc);
             add(returning(s.value === null ? undefined : valueAt(s.value, add)));
             break;
-          case "throw":
-            if (s.value.type.kind !== "f64" && s.value.type.kind !== "bool")
-              fail(`throw payload of type ${s.value.type.kind}`, s.loc);
-            add(
-              throwing(
-                core(
-                  s.value.type.kind === "f64" ? "ThrowNumber" : "ThrowBoolean",
-                  valueAt(s.value, add),
-                ),
-              ),
-            );
+          case "throw": {
+            const name = eThrowName(s.value);
+            add(throwing(core(name, valueAt(s.value, add))));
+            break;
+          }
+          case "rethrow":
+            add(throwing(slot(s.localId, s.loc)));
             break;
           case "tryCatch": {
-            if (s.catchLocalId !== null || s.dropFinallyErrors || s.suppressFinallyErrors)
-              fail("a catch binding or iterator/resource cleanup", s.loc);
+            if (s.dropFinallyErrors || s.suppressFinallyErrors)
+              fail("iterator/resource cleanup", s.loc);
             const pending = `sgPending${sequence++}`;
             add(`${pending} := ${completion(s.tryBody, indent)}`);
             if (s.catchBody !== null) {
               add(`if ${pending}.Thrown != nil {`);
+              if (s.catchLocalId !== null)
+                add(`\t${slot(s.catchLocalId, s.loc)} = ${pending}.Thrown`);
               lines.push(indent + `\t${pending} = ${completion(s.catchBody, indent + "\t")}`);
               add("}");
             }
