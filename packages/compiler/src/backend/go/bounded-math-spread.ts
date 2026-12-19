@@ -41,10 +41,10 @@ function freshDense(f: IrFunction | undefined): boolean {
   return ret?.kind === "return" && !ret.awaited && denseLiteral(ret.value);
 }
 
-/** The typed spread must observe only concrete numbers. A JS hole or a
- * present undefined contributes NaN and is not modeled by GetPresent.
- * Prove a bounded allocation with no escaping seed or intervening write. */
-export function proveBoundedMathSpreads(mod: IrModule): ReadonlySet<Fold> {
+/** Read-only numeric spread consumers share the same origin/density proof.
+ * A JS hole or present undefined must not be silently projected as zero;
+ * accept only a bounded allocation with no escape or intervening write. */
+export function proveBoundedNumberSpreads(mod: IrModule): ReadonlySet<Fold> {
   const proof = new Set<Fold>();
   if (mod.prototypeOverrideArrayKinds?.length) return proof;
   const fresh = new Set(mod.functions.filter(freshDense).map((f) => f.name));
@@ -66,8 +66,8 @@ export function proveBoundedMathSpreads(mod: IrModule): ReadonlySet<Fold> {
       function expr(e: IrExpr): boolean {
         if (
           e.kind === "libCall" &&
-          (e.fn === "math.maxArr" || e.fn === "math.minArr") &&
-          e.type.kind === "f64" &&
+          (((e.fn === "math.maxArr" || e.fn === "math.minArr") && e.type.kind === "f64") ||
+            (e.fn === "string.fromCharCode" && e.type.kind === "string")) &&
           e.args.length === 1 &&
           e.args[0] !== undefined &&
           numericArray(e.args[0].type)

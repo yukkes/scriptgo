@@ -15,3 +15,14 @@ func TestFromCharCodesUTF16Units(t *testing.T) {
 		t.Fatal("no arguments must produce empty text")
 	}
 }
+
+func TestFromDenseCharCodesMatchesPrimitivePack(t *testing.T) {
+	a := NewArray[float64]()
+	values := []float64{65, 65536 + 66, 0xd83d, 0xde00, -1.9, math.Inf(1)}
+	for i, n := range values {
+		a.Set(float64(i), n)
+	}
+	if out := FromDenseCharCodes(a); out != FromCharCodes(values...) {
+		t.Fatalf("dense code units %x", string(out))
+	}
+}

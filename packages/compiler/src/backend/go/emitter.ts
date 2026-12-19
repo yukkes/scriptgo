@@ -10,7 +10,7 @@ import { proveBoundedArrayPush } from "./array-bounded-push.js";
 import { proveDenseForEach } from "./array-foreach-proof.js";
 import { proveImmediateArrayStateReads } from "./array-state-reads.js";
 import { boundedJSONScalar, boundedTextUnits } from "./bounded-json-scalar.js";
-import { proveBoundedMathSpreads } from "./bounded-math-spread.js";
+import { proveBoundedNumberSpreads } from "./bounded-math-spread.js";
 import { paddingHelpers, provenPad } from "./bounded-string-padding.js";
 import { makeConsoleProof } from "./console-proof.js";
 import { proveDenseArrayReads } from "./dense-array-reads.js";
@@ -122,6 +122,15 @@ export function emitGoModule(mod: IrModule): string {
       return e.args[0];
     return undefined;
   }
+  let numberSpreads: ReturnType<typeof proveBoundedNumberSpreads> | undefined;
+  function denseCharacterCodeSource(e: IrExpr): IrExpr | undefined {
+    if (
+      e.kind === "libCall" &&
+      e.fn === "string.fromCharCode" &&
+      (numberSpreads ??= proveBoundedNumberSpreads(mod)).has(e)
+    )
+      return e.args[0];
+  }
   function provenCharacterCodes(
     e: IrExpr,
   ): { values: IrExpr[]; constant: string | undefined } | undefined {
@@ -228,12 +237,13 @@ export function emitGoModule(mod: IrModule): string {
       };
     }
     const characterCodes = provenCharacterCodes(e);
-    if (characterCodes !== undefined) {
+    const denseCodes = characterCodes === undefined ? denseCharacterCodeSource(e) : undefined;
+    if (characterCodes !== undefined || denseCodes !== undefined) {
       // Bounded numeric packs and proven valid literal code points have
       // no conversion hooks or length overflow; retain operand effects.
       return {
         kind: "seqExpr",
-        stmts: characterCodes.values.map((value) => ({
+        stmts: (characterCodes?.values ?? [denseCodes!]).map((value) => ({
           kind: "exprStmt" as const,
           expr: effectExpr(value),
           loc: value.loc,
@@ -541,7 +551,6 @@ export function emitGoModule(mod: IrModule): string {
   let needsFSRead = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
   let forEachReads: ReadonlySet<IrExpr> | undefined;
-  let mathSpreads: ReturnType<typeof proveBoundedMathSpreads> | undefined;
   let stateReads: ReadonlySet<IrExpr> | undefined;
   const textSearchHelpers = new Map([
     ["indexOf", "IndexOf"],
@@ -1164,11 +1173,14 @@ export function emitGoModule(mod: IrModule): string {
         case "libCall": {
           if (e.fn === "string.fromCharCode" || e.fn === "string.fromCodePoint") {
             const codes = provenCharacterCodes(e);
-            if (codes === undefined)
+            if (codes === undefined) {
+              const source = denseCharacterCodeSource(e);
+              if (source !== undefined) return core("FromDenseCharCodes", expr(source));
               return fail(
                 "character codes outside a bounded numeric pack or valid literal code points",
                 e.loc,
               );
+            }
             if (codes.constant !== undefined) return literalText(codes.constant);
             return ordered(codes.values, e.type, e.loc, (args) => core("FromCharCodes", ...args));
           }
@@ -1250,7 +1262,7 @@ export function emitGoModule(mod: IrModule): string {
               : ordered(pack.elems, e.type, e.loc, (args) => `${family}.Join(${args.join(", ")})`);
           }
           if (e.fn === "math.maxArr" || e.fn === "math.minArr") {
-            if (!(mathSpreads ??= proveBoundedMathSpreads(mod)).has(e))
+            if (!(numberSpreads ??= proveBoundedNumberSpreads(mod)).has(e))
               return fail("Math.min/max spread without a bounded dense numeric source", e.loc);
             return core(
               e.fn === "math.maxArr" ? "MaximumDenseNumbers" : "MinimumDenseNumbers",

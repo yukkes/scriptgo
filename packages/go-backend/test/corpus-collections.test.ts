@@ -1384,3 +1384,49 @@ test.each([
   expect(result.stderr).toMatch(/SC3002.*String.repeat without a bounded count/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("unchanged upstream 1427 matches Node with a proven dense character-code spread", () => {
+  const entry = join(root, "tests", "corpus", "1427-fromcharcode-lastindexof.ts");
+  const output = join(dir, "1427.go");
+  const result = cli("build", entry, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain("core.FromDenseCharCodes");
+  expect(runGo(output, entry, "1427").split("\n")).toHaveLength(14);
+});
+
+test("closed numeric arrays share the same proof across Math and character-code spreads", () => {
+  const input = put(
+    "shared-number-spread.ts",
+    `
+const plain = [65, 66];
+console.log("shared", Math.max(...plain), String.fromCharCode(...plain), Math.min(...plain));
+let evaluations = 0;
+function checked(n: number): number { evaluations += 1; return n; }
+function fresh(n: number): number[] { return [n, n + 1]; }
+console.log("fresh", String.fromCharCode(...fresh(checked(67))), evaluations);
+const empty: number[] = [];
+console.log("empty", String.fromCharCode(...empty).length, Math.max(...empty));
+`,
+  );
+  const output = join(dir, "shared-number-spread.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "shared-number-spread")).toBe(
+    "shared 66 AB 65\nfresh CD 1\nempty 0 -Infinity\n",
+  );
+});
+
+test.each([
+  ["mutated-codes-spread.ts", "const a = [65]; a[0] = 66; console.log(String.fromCharCode(...a));"],
+  [
+    "aliased-codes-spread.ts",
+    "const a = [65]; const alias = a; alias[0] = 66; console.log(String.fromCharCode(...a));",
+  ],
+])("unproved dense character-code spreads preserve existing output: %s", (name, text) => {
+  const input = put(name, text);
+  const output = put(name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

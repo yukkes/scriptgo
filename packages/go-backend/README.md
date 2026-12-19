@@ -91,9 +91,10 @@ numeric rounding, signed zeros, and wrapping. Nested bitwise expressions over
 a small tree of numeric literals or plain reads keep intermediate 32-bit values
 without changing signed shifts or effectful operand order. Unimplemented
 transcendentals still produce diagnostics. Typed numeric
-String.fromCharCode accepts bounded direct packs, and String.fromCodePoint
-accepts only statically valid literal code points. Dynamic spreads and
-runtime RangeError behavior remain outside that lane. Typed string repeat
+String.fromCharCode accepts bounded direct packs and proved dense,
+non-escaping numeric array spreads. String.fromCodePoint accepts only
+statically valid literal code points. General spreads and runtime
+RangeError behavior remain outside that lane. Typed string repeat
 uses a statically bounded count and, for multiple copies, a proved
 UTF-16 output length. Zero repeats still evaluate the receiver. Typed string
 padStart/padEnd accept statically bounded numeric literal widths and
@@ -127,10 +128,10 @@ A small regression lane includes the unmodified upstream `101-arithmetic.ts`,
 `2973-integer-bitwise-arithmetic.ts`, `5321-integer-closed-arithmetic-loops.ts`,
 `402-string-functions.ts`, `403-void-and-params.ts`, `404-rc-stress.ts`,
 `511-array-indexof-includes.ts`, `1521-string-trim-pad-static.ts`,
-`2997-math-integer-float.ts`, and `3020-string-last-index-position.ts`
-programs. They compare Go output
-with Node locally and in the develop workflow. This selection is not the
-full upstream dual-run corpus.
+`2997-math-integer-float.ts`, `3020-string-last-index-position.ts`, and
+`1427-fromcharcode-lastindexof.ts` programs. They compare Go output with
+Node locally and are configured in the develop workflow. This selection
+is not the full upstream dual-run corpus.
 
 Build the workspace compiler first, then run the integration test from the
 repository root with Go on PATH:
