@@ -30,3 +30,27 @@ test("upstream Dual-Run receives the Go backend diagnostic rather than a fake pa
     stderr: expect.stringContaining("SC3002"),
   });
 });
+
+test.each([
+  ["402-string-functions", "hi world!\nabababab\nhi xhi x\nnegative zero positive (42)\n"],
+  ["403-void-and-params", "1 two true\nhaha?\nn=-1 early\nn=1 late\n"],
+  ["404-rc-stress", null],
+])("proven unformatted strings match unchanged upstream %s", async (name, expected) => {
+  const result = await dualRun(join(root, "tests", "corpus", name + ".ts"), { cwd: dir, env });
+  expect(result.equal, result.diff).toBe(true);
+  expect(result.native).toEqual(result.node);
+  expect(result.native.exitCode).toBe(0);
+  if (expected !== null) expect(result.native.stdout).toBe(expected);
+  else expect(result.native.stdout).toContain("left right\n");
+});
+
+test("substitution strings from an unknown parameter stay explicitly unsupported", async () => {
+  const input = put(
+    "dual-run-format-param.ts",
+    'function show(s: string): void { console.log(s, "tail"); } show("%s");',
+  );
+  await expect(dualRun(input, { cwd: dir, env })).rejects.toMatchObject({
+    name: "DualRunBuildError",
+    stderr: expect.stringMatching(/SC3002.*potential format string/),
+  });
+});

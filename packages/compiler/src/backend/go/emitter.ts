@@ -6,6 +6,7 @@ import {
   mapStmtChildren,
 } from "../../ir/traverse.js";
 import { completesNormally, computeMayThrow } from "../may-throw.js";
+import { makeConsoleProof } from "./console-proof.js";
 import { proveDenseArrayReads } from "./dense-array-reads.js";
 import { linearAsyncSegments } from "./linear-async.js";
 import { isPromiseScalar, pureThenAdapter } from "./promise-then.js";
@@ -283,6 +284,7 @@ export function emitGoModule(mod: IrModule): string {
     return `core.${name}(${args.join(", ")})`;
   }
   let needsNumber = false;
+  let consoleProof: ReturnType<typeof makeConsoleProof> | undefined;
   for (const g of mod.globals ?? []) {
     if (g.tdz || g.initFlag !== undefined) fail(`TDZ global ${g.name}`, g.source?.loc);
     output.push(`var ${globals.get(g.id)} ${goType(g.type, entryLoc)}`);
@@ -1333,23 +1335,30 @@ export function emitGoModule(mod: IrModule): string {
             break;
           case "exprStmt": {
             const e = s.expr;
-            if (e.kind === "intrinsic" && e.name === "console.log") {
-              const first = e.args[0];
+            const heldConsole =
+              e.kind === "seqExpr" ? (consoleProof ??= makeConsoleProof(mod))(e, fn) : undefined;
+            if (heldConsole !== undefined && !heldConsole.percentFree)
+              fail("a multi-argument console.log with a potential format string", e.loc);
+            const consoleArgs =
+              e.kind === "intrinsic" && e.name === "console.log" ? e.args : heldConsole?.args;
+            if (consoleArgs !== undefined) {
+              const first = consoleArgs[0];
               if (
                 (first?.kind === "libCall" && first.fn.startsWith("insp.")) ||
-                (e.args.length > 1 &&
+                (heldConsole === undefined &&
+                  consoleArgs.length > 1 &&
                   first?.type.kind === "string" &&
                   (first.kind !== "strLit" || first.value.includes("%")))
               )
                 fail("a multi-argument console.log with a potential format string", first.loc);
               needsConsole = true;
               let call: string;
-              if (e.args.length === 1 && first?.type.kind === "f64") {
+              if (consoleArgs.length === 1 && first?.type.kind === "f64") {
                 call = core("ConsoleNumber", "os.Stdout", valueAt(first, add));
-              } else if (e.args.length === 1 && first?.type.kind === "string") {
+              } else if (consoleArgs.length === 1 && first?.type.kind === "string") {
                 call = core("ConsoleText", "os.Stdout", valueAt(first, add));
               } else {
-                const args = e.args.map((arg) => {
+                const args = consoleArgs.map((arg) => {
                   if (!["f64", "bool", "string"].includes(arg.type.kind))
                     return fail(`console.log argument of type ${arg.type.kind}`, arg.loc);
                   // Materialize each operand before compiling the next one:

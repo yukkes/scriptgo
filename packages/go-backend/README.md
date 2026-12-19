@@ -27,12 +27,16 @@ operations remain unsupported. The backend rejects unsupported IR
 rather than falling back to another runtime. This is not a replacement for
 the upstream compiler or a general TypeScript compatibility claim. Numeric
 exponentiation uses ECMAScript special values and Go’s finite approximation;
-arbitrary finite powers need not be bit-identical to Node.
+arbitrary finite powers need not be bit-identical to Node. Primitive
+multi-argument console.log joins operands only when the first operand is
+not a format string or is proven percent-free; runtime substitution is
+still unsupported.
 
 A small regression lane includes the unmodified upstream `101-arithmetic.ts`,
 `300-if-else.ts`, `301-while.ts`, `303-break-continue.ts`, `305-truthiness.ts`,
 `2937-bitwise-hot-loop.ts`,
-`2973-integer-bitwise-arithmetic.ts` and `5321-integer-closed-arithmetic-loops.ts`
+`2973-integer-bitwise-arithmetic.ts`, `5321-integer-closed-arithmetic-loops.ts`,
+`402-string-functions.ts`, `403-void-and-params.ts` and `404-rc-stress.ts`
 programs. They compare Go output
 with Node locally and in the develop workflow. This selection is not the
 full upstream dual-run corpus.
