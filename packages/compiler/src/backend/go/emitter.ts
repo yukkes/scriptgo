@@ -82,6 +82,11 @@ export function emitGoModule(mod: IrModule): string {
         return `*${record(type.shapeId, loc).name}`;
       case "union":
         return union(type.unionId, loc).name;
+      case "array":
+        if (type.elem.kind !== "f64" && type.elem.kind !== "bool")
+          return fail(`non-scalar array of ${type.elem.kind}`, loc);
+        needsCore = true;
+        return `*core.Array[${goType(type.elem, loc)}]`;
       default:
         return fail(`type ${type.kind}`, loc);
     }
@@ -142,6 +147,24 @@ export function emitGoModule(mod: IrModule): string {
       const result = goType(type, loc);
       return `func()${result ? ` ${result}` : ""} { ${declarations}; ${result ? "return " : ""}${finish(names)} }()`;
     }
+    function ordinaryIndex(e: IrExpr): boolean {
+      return (
+        e.kind === "numLit" && Number.isInteger(e.value) && e.value >= 0 && e.value < 4294967295
+      );
+    }
+    function isBuilder(arr: IrExpr): arr is Extract<IrExpr, { kind: "varRef" }> {
+      return arr.kind === "varRef" && arr.localId.startsWith("%arrayLit.");
+    }
+    function builderLength(arr: IrExpr, len: IrExpr): boolean {
+      return (
+        isBuilder(arr) &&
+        len.kind === "arrIntrinsic" &&
+        len.method === "length" &&
+        len.args.length === 0 &&
+        len.receiver.kind === "varRef" &&
+        len.receiver.localId === arr.localId
+      );
+    }
     function expr(e: IrExpr): string {
       goType(e.type, e.loc);
       switch (e.kind) {
@@ -161,6 +184,55 @@ export function emitGoModule(mod: IrModule): string {
           if (e.args.length < 2) return `${name}(${e.args.map(expr).join(", ")})`;
           return ordered(e.args, e.type, e.loc, (args) => `${name}(${args.join(", ")})`);
         }
+        case "ternary":
+          return `func() ${goType(e.type, e.loc)} { if ${expr(e.cond)} { return ${expr(e.then)} }; return ${expr(e.else_)} }()`;
+        case "seqExpr": {
+          const type = goType(e.type, e.loc);
+          if (!type) return fail("void sequence", e.loc);
+          // At this stage only the upstream straight-line array literal
+          // builder crosses the expression boundary.
+          if (
+            !isBuilder(e.result) ||
+            e.stmts.some(
+              (s) =>
+                !["varDecl", "arraySet", "arraySetLength", "arraySetUndefined"].includes(s.kind),
+            )
+          )
+            return fail("general sequence expressions", e.loc);
+          return `func() ${type} { ${stmts(e.stmts, "").join("; ")}; return ${expr(e.result)} }()`;
+        }
+        case "arrayLit": {
+          if (e.type.kind !== "array" || e.spreads?.length) return fail("array spreads", e.loc);
+          const type = goType(e.type, e.loc);
+          const no = `core.NewArray[${goType(e.type.elem, e.loc)}]()`;
+          if (!e.elems.length) return no;
+          const initializers = e.elems.map((v, i) => `sgArray.Set(${i}, ${expr(v)})`).join("; ");
+          return `func() ${type} { sgArray := ${no}; ${initializers}; return sgArray }()`;
+        }
+        case "arrIntrinsic":
+          if (e.method !== "length" || e.args.length > 0)
+            return fail(`array method ${e.method}`, e.loc);
+          return `(${expr(e.receiver)}).Length()`;
+        case "arrayHas":
+          if (!ordinaryIndex(e.index))
+            return fail("an array presence query at a nonliteral canonical index", e.loc);
+          return ordered([e.arr, e.index], e.type, e.loc, ([a, i]) => `${a}.Has(${i})`);
+        case "arrayState":
+        case "arrayGet":
+          // The pinned frontend uses this helper for ordinary dynamic reads;
+          // the state-1 branch is the sole caller of its unchecked payload read.
+          if (
+            !fn.name.startsWith("%arr.idxOr.") ||
+            e.arr.kind !== "varRef" ||
+            e.index.kind !== "varRef"
+          )
+            return fail("an array read outside the compiler's ordinary-read helper", e.loc);
+          return ordered(
+            [e.arr, e.index],
+            e.type,
+            e.loc,
+            ([a, i]) => `${a}.${e.kind === "arrayState" ? "State" : "GetPresent"}(${i})`,
+          );
         case "unionWrap": {
           const u = union(e.unionId, e.loc);
           const arm = u.def.arms[e.tag] ?? fail("unknown union tag", e.loc);
@@ -333,6 +405,41 @@ export function emitGoModule(mod: IrModule): string {
             if (s.initializes) fail("TDZ initialization", s.loc);
             add(`${local(s.localId, s.loc)} = ${expr(s.value)}`);
             break;
+          case "arraySet":
+          case "arraySetUndefined":
+          case "arrayDelete": {
+            if (!ordinaryIndex(s.index) && !builderLength(s.arr, s.index))
+              fail("an array mutation at a noncanonical or unchecked index", s.loc);
+            const method =
+              s.kind === "arraySet"
+                ? "Set"
+                : s.kind === "arraySetUndefined"
+                  ? "SetUndefined"
+                  : "Delete";
+            const value = s.kind === "arraySet" ? `, ${expr(s.value)}` : "";
+            add(
+              `{ sgArray := ${expr(s.arr)}; sgIndex := ${expr(s.index)}; sgArray.${method}(sgIndex${value}) }`,
+            );
+            break;
+          }
+          case "arraySetLength": {
+            const len = s.length;
+            const validConstant =
+              len.kind === "numLit" &&
+              Number.isInteger(len.value) &&
+              len.value >= 0 &&
+              len.value <= 4294967295;
+            const literalHole =
+              len.kind === "bin" &&
+              len.op === "+" &&
+              builderLength(s.arr, len.left) &&
+              len.right.kind === "numLit" &&
+              len.right.value === 1;
+            if (s.pop || s.reserve || (!validConstant && !literalHole))
+              fail("an array resize without a validated length", s.loc);
+            add(`{ sgArray := ${expr(s.arr)}; sgArray.ResizeValid(${expr(len)}) }`);
+            break;
+          }
           case "recordSet":
             add(
               `{ sgReceiver := ${expr(s.obj)}; sgReceiver.${field(s.shapeId, s.field, s.loc)} = ${expr(s.value)} }`,

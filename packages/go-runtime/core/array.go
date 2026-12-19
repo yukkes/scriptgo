@@ -1,0 +1,98 @@
+package core
+
+import "math"
+
+type arraySlot[T any] struct {
+	value     T
+	undefined bool
+}
+
+// Array stores canonical indices only. Missing map entries are holes, which
+// are different from a present undefined entry. Holding a pointer preserves
+// identity even when setting length or growing by a distant index.
+type Array[T any] struct {
+	length uint32
+	slots  map[uint32]arraySlot[T]
+}
+
+func NewArray[T any]() *Array[T] { return &Array[T]{} }
+func (a *Array[T]) Length() float64 {
+	return float64(a.length)
+}
+
+func canonicalIndex(index float64) (uint32, bool) {
+	if !(index >= 0 && index < 4294967295) || math.Trunc(index) != index {
+		return 0, false
+	}
+	return uint32(index), true
+}
+
+// ResizeValid is used only where the emitter proves the canonical length.
+func (a *Array[T]) ResizeValid(length float64) {
+	if !(length >= 0 && length <= 4294967295) || math.Trunc(length) != length {
+		panic("scriptgo: invalid length at validated array resize")
+	}
+	n := uint32(length)
+	if n < a.length {
+		for index := range a.slots {
+			if index >= n {
+				delete(a.slots, index)
+			}
+		}
+	}
+	a.length = n
+}
+
+func (a *Array[T]) store(index float64, slot arraySlot[T]) {
+	i, ok := canonicalIndex(index)
+	if !ok {
+		panic("scriptgo: invalid index at validated array store")
+	}
+	if a.slots == nil {
+		a.slots = make(map[uint32]arraySlot[T])
+	}
+	a.slots[i] = slot
+	if i >= a.length {
+		a.length = i + 1
+	}
+}
+
+func (a *Array[T]) Set(index float64, value T) {
+	a.store(index, arraySlot[T]{value: value})
+}
+func (a *Array[T]) SetUndefined(index float64) {
+	a.store(index, arraySlot[T]{undefined: true})
+}
+func (a *Array[T]) Delete(index float64) {
+	if i, ok := canonicalIndex(index); ok {
+		delete(a.slots, i)
+	}
+}
+
+func (a *Array[T]) State(index float64) float64 {
+	i, ok := canonicalIndex(index)
+	if !ok {
+		return 0
+	}
+	slot, present := a.slots[i]
+	if !present {
+		return 0
+	}
+	if slot.undefined {
+		return 2
+	}
+	return 1
+}
+
+func (a *Array[T]) Has(index float64) bool { return a.State(index) != 0 }
+
+// GetPresent is paired with the IR proof (normally the state-1 branch of
+// the compiler-generated ordinary-index helper), not the JavaScript read.
+func (a *Array[T]) GetPresent(index float64) T {
+	i, ok := canonicalIndex(index)
+	slot, present := a.slots[i]
+	if !ok || !present || slot.undefined {
+		panic("scriptgo: unsupported read without a present array element")
+	}
+	return slot.value
+}

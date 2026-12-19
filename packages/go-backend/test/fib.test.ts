@@ -250,3 +250,36 @@ console.log(readNullable(nullable(4)));
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   expect(runGo(source, entry, "union")).toBe("-10\n6\n3\n-20\n8\n");
 });
+
+test("sparse scalar arrays distinguish holes and assigned data across growth and shrink", () => {
+  const entry = put(
+    "array.ts",
+    `
+const nums: (number | undefined)[] = [1, , 3];
+console.log(nums.length);
+if (nums[1] === undefined) console.log(100);
+const alias = nums;
+alias[5] = 8;
+console.log(nums.length);
+if (3 in nums) console.log(999); else console.log(200);
+if (5 in nums) console.log(300);
+function value(n: number): number { return n; }
+const last = nums[5];
+if (last !== undefined) console.log(value(last));
+nums.length = 2;
+console.log(alias.length);
+if (nums[5] === undefined) console.log(400);
+const mixed: (number | undefined)[] = [1, , undefined, 3];
+if (1 in mixed) console.log(999); else console.log(500);
+if (2 in mixed) console.log(600); else console.log(999);
+if (mixed[1] === undefined) console.log(700);
+if (mixed[2] === undefined) console.log(800);
+`,
+  );
+  const source = join(dir, "array.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "array")).toBe(
+    "3\n100\n6\n200\n300\n8\n2\n400\n500\n600\n700\n800\n",
+  );
+});
