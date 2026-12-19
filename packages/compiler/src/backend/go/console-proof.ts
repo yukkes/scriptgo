@@ -305,6 +305,16 @@ export function makeConsoleProof(mod: IrModule, isClosedMap: (callee: string) =>
         return e.operand.type.kind === "f64" || e.operand.type.kind === "bool";
       case "jsonStringify":
         return ["bool", "f64", "nullT"].includes(e.value.type.kind) || child(e.value);
+      case "arrIntrinsic":
+        return (
+          !mod.prototypeOverrideArrayKinds?.length &&
+          e.method === "join" &&
+          e.args.length === 1 &&
+          child(e.args[0]!) &&
+          e.receiver.kind === "arrayLit" &&
+          !e.receiver.spreads?.length &&
+          e.receiver.elems.every((v) => v.type.kind === "f64" || v.type.kind === "bool" || child(v))
+        );
       case "strIntrinsic":
         if (e.method === "padStart" || e.method === "padEnd")
           return e.args.length === 2 && child(e.receiver) && child(e.args[1]!);

@@ -48,7 +48,11 @@ literal source (at most 500,000 initial entries); it still reads only
 the length captured at entry. Bounded immediate map/filter results
 remain mutable, including a following proven push. Other callback
 effects, aliasing, and unproved undefined elements are outside this
-lane. A closed mapped text result can also use the plain console path
+lane. Fresh mapped or filtered numeric and text arrays can join with a
+literal separator when the callback's output and total UTF-16 length
+are bounded. Number joins use JavaScript Number-to-String, so negative
+zero joins as "0"; console inspection still prints "-0".
+A closed mapped text result can also use the plain console path
 when all callback outputs are proven percent-free. The pinned
 optional number and Boolean formatters also use the plain path without
 changing `-0`, `NaN`, or `undefined` spellings. Sparse reversal

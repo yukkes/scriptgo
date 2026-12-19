@@ -35,7 +35,7 @@ import { guardedUnionRetags } from "./guarded-union-retag.js";
 import { freshArraySpread } from "./fresh-array-spread.js";
 import { linearAsyncSegments } from "./linear-async.js";
 import { literalRegexTest } from "./literal-regex.js";
-import { boundedLiveTextJoin } from "./bounded-live-text-join.js";
+import { boundedFreshJoin, boundedLiveTextJoin } from "./bounded-live-text-join.js";
 import { boundedScalarJoin } from "./literal-array-join.js";
 import { typedParsedPath } from "./posix-parsed-path.js";
 import { isValidLiteralCodePoint, proveNonliteralCodePoints } from "./proven-code-points.js";
@@ -247,6 +247,12 @@ export function emitGoModule(mod: IrModule): string {
     ),
   );
   const boundedLiveJoins = boundedLiveTextJoin(mod);
+  let closedMaps: ReturnType<typeof proveClosedScalarMaps> | undefined;
+  function freshJoin(e: IrExpr) {
+    if (e.kind !== "arrIntrinsic" || e.method !== "join" || e.receiver.kind !== "call") return;
+    const bounds = (closedMaps ??= proveClosedScalarMaps(mod));
+    return boundedFreshJoin(e, bounds.resultLimits, bounds.resultTextLimits);
+  }
   const guardedRetags = guardedUnionRetags(mod);
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
@@ -306,7 +312,7 @@ export function emitGoModule(mod: IrModule): string {
         loc: e.loc,
       };
     }
-    const liveJoin = boundedLiveJoins.get(e);
+    const liveJoin = boundedLiveJoins.get(e) ?? freshJoin(e);
     if (liveJoin !== undefined)
       return {
         kind: "seqExpr",
@@ -366,6 +372,14 @@ export function emitGoModule(mod: IrModule): string {
     return mapExprChildren(e, effectExpr, effectStmt);
   }
   function effectStmt(s: IrStmt): IrStmt {
+    if (
+      s.kind === "arraySetLength" &&
+      (closedMaps ??= proveClosedScalarMaps(mod)).skipResizes.has(s)
+    ) {
+      // Both operands in the matched cached-length resize are pure locals
+      // or scalar arithmetic. Dense map emission omits this exact node.
+      return { kind: "block", body: [], loc: s.loc };
+    }
     if (
       s.kind === "tryCatch" &&
       s.finallyBody === null &&
@@ -684,7 +698,6 @@ export function emitGoModule(mod: IrModule): string {
   let needsFSBase64 = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
   let numericConsole: ReturnType<typeof numericConsoleProof> | undefined;
-  let closedMaps: ReturnType<typeof proveClosedScalarMaps> | undefined;
   let monotoneGrowth: ReturnType<typeof proveMonotoneArrayGrowth> | undefined;
   let forEachReads: ReadonlySet<IrExpr> | undefined;
   let stateReads: ReadonlySet<IrExpr> | undefined;
@@ -1905,6 +1918,9 @@ export function emitGoModule(mod: IrModule): string {
                 expr(liveJoin.receiver),
                 expr(liveJoin.separator),
               );
+            const fresh = freshJoin(e);
+            if (fresh !== undefined)
+              return core(fresh.helper, expr(fresh.receiver), expr(fresh.separator));
             const join = boundedScalarJoin(e);
             if (join === undefined)
               return fail(

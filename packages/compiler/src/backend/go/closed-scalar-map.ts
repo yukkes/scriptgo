@@ -6,6 +6,7 @@ import {
   typeEquals,
 } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+import { maxNumberTextUnits } from "./bounded-live-text-join.js";
 import { straightInitializer } from "./set-array-seed.js";
 
 const ref = (e: IrExpr | null | undefined, id: string) => e?.kind === "varRef" && e.localId === id;
@@ -53,6 +54,7 @@ export function proveClosedScalarMaps(mod: IrModule) {
   const skipResizes = new Set<IrStmt>();
   const maps = new Set<string>();
   const resultLimits = new Map<IrExpr, number>();
+  const resultTextLimits = new Map<IrExpr, number>();
   const growthPushes = new Set<IrExpr>();
   const sharedScalarCursorCalls = new Set<IrExpr>();
   if (mod.prototypeOverrideArrayKinds?.length)
@@ -62,6 +64,7 @@ export function proveClosedScalarMaps(mod: IrModule) {
       skipResizes,
       maps,
       resultLimits,
+      resultTextLimits,
       growthPushes,
       sharedScalarCursorCalls,
     };
@@ -75,6 +78,7 @@ export function proveClosedScalarMaps(mod: IrModule) {
     calls: number;
     valid: boolean;
     growth?: { id: string; push: IrExpr; owner: IrFunction } | undefined;
+    maxTextUnits?: number | undefined;
   };
   const plans = new Map<string, Plan>();
   const match = (f: IrFunction): Plan | undefined => {
@@ -171,10 +175,12 @@ export function proveClosedScalarMaps(mod: IrModule) {
       guard.cond.kind !== "arrayHas" ||
       !ref(guard.cond.arr, p.localId) ||
       !ref(guard.cond.index, init.localId) ||
-      (filtering ? guard.then.length !== 2 : guard.then.length < 3 || guard.then.length > 34)
+      (filtering
+        ? guard.then.length < 2 || guard.then.length > 34
+        : guard.then.length < 3 || guard.then.length > 34)
     )
       return;
-    const [loaded, mapped] = guard.then;
+    const [loaded] = guard.then;
     const write = guard.then.at(-1);
     if (
       loaded?.kind !== "varDecl" ||
@@ -210,37 +216,6 @@ export function proveClosedScalarMaps(mod: IrModule) {
         return expr(v.receiver);
       return false;
     }
-    if (filtering) {
-      if (
-        !scalarArray(p.type) ||
-        !typeEquals(f.returnType, p.type) ||
-        mapped?.kind !== "if" ||
-        mapped.cond.type.kind !== "bool" ||
-        mapped.else_ !== null ||
-        mapped.then.length !== 1 ||
-        !expr(mapped.cond)
-      )
-        return;
-      const append = mapped.then[0];
-      if (
-        append?.kind !== "arraySet" ||
-        !ref(append.arr, array) ||
-        !ref(append.value, scalar) ||
-        append.index.kind !== "arrIntrinsic" ||
-        append.index.method !== "length" ||
-        append.index.args.length !== 0 ||
-        !ref(append.index.receiver, array)
-      )
-        return;
-      return {
-        read: loaded.init,
-        write: append,
-        formal: p.type,
-        result: f.returnType,
-        calls: 0,
-        valid: true,
-      };
-    }
     let last: string | undefined;
     let growth: Plan["growth"];
     const candidate = guard.then[1];
@@ -262,6 +237,21 @@ export function proveClosedScalarMaps(mod: IrModule) {
         return;
       growth = { id: push.receiver.localId, push, owner: f };
     }
+    // Infer bounds only for the pure scalar projections whose text
+    // spellings cannot depend on object coercion or aliases.
+    const units = new Map<string, number>();
+    function textBound(e: IrExpr, depth = 0): number | undefined {
+      if (depth > 16) return;
+      if (e.kind === "strLit") return e.value.length;
+      if (e.kind === "varRef") return units.get(e.localId);
+      if (e.kind === "toString" && e.operand.type.kind === "f64") return maxNumberTextUnits;
+      if (e.kind === "toString" && e.operand.type.kind === "bool") return 5;
+      if (e.kind === "strConcat") {
+        const left = textBound(e.left, depth + 1);
+        const right = textBound(e.right, depth + 1);
+        if (left !== undefined && right !== undefined) return left + right;
+      }
+    }
     for (const phase of guard.then.slice(growth === undefined ? 1 : 2, -1)) {
       if (
         phase.kind !== "varDecl" ||
@@ -272,7 +262,45 @@ export function proveClosedScalarMaps(mod: IrModule) {
       )
         return;
       ready.add(phase.localId);
+      if (phase.init.type.kind === "string") {
+        const bound = textBound(phase.init);
+        if (bound !== undefined) units.set(phase.localId, bound);
+      }
       last = phase.localId;
+    }
+    if (filtering) {
+      if (
+        !scalarArray(p.type) ||
+        growth !== undefined ||
+        write?.kind !== "if" ||
+        write.cond.type.kind !== "bool" ||
+        write.else_ !== null ||
+        write.then.length !== 1 ||
+        !expr(write.cond)
+      )
+        return;
+      const append = write.then[0];
+      const lastValue = last ?? scalar;
+      if (
+        append?.kind !== "arraySet" ||
+        !ref(append.arr, array) ||
+        !ref(append.value, lastValue) ||
+        !typeEquals(append.value.type, f.returnType.elem) ||
+        append.index.kind !== "arrIntrinsic" ||
+        append.index.method !== "length" ||
+        append.index.args.length !== 0 ||
+        !ref(append.index.receiver, array)
+      )
+        return;
+      return {
+        read: loaded.init,
+        write: append,
+        formal: p.type,
+        result: f.returnType,
+        maxTextUnits: units.get(lastValue),
+        calls: 0,
+        valid: true,
+      };
     }
     if (
       last === undefined ||
@@ -291,6 +319,7 @@ export function proveClosedScalarMaps(mod: IrModule) {
       reserve,
       final: finish,
       growth,
+      maxTextUnits: units.get(last),
       formal: p.type,
       result: f.returnType,
       calls: 0,
@@ -374,6 +403,7 @@ export function proveClosedScalarMaps(mod: IrModule) {
       skipResizes,
       maps,
       resultLimits,
+      resultTextLimits,
       growthPushes,
       sharedScalarCursorCalls,
     };
@@ -536,7 +566,10 @@ export function proveClosedScalarMaps(mod: IrModule) {
     if (!plan.valid || (plan.growth !== undefined && plan.calls !== 1)) continue;
     const limit =
       plan.growth === undefined ? lengthLimit(source, true) : closed.get(plan.growth.id);
-    if (limit !== undefined) resultLimits.set(call, limit);
+    if (limit !== undefined) {
+      resultLimits.set(call, limit);
+      if (plan.maxTextUnits !== undefined) resultTextLimits.set(call, plan.maxTextUnits);
+    }
   }
   for (const [name, p] of plans)
     if (p.valid && p.calls > 0 && (p.growth === undefined || p.calls === 1)) {
@@ -547,5 +580,14 @@ export function proveClosedScalarMaps(mod: IrModule) {
       if (p.reserve !== undefined) skipResizes.add(p.reserve);
       if (p.final !== undefined) skipResizes.add(p.final);
     }
-  return { reads, writes, skipResizes, maps, resultLimits, growthPushes, sharedScalarCursorCalls };
+  return {
+    reads,
+    writes,
+    skipResizes,
+    maps,
+    resultLimits,
+    resultTextLimits,
+    growthPushes,
+    sharedScalarCursorCalls,
+  };
 }

@@ -1,5 +1,6 @@
 import { type IrExpr, type IrFunction, type IrModule, type IrStmt } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+import { unwrapStraightStatement } from "./set-array-seed.js";
 import { freshArraySpread } from "./fresh-array-spread.js";
 
 type Bounds = { count: number; units: number };
@@ -7,11 +8,52 @@ type TextJoin = { receiver: IrExpr; separator: IrExpr };
 const Limit = 16 * 1024 * 1024;
 const CountLimit = 256;
 
+// Includes scientific or fixed-point spellings of all IEEE-754 doubles.
+export const maxNumberTextUnits = 400;
+
+export function boundedFreshJoin(
+  e: IrExpr,
+  counts: ReadonlyMap<IrExpr, number>,
+  maxText: ReadonlyMap<IrExpr, number>,
+): (TextJoin & { helper: "JoinBoundedNumberArray" | "JoinBoundedTextArray" }) | undefined {
+  if (
+    e.kind !== "arrIntrinsic" ||
+    e.method !== "join" ||
+    e.type.kind !== "string" ||
+    e.receiver.kind !== "call" ||
+    e.receiver.type.kind !== "array" ||
+    e.receiver.type.optionalElements ||
+    e.args.length !== 1
+  )
+    return;
+  const receiver = e.receiver;
+  const separator = e.args[0];
+  const count = counts.get(receiver);
+  if (separator?.kind !== "strLit" || count === undefined || count > CountLimit) return;
+  const numeric = e.receiver.type.elem.kind === "f64";
+  const units = numeric
+    ? maxNumberTextUnits
+    : e.receiver.type.elem.kind === "string"
+      ? maxText.get(receiver)
+      : undefined;
+  if (
+    units === undefined ||
+    units * count + Math.max(0, count - 1) * separator.value.length > Limit
+  )
+    return;
+  return {
+    receiver,
+    separator,
+    helper: numeric ? "JoinBoundedNumberArray" : "JoinBoundedTextArray",
+  };
+}
+
 /** Proves the result bound and closed receiver of typed text joins.
  * Accepted arrays are fresh returns or immutable globals with one
  * dominating initializer and only length/join observations. */
 export function boundedLiveTextJoin(mod: IrModule): Map<IrExpr, TextJoin> {
   const joins = new Map<IrExpr, TextJoin>();
+  if (mod.prototypeOverrideArrayKinds?.length) return joins;
   const functions = new Map(mod.functions.map((f) => [f.name, f]));
   const globals = new Set(
     mod.globals
@@ -210,7 +252,7 @@ export function boundedLiveTextJoin(mod: IrModule): Map<IrExpr, TextJoin> {
       if ("localId" in s) {
         const fact = facts.get(s.localId);
         if (fact !== undefined) {
-          if (s === root && s.kind === "assign") {
+          if (s === unwrapStraightStatement(root) && s.kind === "assign") {
             fact.writes++;
             fact.init = { owner, position, value: s.value };
           } else escape(s.localId);
