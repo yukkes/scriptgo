@@ -78,3 +78,24 @@ func RecoverHandledVoid(queue *Microtasks, callback func()) *Promise[struct{}] {
 	})
 	return p
 }
+
+// AllVoid observes fulfillment in one microtask per native input. The
+// compiler uses this only when no JavaScript code can observe the values
+// array. Rejection, thenable reads, and general iterables are not implied.
+func AllVoid(queue *Microtasks, entries ...*Promise[struct{}]) *Promise[struct{}] {
+	if len(entries) == 0 {
+		return Resolve(queue, struct{}{})
+	}
+	result, fulfill := Pending[struct{}](queue)
+	left := len(entries)
+	observe := func(struct{}) {
+		left--
+		if left == 0 {
+			fulfill(struct{}{})
+		}
+	}
+	for _, entry := range entries {
+		entry.afterFulfillment(observe)
+	}
+	return result
+}

@@ -867,6 +867,34 @@ export function emitGoModule(mod: IrModule): string {
           return e.args.length === 0 ? newValue([]) : ordered(e.args, e.type, e.loc, newValue);
         }
         case "intrinsic":
+          if (e.name === "promise.all") {
+            const entries = e.args[0];
+            if (
+              e.type.kind !== "promise" ||
+              e.type.inner.kind !== "void" ||
+              e.args.length !== 1 ||
+              entries?.kind !== "arrayLit" ||
+              entries.spreads?.length ||
+              entries.type.kind !== "array" ||
+              entries.type.optionalElements ||
+              entries.type.elem.kind !== "promise" ||
+              entries.type.elem.inner.kind !== "void" ||
+              entries.elems.length === 0 ||
+              !entries.elems.every(
+                (value) => value.type.kind === "promise" && value.type.inner.kind === "void",
+              )
+            )
+              return fail(
+                "Promise.all outside a direct nonempty void literal with unused values",
+                e.loc,
+              );
+            return ordered(
+              entries.elems,
+              e.type,
+              e.loc,
+              (values) => `eventloop.AllVoid(&sgMicrotasks, ${values.join(", ")})`,
+            );
+          }
           if (
             e.name === "promise.resolve" &&
             e.type.kind === "promise" &&

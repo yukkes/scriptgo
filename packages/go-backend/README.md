@@ -29,7 +29,10 @@ Error inspection are not included. For a direct primitive
 nonthrowing void handler schedules one recovery reaction; the reason's
 evaluation stays synchronous. The original rejected Promise cannot escape
 in this form, and the returned Promise fulfills with undefined after the
-handler. Reused or unhandled rejection, a bound rejection reason, thenable
+handler. A direct nonempty Promise.all literal of native void promises
+can wait for all inputs when the frontend proves the values array is
+unread. This still queues one reaction per input. Reused or unhandled
+rejection, a bound rejection reason, thenable
 assimilation and awaited returns are not provided. The initial
 timer lane accepts global one-shot setTimeout with a discarded handle,
 literal 0/1 ms delay, and a known nonthrowing zero-argument callback. It

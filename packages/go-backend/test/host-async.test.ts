@@ -513,3 +513,70 @@ try {
   expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("all of discarded native void values waits and preserves input and reaction order", () => {
+  const input = put(
+    "all-void.ts",
+    `
+console.log("start");
+function ready(label: string): Promise<void> {
+  console.log(label);
+  return Promise.resolve();
+}
+async function late(): Promise<void> {
+  const n = await Promise.resolve(1);
+  console.log("late", n);
+}
+Promise.all([ready("a"), late(), ready("b")]).then(() => console.log("group"));
+queueMicrotask(() => console.log("micro"));
+Promise.resolve().then(() => console.log("individual"));
+console.log("sync end");
+`,
+  );
+  const output = join(dir, "all-void.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "all-void")).toBe(
+    "start\na\nb\nsync end\nlate 1\nmicro\nindividual\ngroup\n",
+  );
+});
+
+test("all of already fulfilled reused void entries still schedules one job per entry", () => {
+  const input = put(
+    "all-void-ready.ts",
+    `
+console.log("sync");
+const reused = Promise.resolve();
+Promise.all([reused, reused]).then(() => console.log("group"));
+queueMicrotask(() => console.log("micro"));
+Promise.resolve().then(() => console.log("individual"));
+`,
+  );
+  const output = join(dir, "all-void-ready.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "all-void-ready")).toBe("sync\nmicro\nindividual\ngroup\n");
+});
+
+test.each([
+  [
+    "all-observed-void.ts",
+    "Promise.all([Promise.resolve(), Promise.resolve()]).then((values) => console.log(values.length));",
+  ],
+  [
+    "all-dynamic-entries.ts",
+    "const promises: Promise<void>[] = [Promise.resolve()]; Promise.all(promises).then(() => console.log(1));",
+  ],
+  [
+    "all-unhandled-reject.ts",
+    "Promise.all([Promise.reject(7), Promise.resolve()]).then(() => console.log(1));",
+  ],
+  ["all-empty-unproved.ts", "Promise.all([]).then(() => console.log(1));"],
+])("unproved Promise.all remains explicitly refused: %s", (name, code) => {
+  const input = put(name, code);
+  const output = put(name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
