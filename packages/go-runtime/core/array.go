@@ -118,3 +118,19 @@ func (a *Array[T]) NextPresent(start float64) float64 {
 	}
 	return float64(first)
 }
+
+// ArrayFromDense is the collector for a proven direct promise literal.
+// It allocates one identity-bearing result, shared by later reactions.
+func ArrayFromDense[T any](values []T) *Array[T] {
+	if uint64(len(values)) > 4294967295 {
+		panic("scriptgo: invalid dense array length")
+	}
+	out := &Array[T]{length: uint32(len(values))}
+	if len(values) != 0 {
+		out.slots = make(map[uint32]arraySlot[T], len(values))
+		for i, value := range values {
+			out.slots[uint32(i)] = arraySlot[T]{value: value}
+		}
+	}
+	return out
+}

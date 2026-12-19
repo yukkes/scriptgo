@@ -4,6 +4,18 @@ export function isPromiseScalar(t: IrType): boolean {
   return t.kind === "f64" || t.kind === "bool" || t.kind === "string";
 }
 
+export function isPromiseArrayPayload(t: IrType): t is Extract<IrType, { kind: "array" }> {
+  return t.kind === "array" && !t.optionalElements && isPromiseScalar(t.elem);
+}
+
+function sameSourcePayload(a: IrType, b: IrType | undefined): boolean {
+  if (b === undefined || a.kind !== b.kind) return false;
+  return (
+    isPromiseScalar(a) ||
+    (isPromiseArrayPayload(a) && isPromiseArrayPayload(b) && a.elem.kind === b.elem.kind)
+  );
+}
+
 const ref = (e: IrExpr, localId: string): boolean => e.kind === "varRef" && e.localId === localId;
 
 /** Recognize only the pinned frontend's scalar fulfillment adapter for
@@ -38,7 +50,9 @@ export function pureThenAdapter(fn: IrFunction): Adapter | undefined {
   const ignoresPayload = ignored || passesUndefined;
   if (
     source?.type.kind !== "promise" ||
-    (source.type.inner.kind !== "void" && !isPromiseScalar(source.type.inner)) ||
+    (source.type.inner.kind !== "void" &&
+      !isPromiseScalar(source.type.inner) &&
+      !isPromiseArrayPayload(source.type.inner)) ||
     callback?.type.kind !== "func" ||
     callback.type.rest ||
     callback.type.restAbi ||
@@ -47,7 +61,7 @@ export function pureThenAdapter(fn: IrFunction): Adapter | undefined {
     (!ignoresPayload &&
       (source.type.inner.kind === "void" ||
         callback.type.params.length !== 1 ||
-        callback.type.params[0]?.kind !== source.type.inner.kind)) ||
+        !sameSourcePayload(source.type.inner, callback.type.params[0]))) ||
     callback.type.ret.kind !== fn.returnType.kind ||
     (fn.returnType.kind !== "void" && !isPromiseScalar(fn.returnType))
   )

@@ -99,3 +99,27 @@ func AllVoid(queue *Microtasks, entries ...*Promise[struct{}]) *Promise[struct{}
 	}
 	return result
 }
+
+// AllCollect installs one native fulfillment reaction for each input,
+// filling values by input index, not completion order. The frontend only
+// calls it for a direct typed literal of promises in this one queue;
+// it passes a pure constructor for the single observable result array.
+func AllCollect[T, R any](queue *Microtasks, collect func([]T) R, entries ...*Promise[T]) *Promise[R] {
+	if len(entries) == 0 {
+		return Resolve(queue, collect(nil))
+	}
+	result, fulfill := Pending[R](queue)
+	values := make([]T, len(entries))
+	left := len(entries)
+	for i, entry := range entries {
+		index := i
+		entry.afterFulfillment(func(value T) {
+			values[index] = value
+			left--
+			if left == 0 {
+				fulfill(collect(values))
+			}
+		})
+	}
+	return result
+}

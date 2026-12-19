@@ -580,3 +580,61 @@ test.each([
   expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("annotated native Promise.all builds one scalar array in input order for all observers", () => {
+  const input = put(
+    "all-observed-numbers.ts",
+    `
+async function slow(): Promise<number> {
+  const n = await Promise.resolve(7);
+  console.log("slow", n);
+  return n;
+}
+const all: Promise<number[]> = Promise.all([slow(), Promise.resolve(2)]);
+all.then((values) => {
+  console.log("first", values.length, values[0] ?? -1, values[1] ?? -1);
+  values[0] = 9;
+});
+all.then((values) => console.log("also", values.length, values[0] ?? -1));
+queueMicrotask(() => console.log("micro"));
+console.log("sync");
+`,
+  );
+  const output = join(dir, "all-observed-numbers.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "all-observed-numbers")).toBe(
+    "sync\nslow 7\nmicro\nfirst 2 7 2\nalso 2 9\n",
+  );
+});
+
+test("annotated Promise.all keeps boolean false and UTF-16 scalar text values", () => {
+  const input = put(
+    "all-observed-bool-text.ts",
+    `
+const flags: Promise<boolean[]> = Promise.all([Promise.resolve(false), Promise.resolve(true)]);
+const texts: Promise<string[]> = Promise.all([Promise.resolve(""), Promise.resolve("😀")]);
+flags.then((values) => console.log("flags", values[0] ?? true, values[1] ?? false));
+texts.then((values) => console.log("texts", (values[0] ?? "fallback").length, (values[1] ?? "fallback").length));
+queueMicrotask(() => console.log("micro"));
+`,
+  );
+  const output = join(dir, "all-observed-bool-text.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "all-observed-bool-text")).toBe(
+    "micro\nflags false true\ntexts 0 2\n",
+  );
+});
+
+test("an inferred Promise.all tuple is not replaced with a different result layout", () => {
+  const input = put(
+    "all-tuple-unproved.ts",
+    "Promise.all([Promise.resolve(1), Promise.resolve(2)]).then((pair) => console.log(pair.length));",
+  );
+  const output = put("all-tuple-unproved.go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

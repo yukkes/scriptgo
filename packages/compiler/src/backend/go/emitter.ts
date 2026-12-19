@@ -19,7 +19,7 @@ import {
 } from "./handled-rejection.js";
 import { linearAsyncSegments } from "./linear-async.js";
 import { boundedScalarJoin } from "./literal-array-join.js";
-import { isPromiseScalar, pureThenAdapter } from "./promise-then.js";
+import { isPromiseArrayPayload, isPromiseScalar, pureThenAdapter } from "./promise-then.js";
 
 export class UnsupportedGoIr extends Error {
   constructor(
@@ -393,7 +393,11 @@ export function emitGoModule(mod: IrModule): string {
         }
         return `*${staticClass(type.className, loc).name}`;
       case "promise":
-        if (type.inner.kind !== "void" && !isPromiseScalar(type.inner))
+        if (
+          type.inner.kind !== "void" &&
+          !isPromiseScalar(type.inner) &&
+          !isPromiseArrayPayload(type.inner)
+        )
           return fail("a Promise outside scalar fulfillment", loc);
         needsMicrotasks = true;
         return `*eventloop.Promise[${goType(type.inner, loc) || "struct{}"}]`;
@@ -871,28 +875,41 @@ export function emitGoModule(mod: IrModule): string {
             const entries = e.args[0];
             if (
               e.type.kind !== "promise" ||
-              e.type.inner.kind !== "void" ||
               e.args.length !== 1 ||
               entries?.kind !== "arrayLit" ||
               entries.spreads?.length ||
               entries.type.kind !== "array" ||
               entries.type.optionalElements ||
               entries.type.elem.kind !== "promise" ||
-              entries.type.elem.inner.kind !== "void" ||
-              entries.elems.length === 0 ||
+              entries.elems.length === 0
+            )
+              return fail("Promise.all outside a direct nonempty typed literal", e.loc);
+            const inputKind = entries.type.elem.inner.kind;
+            if (
               !entries.elems.every(
-                (value) => value.type.kind === "promise" && value.type.inner.kind === "void",
+                (value) => value.type.kind === "promise" && value.type.inner.kind === inputKind,
               )
             )
+              return fail("mixed Promise.all entries", e.loc);
+            if (inputKind === "void" && e.type.inner.kind === "void")
+              return ordered(
+                entries.elems,
+                e.type,
+                e.loc,
+                (values) => `eventloop.AllVoid(&sgMicrotasks, ${values.join(", ")})`,
+              );
+            if (!isPromiseArrayPayload(e.type.inner) || e.type.inner.elem.kind !== inputKind)
               return fail(
-                "Promise.all outside a direct nonempty void literal with unused values",
+                "Promise.all outside typed scalar array results or unused void values",
                 e.loc,
               );
+            const elem = goType(e.type.inner.elem, e.loc);
             return ordered(
               entries.elems,
               e.type,
               e.loc,
-              (values) => `eventloop.AllVoid(&sgMicrotasks, ${values.join(", ")})`,
+              (values) =>
+                `eventloop.AllCollect(&sgMicrotasks, core.ArrayFromDense[${elem}], ${values.join(", ")})`,
             );
           }
           if (

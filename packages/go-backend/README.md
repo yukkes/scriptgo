@@ -31,9 +31,13 @@ evaluation stays synchronous. The original rejected Promise cannot escape
 in this form, and the returned Promise fulfills with undefined after the
 handler. A direct nonempty Promise.all literal of native void promises
 can wait for all inputs when the frontend proves the values array is
-unread. This still queues one reaction per input. Reused or unhandled
-rejection, a bound rejection reason, thenable
-assimilation and awaited returns are not provided. The initial
+unread. Explicitly typed Promise<number[]>, Promise<boolean[]> and
+Promise<string[]> from nonempty native literal inputs preserve input
+order and expose one shared result array to reactions. Both lanes queue
+one reaction per input. Inferred tuples, observed arrays of void values,
+general iterables, Promise.all rejections and thenable assimilation remain
+outside this subset. Reused or unhandled rejection, a bound rejection
+reason, and awaited returns are not provided. The initial
 timer lane accepts global one-shot setTimeout with a discarded handle,
 literal 0/1 ms delay, and a known nonthrowing zero-argument callback. It
 drains microtasks between callbacks; general timer and I/O ordering,
