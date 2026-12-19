@@ -267,9 +267,10 @@ export function emitGoModule(mod: IrModule): string {
     );
   }
   const guardedRetags = guardedUnionRetags(mod);
+  const guardedReferences = proveOptionalPlainReferenceReads(mod);
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
-    const retag = guardedRetags.proven.get(e);
+    const retag = guardedRetags.proven.get(e) ?? guardedReferences.selected.get(e);
     if (retag !== undefined) return effectExpr(retag);
     if (primitiveRejectionInspections.has(e)) {
       // The exact, primitive-only reason inspection cannot call JavaScript.
@@ -779,7 +780,6 @@ export function emitGoModule(mod: IrModule): string {
   let needsFSBase64 = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
   let numericConsole: ReturnType<typeof numericConsoleProof> | undefined;
-  let guardedReferences: ReadonlySet<IrExpr> | undefined;
   let monotoneGrowth: ReturnType<typeof proveMonotoneArrayGrowth> | undefined;
   let forEachReads: ReadonlySet<IrExpr> | undefined;
   let stateReads: ReadonlySet<IrExpr> | undefined;
@@ -1151,7 +1151,7 @@ export function emitGoModule(mod: IrModule): string {
     let chainSequence = 0;
     const scalarChains = new Map<string, { code: string; kind: IrType["kind"] }>();
     function expr(e: IrExpr): string {
-      const retag = guardedRetags.proven.get(e);
+      const retag = guardedRetags.proven.get(e) ?? guardedReferences.selected.get(e);
       if (retag !== undefined) return expr(retag);
       goType(e.type, e.loc);
       const index = scalarIndexedRead(e);
@@ -2223,7 +2223,7 @@ export function emitGoModule(mod: IrModule): string {
           )
             return `func() ${goType(arm, e.loc)} { sgPromise := ${expr(e.value)}; if sgPromise == nil { panic("scriptgo: invalid optional promise narrowing") }; return sgPromise }()`;
           if (optionalPlainReferenceTag(u.def.arms) === e.tag) {
-            if (!(guardedReferences ??= proveOptionalPlainReferenceReads(mod)).has(e))
+            if (!guardedReferences.reads.has(e))
               return fail(`optional ${arm.kind} narrowing without a stable presence guard`, e.loc);
             return expr(e.value);
           }

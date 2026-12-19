@@ -71,7 +71,10 @@ classes with direct methods. Plain optional record parameters represent
 undefined with a nil pointer, keeping object identity and field writes.
 Narrowing such a value requires a matching guard over an unreassigned
 parameter or a directly initialized local constant, neither boxed nor
-captured. A typed Map with string or number keys can hold plain records
+captured. An immutable module binding is also supported when its sole
+assignment is proven in a once-entered initializer before the matching
+tag guard. Reassigned, captured and unguarded references do not gain
+this proof. A typed Map with string or number keys can hold plain records
 or arrays of primitive scalar values; get and iteration preserve aliases.
 Optional record scalar fields and scalar-array lengths can be read with
 the receiver evaluated once. Typed array references keep sparse slots

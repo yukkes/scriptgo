@@ -34,7 +34,10 @@ export function optionalPlainReferenceTag(arms: readonly IrType[]): number | und
 /** The nil sentinel can never be projected as a reference. Only an immutable
  * unboxed binding tested along every path reaching this read is admitted.
  * Calls can alter the referenced data, but cannot rebind this noncaptured binding. */
-export function proveOptionalPlainReferenceReads(mod: IrModule): ReadonlySet<IrExpr> {
+export function proveOptionalPlainReferenceReads(mod: IrModule): {
+  reads: ReadonlySet<IrExpr>;
+  selected: ReadonlyMap<IrExpr, IrExpr>;
+} {
   const accepted = new Set<IrExpr>();
   const denied = new Set<IrExpr>();
   const unions = new Map<string, { tag: number; reference: IrType }>();
@@ -43,7 +46,83 @@ export function proveOptionalPlainReferenceReads(mod: IrModule): ReadonlySet<IrE
     const tag = optionalPlainReferenceTag(u.arms);
     if (tag !== undefined) unions.set(u.id, { tag, reference: u.arms[tag]! });
   }
-  if (unions.size === 0) return accepted;
+  const selected = new Map<IrExpr, IrExpr>();
+  const unselected = new Set<IrExpr>();
+  if (unions.size === 0) return { reads: accepted, selected };
+
+  // A candidate module initializer is the sole direct call of the entry
+  // thunk, and neither can be called through another IR occurrence.
+  const entry = mod.functions.find((fn) => fn.name === mod.entry);
+  const entryStmt = entry?.body[0];
+  const call =
+    entryStmt?.kind === "exprStmt" && entryStmt.expr.kind === "call" ? entryStmt.expr : undefined;
+  let initializer: IrFunction | undefined;
+  if (
+    entry?.body.length === 1 &&
+    !entry.async &&
+    !entry.generator &&
+    !entry.tier &&
+    entry.params.length === 0 &&
+    !entry.captures?.length &&
+    entry.returnType.kind === "void" &&
+    call?.callee.startsWith("%init.") &&
+    call.args.length === 0 &&
+    call.type.kind === "void"
+  ) {
+    let entryReferences = 0;
+    let initReferences = 0;
+    function count(value: unknown) {
+      if (value === entry!.name) entryReferences++;
+      if (value === call!.callee) initReferences++;
+      if (value !== null && typeof value === "object") Object.values(value).forEach(count);
+    }
+    count(mod);
+    if (entryReferences === 2 && initReferences === 2) {
+      const candidate = mod.functions.find((fn) => fn.name === call.callee);
+      if (
+        candidate?.params.length === 0 &&
+        !candidate.captures?.length &&
+        !candidate.async &&
+        !candidate.generator &&
+        !candidate.tier &&
+        candidate.returnType.kind === "void"
+      )
+        initializer = candidate;
+    }
+  }
+  const globalIds = new Set<string>();
+  const globalWrites = new Map<string, number>();
+  if (initializer) {
+    for (const global of mod.globals ?? [])
+      if (
+        global.mutable === false &&
+        !global.tdz &&
+        !global.initFlag &&
+        global.source &&
+        global.type.kind === "union" &&
+        unions.has(global.type.unionId)
+      )
+        globalIds.add(global.id);
+    function written(id: string) {
+      if (globalIds.has(id)) globalWrites.set(id, (globalWrites.get(id) ?? 0) + 1);
+    }
+    function scanExpr(x: IrExpr): boolean {
+      if (x.kind === "assignExpr" || x.kind === "incDec") written(x.localId);
+      if (x.kind === "closure" || x.kind === "classRef") x.captures?.forEach(written);
+      return everyExprChild(x, scanExpr, scanStmt);
+    }
+    function scanStmt(x: IrStmt): boolean {
+      if ("localId" in x && typeof x.localId === "string") written(x.localId);
+      if (x.kind === "tryCatch" && x.catchLocalId !== null) written(x.catchLocalId);
+      return everyStmtChild(x, scanExpr, scanStmt);
+    }
+    for (const fn of mod.functions) {
+      fn.params.forEach((p) => written(p.localId));
+      fn.locals.forEach((l) => written(l.id));
+      fn.captures?.forEach((p) => written(p.localId));
+      fn.body.every(scanStmt);
+    }
+  }
 
   function prove(f: IrFunction) {
     const stable = new Map<string, string>();
@@ -61,6 +140,13 @@ export function proveOptionalPlainReferenceReads(mod: IrModule): ReadonlySet<IrE
       const declarations = new Map(f.locals.map((l) => [l.id, l]));
       for (const root of f.body) {
         const init = unwrapStraightStatement(root);
+        if (f === initializer && init.kind === "assign" && globalWrites.get(init.localId) === 1) {
+          const global = mod.globals?.find((g) => g.id === init.localId);
+          if (global?.type.kind === "union" && typeEquals(global.type, init.value.type)) {
+            stable.set(global.id, global.type.unionId);
+            locals.set(global.id, init);
+          }
+        }
         if (init.kind !== "varDecl" || init.init?.type.kind !== "union") continue;
         const decl = declarations.get(init.localId);
         if (
@@ -81,8 +167,12 @@ export function proveOptionalPlainReferenceReads(mod: IrModule): ReadonlySet<IrE
         e.captures?.forEach((id) => stable.delete(id));
       return everyExprChild(e, checkWrites, scanWrites);
     };
+    const seenInitializer = new Set<string>();
     const scanWrites = (s: IrStmt): boolean => {
-      if ("localId" in s && locals.get(s.localId) !== s) stable.delete(s.localId);
+      if ("localId" in s) {
+        if (locals.get(s.localId) !== s || seenInitializer.has(s.localId)) stable.delete(s.localId);
+        else seenInitializer.add(s.localId);
+      }
       if (s.kind === "tryCatch" && s.catchLocalId !== null) stable.delete(s.catchLocalId);
       return everyStmtChild(s, checkWrites, scanWrites);
     };
@@ -90,6 +180,7 @@ export function proveOptionalPlainReferenceReads(mod: IrModule): ReadonlySet<IrE
     function guard(e: IrExpr) {
       if (
         e.kind !== "unionIsTag" ||
+        e.type.kind !== "bool" ||
         e.value.kind !== "varRef" ||
         e.value.type.kind !== "union" ||
         e.value.type.unionId !== e.unionId ||
@@ -109,6 +200,29 @@ export function proveOptionalPlainReferenceReads(mod: IrModule): ReadonlySet<IrE
       return last?.kind === "return" || last?.kind === "throw" || last?.kind === "rethrow";
     }
     function e(x: IrExpr, present: ReadonlySet<string>): boolean {
+      if (x.kind === "ternary") {
+        const g = guard(x.cond);
+        if (g && present.has(g.id)) {
+          const live = g.onTrue ? x.then : x.else_;
+          if (
+            live.kind === "unionNarrow" &&
+            live.value.kind === "varRef" &&
+            live.value.localId === g.id &&
+            live.value.type.kind === "union" &&
+            live.value.type.unionId === live.unionId &&
+            stable.get(g.id) === live.unionId &&
+            unions.get(live.unionId)?.tag === live.tag &&
+            typeEquals(live.type, x.type) &&
+            typeEquals(live.type, unions.get(live.unionId)!.reference)
+          ) {
+            selected.set(x, live);
+            e(live, present);
+            e(g.onTrue ? x.else_ : x.then, new Set());
+            return true;
+          }
+        }
+        unselected.add(x);
+      }
       if (x.kind === "unionNarrow") {
         const u = unions.get(x.unionId);
         if (u !== undefined && x.tag === u.tag) {
@@ -174,7 +288,7 @@ export function proveOptionalPlainReferenceReads(mod: IrModule): ReadonlySet<IrE
         if (outer) {
           const init = unwrapStraightStatement(x);
           if (
-            init.kind === "varDecl" &&
+            (init.kind === "varDecl" || init.kind === "assign") &&
             locals.get(init.localId) === init &&
             stable.has(init.localId)
           )
@@ -190,5 +304,6 @@ export function proveOptionalPlainReferenceReads(mod: IrModule): ReadonlySet<IrE
   for (const f of mod.functions) prove(f);
   // A shared IR read must be guarded at every occurrence.
   for (const e of denied) accepted.delete(e);
-  return accepted;
+  for (const x of unselected) selected.delete(x);
+  return { reads: accepted, selected };
 }
