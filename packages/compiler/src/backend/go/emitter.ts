@@ -1,4 +1,11 @@
-import type { IrExpr, IrModule, IrStmt, IrType, SrcLoc } from "../../ir/ir.js";
+import {
+  type IrExpr,
+  type IrModule,
+  type IrStmt,
+  type IrType,
+  type SrcLoc,
+  typeEquals,
+} from "../../ir/ir.js";
 import {
   everyExprChild,
   everyStmtChild,
@@ -1690,6 +1697,17 @@ export function emitGoModule(mod: IrModule): string {
           );
         }
         case "arrIntrinsic": {
+          if (e.method === "reverse") {
+            if (
+              e.args.length !== 0 ||
+              e.receiver.type.kind !== "array" ||
+              e.type.kind !== "array" ||
+              !["f64", "bool", "string"].includes(e.receiver.type.elem.kind) ||
+              !typeEquals(e.receiver.type, e.type)
+            )
+              return fail("Array.reverse outside the native scalar array lane", e.loc);
+            return `(${expr(e.receiver)}).Reverse()`;
+          }
           if (e.method === "join") {
             const join = boundedScalarJoin(e);
             if (join === undefined)
@@ -2452,7 +2470,7 @@ export function emitGoModule(mod: IrModule): string {
               e.kind === "call" ||
               e.kind === "callValue" ||
               e.kind === "newPromise" ||
-              (e.kind === "arrIntrinsic" && e.method === "push") ||
+              (e.kind === "arrIntrinsic" && (e.method === "push" || e.method === "reverse")) ||
               e.kind === "assignExpr" ||
               (e.kind === "libCall" &&
                 (e.fn === "timers.queueMicrotask" ||

@@ -777,3 +777,43 @@ test("a forEach read loses its proof when the immediate presence guard is remove
   check.cond = { kind: "boolLit", value: true, type: { kind: "bool" }, loc: check.loc };
   expect(() => emitGoModule(mod)).toThrow(/array read without a state-1 or dense cursor proof/);
 });
+
+test("typed scalar reverse mutates aliases and mirrors holes rather than inserting undefined", () => {
+  const input = put(
+    "native-array-reverse.ts",
+    `
+const a: (number | undefined)[] = [10, , undefined, , 50, 60];
+const alias = a;
+function recv(): (number | undefined)[] { console.log("recv", a.length); return a; }
+const first = recv().reverse();
+console.log("lengths", first.length, a.length, alias.length);
+console.log("first flags", 0 in a, 1 in a, 2 in a, 3 in a, 4 in a, 5 in a);
+console.log("present", first.indexOf(60), alias.indexOf(50), alias.indexOf(undefined), alias.indexOf(10));
+alias.reverse();
+console.log("second flags", 0 in a, 1 in a, 2 in a, 3 in a, 4 in a, 5 in a);
+console.log("present", first.indexOf(60), alias.indexOf(50), alias.indexOf(undefined), alias.indexOf(10));
+const x: string[] = [];
+const r = x.reverse();
+console.log("empty", x.length, r.length);
+`,
+  );
+  const output = join(dir, "native-array-reverse.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain(".Reverse()");
+  expect(runGo(output, input, "native-array-reverse")).toBe(
+    "recv 6\nlengths 6 6 6\nfirst flags true true false true false true\npresent 0 1 3 5\nsecond flags true false true false true true\npresent 5 4 2 0\nempty 0 0\n",
+  );
+});
+
+test("reverse of an unsupported record array leaves the existing output alone", () => {
+  const input = put(
+    "record-array-reverse.ts",
+    "const values = [{ item: 1 }, { item: 2 }]; values.reverse(); console.log(values.length);",
+  );
+  const output = put("record-array-reverse.go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*Array.reverse outside the native scalar array lane/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

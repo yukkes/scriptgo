@@ -17,8 +17,11 @@ proved fresh/closed dense array (not general sparse or dynamic iterables),
 number/string Map and
 Set keys, live collection cursors, dense scalar Set seeds from an adjacent
 fresh literal or a known fresh literal return, and bounded statement
-Array.push without intervening mutation or reentry. Arbitrary seed
-iterables and potentially overflowing Array.push are not admitted. The
+Array.push without intervening mutation or reentry. Native scalar
+Array.reverse keeps the same array, mutating all aliases and mirroring
+holes without replacing them with present undefined. Sparse reversal
+visits stored slots, not the logical length. Arbitrary seed iterables
+and potentially overflowing Array.push are not admitted. The
 tested subset also includes closures over scalar
 cells, caught scalar exceptions, plain Errors with
 name, message and identity, UTF-16 text indexing, ranges, forward and
