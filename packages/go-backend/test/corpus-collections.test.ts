@@ -487,3 +487,33 @@ for (const item of items) show(item);
   expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(source, "utf8")).toBe("unchanged\n");
 });
+
+test("upstream array indexOf and includes distinguish NaN and reference identity", () => {
+  const entry = join(root, "tests", "corpus", "511-array-indexof-includes.ts");
+  const output = join(dir, "511-array-indexof-includes.go");
+  const result = cli("build", entry, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, entry, "511-array-indexof-includes")).toBe(
+    "-1 true\n2 false\n0 0 true\n0 -1 true false\n0 0 false\n1 false\n0 -1 true\n-1 false\nbeta at 1\n",
+  );
+});
+
+test("sparse typed array search preserves the first canonical match and receiver order", () => {
+  const entry = put(
+    "array-search-order.ts",
+    `
+const a: number[] = [1];
+a[5] = 5;
+a[3] = 5;
+const b: number[] = [5];
+let current = a;
+function change(): number { current = b; return 5; }
+console.log(current.indexOf(change()));
+console.log(current.indexOf(5), a.includes(0), a.includes(5));
+`,
+  );
+  const output = join(dir, "array-search-order.go");
+  const result = cli("build", entry, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, entry, "array-search-order")).toBe("3\n0 false true\n");
+});

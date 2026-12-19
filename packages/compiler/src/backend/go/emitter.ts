@@ -889,10 +889,23 @@ export function emitGoModule(mod: IrModule): string {
             ([receiver, ...args]) => `${receiver}.${method}(${args.join(", ")})`,
           );
         }
-        case "arrIntrinsic":
-          if (e.method !== "length" || e.args.length > 0)
-            return fail(`array method ${e.method}`, e.loc);
-          return `(${expr(e.receiver)}).Length()`;
+        case "arrIntrinsic": {
+          if (e.method === "length" && e.args.length === 0) return `(${expr(e.receiver)}).Length()`;
+          const needle = e.args[0];
+          if (
+            (e.method === "indexOf" || e.method === "includes") &&
+            e.args.length === 1 &&
+            needle !== undefined &&
+            e.receiver.type.kind === "array" &&
+            ["f64", "bool", "string", "record", "array"].includes(e.receiver.type.elem.kind) &&
+            goType(e.receiver.type.elem, e.loc) === goType(needle.type, needle.loc) &&
+            e.type.kind === (e.method === "indexOf" ? "f64" : "bool")
+          ) {
+            const helper = e.method === "indexOf" ? "ArrayIndexOf" : "ArrayIncludes";
+            return ordered([e.receiver, needle], e.type, e.loc, (args) => core(helper, ...args));
+          }
+          return fail(`array method ${e.method}`, e.loc);
+        }
         case "arrayHas":
           if (!ordinaryIndex(e.index))
             return fail("an array presence query at a nonliteral canonical index", e.loc);

@@ -33,13 +33,17 @@ exponentiation uses ECMAScript special values and Go’s finite approximation;
 arbitrary finite powers need not be bit-identical to Node. Primitive
 multi-argument console.log joins operands only when the first operand is
 not a format string or is proven percent-free; runtime substitution is
-still unsupported.
+still unsupported. Typed one-argument array indexOf/includes handle
+number, boolean, text, and supported reference needles; their equality
+distinguishes the two methods' treatment of NaN. The undefined-needle and
+explicit-start overloads are not in this lane.
 
 A small regression lane includes the unmodified upstream `101-arithmetic.ts`,
 `300-if-else.ts`, `301-while.ts`, `303-break-continue.ts`, `305-truthiness.ts`,
 `2937-bitwise-hot-loop.ts`,
 `2973-integer-bitwise-arithmetic.ts`, `5321-integer-closed-arithmetic-loops.ts`,
-`402-string-functions.ts`, `403-void-and-params.ts` and `404-rc-stress.ts`
+`402-string-functions.ts`, `403-void-and-params.ts`, `404-rc-stress.ts`
+and `511-array-indexof-includes.ts`
 programs. They compare Go output
 with Node locally and in the develop workflow. This selection is not the
 full upstream dual-run corpus.
