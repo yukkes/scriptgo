@@ -1051,15 +1051,35 @@ export function emitGoModule(mod: IrModule): string {
             break;
           case "exprStmt": {
             const e = s.expr;
-            if (
-              e.kind === "intrinsic" &&
-              e.name === "console.log" &&
-              e.args.length === 1 &&
-              (e.args[0]?.type.kind === "f64" || e.args[0]?.type.kind === "string")
-            ) {
+            if (e.kind === "intrinsic" && e.name === "console.log") {
+              const first = e.args[0];
+              if (
+                (first?.kind === "libCall" && first.fn.startsWith("insp.")) ||
+                (e.args.length > 1 &&
+                  first?.type.kind === "string" &&
+                  (first.kind !== "strLit" || first.value.includes("%")))
+              )
+                fail("a multi-argument console.log with a potential format string", first.loc);
               needsConsole = true;
-              const fn = e.args[0].type.kind === "f64" ? "ConsoleNumber" : "ConsoleText";
-              const call = core(fn, "os.Stdout", valueAt(e.args[0], add));
+              let call: string;
+              if (e.args.length === 1 && first?.type.kind === "f64") {
+                call = core("ConsoleNumber", "os.Stdout", valueAt(first, add));
+              } else if (e.args.length === 1 && first?.type.kind === "string") {
+                call = core("ConsoleText", "os.Stdout", valueAt(first, add));
+              } else {
+                const args = e.args.map((arg) => {
+                  if (!["f64", "bool", "string"].includes(arg.type.kind))
+                    return fail(`console.log argument of type ${arg.type.kind}`, arg.loc);
+                  // Materialize each operand before compiling the next one:
+                  // valueAt may emit a throwing call, or mutate a prior local.
+                  const name = `sgLogArg${sequence++}`;
+                  add(`${name} := ${valueAt(arg, add)}`);
+                  if (arg.type.kind === "f64") return core("InspectNumber", name);
+                  if (arg.type.kind === "string") return `${name}.UTF8()`;
+                  return core("InspectBoolean", name);
+                });
+                call = core("ConsoleFields", "os.Stdout", ...args);
+              }
               add(`if err := ${call}; err != nil { os.Exit(1) }`);
             } else if (
               e.kind === "call" ||

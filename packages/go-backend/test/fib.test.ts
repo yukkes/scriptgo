@@ -174,6 +174,38 @@ console.log(mark(2) ** mark(3));
   );
 });
 
+test("plain console arguments use Node spacing, primitive inspection and left-to-right evaluation", () => {
+  const entry = put(
+    "console-fields.ts",
+    `
+let state = 0;
+function first(): number { state = state * 10 + 1; return -0; }
+function second(): string { state = state * 10 + 2; return "😀"; }
+function stop(): number { state = state * 10 + 3; throw 4; }
+console.log();
+console.log(false);
+console.log("tag", first(), second(), true);
+console.log(0 / 0, 1 / 0, "", "tail");
+try { console.log("discard", stop(), first()); } catch { console.log("caught", state); }
+`,
+  );
+  const source = join(dir, "console-fields.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "console-fields")).toBe(
+    "\nfalse\ntag -0 😀 true\nNaN Infinity  tail\ncaught 123\n",
+  );
+});
+
+test("console formatting directives are not silently printed as uninterpreted arguments", () => {
+  const entry = put("console-format.ts", 'console.log("%s", 1);');
+  const source = put("console-format.go", "unchanged\n");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*potential format string/);
+  expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});
+
 test("scalar loops and switches preserve updates, continue and lazy case evaluation", () => {
   const entry = put(
     "flow.ts",
@@ -498,6 +530,10 @@ console.log(equal(null, undefined));
 });
 
 test.each([
+  [
+    "101-arithmetic",
+    "14\n20\n2.5\nInfinity\n-Infinity\nNaN\n1\n-1\n1.5\n1024\n1.4142135623730951\n0.25\n3\n",
+  ],
   ["300-if-else", "big\nexactly ten\npositive\na or b\nboth\n"],
   ["301-while", "4950\n[0][1][2][3]\n"],
   ["2937-bitwise-hot-loop", ""],

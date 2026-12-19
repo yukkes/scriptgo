@@ -11,11 +11,23 @@ import (
 // ConsoleNumber writes the single-number console.log form. FormatNumber and this
 // operation differ for negative zero: Node's inspection preserves the sign.
 func ConsoleNumber(out io.Writer, n float64) error {
+	_, err := io.WriteString(out, InspectNumber(n)+"\n")
+	return err
+}
+
+func InspectNumber(n float64) string {
 	if n == 0 && math.Signbit(n) {
-		_, err := io.WriteString(out, "-0\n")
-		return err
+		return "-0"
 	}
-	_, err := io.WriteString(out, FormatNumber(n)+"\n")
+	return FormatNumber(n)
+}
+
+func InspectBoolean(b bool) string { return strconv.FormatBool(b) }
+
+// ConsoleFields implements the primitive non-formatting form. The emitter
+// rejects potential format strings rather than treating format tokens as text.
+func ConsoleFields(out io.Writer, fields ...string) error {
+	_, err := io.WriteString(out, strings.Join(fields, " ")+"\n")
 	return err
 }
 
