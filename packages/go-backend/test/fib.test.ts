@@ -188,3 +188,32 @@ cases(5);
     "18\n1\n1\n10\n3\n1\n3\n30\n40\n5\n1\n3\n4\n20\n30\n40\n",
   );
 });
+
+test("scalar records preserve literal effect order, object identity and receiver snapshots", () => {
+  const entry = put(
+    "records.ts",
+    `
+type Pair = { a: number; z: number };
+function mark(n: number): number { console.log(n); return n; }
+function make(n: number): Pair { return { z: mark(n), a: mark(n + 1) }; }
+function bump(p: Pair): number { p.a = p.a + 10; return p.a; }
+function pair(a: number, b: number): number { return a * 100 + b; }
+let p = make(2);
+const alias = p;
+console.log(p.a + bump(alias));
+console.log(pair(p.a, bump(alias)));
+console.log(p.a);
+function replace(): number { p = make(30); return 0; }
+p.a = replace();
+console.log(alias.a);
+console.log(p.a);
+console.log(p.z);
+if (alias === p) console.log(0);
+if (alias !== p) console.log(1);
+`,
+  );
+  const source = join(dir, "records.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "records")).toBe("2\n3\n16\n1323\n23\n30\n31\n0\n31\n30\n1\n");
+});

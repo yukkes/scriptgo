@@ -22,6 +22,33 @@ export function emitGoModule(mod: IrModule): string {
   // The frontend emits built-in shape tables even for scalar programs. Reject
   // unsupported values at their use, not the mere presence of metadata.
 
+  const records = new Map(
+    (mod.records ?? []).map((shape, index) => [shape.id, { shape, name: `sgRecord${index}` }]),
+  );
+  const usedRecords = new Set<string>();
+  function record(shapeId: string, loc: SrcLoc) {
+    const r = records.get(shapeId) ?? fail(`undeclared record ${shapeId}`, loc);
+    const { shape } = r;
+    if (
+      shape.tuple ||
+      shape.indexValue ||
+      shape.freezable ||
+      shape.accessorOrder ||
+      shape.orderVariants ||
+      !shape.fields.length ||
+      shape.fields.some(
+        (field) => field.optional || (field.type.kind !== "f64" && field.type.kind !== "bool"),
+      )
+    )
+      fail(`non-scalar record ${shapeId}`, loc);
+    usedRecords.add(shapeId);
+    return r;
+  }
+  function field(shapeId: string, name: string, loc: SrcLoc): string {
+    const index = record(shapeId, loc).shape.fields.findIndex((f) => f.name === name);
+    return index < 0 ? fail(`unknown record field ${name}`, loc) : `Field${index}`;
+  }
+
   function goType(type: IrType, loc: SrcLoc): string {
     switch (type.kind) {
       case "f64":
@@ -30,6 +57,8 @@ export function emitGoModule(mod: IrModule): string {
         return "bool";
       case "void":
         return "";
+      case "record":
+        return `*${record(type.shapeId, loc).name}`;
       default:
         return fail(`type ${type.kind}`, loc);
     }
@@ -75,6 +104,21 @@ export function emitGoModule(mod: IrModule): string {
     const params = fn.params.map((p) => `${local(p.localId, fn.loc)} ${goType(p.type, fn.loc)}`);
     const paramIds = new Set(fn.params.map((p) => p.localId));
 
+    // Go specifies the order of CALLS in an expression, not of all reads
+    // relative to calls. Save each argument/operand before evaluating the
+    // following one: later JS effects may modify an earlier object's field
+    // or reassign a binding the first expression reads.
+    function ordered(
+      values: readonly IrExpr[],
+      type: IrType,
+      loc: SrcLoc,
+      finish: (names: string[]) => string,
+    ): string {
+      const names = values.map((_, i) => `sgOperand${i}`);
+      const declarations = values.map((value, i) => `${names[i]} := ${expr(value)}`).join("; ");
+      const result = goType(type, loc);
+      return `func()${result ? ` ${result}` : ""} { ${declarations}; ${result ? "return " : ""}${finish(names)} }()`;
+    }
     function expr(e: IrExpr): string {
       goType(e.type, e.loc);
       switch (e.kind) {
@@ -91,25 +135,45 @@ export function emitGoModule(mod: IrModule): string {
           return local(e.localId, e.loc);
         case "call": {
           const name = functions.get(e.callee) ?? fail(`callee ${e.callee}`, e.loc);
-          return `${name}(${e.args.map(expr).join(", ")})`;
+          if (e.args.length < 2) return `${name}(${e.args.map(expr).join(", ")})`;
+          return ordered(e.args, e.type, e.loc, (args) => `${name}(${args.join(", ")})`);
         }
+        case "recordLit": {
+          if (e.type.kind !== "record" || e.nullProto)
+            return fail("non-scalar record literal", e.loc);
+          const shapeId = e.type.shapeId;
+          const r = record(shapeId, e.loc);
+          const stores = e.fields.map((f) => {
+            if (f.overflow) return fail("record overflow fields", e.loc);
+            return `sgValue.${field(shapeId, f.name, e.loc)} = ${expr(f.value)}`;
+          });
+          return `func() *${r.name} { sgValue := &${r.name}{}; ${stores.join("; ")}; return sgValue }()`;
+        }
+        case "recordGet":
+          return `(${expr(e.obj)}).${field(e.shapeId, e.field, e.loc)}`;
         case "bin": {
           const op = e.op === "===" ? "==" : e.op === "!==" ? "!=" : e.op;
+          const binary = (finish: (names: string[]) => string) =>
+            ordered([e.left, e.right], e.type, e.loc, finish);
+          const equality = op === "==" || op === "!=";
+          if (e.left.type.kind === "bool" && e.right.type.kind === "bool" && equality)
+            return binary(([a, b]) => `(${a} ${op} ${b})`);
           if (
-            e.left.type.kind === "bool" &&
-            e.right.type.kind === "bool" &&
-            (op === "==" || op === "!=")
+            e.left.type.kind === "record" &&
+            e.right.type.kind === "record" &&
+            e.left.type.shapeId === e.right.type.shapeId &&
+            equality
           )
-            return `(${expr(e.left)} ${op} ${expr(e.right)})`;
+            return binary(([a, b]) => `(${a} ${op} ${b})`);
           if (e.left.type.kind !== "f64" || e.right.type.kind !== "f64")
             return fail("non-number binary operands", e.loc);
           const helper = bitHelpers.get(op);
           if (e.type.kind === "f64" && helper !== undefined)
-            return core(helper, expr(e.left), expr(e.right));
+            return binary((args) => core(helper, ...args));
           if (e.type.kind === "f64" && ["+", "-", "*", "/"].includes(op))
-            return `float64(${expr(e.left)} ${op} ${expr(e.right)})`;
+            return binary(([a, b]) => `float64(${a} ${op} ${b})`);
           if (e.type.kind === "bool" && ["<", "<=", ">", ">=", "==", "!="].includes(op))
-            return `(${expr(e.left)} ${op} ${expr(e.right)})`;
+            return binary(([a, b]) => `(${a} ${op} ${b})`);
           return fail(`numeric operator ${e.op}`, e.loc);
         }
         case "unary":
@@ -225,6 +289,11 @@ export function emitGoModule(mod: IrModule): string {
             if (s.initializes) fail("TDZ initialization", s.loc);
             add(`${local(s.localId, s.loc)} = ${expr(s.value)}`);
             break;
+          case "recordSet":
+            add(
+              `{ sgReceiver := ${expr(s.obj)}; sgReceiver.${field(s.shapeId, s.field, s.loc)} = ${expr(s.value)} }`,
+            );
+            break;
           case "exprStmt": {
             const e = s.expr;
             if (
@@ -261,6 +330,11 @@ export function emitGoModule(mod: IrModule): string {
     output.push(...stmts(fn.body, "\t"), "}");
   }
 
+  const recordDeclarations = [...usedRecords].map((id) => {
+    const { name, shape } = record(id, entryLoc);
+    const members = shape.fields.map((f, index) => `\tField${index} ${goType(f.type, entryLoc)}`);
+    return [`type ${name} struct {`, ...members, "}"].join("\n");
+  });
   const importPaths = [
     ...(needsConsole ? ['\t"os"'] : []),
     ...(needsCore ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/core"'] : []),
@@ -272,6 +346,7 @@ export function emitGoModule(mod: IrModule): string {
     "package main",
     imports,
     ...(needsNumber ? ["func sgNumber(n float64) float64 { return n }"] : []),
+    ...recordDeclarations,
     ...output,
     `func main() { ${entry}() }`,
     "",
