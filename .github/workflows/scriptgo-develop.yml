@@ -1,0 +1,49 @@
+name: ScriptGo develop
+
+on:
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+jobs:
+  go-backend:
+    name: Go runtime and CLI differential tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GOTOOLCHAIN: local
+      GOWORK: "off"
+      GOPROXY: "off"
+      CGO_ENABLED: "0"
+      SCRIPTC_TEST_WORKERS: "2"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Test pure Go runtime
+        working-directory: packages/go-runtime
+        run: |
+          go version
+          go test -count=1 ./...
+          go vet ./...
+      - name: Prepare the pinned ScriptC front end
+        run: |
+          node --version
+          pnpm --version
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm --filter @scriptc/compiler build
+      - name: Exercise real Go output, Node comparison and CLI options
+        run: |
+          pnpm vitest run packages/go-backend/test/fib.test.ts packages/cli/test/output-options.test.ts packages/cli/test/paths.test.ts
