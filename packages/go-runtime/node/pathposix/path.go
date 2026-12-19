@@ -172,3 +172,49 @@ func Join(parts ...text) text {
 	}
 	return Normalize(text(joined.String()))
 }
+
+// Parse returns root, dir, base, ext and name in the typed frontend's
+// field order. It does not normalize separators or access the filesystem.
+func Parse(s text) [5]text {
+	end := valuesEnd(s)
+	start := lastPart(s, end)
+	root := text("")
+	dir := text("")
+	if IsAbsolute(s) {
+		root = slash
+		dir = slash
+	}
+	if start >= 2 {
+		parent := s[:start-2]
+		if len(parent) != 0 {
+			dir = parent
+		}
+	}
+	base := s[start:end]
+	ext := Extname(base)
+	// Node's parse dot check for a single leading slash differs from its
+	// Extname: "/.." has name "." and extension ".", but "//.." does not.
+	if start == 2 && root != "" && base == dotdot {
+		ext = dot
+	}
+	return [5]text{root, dir, base, ext, base[:len(base)-len(ext)]}
+}
+
+// Format combines already-lowered plain string fields without interpreting
+// separators or reading object properties or the filesystem.
+func Format(root, dir, base, name, ext text) text {
+	if len(dir) == 0 {
+		dir = root
+	}
+	if len(base) == 0 {
+		if len(ext) != 0 && unit(ext, 0) != '.' {
+			base = name + dot + ext
+		} else {
+			base = name + ext
+		}
+	}
+	if len(dir) == 0 || dir == root {
+		return dir + base
+	}
+	return dir + slash + base
+}

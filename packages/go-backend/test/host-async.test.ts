@@ -782,3 +782,82 @@ unrelated(() => console.log("not a Promise resolver"));
   expect(result.stderr).toMatch(/SC3002:.*captured value of type func/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("typed POSIX path.parse preserves UTF-16, layout, and fresh record identity", () => {
+  const entry = put(
+    "posix-parsed-path.ts",
+    `
+import { parse } from "node:path/posix";
+import * as path from "node:path";
+function print(pathname: string): void {
+  const p = parse(pathname);
+  console.log(p.root + "|" + p.dir + "|" + p.base + "|" + p.ext + "|" + p.name);
+}
+for (const s of ["", ".", "..", "...", "/", "//", "/..", "//..", "///..", "/./",
+   ".hidden", "file.", "dir//sub//", "é/😀.tŝt", "/multi//leaf"]) print(s);
+const first = path.posix.parse("orig.ts");
+const second = parse("orig.ts");
+first.base = "changed";
+console.log("identity", first === second, second.base, second.ext);
+const unicode = parse("dir/\\ud801.x");
+console.log("UTF16", unicode.name.charCodeAt(0), unicode.ext.length);
+`,
+  );
+  const output = join(dir, "posix-parsed-path.go");
+  const result = cli("build", entry, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain("pathposix.Parse(path)");
+  expect(runGo(output, entry, "posix-parsed-path")).toBe(
+    "||||\n||.||.\n||..||..\n||...|.|..\n/|/|||\n/|/|||\n/|/|..|.|.\n/|/|..||..\n/|//|..||..\n/|/|.||.\n||.hidden||.hidden\n||file.|.|file\n|dir/|sub||sub\n|é|😀.tŝt|.tŝt|😀\n/|/multi/|leaf||leaf\nidentity false orig.ts .ts\nUTF16 55297 2\n",
+  );
+});
+
+test("typed POSIX path.parse does not accidentally select the win32 decoder", () => {
+  const entry = put(
+    "unsupported-win32-parse.ts",
+    'import { win32 } from "node:path"; console.log(win32.parse("C:/x.y").ext);',
+  );
+  const output = put("unsupported-win32-parse.go", "unchanged\n");
+  const result = cli("build", entry, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002:.*path.win32Parse/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
+
+test("typed POSIX path.format round-trips ParsedPath and uses plain string defaults", () => {
+  const entry = put(
+    "posix-format-path.ts",
+    `
+import { format, parse } from "node:path/posix";
+type Fields = {root: string; dir: string; base: string; name: string; ext: string};
+function fields(root: string, dir: string, base: string, name: string, ext: string): Fields {
+  return {root, dir, base, name, ext};
+}
+console.log(format(parse("/home//x.y")));
+console.log(format(parse("/..")));
+console.log(format(fields("/", "", "", "n", "txt")));
+console.log(format(fields("/ignored", "kept/", "b", "ignored", "zip")));
+console.log(format(fields("", "", "", "n", ".txt")));
+console.log(format(fields("", "", "", "", "txt")));
+console.log("units", format(fields("", "", "", "\\ud801", "x")).charCodeAt(0));
+`,
+  );
+  const output = join(dir, "posix-format-path.go");
+  const result = cli("build", entry, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, entry, "posix-format-path")).toBe(
+    "/home//x.y\n/..\n/n.txt\nkept//b\nn.txt\n.txt\nunits 55297\n",
+  );
+});
+
+test("typed POSIX path.format refuses an unrepresented optional shell", () => {
+  const input = put(
+    "posix-format-optional.ts",
+    'import { format } from "node:path/posix"; console.log(format({ root: "/", name: "n", ext: "txt" }));',
+  );
+  const output = put("posix-format-optional.go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002:.*non-scalar record/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

@@ -20,6 +20,7 @@ import {
 } from "./handled-rejection.js";
 import { linearAsyncSegments } from "./linear-async.js";
 import { boundedScalarJoin } from "./literal-array-join.js";
+import { posixParsedPath } from "./posix-parsed-path.js";
 import { nativeExecutor, resolverCaptureProof } from "./promise-executor.js";
 import { isPromiseArrayPayload, isPromiseScalar, pureThenAdapter } from "./promise-then.js";
 import { proveDenseSetSeeds } from "./set-array-seed.js";
@@ -468,6 +469,7 @@ export function emitGoModule(mod: IrModule): string {
     ["path.extname", { family: "pathposix", helper: "Extname", arity: 1, result: "string" }],
     ["path.isAbsolute", { family: "pathposix", helper: "IsAbsolute", arity: 1, result: "bool" }],
     ["path.normalize", { family: "pathposix", helper: "Normalize", arity: 1, result: "string" }],
+    ["path.format", { family: "pathposix", helper: "Format", arity: 5, result: "string" }],
     ["path.win32Basename", { family: "pathwin32", helper: "Basename", arity: 2, result: "string" }],
     ["path.win32Dirname", { family: "pathwin32", helper: "Dirname", arity: 1, result: "string" }],
     ["path.win32Extname", { family: "pathwin32", helper: "Extname", arity: 1, result: "string" }],
@@ -516,6 +518,24 @@ export function emitGoModule(mod: IrModule): string {
     output.push(`var ${globals.get(g.id)} ${goType(g.type, entryLoc)}`);
   }
   for (const fn of mod.functions) {
+    const parsedPath = posixParsedPath(fn);
+    if (parsedPath !== undefined) {
+      const r = record(parsedPath.shapeId, fn.loc);
+      if (
+        r.shape.fields.length !== parsedPath.fields.length ||
+        r.shape.fields.some((member) => member.type.kind !== "string")
+      )
+        fail("a ParsedPath output outside the pinned scalar record", fn.loc);
+      needsPosixPath = true;
+      needsCore = true;
+      const values = parsedPath.fields.map(
+        ({ name, index }) => `${field(parsedPath.shapeId, name, fn.loc)}: parts[${index}]`,
+      );
+      output.push(
+        `func ${functions.get(fn.name)}(path core.Text) *${r.name} { parts := pathposix.Parse(path); return &${r.name}{${values.join(", ")}} }`,
+      );
+      continue;
+    }
     // Verified padding helpers are exclusively inlined at supported
     // calls below. Other invocations or uses must refuse, not escape.
     if (typedPadding.has(fn.name)) continue;
