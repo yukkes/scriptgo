@@ -14,6 +14,7 @@ import {
 } from "../../ir/traverse.js";
 import { completesNormally, computeMayThrow } from "../may-throw.js";
 import { numericConsoleProof } from "./numeric-console-proof.js";
+import { proveBoundedArrayFrom } from "./bounded-array-from.js";
 import { proveBoundedArrayPush } from "./array-bounded-push.js";
 import { proveMonotoneArrayGrowth } from "./monotone-array-growth.js";
 import { proveDenseForEach } from "./array-foreach-proof.js";
@@ -248,10 +249,15 @@ export function emitGoModule(mod: IrModule): string {
   );
   const boundedLiveJoins = boundedLiveTextJoin(mod);
   let closedMaps: ReturnType<typeof proveClosedScalarMaps> | undefined;
+  let fromBounds: ReturnType<typeof proveBoundedArrayFrom> | undefined;
   function freshJoin(e: IrExpr) {
     if (e.kind !== "arrIntrinsic" || e.method !== "join" || e.receiver.kind !== "call") return;
     const bounds = (closedMaps ??= proveClosedScalarMaps(mod));
-    return boundedFreshJoin(e, bounds.resultLimits, bounds.resultTextLimits);
+    const builtin = (fromBounds ??= proveBoundedArrayFrom(mod));
+    return (
+      boundedFreshJoin(e, bounds.resultLimits, bounds.resultTextLimits) ??
+      boundedFreshJoin(e, builtin.counts, builtin.text)
+    );
   }
   const guardedRetags = guardedUnionRetags(mod);
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
@@ -1963,9 +1969,15 @@ export function emitGoModule(mod: IrModule): string {
                   (closedMaps ??= proveClosedScalarMaps(mod)).resultLimits.get(candidate),
               )).has(e) &&
               !(monotoneGrowth ??= proveMonotoneArrayGrowth(mod)).pushes.has(e) &&
-              !(closedMaps ??= proveClosedScalarMaps(mod)).growthPushes.has(e)
+              !(closedMaps ??= proveClosedScalarMaps(mod)).growthPushes.has(e) &&
+              !(fromBounds ??= proveBoundedArrayFrom(mod)).pushes.has(e)
             )
-              return fail("Array.push without a bounded fresh scalar receiver", e.loc);
+              return fail(
+                fn.name.startsWith("%arr.fromLen.")
+                  ? "Array.from without a bounded finite length and typed scalar mapper"
+                  : "Array.push without a bounded fresh scalar receiver",
+                e.loc,
+              );
             return ordered(
               [e.receiver, ...e.args],
               e.type,

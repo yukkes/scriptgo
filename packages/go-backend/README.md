@@ -51,7 +51,12 @@ effects, aliasing, and unproved undefined elements are outside this
 lane. Fresh mapped or filtered numeric and text arrays can join with a
 literal separator when the callback's output and total UTF-16 length
 are bounded. Number joins use JavaScript Number-to-String, so negative
-zero joins as "0"; console inspection still prints "-0".
+zero joins as "0"; console inspection still prints "-0". Typed
+`Array.from({ length }, mapper)` keeps the original callback effects,
+undefined argument and index when the finite length has a proven upper
+bound of 256 after flooring and clamping at zero. A fresh numeric or
+bounded text result can join with a literal separator. Unknown lengths
+and mapper-less dynamic Array.from are outside this lane.
 A closed mapped text result can also use the plain console path
 when all callback outputs are proven percent-free. The pinned
 optional number and Boolean formatters also use the plain path without
