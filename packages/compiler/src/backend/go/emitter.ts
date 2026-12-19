@@ -453,8 +453,20 @@ export function emitGoModule(mod: IrModule): string {
           return String(e.value);
         case "strLit":
           return literalText(e.value);
-        case "strConcat":
-          return ordered([e.left, e.right], e.type, e.loc, ([a, b]) => `(${a} + ${b})`);
+        case "strConcat": {
+          const pending: IrExpr[] = [e.right, e.left];
+          const operands: IrExpr[] = [];
+          while (pending.length !== 0) {
+            const part = pending.pop()!;
+            if (part.type.kind !== "string") fail("non-string concatenation operand", part.loc);
+            if (part.kind === "strConcat") pending.push(part.right, part.left);
+            else operands.push(part);
+          }
+          // Coercions are explicit IR leaves. Snapshot each leaf in JS order,
+          // then copy the immutable UTF-16 operands once instead of building
+          // a heap string for every intermediate binary concatenation.
+          return ordered(operands, e.type, e.loc, (names) => `(${names.join(" + ")})`);
+        }
         case "strEq":
           return ordered(
             [e.left, e.right],

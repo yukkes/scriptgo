@@ -24,7 +24,8 @@ func TestTextUsesUTF16CodeUnits(t *testing.T) {
 	if err := ConsoleText(&b, hi); err != nil || b.String() != "�\n" {
 		t.Fatalf("ConsoleText got %q, %v", b.String(), err)
 	}
-	if NumberText(math.Copysign(0, -1)).UTF8() != "0" || BooleanText(false).UTF8() != "false" {
+	if NumberText(math.Copysign(0, -1)).UTF8() != "0" || BooleanText(false).UTF8() != "false" ||
+		BooleanText(true).UTF8() != "true" {
 		t.Fatal("scalar conversion mismatch")
 	}
 }

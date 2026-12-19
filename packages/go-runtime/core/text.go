@@ -3,7 +3,6 @@ package core
 import (
 	"io"
 	"math"
-	"strconv"
 	"strings"
 	"unicode/utf16"
 )
@@ -79,4 +78,9 @@ func asciiText(ascii string) Text {
 }
 
 func NumberText(n float64) Text { return asciiText(FormatNumber(n)) }
-func BooleanText(b bool) Text   { return asciiText(strconv.FormatBool(b)) }
+func BooleanText(b bool) Text {
+	if b {
+		return "\x00t\x00r\x00u\x00e"
+	}
+	return "\x00f\x00a\x00l\x00s\x00e"
+}

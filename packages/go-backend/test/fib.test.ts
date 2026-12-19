@@ -620,3 +620,33 @@ console.log(equal(null, undefined));
   expect(result.stderr).toMatch(/SC3002.*dynamic-tier function/);
   expect(readFileSync(source, "utf8")).toBe("unchanged\n");
 });
+
+test("flat UTF-16 concatenation still captures reads and conversions in JS order", () => {
+  const entry = put(
+    "concat-order.ts",
+    `
+let current = "old";
+function step(label: string): string {
+  console.log(label);
+  current = label;
+  return label;
+}
+console.log(current + (step("first") + current) + step("second") + current);
+let high = "\\uD83D";
+let low = "\\uDE00";
+function isolated(s: string, a: string, b: string): string { return s + (a + b); }
+console.log(isolated(high, "", low));
+function mark(n: number): number { console.log(n); return n; }
+function flag(): boolean { console.log("flag"); return false; }
+console.log(` +
+      "`<${mark(12)}:${flag()}>`" +
+      `);
+`,
+  );
+  const source = join(dir, "concat-order.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "concat-order")).toBe(
+    "first\nsecond\noldfirstfirstsecondsecond\n😀\n12\nflag\n<12:false>\n",
+  );
+});
