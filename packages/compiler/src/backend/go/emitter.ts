@@ -168,6 +168,11 @@ export function emitGoModule(mod: IrModule): string {
     return index < 0 ? fail(`unknown record field ${name}`, loc) : `Field${index}`;
   }
 
+  function collectionKeyKind(type: IrType, loc: SrcLoc): "Number" | "Text" {
+    if (type.kind === "f64") return "Number";
+    if (type.kind === "string") return "Text";
+    return fail(`collection key outside number and string (${type.kind})`, loc);
+  }
   function goType(type: IrType, loc: SrcLoc): string {
     switch (type.kind) {
       case "f64":
@@ -207,19 +212,22 @@ export function emitGoModule(mod: IrModule): string {
         return `func(${type.params.map((p) => goType(p, loc)).join(", ")})${result ? ` ${result}` : ""}`;
       }
       case "array":
-        if (type.elem.kind !== "f64" && type.elem.kind !== "bool")
+        if (!["f64", "bool", "string"].includes(type.elem.kind))
           return fail(`non-scalar array of ${type.elem.kind}`, loc);
         needsCore = true;
         return `*core.Array[${goType(type.elem, loc)}]`;
-      case "map":
-        if (type.key.kind !== "f64" || (type.value.kind !== "f64" && type.value.kind !== "bool"))
-          return fail("a Map outside numeric keys and numeric/boolean values", loc);
+      case "map": {
+        const kind = collectionKeyKind(type.key, loc);
+        if (!["f64", "bool", "string"].includes(type.value.kind))
+          return fail("a Map outside scalar values", loc);
         needsCore = true;
-        return `*core.NumberMap[${goType(type.value, loc)}]`;
-      case "set":
-        if (type.elem.kind !== "f64") return fail("a Set outside numeric elements", loc);
+        return `*core.${kind}Map[${goType(type.value, loc)}]`;
+      }
+      case "set": {
+        const kind = collectionKeyKind(type.elem, loc);
         needsCore = true;
-        return "*core.NumberSet";
+        return `*core.${kind}Set`;
+      }
       default:
         return fail(`type ${type.kind}`, loc);
     }
@@ -716,7 +724,8 @@ export function emitGoModule(mod: IrModule): string {
         case "mapNew": {
           if (e.type.kind !== "map") return fail("non-Map construction", e.loc);
           const type = goType(e.type, e.loc);
-          const create = `core.NewNumberMap[${goType(e.type.value, e.loc)}]()`;
+          const kind = collectionKeyKind(e.type.key, e.loc);
+          const create = `core.New${kind}Map[${goType(e.type.value, e.loc)}]()`;
           if (!e.seed?.length) return create;
           const sets = e.seed.map(
             ({ key, value }, i) =>
@@ -724,9 +733,24 @@ export function emitGoModule(mod: IrModule): string {
           );
           return `func() ${type} { sgMap := ${create}; ${sets.join("; ")}; return sgMap }()`;
         }
-        case "setNew":
-          if (e.seed !== undefined) return fail("Set construction from a seed iterable", e.loc);
-          return core("NewNumberSet");
+        case "setNew": {
+          if (e.type.kind !== "set") return fail("non-Set construction", e.loc);
+          const type = goType(e.type, e.loc);
+          const keyKind = e.type.elem.kind;
+          const create = core(`New${collectionKeyKind(e.type.elem, e.loc)}Set`);
+          if (e.seed === undefined) return create;
+          if (
+            e.seed.kind !== "arrayLit" ||
+            e.seed.spreads?.length ||
+            e.seed.elems.some((item) => item.type.kind !== keyKind)
+          )
+            return fail("Set construction outside a dense scalar literal seed", e.loc);
+          if (e.seed.elems.length === 0) return create;
+          return ordered(e.seed.elems, e.type, e.loc, (keys) => {
+            const add = keys.map((k) => `sgSet.Add(${k})`).join("; ");
+            return `func() ${type} { sgSet := ${create}; ${add}; return sgSet }()`;
+          });
+        }
         case "mapIntrinsic":
         case "setIntrinsic": {
           const method = new Map([

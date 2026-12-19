@@ -880,6 +880,40 @@ for (const key of s.values()) {
   expect(runGo(source, entry, "numeric-map-iter")).toBe("1\n3\n4\n2\n10\n30\n0\n3\n");
 });
 
+test("typed UTF-16 Map, Set and arrays preserve keys, aliases and live order", () => {
+  const entry = put(
+    "text-collections.ts",
+    `
+function check(): void {
+  const map = new Map<string, string>([["é", "a"], ["\\uD800", "high"]]);
+  const alias = map;
+  alias.set("\\uDC00", "low");
+  alias.set("\\uD800", "updated");
+  const hit = map.get("\\uD800");
+  if (hit !== undefined) console.log("hit", hit);
+  console.log("missing", map.get("absent") === undefined);
+  for (const k of map.keys()) {
+    if (k === "é") { map.delete("\\uDC00"); map.set("\\uDC00", "tail"); }
+    console.log("key", k === "\\uD800", k === "\\uDC00");
+  }
+  function seed(label: string, value: string): string { console.log("seed", label); return value; }
+  const set = new Set<string>([seed("first", "a"), seed("duplicate", "a"), seed("last", "\\uD800")]);
+  set.add("\\uDC00");
+  for (const k of set) console.log("set", k === "\\uD800", k === "\\uDC00");
+  const words = ["A", "😀", "Z"];
+  for (const word of words) console.log("word", word);
+}
+check();
+`,
+  );
+  const source = join(dir, "text-collections.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "text-collections")).toBe(
+    "hit updated\nmissing true\nkey false false\nkey true false\nkey false true\nseed first\nseed duplicate\nseed last\nset false false\nset true false\nset false true\nword A\nword 😀\nword Z\n",
+  );
+});
+
 test("finally runs across loop jumps and may replace either break or continue", () => {
   const entry = put(
     "finally-loop.ts",
