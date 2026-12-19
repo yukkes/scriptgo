@@ -32,7 +32,7 @@ UTF-16 spelling, without filesystem access. Typed path.format consumes a
 record with all five plain string fields, including parsed records. Dynamic
 property cases and general optional object fields are not included.
 The unsupported surface includes the upstream dynamic tier, general
-`any`/`unknown` object semantics, class inheritance and prototype mutation, regular expressions,
+`any`/`unknown` object semantics, class inheritance and prototype mutation, general regular expressions,
 general async control flow and most Node host APIs. Nonthrowing queueMicrotask
 callbacks, typed scalar or void Promise fulfillment (including ignored
 values and the observable undefined payload), and straight-line async
@@ -141,6 +141,11 @@ Typed string replace supports the first literal string match and the
 ECMAScript replacement tokens when a small UTF-16 result bound is proven.
 Regex and callback replacements, replaceAll, and unbounded results
 are not admitted. Surrogate matches follow Node's code-unit behavior.
+A direct unflagged RegExp literal with a single text sequence, optional
+absolute start/end anchors, and supported escapes may call .test on typed
+text. It lowers to UTF-16 text operations without linking a regex engine.
+Pattern objects stored in variables, flags, captures, and character
+classes remain unsupported.
 Primitive JSON.stringify covers numbers, booleans, null, and text whose
 UTF-16 expansion can be statically bounded. It preserves well-formed JSON
 escaping of lone surrogate units without HTML escaping. Unbounded text,

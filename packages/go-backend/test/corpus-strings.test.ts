@@ -540,3 +540,45 @@ test.each([
   expect(result.stderr).toMatch(/SC3002.*bounded literal-string lane/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("direct unflagged literal RegExp.test uses exact text tests, not a regex engine", () => {
+  const input = put(
+    "literal-regex.ts",
+    `
+function text(word: string): string {
+  console.log("text", word);
+  return word;
+}
+console.log("contains", /cat/.test(text("concatenate")), /cat/.test("CAT"), /abc/.test("ab"));
+console.log("suffix", /cat$/.test("copycat"), /cat$/.test("cat\\n"));
+console.log("start", /^cat/.test("catfish"), /^cat/.test("bobcat"));
+console.log("exact", /^cat$/.test("cat"), /^cat$/.test("catfish"));
+console.log("segments", /a-b/.test("ba-bb"), /a\\/b/.test("xa/by"), /\\u00e9/.test("xéy"));
+`,
+  );
+  const output = join(dir, "literal-regex.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const go = readFileSync(output, "utf8");
+  expect(go).toContain(".Includes(");
+  expect(go).toContain(".StartsWith(");
+  expect(go).toContain(".EndsWith(");
+  expect(go).not.toContain('"regexp"');
+  expect(runGo(output, input, "literal-regex")).toBe(
+    "text concatenate\ncontains true false false\nsuffix true false\nstart true false\nexact true false\nsegments true true true\n",
+  );
+});
+
+test.each([
+  ["flag", 'console.log(/x/i.test("X"));'],
+  ["wildcard", 'console.log(/a.b/.test("acb"));'],
+  ["classes", 'console.log(/[ab]/.test("a"));'],
+  ["capturing", 'console.log(/(a)/.test("a"));'],
+])("regular expressions beyond the literal test leave output intact: %s", (name, ts) => {
+  const input = put("unsupported-regex-" + name + ".ts", ts);
+  const output = put("unsupported-regex-" + name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*unflagged literal pattern/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

@@ -28,6 +28,7 @@ import {
   immediateRejectionReason,
 } from "./handled-rejection.js";
 import { linearAsyncSegments } from "./linear-async.js";
+import { literalRegexTest } from "./literal-regex.js";
 import { boundedScalarJoin } from "./literal-array-join.js";
 import { typedParsedPath } from "./posix-parsed-path.js";
 import { isValidLiteralCodePoint, proveNonliteralCodePoints } from "./proven-code-points.js";
@@ -1269,6 +1270,33 @@ export function emitGoModule(mod: IrModule): string {
             return `eventloop.Resolve(&sgMicrotasks, ${expr(e.args[0])})`;
           }
           return fail(`expression intrinsic ${e.name}`, e.loc);
+        case "regexIntrinsic": {
+          const [subject] = e.args;
+          const receiver = e.receiver;
+          const test =
+            receiver.type.kind === "regex" && receiver.kind === "regexLit"
+              ? literalRegexTest(receiver.pattern, receiver.flags)
+              : undefined;
+          if (
+            e.method !== "test" ||
+            e.args.length !== 1 ||
+            subject?.type.kind !== "string" ||
+            e.type.kind !== "bool" ||
+            test === undefined
+          )
+            return fail("RegExp.test outside an unflagged literal pattern", e.loc);
+          const needle = literalText(test.text);
+          if (test.start && test.end) return `(${expr(subject)} == ${needle})`;
+          if (test.start) return `(${expr(subject)}).StartsWith(${needle}, 0)`;
+          if (test.end)
+            return ordered(
+              [subject],
+              e.type,
+              e.loc,
+              ([value]) => `${value}.EndsWith(${needle}, ${value}.Length())`,
+            );
+          return `(${expr(subject)}).Includes(${needle}, 0)`;
+        }
         case "libCall": {
           if (e.fn === "str.replaceLiteral") {
             const [text, needle, replacement, all] = e.args;
