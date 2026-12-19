@@ -599,6 +599,34 @@ console.log("receiver", original.slice(0, move()), original);
   );
 });
 
+test("captured UTF-16 strings and comma stores retain receiver and activation identity", () => {
+  const entry = put(
+    "text-capture.ts",
+    `
+function make(text: string): () => string {
+  let shared = text;
+  function change(): string {
+    const old = shared.substring(0, (shared = shared + "!", 3));
+    return old + "/" + shared;
+  }
+  return change;
+}
+function check(): void {
+  const a = make("abc");
+  const b = make("xyz");
+  console.log(a());
+  console.log(a());
+  console.log(b());
+}
+check();
+`,
+  );
+  const source = join(dir, "text-capture.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "text-capture")).toBe("abc/abc!\nabc/abc!!\nxyz/xyz!\n");
+});
+
 test("catch snapshots preserve thrown null, undefined, rethrows and scalar values", () => {
   const entry = put(
     "catch-bound.ts",

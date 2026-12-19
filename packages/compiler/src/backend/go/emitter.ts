@@ -296,7 +296,7 @@ export function emitGoModule(mod: IrModule): string {
       boxed.has(id) ? `(*${local(id, loc)})` : local(id, loc);
     function cellType(id: string, loc: SrcLoc) {
       const type = fn.locals.find((l) => l.id === id)?.type ?? fail(`unknown cell ${id}`, loc);
-      if (type.kind !== "f64" && type.kind !== "bool")
+      if (type.kind !== "f64" && type.kind !== "bool" && type.kind !== "string")
         fail(`captured value of type ${type.kind}`, loc);
       return goType(type, loc);
     }
@@ -677,6 +677,21 @@ export function emitGoModule(mod: IrModule): string {
         }
         case "seqExpr": {
           const type = goType(e.type, e.loc);
+          if (
+            ["f64", "bool", "string"].includes(e.type.kind) &&
+            e.result.type.kind === e.type.kind &&
+            e.stmts.every(
+              (s): s is Extract<IrStmt, { kind: "assign" }> =>
+                s.kind === "assign" &&
+                !s.initializes &&
+                ["f64", "bool", "string"].includes(s.value.type.kind),
+            )
+          ) {
+            // Expression operands cannot propagate a throwing completion
+            // from the generated IIFE. expr() continues to reject them.
+            const stores = e.stmts.map((s) => `${slot(s.localId, s.loc)} = ${expr(s.value)}; `);
+            return `func() ${type} { ${stores.join("")}return ${expr(e.result)} }()`;
+          }
           if (!type) return fail("void sequence", e.loc);
           // At this stage only the upstream straight-line array literal
           // builder crosses the expression boundary.
