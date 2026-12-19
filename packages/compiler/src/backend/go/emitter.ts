@@ -13,6 +13,7 @@ import {
   mapStmtChildren,
 } from "../../ir/traverse.js";
 import { completesNormally, computeMayThrow } from "../may-throw.js";
+import { numericConsoleProof } from "./numeric-console-proof.js";
 import { proveBoundedArrayPush } from "./array-bounded-push.js";
 import { proveMonotoneArrayGrowth } from "./monotone-array-growth.js";
 import { proveDenseForEach } from "./array-foreach-proof.js";
@@ -682,6 +683,7 @@ export function emitGoModule(mod: IrModule): string {
   let needsFSHex = false;
   let needsFSBase64 = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
+  let numericConsole: ReturnType<typeof numericConsoleProof> | undefined;
   let closedMaps: ReturnType<typeof proveClosedScalarMaps> | undefined;
   let monotoneGrowth: ReturnType<typeof proveMonotoneArrayGrowth> | undefined;
   let forEachReads: ReadonlySet<IrExpr> | undefined;
@@ -2784,7 +2786,8 @@ export function emitGoModule(mod: IrModule): string {
                 (heldConsole === undefined &&
                   consoleArgs.length > 1 &&
                   first?.type.kind === "string" &&
-                  (first.kind !== "strLit" || first.value.includes("%")))
+                  (first.kind !== "strLit" || first.value.includes("%")) &&
+                  !(numericConsole ??= numericConsoleProof(mod))(first))
               )
                 fail("a multi-argument console.log with a potential format string", first.loc);
               needsConsole = true;

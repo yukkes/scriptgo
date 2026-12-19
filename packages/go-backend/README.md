@@ -43,7 +43,9 @@ Pure filters and chains of pure maps keep that order. Closed nested
 literals may be mapped when the callback only reads a row’s length.
 Borrowed, aliased and potentially undefined elements and effectful
 callbacks are outside this lane. A closed mapped text result can also use the plain console
-path when all callback outputs are proven percent-free. Sparse reversal
+path when all callback outputs are proven percent-free. The pinned
+optional number and Boolean formatters also use the plain path without
+changing `-0`, `NaN`, or `undefined` spellings. Sparse reversal
 visits stored slots, not the logical length. Arbitrary seed iterables
 and potentially overflowing Array.push are not admitted. The
 tested subset also includes closures over scalar

@@ -127,3 +127,37 @@ console.log(labels[0], labels[2]);
   expect(result.stderr).toMatch(/SC3002.*(?:validated length|potential format string)/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("exact optional numeric and Boolean console fields keep their Node spellings", () => {
+  const input = put(
+    "optional-console-scalars.ts",
+    `
+const values = [1, -0, 0/0];
+const flags = [true, false];
+console.log(values[0], values[3]);
+console.log(values[1], values[2]);
+console.log(flags[0], flags[2], flags[1]);
+`,
+  );
+  const output = join(dir, "optional-console-scalars.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "optional-console-scalars")).toBe(
+    "1 undefined\n-0 NaN\ntrue undefined false\n",
+  );
+});
+
+test("a first optional string containing a format directive is still refused", () => {
+  const input = put(
+    "optional-console-percent.ts",
+    `
+const fields = ["%s"];
+console.log(fields[0], fields[0]);
+`,
+  );
+  const output = put("optional-console-percent.go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*potential format string/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
