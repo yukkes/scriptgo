@@ -10,6 +10,7 @@ import { proveImmediateArrayStateReads } from "./array-state-reads.js";
 import { paddingHelpers, provenPad } from "./bounded-string-padding.js";
 import { makeConsoleProof } from "./console-proof.js";
 import { proveDenseArrayReads } from "./dense-array-reads.js";
+import { proveDenseIndexedScalarReads, requiredDenseRead } from "./dense-indexed-scalar-reads.js";
 import {
   immediateCatchCallee,
   immediatelyHandledRejections,
@@ -114,12 +115,29 @@ export function emitGoModule(mod: IrModule): string {
       return e.args[0];
     return undefined;
   }
+  let denseIndexed: ReturnType<typeof proveDenseIndexedScalarReads> | undefined;
+  function scalarIndexedRead(e: IrExpr) {
+    if (
+      (e.kind !== "toString" || e.operand.kind !== "call") &&
+      (e.kind !== "seqExpr" ||
+        e.stmts.length !== 1 ||
+        e.stmts[0]?.kind !== "varDecl" ||
+        !e.stmts[0].localId.startsWith("%propertyRecv."))
+    )
+      return;
+    return requiredDenseRead(e, (denseIndexed ??= proveDenseIndexedScalarReads(mod)));
+  }
   const typedPadding = paddingHelpers(mod);
   const rejectionHandlers = immediatelyHandledRejections(mod);
   const fulfillmentAdapters = new Map(mod.functions.map((f) => [f.name, pureThenAdapter(f)]));
   const linearAsync = new Map(mod.functions.map((f) => [f.name, linearAsyncSegments(f)]));
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
+    const index = scalarIndexedRead(e);
+    if (index !== undefined) {
+      if (e.kind === "toString") return { ...e, operand: index };
+      return index;
+    }
     const pad = provenPad(e, typedPadding);
     if (pad !== undefined) {
       // The narrow constant width cannot create a JS RangeError; keep
@@ -646,6 +664,17 @@ export function emitGoModule(mod: IrModule): string {
     }
     function expr(e: IrExpr): string {
       goType(e.type, e.loc);
+      const index = scalarIndexedRead(e);
+      if (index !== undefined) {
+        const got = ordered(
+          [index.arr, index.index],
+          index.type,
+          e.loc,
+          ([array, cursor]) => `${array}.GetPresent(${cursor})`,
+        );
+        if (e.kind !== "toString" || index.type.kind === "string") return got;
+        return core(index.type.kind === "f64" ? "NumberText" : "BooleanText", got);
+      }
       const pad = provenPad(e, typedPadding);
       if (pad !== undefined) {
         return ordered(

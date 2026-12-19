@@ -725,3 +725,70 @@ test.each([
   expect(result.stderr).toMatch(detail);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("unchanged upstream 1521 includes dense paired indexed reads without weakening bounds", () => {
+  const input = join(root, "tests", "corpus", "1521-string-trim-pad-static.ts");
+  const output = join(dir, "1521-string-trim-pad-static.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const stdout = runGo(output, input, "1521-string-trim-pad-static");
+  expect(stdout.split("\n")).toHaveLength(18);
+  expect(stdout.endsWith("Input         0003\nCache write   0030\n")).toBe(true);
+});
+
+test.each([
+  [
+    "short-companion-array.ts",
+    `
+const counters = [1, 2];
+const names = ["first"];
+for (let i = 0; i < counters.length; i++) console.log(names[i].padEnd(6));
+`,
+  ],
+  [
+    "mutated-indexed-array.ts",
+    `
+const names = ["first", "second"];
+for (let i = 0; i < names.length; i++) {
+  names[0] = "changed";
+  console.log(names[i].padEnd(8));
+}
+`,
+  ],
+  [
+    "mutated-cursor-array.ts",
+    `
+const names = ["first", "second"];
+for (let i = 0; i < names.length; i++) {
+  i = i + 2;
+  console.log(names[i].padEnd(8));
+}
+`,
+  ],
+])("unproved dense paired indexed reads do not replace output: %s", (name, code) => {
+  const input = put(name, code);
+  const output = put(name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
+
+test("known dense indexed reads keep unrelated caught effects and local literal lifetimes", () => {
+  const input = put(
+    "local-indexed-effect.ts",
+    `
+function rows(): void {
+  const numbers = [1.5, 2.5];
+  const names = ["x", "y"];
+  for (let i = 0; i < numbers.length; i++)
+    console.log(names[i].padEnd(2, "-") + String(numbers[i]));
+}
+try { rows(); throw 7; } catch { console.log("caught"); }
+`,
+  );
+  const output = join(dir, "local-indexed-effect.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "local-indexed-effect")).toBe("x-1.5\ny-2.5\ncaught\n");
+});

@@ -63,7 +63,10 @@ distinguishes their treatment of NaN. The official scalar search loops
 also cover computed starting positions, lastIndexOf, and numeric arrays
 with an undefined needle, including empty slots. Numeric array presence
 queries accept computed keys and distinguish holes from present undefined;
-value loads still require a present-slot proof. Fresh scalar array literals
+value loads still require a present-slot proof. A canonical zero-based,
+unit-step loop can also read immutable, previously initialized scalar
+literals at that cursor, including a companion literal at least as long
+as the loop bound. Mutation, aliasing and unproved bounds still refuse. Fresh scalar array literals
 can use Array.join with a literal separator (including the comma default)
 when the compiler bounds the result size. This preserves evaluation and
 holes or undefined as empty fields without allocating the temporary JS
@@ -74,8 +77,8 @@ A small regression lane includes the unmodified upstream `101-arithmetic.ts`,
 `300-if-else.ts`, `301-while.ts`, `303-break-continue.ts`, `305-truthiness.ts`,
 `2937-bitwise-hot-loop.ts`,
 `2973-integer-bitwise-arithmetic.ts`, `5321-integer-closed-arithmetic-loops.ts`,
-`402-string-functions.ts`, `403-void-and-params.ts`, `404-rc-stress.ts`
-and `511-array-indexof-includes.ts`
+`402-string-functions.ts`, `403-void-and-params.ts`, `404-rc-stress.ts`,
+`511-array-indexof-includes.ts` and `1521-string-trim-pad-static.ts`
 programs. They compare Go output
 with Node locally and in the develop workflow. This selection is not the
 full upstream dual-run corpus.
