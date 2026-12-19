@@ -6,11 +6,20 @@ TypeScript checker and lowering, then emits Go from the typed IR. The
 backend is unchanged. This experiment emits source only; it does not select a
 Go toolchain or link an executable.
 
-The initial subset is deliberately small: numeric and boolean functions, a
-static initializer, direct calls and recursion, conditional statements,
-selected numeric operators, and single-number `console.log`. Unsupported
-expressions and statements fail before replacing the requested file. Go
-executables for this subset require neither Node.js nor the C runtime.
+The currently tested subset includes scalar arithmetic, scalar control flow,
+typed records and scalar tagged unions, canonical sparse scalar array indices,
+simple closures over scalar cells, selected caught scalar exceptions, and basic
+UTF-16 text operations. The Go runtime does not depend on a JavaScript engine.
+The unsupported surface includes the upstream dynamic tier, general
+`any`/`unknown` object semantics, classes and prototypes, regular expressions,
+async functions and the Node host API. The backend rejects unsupported IR
+rather than falling back to another runtime. This is not a replacement for
+the upstream compiler or a general TypeScript compatibility claim.
+
+A small regression lane includes the unmodified upstream `300-if-else.ts`,
+`301-while.ts` and `2937-bitwise-hot-loop.ts` programs. They compare Go output
+with Node locally and in the develop workflow. This selection is not the
+full upstream dual-run corpus.
 
 Build the workspace compiler first, then run the integration test from the
 repository root with Go on PATH:

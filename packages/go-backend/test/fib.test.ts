@@ -464,3 +464,17 @@ console.log(equal(null, undefined));
   expect(result.stderr).toMatch(/SC3002.*dynamic-tier function/);
   expect(readFileSync(source, "utf8")).toBe("unchanged\n");
 });
+
+test.each([
+  ["300-if-else", "big\nexactly ten\npositive\na or b\nboth\n"],
+  ["301-while", "4950\n[0][1][2][3]\n"],
+  ["2937-bitwise-hot-loop", ""],
+])("unmodified upstream corpus input %s agrees with Node", (name, expected) => {
+  const entry = join(root, "tests", "corpus", name + ".ts");
+  const source = join(dir, name + ".go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const output = runGo(source, entry, name);
+  if (expected) expect(output).toBe(expected);
+  else expect(output).toMatch(/^\d+\n$/);
+});
