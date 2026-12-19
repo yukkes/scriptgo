@@ -113,8 +113,8 @@ export function emitGoModule(mod: IrModule): string {
     }
     return mapStmtChildren(s, effectExpr, effectStmt);
   }
-  const mayThrow = explicit
-    ? computeMayThrow({
+  const effectModule = explicit
+    ? {
         ...mod,
         functions: mod.functions.map((f) => ({
           ...f,
@@ -125,9 +125,37 @@ export function emitGoModule(mod: IrModule): string {
               ? []
               : f.body.map(effectStmt),
         })),
-      }).fns
-    : new Set<string>();
-  if (mayThrow.has(mod.entry)) fail("an exception that can escape the program entry");
+      }
+    : undefined;
+  const mayThrow =
+    effectModule === undefined ? new Set<string>() : computeMayThrow(effectModule).fns;
+  if (effectModule !== undefined && mayThrow.has(mod.entry)) {
+    // Keep the fast analysis for supported programs. When refusing an
+    // escaping exception, trace the same projected IR back to the seed so
+    // users see the relevant operation rather than the module's first line.
+    const why = computeMayThrow(effectModule, { explain: true }).why;
+    const seen = new Set<string>();
+    let current = mod.entry;
+    let loc = entryLoc;
+    let detail: string | undefined;
+    while (!seen.has(current)) {
+      seen.add(current);
+      const reason = why?.get(current);
+      if (reason === undefined) break;
+      if (reason.loc !== null) loc = reason.loc;
+      if (reason.kind === "seed") {
+        detail = reason.what;
+        break;
+      }
+      if (reason.kind === "indirect" && reason.target === "") {
+        detail = "an indirect call that may throw";
+        break;
+      }
+      current = reason.kind === "call" ? reason.callee : reason.target;
+    }
+    const message = "an exception that can escape the program entry";
+    fail(detail === undefined ? message : `${message} (${detail})`, loc);
+  }
   // The frontend emits built-in shape tables even for scalar programs. Reject
   // unsupported values at their use, not the mere presence of metadata.
 

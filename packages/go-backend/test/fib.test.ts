@@ -650,3 +650,23 @@ console.log(` +
     "first\nsecond\noldfirstfirstsecondsecond\n😀\n12\nflag\n<12:false>\n",
   );
 });
+
+test("an escaping exception points to the throwing operation through nested calls", () => {
+  const input = put(
+    "uncaught-call-chain.ts",
+    `function leaf(): void {
+  console.log(1);
+  throw 7;
+}
+function middle(): void { leaf(); }
+middle();
+`,
+  );
+  const source = put("uncaught-call-chain.go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", source);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toMatch(
+    /uncaught-call-chain\.ts:3:3 - error SC3002: .*program entry \(throw statement\)/,
+  );
+  expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});
