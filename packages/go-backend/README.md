@@ -32,7 +32,11 @@ guard. Scalar union retyping preserves the member payload and changes
 only its tag. A compiler-generated narrowing helper can be omitted
 only when its sole use is proved by the matching pure truthiness
 guard. Fresh spread results can prove shallow density for a matching
-for-of cursor without assuming anything about deeper elements. Sparse reversal
+for-of cursor without assuming anything about deeper elements. A fresh
+dense numeric array can grow during that live cursor only when each
+scalar append advances a finite integer chain toward a fixed threshold.
+The output retains the loop's live length check; aliasing, holes,
+non-progressing growth and unproved capacity are refused. Sparse reversal
 visits stored slots, not the logical length. Arbitrary seed iterables
 and potentially overflowing Array.push are not admitted. The
 tested subset also includes closures over scalar

@@ -14,6 +14,7 @@ import {
 } from "../../ir/traverse.js";
 import { completesNormally, computeMayThrow } from "../may-throw.js";
 import { proveBoundedArrayPush } from "./array-bounded-push.js";
+import { proveMonotoneArrayGrowth } from "./monotone-array-growth.js";
 import { proveDenseForEach } from "./array-foreach-proof.js";
 import { proveImmediateArrayStateReads } from "./array-state-reads.js";
 import { boundedJSONScalar, boundedTextUnits } from "./bounded-json-scalar.js";
@@ -680,6 +681,7 @@ export function emitGoModule(mod: IrModule): string {
   let needsFSHex = false;
   let needsFSBase64 = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
+  let monotoneGrowth: ReturnType<typeof proveMonotoneArrayGrowth> | undefined;
   let forEachReads: ReadonlySet<IrExpr> | undefined;
   let stateReads: ReadonlySet<IrExpr> | undefined;
   const textSearchHelpers = new Map([
@@ -1937,7 +1939,8 @@ export function emitGoModule(mod: IrModule): string {
               !(boundedPushes ??= proveBoundedArrayPush(
                 mod,
                 (setSeeds ??= proveDenseSetSeeds(mod)),
-              )).has(e)
+              )).has(e) &&
+              !(monotoneGrowth ??= proveMonotoneArrayGrowth(mod)).pushes.has(e)
             )
               return fail("Array.push without a bounded fresh scalar receiver", e.loc);
             return ordered(
@@ -1994,6 +1997,7 @@ export function emitGoModule(mod: IrModule): string {
           if (
             validatedArrayRead === 0 &&
             !(denseReads ??= proveDenseArrayReads(mod)).has(e) &&
+            !(monotoneGrowth ??= proveMonotoneArrayGrowth(mod)).reads.has(e) &&
             !(stateReads ??= proveImmediateArrayStateReads(mod)).has(e) &&
             !(forEachReads ??= proveDenseForEach(mod)).has(e)
           )
