@@ -283,3 +283,48 @@ if (mixed[2] === undefined) console.log(800);
     "3\n100\n6\n200\n300\n8\n2\n400\n500\n600\n700\n800\n",
   );
 });
+
+test("captured scalar bindings remain shared within an activation and separate across activations", () => {
+  const entry = put(
+    "closures.ts",
+    `
+function counter(start: number): () => number {
+  let n = start;
+  return () => { n = n + 1; return n; };
+}
+function observed(start: number): number {
+  let n = start;
+  const add = () => { n = n + 1; };
+  const read = () => n;
+  add();
+  add();
+  return read();
+}
+function run(): void {
+  const a = counter(10);
+  const b = counter(20);
+  console.log(a());
+  console.log(a());
+  console.log(b());
+  console.log(a());
+  console.log(observed(5));
+  let first = () => -1;
+  let second = () => -1;
+  let i = 0;
+  while (i < 2) {
+    const value = i;
+    if (i === 0) first = () => value;
+    else second = () => value;
+    i = i + 1;
+  }
+  console.log(first());
+  console.log(second());
+}
+run();
+`,
+  );
+  const source = join(dir, "closures.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "closures")).toBe("11\n12\n21\n13\n7\n0\n1\n");
+});

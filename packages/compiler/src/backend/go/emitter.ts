@@ -82,6 +82,12 @@ export function emitGoModule(mod: IrModule): string {
         return `*${record(type.shapeId, loc).name}`;
       case "union":
         return union(type.unionId, loc).name;
+      case "func": {
+        if (type.rest || type.restAbi || type.argumentsAll || type.argumentsPresence)
+          return fail("variadic functions or the arguments object", loc);
+        const result = goType(type.ret, loc);
+        return `func(${type.params.map((p) => goType(p, loc)).join(", ")})${result ? ` ${result}` : ""}`;
+      }
       case "array":
         if (type.elem.kind !== "f64" && type.elem.kind !== "bool")
           return fail(`non-scalar array of ${type.elem.kind}`, loc);
@@ -94,6 +100,7 @@ export function emitGoModule(mod: IrModule): string {
 
   const globals = new Map((mod.globals ?? []).map((g, i) => [g.id, `sgGlobal${i}`]));
   const functions = new Map(mod.functions.map((fn, i) => [fn.name, `sgFunc${i}`]));
+  const declarations = new Map(mod.functions.map((fn) => [fn.name, fn]));
   const entry = functions.get(mod.entry) ?? fail("a module without an entry function");
   const output: string[] = [];
   let needsConsole = false;
@@ -117,19 +124,28 @@ export function emitGoModule(mod: IrModule): string {
     output.push(`var ${globals.get(g.id)} ${goType(g.type, entryLoc)}`);
   }
   for (const fn of mod.functions) {
-    if (
-      fn.tier === "dynamic" ||
-      fn.jsEntry ||
-      fn.captures?.length ||
-      fn.classCaptures?.length ||
-      fn.async ||
-      fn.generator
-    )
+    if (fn.tier === "dynamic" || fn.jsEntry || fn.classCaptures?.length || fn.async || fn.generator)
       fail(`non-scalar function ${fn.name}`, fn.loc);
     const locals = new Map(fn.locals.map((local, i) => [local.id, `sgLocal${i}`]));
     const local = (id: string, loc: SrcLoc) =>
       locals.get(id) ?? globals.get(id) ?? fail(`binding ${id}`, loc);
-    const params = fn.params.map((p) => `${local(p.localId, fn.loc)} ${goType(p.type, fn.loc)}`);
+    const boxed = new Set(fn.locals.filter((l) => l.boxed).map((l) => l.id));
+    const captureIds = new Set(fn.captures?.map((c) => c.localId));
+    const slot = (id: string, loc: SrcLoc) =>
+      boxed.has(id) ? `(*${local(id, loc)})` : local(id, loc);
+    function cellType(id: string, loc: SrcLoc) {
+      const type = fn.locals.find((l) => l.id === id)?.type ?? fail(`unknown cell ${id}`, loc);
+      if (type.kind !== "f64" && type.kind !== "bool")
+        fail(`captured value of type ${type.kind}`, loc);
+      return goType(type, loc);
+    }
+    const captures = (fn.captures ?? []).map(
+      (c) => `${local(c.localId, fn.loc)} *${cellType(c.localId, fn.loc)}`,
+    );
+    const params = fn.params.map((p) => {
+      const name = local(p.localId, fn.loc);
+      return `${boxed.has(p.localId) ? `${name}Input` : name} ${goType(p.type, fn.loc)}`;
+    });
     const paramIds = new Set(fn.params.map((p) => p.localId));
 
     // Go specifies the order of CALLS in an expression, not of all reads
@@ -178,12 +194,40 @@ export function emitGoModule(mod: IrModule): string {
         case "boolLit":
           return String(e.value);
         case "varRef":
-          return local(e.localId, e.loc);
+          return slot(e.localId, e.loc);
         case "call": {
           const name = functions.get(e.callee) ?? fail(`callee ${e.callee}`, e.loc);
+          if (declarations.get(e.callee)?.captures?.length)
+            return fail("direct calls without a closure environment", e.loc);
           if (e.args.length < 2) return `${name}(${e.args.map(expr).join(", ")})`;
           return ordered(e.args, e.type, e.loc, (args) => `${name}(${args.join(", ")})`);
         }
+        case "closure": {
+          if (e.type.kind !== "func" || e.adapts) return fail("function identity adapters", e.loc);
+          const name = functions.get(e.fnName) ?? fail(`closure target ${e.fnName}`, e.loc);
+          if (!e.captures.length) return name;
+          const cellNames = e.captures.map((id, i) => {
+            if (!boxed.has(id)) fail(`unboxed capture ${id}`, e.loc);
+            return `sgCapture${i}`;
+          });
+          const cellParams = e.captures.map((id, i) => `${cellNames[i]} *${cellType(id, e.loc)}`);
+          const paramNames = e.type.params.map((_, i) => `sgArg${i}`);
+          const wrapperParams = e.type.params.map((t, i) => `${paramNames[i]} ${goType(t, e.loc)}`);
+          const resultType = goType(e.type.ret, e.loc);
+          const result = resultType ? ` ${resultType}` : "";
+          const call = `${result ? "return " : ""}${name}(${[...cellNames, ...paramNames].join(", ")})`;
+          return `func(${cellParams.join(", ")}) ${goType(e.type, e.loc)} { return func(${wrapperParams.join(", ")})${result} { ${call} } }(${e.captures.map((id) => local(id, e.loc)).join(", ")})`;
+        }
+        case "callValue":
+          if (e.receiver || e.untyped)
+            return fail("calls with a receiver or untyped arguments", e.loc);
+          if (!e.args.length) return `(${expr(e.callee)})()`;
+          return ordered(
+            [e.callee, ...e.args],
+            e.type,
+            e.loc,
+            ([c, ...args]) => `${c}(${args.join(", ")})`,
+          );
         case "ternary":
           return `func() ${goType(e.type, e.loc)} { if ${expr(e.cond)} { return ${expr(e.then)} }; return ${expr(e.else_)} }()`;
         case "seqExpr": {
@@ -311,6 +355,8 @@ export function emitGoModule(mod: IrModule): string {
 
     let sequence = 0;
     function scalarAssign(stmt: IrStmt): string | undefined {
+      if ((stmt.kind === "varDecl" || stmt.kind === "assign") && boxed.has(stmt.localId))
+        return fail("loop clauses over captured bindings", stmt.loc);
       switch (stmt.kind) {
         case "varDecl":
           return stmt.init === null
@@ -399,11 +445,16 @@ export function emitGoModule(mod: IrModule): string {
             add(s.value === null ? "return" : `return ${expr(s.value)}`);
             break;
           case "varDecl":
-            if (s.init !== null) add(`${local(s.localId, s.loc)} = ${expr(s.init)}`);
+            if (boxed.has(s.localId)) {
+              // Every lexical declaration creates a separate cell, even
+              // when the same IR declaration executes on another iteration.
+              add(`${local(s.localId, s.loc)} = new(${cellType(s.localId, s.loc)})`);
+            }
+            if (s.init !== null) add(`${slot(s.localId, s.loc)} = ${expr(s.init)}`);
             break;
           case "assign":
             if (s.initializes) fail("TDZ initialization", s.loc);
-            add(`${local(s.localId, s.loc)} = ${expr(s.value)}`);
+            add(`${slot(s.localId, s.loc)} = ${expr(s.value)}`);
             break;
           case "arraySet":
           case "arraySetUndefined":
@@ -456,7 +507,7 @@ export function emitGoModule(mod: IrModule): string {
               needsConsole = true;
               const call = core("ConsoleNumber", "os.Stdout", expr(e.args[0]));
               add(`if err := ${call}; err != nil { os.Exit(1) }`);
-            } else if (e.kind === "call") add(expr(e));
+            } else if (e.kind === "call" || e.kind === "callValue") add(expr(e));
             else fail(`statement expression ${e.kind}`, e.loc);
             break;
           }
@@ -469,13 +520,21 @@ export function emitGoModule(mod: IrModule): string {
 
     const result = goType(fn.returnType, fn.loc);
     output.push(
-      `func ${functions.get(fn.name)}(${params.join(", ")})${result ? ` ${result}` : ""} {`,
+      `func ${functions.get(fn.name)}(${[...captures, ...params].join(", ")})${result ? ` ${result}` : ""} {`,
     );
     for (const l of fn.locals) {
-      if (l.boxed || l.tdz) fail(`boxed or TDZ binding ${l.name}`, fn.loc);
-      if (!paramIds.has(l.id)) {
-        output.push(`\tvar ${locals.get(l.id)} ${goType(l.type, fn.loc)}`);
-        output.push(`\t_ = ${locals.get(l.id)}`);
+      if (l.tdz) fail(`TDZ binding ${l.name}`, fn.loc);
+      if (captureIds.has(l.id)) {
+        if (!boxed.has(l.id)) fail(`unboxed capture ${l.name}`, fn.loc);
+        continue;
+      }
+      const name = local(l.id, fn.loc);
+      if (paramIds.has(l.id)) {
+        if (l.boxed) output.push(`\t${name} := &${name}Input`);
+      } else {
+        const type = l.boxed ? `*${cellType(l.id, fn.loc)}` : goType(l.type, fn.loc);
+        output.push(`\tvar ${name} ${type}`);
+        output.push(`\t_ = ${name}`);
       }
     }
     output.push(...stmts(fn.body, "\t"), "}");
