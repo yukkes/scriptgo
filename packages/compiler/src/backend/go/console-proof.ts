@@ -65,13 +65,11 @@ export function makeConsoleProof(mod: IrModule) {
         const table = global === undefined ? localUse.get(fn) : globalUse;
         const store = table?.get(e.localId);
         const local = fn.locals.find((l) => l.id === e.localId);
-        if (
-          global === undefined &&
-          safeParams.has(e.localId) &&
-          store === undefined &&
-          !local?.boxed
-        )
-          return true;
+        if (global === undefined && fn.params.some((p) => p.localId === e.localId)) {
+          // The incoming argument supplies a value even when a conditional
+          // write never runs. A sole observed assignment cannot prove it.
+          return safeParams.has(e.localId) && store === undefined && !local?.boxed;
+        }
         if (
           store?.count !== 1 ||
           store.value === undefined ||

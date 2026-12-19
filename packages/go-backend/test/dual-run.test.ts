@@ -54,3 +54,23 @@ test("substitution strings from an unknown parameter stay explicitly unsupported
     stderr: expect.stringMatching(/SC3002.*potential format string/),
   });
 });
+
+test.each([
+  [
+    "direct",
+    'function show(s: string, rewrite: boolean): void { if (rewrite) s = "plain"; console.log(s, "tail"); } show("%s", false);',
+  ],
+  [
+    "return",
+    'function show(s: string, rewrite: boolean): string { if (rewrite) s = "plain"; return s; } console.log(show("%s", false), "tail");',
+  ],
+])(
+  "a conditional write does not prove the incoming format string percent-free: %s",
+  async (name, source) => {
+    const input = put("format-conditional-" + name + ".ts", source);
+    await expect(dualRun(input, { cwd: dir, env })).rejects.toMatchObject({
+      name: "DualRunBuildError",
+      stderr: expect.stringMatching(/SC3002.*potential format string/),
+    });
+  },
+);
