@@ -316,6 +316,7 @@ export function emitGoModule(mod: IrModule): string {
   let needsConsole = false;
   let needsCore = false;
   let needsMicrotasks = false;
+  let needsTimers = false;
   let needsPosixPath = false;
   let needsFSRead = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
@@ -697,6 +698,35 @@ export function emitGoModule(mod: IrModule): string {
             )
               return fail(`numeric signature for ${e.fn}`, e.loc);
             return ordered(e.args, e.type, e.loc, (args) => core(math.helper, ...args));
+          }
+          if (e.fn === "timers.setTimeout") {
+            const [callback, delay] = e.args;
+            const actual =
+              delay?.kind === "libCall" &&
+              delay.fn === "timers.userDelay" &&
+              delay.args.length === 2 &&
+              delay.args[1]?.kind === "numLit" &&
+              delay.args[1].value === 0
+                ? delay.args[0]
+                : delay;
+            if (
+              e.type.kind !== "void" ||
+              e.args.length !== 2 ||
+              callback?.kind !== "closure" ||
+              callback.type.kind !== "func" ||
+              callback.type.params.length !== 0 ||
+              callback.type.ret.kind !== "void" ||
+              actual?.kind !== "numLit" ||
+              actual.type.kind !== "f64" ||
+              (actual.value !== 0 && actual.value !== 1)
+            )
+              return fail(
+                "setTimeout outside a discarded handle and a literal 0/1 ms void callback",
+                e.loc,
+              );
+            needsTimers = true;
+            needsMicrotasks = true;
+            return `sgTimers.Schedule(${expr(callback)})`;
           }
           if (e.fn === "timers.queueMicrotask") {
             const callback = e.args[0];
@@ -1558,7 +1588,9 @@ export function emitGoModule(mod: IrModule): string {
               e.kind === "callValue" ||
               e.kind === "assignExpr" ||
               (e.kind === "libCall" &&
-                (e.fn === "timers.queueMicrotask" || e.fn === "fs.readFileEncoded")) ||
+                (e.fn === "timers.queueMicrotask" ||
+                  e.fn === "timers.setTimeout" ||
+                  e.fn === "fs.readFileEncoded")) ||
               e.kind === "mapIntrinsic" ||
               e.kind === "setIntrinsic"
             ) {
@@ -1687,6 +1719,7 @@ export function emitGoModule(mod: IrModule): string {
     ...(needsConsole ? ['\t"os"'] : []),
     ...(needsCore ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/core"'] : []),
     ...(needsMicrotasks ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/eventloop"'] : []),
+    ...(needsTimers ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/node/timerqueue"'] : []),
     ...(needsPosixPath
       ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/node/pathposix"']
       : []),
@@ -1704,8 +1737,9 @@ export function emitGoModule(mod: IrModule): string {
     ...unionEquality.values(),
     ...recordDeclarations,
     ...(needsMicrotasks ? ["var sgMicrotasks eventloop.Microtasks"] : []),
+    ...(needsTimers ? ["var sgTimers timerqueue.Minimum"] : []),
     ...output,
-    `func main() { ${entry}()${needsMicrotasks ? "; sgMicrotasks.Drain()" : ""} }`,
+    `func main() { ${entry}()${needsTimers ? "; sgTimers.Drain(&sgMicrotasks)" : needsMicrotasks ? "; sgMicrotasks.Drain()" : ""} }`,
     "",
   ].join("\n");
 }

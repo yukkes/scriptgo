@@ -20,8 +20,13 @@ The unsupported surface includes the upstream dynamic tier, general
 general async control flow and most Node host APIs. Nonthrowing queueMicrotask
 callbacks, typed scalar Promise.resolve/then fulfillment, and straight-line
 async awaits of scalar promises share one FIFO after synchronous entry. Promise rejection,
-thenable assimilation, awaited returns, nextTick, timers and I/O ordering are
-not provided. The lexical POSIX node:path subset
+thenable assimilation and awaited returns are not provided. The initial
+timer lane accepts global one-shot setTimeout with a discarded handle,
+literal 0/1 ms delay, and a known nonthrowing zero-argument callback. It
+drains microtasks between callbacks; general timer and I/O ordering,
+cancellation, setInterval, and nextTick are not provided. Timing is not a
+wall-clock guarantee (see the [pinned Node timer documentation](https://nodejs.org/download/release/v24.22.1/docs/api/timers.html#settimeoutcallback-delay-args)).
+The lexical POSIX node:path subset
 covers basename, dirname, extname, isAbsolute, normalize and join without
 filesystem access. Windows path operations and cwd-dependent resolve and
 relative are unsupported. UTF-8 readFileSync with a string path is supported

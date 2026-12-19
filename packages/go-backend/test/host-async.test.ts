@@ -230,3 +230,43 @@ test("queueMicrotask rejects throwing callbacks rather than dropping their excep
   expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(source, "utf8")).toBe("unchanged\n");
 });
+
+test("minimum-delay timers drain each callback's microtasks before the next timer", () => {
+  const input = put(
+    "minimum-timers.ts",
+    `
+console.log("start");
+setTimeout(() => {
+  console.log("timer-A");
+  queueMicrotask(() => console.log("micro-A"));
+  setTimeout(() => console.log("nested"), 0);
+}, 0);
+setTimeout(() => console.log("timer-B"), 1);
+queueMicrotask(() => console.log("micro"));
+Promise.resolve(1).then((n: number) => console.log(n));
+console.log("end");
+`,
+  );
+  const output = join(dir, "minimum-timers.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "minimum-timers")).toBe(
+    "start\nend\nmicro\n1\ntimer-A\nmicro-A\ntimer-B\nnested\n",
+  );
+});
+
+test.each([
+  [
+    "timer-variable",
+    "function later(ms: number): void { setTimeout(() => console.log(1), ms); } later(3);",
+  ],
+  ["timer-handle", "const task = setTimeout(() => console.log(1), 0); clearTimeout(task);"],
+  ["timer-callback-throw", "setTimeout(() => { throw 1; }, 0);"],
+])("minimum-delay timer lane explicitly refuses %s", (name, code) => {
+  const input = put(name + ".ts", code);
+  const output = put(name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
