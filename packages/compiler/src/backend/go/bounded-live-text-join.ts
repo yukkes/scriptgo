@@ -126,13 +126,15 @@ export function boundedLiveTextJoin(mod: IrModule): Map<IrExpr, TextJoin> {
           if (bound === undefined) return;
           units += bound;
           count += 1;
-        } else {
+        } else if (part.kind === "choice") {
           if (!pureCondition(part.cond, params)) return;
           const left = parts(part.yes, level + 1),
             right = parts(part.no, level + 1);
           if (left === undefined || right === undefined) return;
           units += Math.max(left.units, right.units);
           count += Math.max(left.count, right.count);
+        } else {
+          return;
         }
         if (count > CountLimit || units > Limit) return;
       }

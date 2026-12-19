@@ -28,6 +28,7 @@ import {
   immediateRejectionReason,
 } from "./handled-rejection.js";
 import { closedAwaitRejections } from "./direct-rejected-await.js";
+import { guardedUnionRetags } from "./guarded-union-retag.js";
 import { freshArraySpread } from "./fresh-array-spread.js";
 import { linearAsyncSegments } from "./linear-async.js";
 import { literalRegexTest } from "./literal-regex.js";
@@ -243,8 +244,11 @@ export function emitGoModule(mod: IrModule): string {
     ),
   );
   const boundedLiveJoins = boundedLiveTextJoin(mod);
+  const guardedRetags = guardedUnionRetags(mod);
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
+    const retag = guardedRetags.proven.get(e);
+    if (retag !== undefined) return effectExpr(retag);
     if (primitiveRejectionInspections.has(e)) {
       // The exact, primitive-only reason inspection cannot call JavaScript.
       return { kind: "strLit", value: "", type: e.type, loc: e.loc };
@@ -397,6 +401,7 @@ export function emitGoModule(mod: IrModule): string {
             fulfillmentAdapters.get(f.name) !== undefined ||
             linearAsync.get(f.name) !== undefined ||
             fusedAwaitRejections.has(f.name) ||
+            guardedRetags.skipped.has(f.name) ||
             typedPadding.has(f.name)
               ? []
               : (rejectionHandlers.get(f.name)?.body ?? f.body).map(effectStmt),
@@ -626,7 +631,12 @@ export function emitGoModule(mod: IrModule): string {
         return `func(${type.params.map((p) => goType(p, loc)).join(", ")})${result ? ` ${result}` : ""}`;
       }
       case "array":
-        if (!["f64", "bool", "string", "array", "record"].includes(type.elem.kind))
+        if (
+          type.elem.kind === "union" &&
+          nullableNativeHandleTag(union(type.elem.unionId, loc).def.arms) !== undefined
+        )
+          return fail("an array of optional native handles", loc);
+        if (!["f64", "bool", "string", "array", "record", "union"].includes(type.elem.kind))
           return fail(`non-scalar array of ${type.elem.kind}`, loc);
         needsCore = true;
         return `*core.Array[${goType(type.elem, loc)}]`;
@@ -755,7 +765,7 @@ export function emitGoModule(mod: IrModule): string {
     output.push(`var ${globals.get(g.id)} ${goType(g.type, entryLoc)}`);
   }
   for (const fn of mod.functions) {
-    if (fusedAwaitRejections.has(fn.name)) continue;
+    if (fusedAwaitRejections.has(fn.name) || guardedRetags.skipped.has(fn.name)) continue;
     const parsedPath = typedParsedPath(fn);
     if (parsedPath !== undefined) {
       const r = record(parsedPath.shapeId, fn.loc);
@@ -959,28 +969,37 @@ export function emitGoModule(mod: IrModule): string {
     let validatedArrayRead = 0;
     function isStateGuardedRead(e: Extract<IrExpr, { kind: "ternary" }>): boolean {
       const { cond, then, else_: otherwise } = e;
+      const read =
+        then.kind === "unionWrap"
+          ? then.value
+          : then.kind === "call" &&
+              then.callee.startsWith("%union.retag.") &&
+              then.args.length === 1
+            ? then.args[0]
+            : undefined;
+
       if (
         cond.kind !== "bin" ||
         cond.op !== "===" ||
         cond.left.kind !== "arrayState" ||
         cond.right.kind !== "numLit" ||
         cond.right.value !== 1 ||
-        then.kind !== "unionWrap" ||
-        then.value.kind !== "arrayGet" ||
+        read?.kind !== "arrayGet" ||
         otherwise.kind !== "unionWrap" ||
         otherwise.value.kind !== "unitLit" ||
         otherwise.value.unit !== "undefined"
       )
         return false;
       const state = cond.left;
-      const read = then.value;
       return (
         state.arr.kind === "varRef" &&
         state.index.kind === "varRef" &&
         read.arr.kind === "varRef" &&
         read.index.kind === "varRef" &&
         state.arr.localId === read.arr.localId &&
-        state.index.localId === read.index.localId
+        state.index.localId === read.index.localId &&
+        typeEquals(state.arr.type, read.arr.type) &&
+        typeEquals(state.index.type, read.index.type)
       );
     }
     const suspendedValues = new Map<string, string>();
@@ -1031,6 +1050,8 @@ export function emitGoModule(mod: IrModule): string {
     let chainSequence = 0;
     const scalarChains = new Map<string, { code: string; kind: IrType["kind"] }>();
     function expr(e: IrExpr): string {
+      const retag = guardedRetags.proven.get(e);
+      if (retag !== undefined) return expr(retag);
       goType(e.type, e.loc);
       const index = scalarIndexedRead(e);
       if (index !== undefined) {
@@ -1756,7 +1777,7 @@ export function emitGoModule(mod: IrModule): string {
         case "arrayLit": {
           if (e.type.kind !== "array") return fail("non-array literal", e.loc);
           if (e.spreads?.length) {
-            const parts = freshArraySpread(e);
+            const parts = freshArraySpread(e, fn);
             if (parts === undefined)
               return fail("array spread outside a bounded fresh literal", e.loc);
             const type = goType(e.type, e.loc);
@@ -1764,7 +1785,9 @@ export function emitGoModule(mod: IrModule): string {
             const emit = (part: (typeof parts)[number]): string =>
               part.kind === "value"
                 ? `sgArray.Set(sgArray.Length(), ${expr(part.expression)})`
-                : `if ${expr(part.cond)} { ${part.yes.map(emit).join("; ")} } else { ${part.no.map(emit).join("; ")} }`;
+                : part.kind === "denseRead"
+                  ? `sgArray.Set(sgArray.Length(), (${expr(part.source)}).GetPresent(${part.index}))`
+                  : `if ${expr(part.cond)} { ${part.yes.map(emit).join("; ")} } else { ${part.no.map(emit).join("; ")} }`;
             return `func() ${type} { sgArray := ${create}; ${parts.map(emit).join("; ")}; return sgArray }()`;
           }
           const type = goType(e.type, e.loc);
@@ -1976,6 +1999,34 @@ export function emitGoModule(mod: IrModule): string {
           )
             return fail("an array read without a state-1 or dense cursor proof", e.loc);
           return ordered([e.arr, e.index], e.type, e.loc, ([a, i]) => `${a}.GetPresent(${i})`);
+        case "unionRetype": {
+          if (
+            e.value.type.kind !== "union" ||
+            e.value.type.unionId !== e.fromId ||
+            e.type.kind !== "union" ||
+            e.type.unionId !== e.unionId
+          )
+            return fail("mismatched union retype", e.loc);
+          const from = union(e.fromId, e.loc);
+          const dest = union(e.unionId, e.loc);
+          if (
+            nullableNativeHandleTag(from.def.arms) !== undefined ||
+            nullableNativeHandleTag(dest.def.arms) !== undefined ||
+            e.tags.length !== from.def.arms.length ||
+            from.def.arms.some(
+              (arm, i) =>
+                dest.def.arms[e.tags[i]!] === undefined ||
+                !typeEquals(arm, dest.def.arms[e.tags[i]!]!),
+            )
+          )
+            return fail("non-scalar union retype", e.loc);
+          const arms = from.def.arms.map((arm, i) => {
+            const field = unionField(arm);
+            const payload = field === undefined ? "" : `, ${field}: sgOld.${field}`;
+            return `case ${i}: return ${dest.name}{Tag:${e.tags[i]}${payload}}`;
+          });
+          return `func() ${dest.name} { sgOld := ${expr(e.value)}; switch sgOld.Tag { ${arms.join("; ")} }; panic("scriptgo: invalid retag source") }()`;
+        }
         case "unionWrap": {
           const u = union(e.unionId, e.loc);
           const arm = u.def.arms[e.tag] ?? fail("unknown union tag", e.loc);

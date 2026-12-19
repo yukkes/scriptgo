@@ -24,7 +24,15 @@ spreads may select between dense literals and append directly into one
 result without allocating a temporary array for either branch. The
 branch and element effects keep JavaScript evaluation order. Scalar
 tagged-union truthiness covers numbers (including NaN and -0), booleans,
-text, null and undefined. Live/sparse spread sources are not admitted. Sparse reversal
+text, null and undefined. A statically closed local dense seed can
+also spread its previously evaluated values under an exact single-use
+proof. Unproved live/sparse spread sources are not admitted.
+Arrays can hold scalar tagged unions and read them through a state-1
+guard. Scalar union retyping preserves the member payload and changes
+only its tag. A compiler-generated narrowing helper can be omitted
+only when its sole use is proved by the matching pure truthiness
+guard. Fresh spread results can prove shallow density for a matching
+for-of cursor without assuming anything about deeper elements. Sparse reversal
 visits stored slots, not the logical length. Arbitrary seed iterables
 and potentially overflowing Array.push are not admitted. The
 tested subset also includes closures over scalar

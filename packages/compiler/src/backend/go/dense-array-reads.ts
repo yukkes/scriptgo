@@ -1,6 +1,8 @@
 import type { IrExpr, IrModule, IrStmt, IrType } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 
+import { freshArraySpread } from "./fresh-array-spread.js";
+
 type Counts = { refs: number; writes: number; reads: number; iterators: number };
 type Usage = Map<string, Counts>;
 
@@ -18,12 +20,13 @@ function arrayRank(type: IrType): number {
     const inner = arrayRank(type.elem);
     return inner < 0 ? -1 : inner + 1;
   }
-  return ["f64", "bool", "string", "record"].includes(type.kind) ? 0 : -1;
+  return ["f64", "bool", "string", "record", "union"].includes(type.kind) ? 0 : -1;
 }
 
 function sameElementType(a: IrType, b: IrType): boolean {
   if (a.kind === "array" && b.kind === "array") return sameElementType(a.elem, b.elem);
   if (a.kind === "record" && b.kind === "record") return a.shapeId === b.shapeId;
+  if (a.kind === "union" && b.kind === "union") return a.unionId === b.unionId;
   return a.kind === b.kind && arrayRank(a) === 0;
 }
 
@@ -31,13 +34,10 @@ function sameElementType(a: IrType, b: IrType): boolean {
  * unknown inner rows is still dense at the outer layer, provided that it
  * has no holes and all slots hold the correctly represented row type. */
 function denseLiteral(e: IrExpr | null): number {
-  if (
-    e?.kind !== "arrayLit" ||
-    e.type.kind !== "array" ||
-    e.type.optionalElements ||
-    e.spreads?.length
-  )
-    return 0;
+  if (e?.kind !== "arrayLit" || e.type.kind !== "array" || e.type.optionalElements) return 0;
+  // An admitted fresh spread proves only its outer layer. Record and
+  // nested-array elements may still have identity or mutable inner slots.
+  if (e.spreads?.length) return freshArraySpread(e) === undefined ? 0 : 1;
   const elem = e.type.elem;
   const rank = arrayRank(e.type);
   if (rank < 1) return 0;
