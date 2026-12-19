@@ -488,13 +488,67 @@ export function emitGoModule(mod: IrModule): string {
     "loc",
     "genericOf",
   ]);
+  const initializedClassMaps = new Set<string>();
+  function nativeClassMap(type: IrType): boolean {
+    return (
+      type.kind === "map" &&
+      ["f64", "string"].includes(type.key.kind) &&
+      ["f64", "bool", "string", "record"].includes(type.value.kind)
+    );
+  }
+  function checkClassMapInitialization(name: string, loc: SrcLoc) {
+    if (initializedClassMaps.has(name)) return;
+    const c = classes.get(name)!;
+    const fields = new Map(
+      c.shape.fields.filter((f) => nativeClassMap(f.type)).map((f) => [f.name, f.type]),
+    );
+    if (!fields.size) return;
+    const constructor = mod.functions.find((f) => f.name === `%${name}.constructor`);
+    const target = constructor?.params[0];
+    if (
+      !constructor ||
+      constructor.async ||
+      constructor.generator ||
+      constructor.tier ||
+      constructor.returnType.kind !== "void" ||
+      target?.type.kind !== "object" ||
+      target.type.className !== name
+    )
+      return fail("a Map class field without an exact plain constructor", loc);
+    const count = fields.size;
+    for (const stmt of constructor.body.slice(0, count)) {
+      if (
+        stmt.kind !== "fieldSet" ||
+        stmt.sloppy ||
+        stmt.define ||
+        stmt.attributesChecked ||
+        stmt.className !== name ||
+        stmt.obj.kind !== "varRef" ||
+        stmt.obj.localId !== target.localId ||
+        !typeEquals(stmt.obj.type, target.type) ||
+        stmt.value.kind !== "mapNew" ||
+        stmt.value.seed?.length
+      )
+        return fail("a Map class field not initialized before other constructor work", stmt.loc);
+      const type = fields.get(stmt.field);
+      if (type === undefined || !typeEquals(type, stmt.value.type))
+        return fail("a Map class initializer with a different field or type", stmt.loc);
+      fields.delete(stmt.field);
+    }
+    if (fields.size) return fail("a missing Map class field initializer", loc);
+    initializedClassMaps.add(name);
+  }
   function staticClass(name: string, loc: SrcLoc) {
     const c = classes.get(name) ?? fail(`undeclared class ${name}`, loc);
     if (
       Object.keys(c.shape).some((key) => !plainClassMetadata.has(key)) ||
-      c.shape.fields.some((field) => !["f64", "bool", "string"].includes(field.type.kind))
+      c.shape.fields.some(
+        (field) =>
+          !["f64", "bool", "string"].includes(field.type.kind) && !nativeClassMap(field.type),
+      )
     )
       fail(`non-plain class ${name}`, loc);
+    checkClassMapInitialization(name, loc);
     usedClasses.add(name);
     return c;
   }
@@ -1642,6 +1696,17 @@ export function emitGoModule(mod: IrModule): string {
             if (name === undefined) return fail(`Error field ${e.field}`, e.loc);
             return `(${expr(e.obj)}).${name}()`;
           }
+          const stored = staticClass(e.className, e.loc).shape.fields.find(
+            (f) => f.name === e.field,
+          );
+          if (
+            stored &&
+            nativeClassMap(stored.type) &&
+            (e.obj.type.kind !== "object" ||
+              e.obj.type.className !== e.className ||
+              !typeEquals(e.type, stored.type))
+          )
+            return fail("a native Map class field read with a different type", e.loc);
           return `(${expr(e.obj)}).${classField(e.className, e.field, e.loc)}`;
         }
         case "instanceOf":
@@ -2925,13 +2990,25 @@ export function emitGoModule(mod: IrModule): string {
             add(`{ sgArray := ${expr(s.arr)}; sgArray.ResizeValid(${expr(len)}) }`);
             break;
           }
-          case "fieldSet":
+          case "fieldSet": {
             if (s.sloppy || s.define || s.attributesChecked)
               fail("a class field write needing property descriptors", s.loc);
+            const stored = staticClass(s.className, s.loc).shape.fields.find(
+              (f) => f.name === s.field,
+            );
+            if (
+              stored &&
+              nativeClassMap(stored.type) &&
+              (s.obj.type.kind !== "object" ||
+                s.obj.type.className !== s.className ||
+                !typeEquals(s.value.type, stored.type))
+            )
+              fail("a native Map class field write with a different type", s.loc);
             add(
               `{ sgReceiver := ${expr(s.obj)}; sgReceiver.${classField(s.className, s.field, s.loc)} = ${expr(s.value)} }`,
             );
             break;
+          }
           case "recordSet": {
             const r = record(s.shapeId, s.loc);
             const goField = field(s.shapeId, s.field, s.loc);
