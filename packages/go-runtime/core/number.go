@@ -10,6 +10,16 @@ func NumberTruth(n float64) bool { return n != 0 && !math.IsNaN(n) }
 
 func Remainder(a, b float64) float64 { return math.Mod(a, b) }
 
+// Exponentiate uses ECMAScript's special values instead of IEEE pow's
+// exceptions for base 1 and for the infinite-exponent, unit-magnitude case.
+// The ordinary finite result is implementation-approximated.
+func Exponentiate(base, exponent float64) float64 {
+	if math.IsNaN(exponent) || (math.Abs(base) == 1 && math.IsInf(exponent, 0)) {
+		return math.NaN()
+	}
+	return math.Pow(base, exponent)
+}
+
 // uint32FromNumber implements ECMAScript ToUint32. Reduce the truncated
 // magnitude before converting: Go's out-of-range float-to-int conversion
 // is implementation-specific. Reapply the sign in the modulo-2^32 ring.

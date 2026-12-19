@@ -141,6 +141,39 @@ console.log(1e21);
   expect(actual).toContain("Infinity\n");
 });
 
+test("numeric exponentiation keeps ECMAScript special values and operand order", () => {
+  const entry = put(
+    "power.ts",
+    `
+function show(base: number, exponent: number): void {
+  console.log(base ** exponent);
+}
+function mark(n: number): number { console.log(n); return n; }
+show(1, 0 / 0);
+show(1, 1 / 0);
+show(-1, -1 / 0);
+show(0 / 0, -0);
+show(-0, 3);
+show(-0, -3);
+show(-1 / 0, -3);
+show(-1 / 0, 3);
+show(-2, 0.5);
+show(0.5, -1 / 0);
+show(2, -1 / 0);
+show(-2, 7);
+show(16, 0.5);
+show(2, -3);
+console.log(mark(2) ** mark(3));
+`,
+  );
+  const source = join(dir, "power.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "power")).toBe(
+    "NaN\nNaN\nNaN\n1\n-0\n-Infinity\n-0\n-Infinity\nNaN\nInfinity\n0\n-128\n4\n0.125\n2\n3\n8\n",
+  );
+});
+
 test("scalar loops and switches preserve updates, continue and lazy case evaluation", () => {
   const entry = put(
     "flow.ts",

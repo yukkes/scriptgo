@@ -51,3 +51,34 @@ func TestBitOperations(t *testing.T) {
 		}
 	}
 }
+
+func TestExponentiate(t *testing.T) {
+	negativeZero, infinity, nan := NegativeZero(), Infinity(), NaN()
+	for _, c := range []struct{ base, exponent, want float64 }{
+		{1, nan, nan},
+		{1, infinity, nan},
+		{-1, -infinity, nan},
+		{nan, negativeZero, 1},
+		{nan, 1, nan},
+		{negativeZero, 3, negativeZero},
+		{negativeZero, -3, -infinity},
+		{negativeZero, 2, 0},
+		{-infinity, -3, negativeZero},
+		{-infinity, 3, -infinity},
+		{-infinity, 0.5, infinity},
+		{-2, 0.5, nan},
+		{2, -infinity, 0},
+		{0.5, -infinity, infinity},
+		{2, -3, 0.125},
+		{-2, 7, -128},
+		{16, 0.5, 4},
+	} {
+		got := Exponentiate(c.base, c.exponent)
+		if math.IsNaN(c.want) && math.IsNaN(got) {
+			continue
+		}
+		if math.Float64bits(got) != math.Float64bits(c.want) {
+			t.Errorf("exponentiate(%v, %v) = %v, want %v", c.base, c.exponent, got, c.want)
+		}
+	}
+}

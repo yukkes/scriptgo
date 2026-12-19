@@ -14,7 +14,9 @@ The unsupported surface includes the upstream dynamic tier, general
 `any`/`unknown` object semantics, class inheritance and prototype mutation, regular expressions,
 async functions and the Node host API. The backend rejects unsupported IR
 rather than falling back to another runtime. This is not a replacement for
-the upstream compiler or a general TypeScript compatibility claim.
+the upstream compiler or a general TypeScript compatibility claim. Numeric
+exponentiation uses ECMAScript special values and Go’s finite approximation;
+arbitrary finite powers need not be bit-identical to Node.
 
 A small regression lane includes the unmodified upstream `300-if-else.ts`,
 `301-while.ts` and `2937-bitwise-hot-loop.ts` programs. They compare Go output

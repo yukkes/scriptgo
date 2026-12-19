@@ -210,8 +210,9 @@ export function emitGoModule(mod: IrModule): string {
   const output: string[] = [];
   let needsConsole = false;
   let needsCore = false;
-  const bitHelpers = new Map<string, string>([
+  const numberHelpers = new Map<string, string>([
     ["%", "Remainder"],
+    ["**", "Exponentiate"],
     ["&", "BitAnd"],
     ["|", "BitOr"],
     ["^", "BitXor"],
@@ -685,7 +686,7 @@ export function emitGoModule(mod: IrModule): string {
             return binary(([a, b]) => `(${a} ${op} ${b})`);
           if (e.left.type.kind !== "f64" || e.right.type.kind !== "f64")
             return fail("non-number binary operands", e.loc);
-          const helper = bitHelpers.get(op);
+          const helper = numberHelpers.get(op);
           if (e.type.kind === "f64" && helper !== undefined)
             return binary((args) => core(helper, ...args));
           if (e.type.kind === "f64" && ["+", "-", "*", "/"].includes(op))
