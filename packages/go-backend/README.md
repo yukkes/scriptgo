@@ -51,8 +51,17 @@ union, where an absent value takes one ordinary microtask hop rather
 than materializing a promise. A present native promise parks normally
 until fulfillment. A bound await of the exact Promise<T> | undefined
 union, for string, number or boolean T, preserves the tagged T | undefined
-result. Nested awaits, general equality, rejecting inputs and other
-union arms are not part of this lane.
+result. One native scalar suspension can be lowered inside a typed string
+concatenation or scalar union wrap, including a single text console argument.
+For a suffix-side await, prior text must be a literal; subsequent
+operands still execute on resumption. Multiple unsequenced suspensions,
+general equality and other union arms remain unsupported.
+A closed, immutable async producer can throw a plain Error after one
+native void await if its only observer is the immediate terminal try/catch
+with a single typed awaited text expression. The Go output schedules the
+producer and catch on the same FIFO and passes the original Error payload.
+The rejected Promise does not escape; this lane does not implement general
+rejection, finally across a suspension, or unhandled-rejection events.
 A counted async for loop may have a plain numeric counter, synchronous
 condition and update, and one mandatory native void Promise await per
 iteration. Before/after steps remain synchronous, and resumption queues

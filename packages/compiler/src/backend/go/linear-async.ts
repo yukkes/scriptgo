@@ -1,10 +1,12 @@
 import type { IrExpr, IrFunction, IrStmt } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+import type { ClosedAwaitRejection } from "./direct-rejected-await.js";
 import { isPromiseScalar } from "./promise-then.js";
 
 export type LinearAwait = {
   binding?: string;
   settles?: true;
+  nested?: { id: string; resumed: IrStmt };
   expression: Extract<IrExpr, { kind: "awaitExpr" | "awaitUnionExpr" }>;
 };
 type AsyncCountedLoop = {
@@ -19,12 +21,16 @@ export type LinearSegment = {
   prefix: IrStmt[];
   suspend?: LinearAwait;
   loop?: AsyncCountedLoop;
+  rejection?: ClosedAwaitRejection;
 };
 
 /** The scoped Promise runtime can suspend sequential scalar code without
  * real Go goroutines. Only the explicitly planned branches and counted
  * loops join this continuation lane; rejection and nested suspension do not. */
-export function linearAsyncSegments(fn: IrFunction): LinearSegment[] | undefined {
+export function linearAsyncSegments(
+  fn: IrFunction,
+  rejection?: ClosedAwaitRejection,
+): LinearSegment[] | undefined {
   if (
     !fn.async ||
     fn.generator !== undefined ||
@@ -171,9 +177,64 @@ export function linearAsyncSegments(fn: IrFunction): LinearSegment[] | undefined
     if (awaited === undefined) return;
     return { init, cond, update, before, awaited, after };
   }
+  type NestedScalarAwait = {
+    expression: Extract<IrExpr, { kind: "awaitExpr" }>;
+    resumed: IrExpr;
+  };
+  function nestedScalarAwait(e: IrExpr, id: string): NestedScalarAwait | undefined {
+    if (e.kind === "awaitExpr") {
+      if (
+        e.adopt ||
+        e.unobserved ||
+        !isPromiseScalar(e.type) ||
+        e.value.type.kind !== "promise" ||
+        e.value.type.inner.kind !== e.type.kind ||
+        !synchronous(e.value)
+      )
+        return;
+      return { expression: e, resumed: { kind: "varRef", localId: id, type: e.type, loc: e.loc } };
+    }
+    if (e.kind === "unionWrap" && e.type.kind === "union") {
+      const single = nestedScalarAwait(e.value, id);
+      return single === undefined
+        ? undefined
+        : { expression: single.expression, resumed: { ...e, value: single.resumed } };
+    }
+    if (
+      e.kind === "strConcat" &&
+      e.type.kind === "string" &&
+      e.left.type.kind === "string" &&
+      e.right.type.kind === "string"
+    ) {
+      const left = nestedScalarAwait(e.left, id);
+      if (left !== undefined && synchronous(e.right))
+        return { expression: left.expression, resumed: { ...e, left: left.resumed } };
+      // An evaluated nonliteral left operand could change while suspended.
+      if (e.left.kind !== "strLit") return;
+      const right = nestedScalarAwait(e.right, id);
+      if (right !== undefined)
+        return { expression: right.expression, resumed: { ...e, right: right.resumed } };
+    }
+    if (
+      e.kind === "intrinsic" &&
+      e.name === "console.log" &&
+      e.type.kind === "void" &&
+      e.args.length === 1 &&
+      e.args[0]?.type.kind === "string"
+    ) {
+      const arg = nestedScalarAwait(e.args[0], id);
+      if (arg !== undefined)
+        return { expression: arg.expression, resumed: { ...e, args: [arg.resumed] } };
+    }
+  }
   const out: LinearSegment[] = [];
   let prefix: IrStmt[] = [];
   for (const [position, stmt] of fn.body.entries()) {
+    if (rejection !== undefined && position === rejection.start) {
+      if (!rejection.handler.every(ordinary)) return;
+      out.push({ prefix, rejection });
+      return out;
+    }
     if (stmt.kind === "for") {
       const loop = countedLoop(stmt);
       if (loop === undefined) return;
@@ -227,6 +288,25 @@ export function linearAsyncSegments(fn: IrFunction): LinearSegment[] | undefined
       });
       prefix = [];
       continue;
+    }
+    if (
+      candidate !== null &&
+      candidate !== undefined &&
+      (stmt.kind === "varDecl" || stmt.kind === "exprStmt")
+    ) {
+      const id = `%go.await.nested.${position}`;
+      const plan = fn.locals.some((l) => l.id === id)
+        ? undefined
+        : nestedScalarAwait(candidate, id);
+      if (plan !== undefined) {
+        const resumed =
+          stmt.kind === "varDecl"
+            ? { ...stmt, init: plan.resumed }
+            : { ...stmt, expr: plan.resumed };
+        out.push({ prefix, suspend: { expression: plan.expression, nested: { id, resumed } } });
+        prefix = [];
+        continue;
+      }
     }
     if (stmt.kind === "return") {
       const finalAwait = stmt.value;

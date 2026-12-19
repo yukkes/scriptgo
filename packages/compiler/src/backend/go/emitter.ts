@@ -27,6 +27,7 @@ import {
   immediatelyHandledRejections,
   immediateRejectionReason,
 } from "./handled-rejection.js";
+import { closedAwaitRejections } from "./direct-rejected-await.js";
 import { linearAsyncSegments } from "./linear-async.js";
 import { literalRegexTest } from "./literal-regex.js";
 import { boundedScalarJoin } from "./literal-array-join.js";
@@ -230,7 +231,15 @@ export function emitGoModule(mod: IrModule): string {
     [...rejectionHandlers.values()].flatMap(({ reasonInspections }) => [...reasonInspections]),
   );
   const fulfillmentAdapters = new Map(mod.functions.map((f) => [f.name, pureThenAdapter(f)]));
-  const linearAsync = new Map(mod.functions.map((f) => [f.name, linearAsyncSegments(f)]));
+  const directAwaitRejections = closedAwaitRejections(mod);
+  const linearAsync = new Map(
+    mod.functions.map((f) => [f.name, linearAsyncSegments(f, directAwaitRejections.get(f.name))]),
+  );
+  const fusedAwaitRejections = new Set(
+    [...linearAsync.values()].flatMap(
+      (parts) => parts?.flatMap((p) => (p.rejection ? [p.rejection.producer] : [])) ?? [],
+    ),
+  );
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
     if (primitiveRejectionInspections.has(e)) {
@@ -373,6 +382,7 @@ export function emitGoModule(mod: IrModule): string {
           body:
             fulfillmentAdapters.get(f.name) !== undefined ||
             linearAsync.get(f.name) !== undefined ||
+            fusedAwaitRejections.has(f.name) ||
             typedPadding.has(f.name)
               ? []
               : (rejectionHandlers.get(f.name)?.body ?? f.body).map(effectStmt),
@@ -731,6 +741,7 @@ export function emitGoModule(mod: IrModule): string {
     output.push(`var ${globals.get(g.id)} ${goType(g.type, entryLoc)}`);
   }
   for (const fn of mod.functions) {
+    if (fusedAwaitRejections.has(fn.name)) continue;
     const parsedPath = typedParsedPath(fn);
     if (parsedPath !== undefined) {
       const r = record(parsedPath.shapeId, fn.loc);
@@ -958,6 +969,7 @@ export function emitGoModule(mod: IrModule): string {
         state.index.localId === read.index.localId
       );
     }
+    const suspendedValues = new Map<string, string>();
     function literalText(text: string): string {
       needsCore = true;
       let bytes = "";
@@ -1152,7 +1164,7 @@ export function emitGoModule(mod: IrModule): string {
           return fail(`string method ${e.method}`, e.loc);
         }
         case "varRef":
-          return slot(e.localId, e.loc);
+          return suspendedValues.get(e.localId) ?? slot(e.localId, e.loc);
         case "assignExpr": {
           const binding = fn.locals.find((l) => l.id === e.localId);
           const global = (mod.globals ?? []).find((g) => g.id === e.localId);
@@ -1952,6 +1964,17 @@ export function emitGoModule(mod: IrModule): string {
         case "unionNarrow": {
           const u = union(e.unionId, e.loc);
           const arm = u.def.arms[e.tag] ?? fail("unknown union tag", e.loc);
+          const promiseTag = optionalNativePromiseTag(u.def.arms);
+          if (
+            promiseTag !== undefined &&
+            e.tag === promiseTag &&
+            arm.kind === "promise" &&
+            isPromiseScalar(arm.inner) &&
+            typeEquals(e.type, arm) &&
+            e.value.type.kind === "union" &&
+            e.value.type.unionId === e.unionId
+          )
+            return `func() ${goType(arm, e.loc)} { sgPromise := ${expr(e.value)}; if sgPromise == nil { panic("scriptgo: invalid optional promise narrowing") }; return sgPromise }()`;
           if (nullableNativeHandleTag(u.def.arms) !== undefined)
             return fail("standalone optional native handle narrowing", e.loc);
           const slot = unionField(arm) ?? fail("standalone undefined or null", e.loc);
@@ -2784,6 +2807,26 @@ export function emitGoModule(mod: IrModule): string {
             returned = true;
           } else lines.push(...asyncStraight(s, indent, placement));
         }
+        const rejection = part.rejection;
+        if (rejection !== undefined) {
+          const awaited = rejection.awaitBeforeThrow.value;
+          checkedExpr(awaited);
+          checkedExpr(rejection.reason);
+          rejection.handler.forEach(checkedStmt);
+          needsCore = true;
+          lines.push(
+            indent + "sgClosedReject, sgReject := eventloop.Pending[*core.Thrown](&sgMicrotasks)",
+            indent + `eventloop.Await(${expr(awaited)}, func(_ struct{}) {`,
+            indent + `\tsgReject(core.ThrowError(${expr(rejection.reason)}))`,
+            indent + "})",
+            indent + "eventloop.Await(sgClosedReject, func(reason *core.Thrown) {",
+            indent + `\t${slot(rejection.binding, rejection.reason.loc)} = reason`,
+            ...stmts(rejection.handler, indent + "\t"),
+            indent + "\tsgFulfill(struct{}{})",
+            indent + "})",
+          );
+          return lines;
+        }
         const loop = part.loop;
         if (loop !== undefined) {
           const again = `sgAsyncLoop${sequence++}`;
@@ -2897,7 +2940,10 @@ export function emitGoModule(mod: IrModule): string {
             awaited.type.kind === "promise"
               ? target
               : `eventloop.Resolve(&sgMicrotasks, ${target})`;
-          const argName = binding === undefined && !pause.settles ? "_" : "sgAwaited";
+          const argName =
+            binding === undefined && !pause.settles && pause.nested === undefined
+              ? "_"
+              : "sgAwaited";
           const argType = goType(pause.expression.type, pause.expression.loc) || "struct{}";
           lines.push(indent + `eventloop.Await(${promise}, func(${argName} ${argType}) {`);
           if (pause.settles) {
@@ -2912,6 +2958,16 @@ export function emitGoModule(mod: IrModule): string {
               );
             lines.push(indent + `\t${slot(binding, pause.expression.loc)} = sgAwaited`);
           }
+          if (pause.nested !== undefined) {
+            const { id, resumed } = pause.nested;
+            checkedStmt(resumed);
+            suspendedValues.set(id, argName);
+            try {
+              lines.push(...stmts([resumed], indent + "\t"));
+            } finally {
+              suspendedValues.delete(id);
+            }
+          }
           lines.push(...emitSegments(position + 1, indent + "\t", "resume"), indent + "})");
         } else if (!returned) lines.push(indent + "sgFulfill(struct{}{})");
         return lines;
@@ -2919,7 +2975,8 @@ export function emitGoModule(mod: IrModule): string {
       if (
         segments.length === 1 &&
         segments[0]!.suspend === undefined &&
-        segments[0]!.loop === undefined
+        segments[0]!.loop === undefined &&
+        segments[0]!.rejection === undefined
       ) {
         let value = "struct{}{}";
         for (const s of segments[0]!.prefix) {
