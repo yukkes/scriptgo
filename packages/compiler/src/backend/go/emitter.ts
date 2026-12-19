@@ -1197,6 +1197,17 @@ export function emitGoModule(mod: IrModule): string {
           }
           return fail(`expression intrinsic ${e.name}`, e.loc);
         case "libCall": {
+          if (e.fn === "num.parseInt") {
+            const [text, radix] = e.args;
+            if (
+              e.type.kind !== "f64" ||
+              e.args.length !== 2 ||
+              text?.type.kind !== "string" ||
+              radix?.type.kind !== "f64"
+            )
+              return fail("a non-string or non-numeric radix parseInt argument", e.loc);
+            return ordered(e.args, e.type, e.loc, (args) => core("ParseIntPrefix", ...args));
+          }
           if (e.fn === "num.parseFloat") {
             const [text] = e.args;
             if (e.type.kind !== "f64" || e.args.length !== 1 || text?.type.kind !== "string")

@@ -103,8 +103,11 @@ padStart/padEnd accept statically bounded numeric literal widths and
 primitive text fills. They preserve UTF-16 truncation, optional space fill,
 and argument order; unknown or oversized widths are explicitly refused.
 Typed string parseFloat and Number.parseFloat scan the ECMAScript decimal
-prefix and preserve binary64 rounding and signed zero. General ToString
-coercion and parseInt are not provided by this lane.
+prefix and preserve binary64 rounding and signed zero. Typed string
+parseInt and Number.parseInt accept a numeric radix or the default; the
+exact radixes round once, and the other radixes follow the pinned Node
+chunked approximation (which can differ between architectures). General
+ToString coercion is not provided by these lanes.
 Primitive JSON.stringify covers numbers, booleans, null, and text whose
 UTF-16 expansion can be statically bounded. It preserves well-formed JSON
 escaping of lone surrogate units without HTML escaping. Unbounded text,
@@ -134,7 +137,8 @@ A small regression lane includes the unmodified upstream `101-arithmetic.ts`,
 `402-string-functions.ts`, `403-void-and-params.ts`, `404-rc-stress.ts`,
 `511-array-indexof-includes.ts`, `1521-string-trim-pad-static.ts`,
 `2997-math-integer-float.ts`, `3020-string-last-index-position.ts`, and
-`1427-fromcharcode-lastindexof.ts` programs. They compare Go output with
+`1427-fromcharcode-lastindexof.ts`, `1421-number-parse-strings.ts` and
+`1522-parseint-static.ts` programs. They compare Go output with
 Node locally and are configured in the develop workflow. This selection
 is not the full upstream dual-run corpus.
 

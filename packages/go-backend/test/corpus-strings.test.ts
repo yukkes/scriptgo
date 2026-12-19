@@ -470,7 +470,11 @@ console.log("rounding", parseFloat("9007199254740993"), parseFloat("1.0000000000
 });
 
 test.each([
-  ["int", 'console.log(Number.parseInt("101", 2));', /SC3002.*num.parseInt/],
+  [
+    "integer-dynamic",
+    'function read(value: any): number { return Number.parseInt(value, 2); } console.log(read("101"));',
+    /SC3002.*dynamic-tier/,
+  ],
   [
     "dynamic",
     'function read(value: any): number { return Number.parseFloat(value); } console.log(read("2.0"));',
@@ -483,4 +487,16 @@ test.each([
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(diagnostic);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
+
+test.each([
+  ["1522-parseint-static", 16],
+  ["1421-number-parse-strings", 4],
+])("unchanged upstream typed parser fixture %s agrees with Node", (name, lines) => {
+  const input = join(root, "tests", "corpus", name + ".ts");
+  const output = join(dir, name + ".go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain("core.ParseIntPrefix");
+  expect(runGo(output, input, name).trimEnd().split("\n")).toHaveLength(lines);
 });
