@@ -247,6 +247,7 @@ export function emitGoModule(mod: IrModule): string {
   let needsCore = false;
   let needsMicrotasks = false;
   let needsPosixPath = false;
+  let needsFSRead = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
   const textSearchHelpers = new Map([
     ["indexOf", "IndexOf"],
@@ -326,6 +327,7 @@ export function emitGoModule(mod: IrModule): string {
     const throws = mayThrow.has(fn.name);
     if (throws) needsCore = true;
     const regions: number[] = [];
+    const discardsHostError: boolean[] = [];
     type Target = {
       kind: "loop" | "switch" | "block";
       label: string;
@@ -982,6 +984,25 @@ export function emitGoModule(mod: IrModule): string {
     }
 
     function evaluate(e: IrExpr, add: (line: string) => void, discard = false): string {
+      if (e.kind === "libCall" && e.fn === "fs.readFileEncoded") {
+        const [path, encoding] = e.args;
+        if (
+          e.args.length !== 2 ||
+          e.type.kind !== "string" ||
+          path?.type.kind !== "string" ||
+          encoding?.kind !== "strLit" ||
+          !["utf8", "utf-8"].includes(encoding.value.toLowerCase())
+        )
+          return fail("readFileSync outside a literal UTF-8 encoding and a string path", e.loc);
+        if (discardsHostError.at(-1) !== true)
+          return fail("readFileSync without a local catch that discards the error payload", e.loc);
+        needsFSRead = true;
+        const value = discard ? "_" : `sgFSValue${sequence++}`;
+        const ok = `sgFSOk${sequence++}`;
+        add(`${value}, ${ok} := fsread.UTF8(${expr(path)})`);
+        add(`if !${ok} { ${throwing(core("ThrowValue", core("Undefined")))} }`);
+        return discard ? "" : value;
+      }
       if (e.kind !== "call" || !mayThrow.has(e.callee)) return expr(e);
       const name = functions.get(e.callee) ?? fail(`callee ${e.callee}`, e.loc);
       if (declarations.get(e.callee)?.captures?.length)
@@ -1001,9 +1022,10 @@ export function emitGoModule(mod: IrModule): string {
     function valueAt(e: IrExpr, add: (line: string) => void): string {
       return evaluate(e, add) || fail("void throwing call in value position", e.loc);
     }
-    function completion(body: readonly IrStmt[], indent: string): string {
+    function completion(body: readonly IrStmt[], indent: string, discardHostError = false): string {
       const type = completionType();
       regions.push(targets.length);
+      discardsHostError.push(discardHostError);
       try {
         const lines = stmts(body, indent + "\t");
         if (completesNormally(body)) lines.push(indent + `\treturn ${type}{}`);
@@ -1011,6 +1033,7 @@ export function emitGoModule(mod: IrModule): string {
           lines.push(indent + '\tpanic("scriptgo: abrupt completion invariant")');
         return [`func() ${type} {`, ...lines, indent + "}()"].join("\n");
       } finally {
+        discardsHostError.pop();
         regions.pop();
       }
     }
@@ -1214,7 +1237,9 @@ export function emitGoModule(mod: IrModule): string {
             if (s.dropFinallyErrors || s.suppressFinallyErrors)
               fail("iterator/resource cleanup", s.loc);
             const pending = `sgPending${sequence++}`;
-            add(`${pending} := ${completion(s.tryBody, indent)}`);
+            add(
+              `${pending} := ${completion(s.tryBody, indent, s.catchBody !== null && s.catchLocalId === null)}`,
+            );
             if (s.catchBody !== null) {
               add(`if ${pending}.Thrown != nil {`);
               if (s.catchLocalId !== null)
@@ -1342,7 +1367,8 @@ export function emitGoModule(mod: IrModule): string {
               e.kind === "call" ||
               e.kind === "callValue" ||
               e.kind === "assignExpr" ||
-              (e.kind === "libCall" && e.fn === "timers.queueMicrotask") ||
+              (e.kind === "libCall" &&
+                (e.fn === "timers.queueMicrotask" || e.fn === "fs.readFileEncoded")) ||
               e.kind === "mapIntrinsic" ||
               e.kind === "setIntrinsic"
             ) {
@@ -1474,6 +1500,7 @@ export function emitGoModule(mod: IrModule): string {
     ...(needsPosixPath
       ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/node/pathposix"']
       : []),
+    ...(needsFSRead ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/node/fsread"'] : []),
   ];
   const imports =
     importPaths.length > 0 ? ["", "import (", ...importPaths, ")", ""].join("\n") : "";

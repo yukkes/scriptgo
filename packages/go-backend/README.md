@@ -21,7 +21,9 @@ thenable assimilation, awaited returns, nextTick, timers and I/O ordering are
 not provided. The lexical POSIX node:path subset
 covers basename, dirname, extname, isAbsolute, normalize and join without
 filesystem access. Windows path operations and cwd-dependent resolve and
-relative are unsupported. The backend rejects unsupported IR
+relative are unsupported. UTF-8 readFileSync with a string path is supported
+in a local bindingless catch; observable file-error objects and other file
+operations remain unsupported. The backend rejects unsupported IR
 rather than falling back to another runtime. This is not a replacement for
 the upstream compiler or a general TypeScript compatibility claim. Numeric
 exponentiation uses ECMAScript special values and Go’s finite approximation;

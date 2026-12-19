@@ -1058,6 +1058,61 @@ test("Win32 path operations are not silently replaced with POSIX operations", ()
   expect(readFileSync(source, "utf8")).toBe("unchanged\n");
 });
 
+test("Node UTF-8 file reads match bytes and use a local bindingless catch for failed reads", () => {
+  put("filesystem-input.txt", "漢字😀");
+  writeFileSync(
+    join(dir, "filesystem-invalid.txt"),
+    Buffer.from([0xe2, 0x82, 0x21, 0xed, 0xa0, 0x80, 0xf0, 0x9f, 0xa6]),
+  );
+  const entry = put(
+    "file-read.ts",
+    `
+import { readFileSync } from "node:fs";
+try {
+  console.log(readFileSync("./filesystem-input.txt", "utf8"));
+  const invalid = readFileSync("./filesystem-invalid.txt", "utf8");
+  console.log(invalid);
+  readFileSync("./filesystem-always-missing.txt", "utf8");
+  console.log("not reached");
+} catch {
+  console.log("caught");
+} finally {
+  console.log("finally");
+}
+`,
+  );
+  const source = join(dir, "file-read.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "file-read")).toBe("漢字😀\n�!����\ncaught\nfinally\n");
+});
+
+test("Node file errors cannot be exposed as placeholder values through a bound catch", () => {
+  const entry = put(
+    "bound-file-error.ts",
+    `import { readFileSync } from "node:fs";
+try { console.log(readFileSync("missing", "utf8")); }
+catch (err) { if (err instanceof Error) console.log(err.message); }`,
+  );
+  const source = put("bound-file-error.go", "unchanged\n");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*readFileSync without a local catch/);
+  expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});
+
+test("an unhandled file read is not lowered to an invented Node system error", () => {
+  const entry = put(
+    "unhandled-file-error.ts",
+    'import { readFileSync } from "node:fs"; console.log(readFileSync("missing", "utf8"));',
+  );
+  const source = put("unhandled-file-error.go", "unchanged\n");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*readFileSync without a local catch/);
+  expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});
+
 test("scalar Promise fulfillment interleaves chained continuations with queueMicrotask", () => {
   const entry = put(
     "promise-reactions.ts",
