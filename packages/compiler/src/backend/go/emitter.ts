@@ -20,6 +20,45 @@ export class UnsupportedGoIr extends Error {
   }
 }
 
+function numericRecordCompound(expr: IrExpr): expr is Extract<IrExpr, { kind: "seqExpr" }> {
+  if (
+    expr.kind !== "seqExpr" ||
+    expr.type.kind !== "f64" ||
+    expr.generatorDelegate ||
+    expr.diverges ||
+    expr.stmts.length !== 5 ||
+    expr.result.kind !== "varRef"
+  )
+    return false;
+  const [receiver, old, rhs, next, write] = expr.stmts;
+  const local = (e: IrExpr, id: string) => e.kind === "varRef" && e.localId === id;
+  return (
+    receiver?.kind === "varDecl" &&
+    receiver.localId.startsWith("%compoundReceiver.") &&
+    receiver.init?.type.kind === "record" &&
+    old?.kind === "varDecl" &&
+    old.localId.startsWith("%compoundOld.") &&
+    old.init?.kind === "recordGet" &&
+    old.init.type.kind === "f64" &&
+    local(old.init.obj, receiver.localId) &&
+    rhs?.kind === "varDecl" &&
+    rhs.localId.startsWith("%compoundRhs.") &&
+    rhs.init?.type.kind === "f64" &&
+    next?.kind === "varDecl" &&
+    next.localId.startsWith("%compoundResult.") &&
+    next.init?.kind === "bin" &&
+    next.init.type.kind === "f64" &&
+    local(next.init.left, old.localId) &&
+    local(next.init.right, rhs.localId) &&
+    write?.kind === "recordSet" &&
+    write.shapeId === old.init.shapeId &&
+    write.field === old.init.field &&
+    local(write.obj, receiver.localId) &&
+    local(write.value, next.localId) &&
+    local(expr.result, next.localId)
+  );
+}
+
 /** The first Go lane only accepts the static scalar subset of the pinned IR.
  * Validate and render entirely in memory before the driver writes any output. */
 export function emitGoModule(mod: IrModule): string {
@@ -1384,6 +1423,12 @@ export function emitGoModule(mod: IrModule): string {
                 call = core("ConsoleFields", "os.Stdout", ...args);
               }
               add(`if err := ${call}; err != nil { os.Exit(1) }`);
+            } else if (numericRecordCompound(e)) {
+              // Keep the original receiver/read/RHS/write order. In
+              // statement position, there is no result to expose to an
+              // enclosing expression or additional Go closure.
+              lines.push(...stmts(e.stmts, indent));
+              add(`_ = ${valueAt(e.result, add)}`);
             } else if (
               e.kind === "call" ||
               e.kind === "callValue" ||

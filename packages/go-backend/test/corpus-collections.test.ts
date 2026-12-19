@@ -411,3 +411,37 @@ for (const row of grid) for (const value of row) console.log(value);
   const mod = JSON.parse(readFileSync(ir, "utf8")) as IrModule;
   expect([...proveDenseArrayReads(mod)].map((read) => read.type.kind)).toEqual(["array", "array"]);
 });
+
+test("upstream bitwise operators and record compound statements have exact output", () => {
+  const entry = join(root, "tests", "corpus", "140-bitwise-operators.ts");
+  const source = join(dir, "bitwise-record-140.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "bitwise-record-140").split("\n").length).toBe(3049);
+});
+
+test("record compound statements snapshot before the RHS and do not store if it throws", () => {
+  const entry = put(
+    "record-compound-order.ts",
+    `
+type Flags = { bits: number };
+function change(target: Flags): number {
+  target.bits = 2;
+  return 6;
+}
+function stop(target: Flags): number {
+  target.bits = 3;
+  throw 1;
+}
+const f: Flags = { bits: 15 };
+f.bits &= change(f);
+console.log(f.bits);
+try { f.bits <<= stop(f); } catch { console.log("caught", f.bits); }
+console.log(f.bits);
+`,
+  );
+  const source = join(dir, "record-compound-order.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "record-compound-order")).toBe("6\ncaught 3\n3\n");
+});
