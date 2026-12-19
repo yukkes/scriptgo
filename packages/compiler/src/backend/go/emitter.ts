@@ -7,6 +7,7 @@ import {
 } from "../../ir/traverse.js";
 import { completesNormally, computeMayThrow } from "../may-throw.js";
 import { proveDenseArrayReads } from "./dense-array-reads.js";
+import { isPromiseScalar, pureThenAdapter } from "./promise-then.js";
 
 export class UnsupportedGoIr extends Error {
   constructor(
@@ -37,6 +38,7 @@ export function emitGoModule(mod: IrModule): string {
       everyStmtChild(s, noExceptionExpression, noExceptionStatement)
     );
   }
+  const fulfillmentAdapters = new Map(mod.functions.map((f) => [f.name, pureThenAdapter(f)]));
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
     return mapExprChildren(e, effectExpr, effectStmt);
@@ -72,7 +74,12 @@ export function emitGoModule(mod: IrModule): string {
   const mayThrow = explicit
     ? computeMayThrow({
         ...mod,
-        functions: mod.functions.map((f) => ({ ...f, body: f.body.map(effectStmt) })),
+        functions: mod.functions.map((f) => ({
+          ...f,
+          // The recognized adapter only registers a synchronous queue
+          // operation. Its vetted callback runs in a later microtask.
+          body: fulfillmentAdapters.get(f.name) !== undefined ? [] : f.body.map(effectStmt),
+        })),
       }).fns
     : new Set<string>();
   if (mayThrow.has(mod.entry)) fail("an exception that can escape the program entry");
@@ -181,6 +188,11 @@ export function emitGoModule(mod: IrModule): string {
           return "*core.JSError";
         }
         return `*${staticClass(type.className, loc).name}`;
+      case "promise":
+        if (type.inner.kind !== "void" && !isPromiseScalar(type.inner))
+          return fail("a Promise outside scalar fulfillment", loc);
+        needsMicrotasks = true;
+        return `*eventloop.Promise[${goType(type.inner, loc) || "struct{}"}]`;
       case "union":
         return union(type.unionId, loc).name;
       case "func": {
@@ -250,6 +262,16 @@ export function emitGoModule(mod: IrModule): string {
   }
   for (const fn of mod.functions) {
     if (fn.tier === "dynamic" || fn.jsEntry) fail(`a dynamic-tier function (${fn.name})`, fn.loc);
+    const adapter = fulfillmentAdapters.get(fn.name);
+    if (adapter !== undefined) {
+      const [source, callback] = fn.params;
+      const args = `p ${goType(source!.type, fn.loc)}, callback ${goType(callback!.type, fn.loc)}`;
+      const ret = goType({ kind: "promise", inner: fn.returnType }, fn.loc);
+      output.push(
+        `func ${functions.get(fn.name)}(${args}) ${ret} { return eventloop.${adapter}(p, callback) }`,
+      );
+      continue;
+    }
     if (fn.classCaptures?.length || fn.async || fn.generator)
       fail(`non-scalar function ${fn.name}`, fn.loc);
     const locals = new Map(fn.locals.map((local, i) => [local.id, `sgLocal${i}`]));
@@ -506,6 +528,19 @@ export function emitGoModule(mod: IrModule): string {
             `func() *${c.name} { sgObject := &${c.name}{}; ${name}(${["sgObject", ...args].join(", ")}); return sgObject }()`;
           return e.args.length === 0 ? newValue([]) : ordered(e.args, e.type, e.loc, newValue);
         }
+        case "intrinsic":
+          if (
+            e.name === "promise.resolve" &&
+            e.type.kind === "promise" &&
+            e.args.length === 1 &&
+            e.args[0] !== undefined &&
+            e.args[0].type.kind === e.type.inner.kind &&
+            isPromiseScalar(e.args[0].type)
+          ) {
+            needsMicrotasks = true;
+            return `eventloop.Resolve(&sgMicrotasks, ${expr(e.args[0])})`;
+          }
+          return fail(`expression intrinsic ${e.name}`, e.loc);
         case "libCall": {
           const math = numericLibraries.get(e.fn);
           if (math !== undefined) {

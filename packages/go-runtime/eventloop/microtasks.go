@@ -2,8 +2,8 @@
 package eventloop
 
 // Microtasks is a zero-value-ready, single-threaded FIFO for queueMicrotask.
-// Drain executes only after the initial synchronous program returns. There
-// are no timers, I/O, nextTick, Promise hooks, or goroutines in this subset.
+// Drain runs after the initial synchronous program returns. Fulfillment
+// reactions use this same queue. It has no timers, I/O, nextTick or goroutines.
 type Microtasks struct {
 	pending []func()
 }

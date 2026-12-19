@@ -897,6 +897,39 @@ console.log(0);
   expect(runGo(source, entry, "microtasks")).toBe("0\n2\n4\n3\n5\n");
 });
 
+test("scalar Promise fulfillment interleaves chained continuations with queueMicrotask", () => {
+  const entry = put(
+    "promise-reactions.ts",
+    `
+const p = Promise.resolve(4);
+p.then((n) => console.log(n));
+queueMicrotask(() => console.log(5));
+p.then((n) => { console.log(n + 10); return n + 2; }).then((n) => console.log(n));
+queueMicrotask(() => console.log(7));
+Promise.resolve("text").then((s) => console.log(s));
+console.log(0);
+`,
+  );
+  const source = join(dir, "promise-reactions.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "promise-reactions")).toBe("0\n4\n5\n14\n7\ntext\n6\n");
+});
+
+test.each([
+  ["promise-rejection.ts", "const p = Promise.reject(7);"],
+  ["promise-adoption.ts", "Promise.resolve(7).then((n) => Promise.resolve(n + 1));"],
+  ["promise-throw.ts", "Promise.resolve(7).then(() => { throw 9; });"],
+  ["ordinary-async.ts", "async function run(): Promise<number> { return 9; } run();"],
+])("unsupported Promise or async behavior fails without replacing output: %s", (name, input) => {
+  const entry = put(name, input);
+  const source = put(name + ".go", "unchanged\n");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});
+
 test("queueMicrotask rejects throwing callbacks rather than dropping their exceptions", () => {
   const entry = put("throwing-microtask.ts", "queueMicrotask(() => { throw 3; });");
   const source = put("throwing-microtask.go", "unchanged\n");
