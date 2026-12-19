@@ -36,8 +36,11 @@ values and the observable undefined payload), and straight-line async
 awaits share one FIFO after synchronous entry. A standalone await can
 discard a typed native promise result (including void) or a supported
 non-Promise scalar. The scalar path evaluates the operand before yielding
-once, without allocating an unused promise. Nested suspension, adopting
-returns, and potentially rejecting operands are outside this lane.
+once, without allocating an unused promise. Synchronous if/else branches
+may run between suspensions. A terminal explicit return await can complete
+with the result of a typed native scalar or void promise. Suspension in
+branches, implicit promise adoption, and potentially rejecting operands
+are outside this lane.
 Primitive dynamic console inspection is available when caught exceptions
 cannot cross into the Go dynamic representation; arbitrary object and
 Error inspection are not included. For a direct primitive
@@ -61,7 +64,7 @@ supported by this lane. A direct nonthrowing executor with only a scalar
 or void resolve binding runs synchronously, can resolve later through
 an admitted callback, and cannot settle twice. Reject, executor throws,
 and promise/thenable adoption do not enter that constructor lane.
-Reused or unhandled rejection and awaited returns are not provided. The initial
+Reused or unhandled rejection is not provided. The initial
 timer lane accepts global one-shot setTimeout with a discarded handle,
 literal 0/1 ms delay, and a known nonthrowing zero-argument callback. It
 drains microtasks between callbacks; general timer and I/O ordering,

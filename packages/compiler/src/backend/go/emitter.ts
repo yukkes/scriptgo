@@ -2550,9 +2550,13 @@ export function emitGoModule(mod: IrModule): string {
             awaited.type.kind === "promise"
               ? target
               : `eventloop.Resolve(&sgMicrotasks, ${target})`;
-          const argName = binding === undefined ? "_" : "sgAwaited";
+          const argName = binding === undefined && !pause.settles ? "_" : "sgAwaited";
           const argType = goType(pause.expression.type, pause.expression.loc) || "struct{}";
           lines.push(indent + `eventloop.Await(${promise}, func(${argName} ${argType}) {`);
+          if (pause.settles) {
+            lines.push(indent + "\tsgFulfill(sgAwaited)", indent + "})");
+            return lines;
+          }
           if (binding !== undefined) {
             if (boxed.has(binding))
               lines.push(

@@ -4,6 +4,7 @@ import { isPromiseScalar } from "./promise-then.js";
 
 export type LinearAwait = {
   binding?: string;
+  settles?: true;
   expression: Extract<IrExpr, { kind: "awaitExpr" }>;
 };
 export type LinearSegment = {
@@ -31,7 +32,7 @@ export function linearAsyncSegments(fn: IrFunction): LinearSegment[] | undefined
     e.kind !== "yieldExpr" &&
     everyExprChild(e, synchronous, ordinary);
   const ordinary = (s: IrStmt): boolean =>
-    (s.kind === "varDecl" || s.kind === "assign" || s.kind === "exprStmt") &&
+    (s.kind === "varDecl" || s.kind === "assign" || s.kind === "exprStmt" || s.kind === "if") &&
     everyStmtChild(s, synchronous, ordinary);
   // An ignored `await` of a non-Promise scalar is lowered by the
   // pinned frontend as evaluate/async.hop/read. Prove the hidden local
@@ -128,6 +129,23 @@ export function linearAsyncSegments(fn: IrFunction): LinearSegment[] | undefined
       continue;
     }
     if (stmt.kind === "return") {
+      const finalAwait = stmt.value;
+      if (finalAwait?.kind === "awaitExpr") {
+        const operand = finalAwait.value;
+        if (
+          position + 1 !== fn.body.length ||
+          stmt.awaited ||
+          finalAwait.adopt ||
+          finalAwait.unobserved ||
+          operand.type.kind !== "promise" ||
+          operand.type.inner.kind !== fn.returnType.kind ||
+          finalAwait.type.kind !== fn.returnType.kind ||
+          !synchronous(operand)
+        )
+          return;
+        out.push({ prefix, suspend: { expression: finalAwait, settles: true } });
+        return out;
+      }
       if (
         position + 1 !== fn.body.length ||
         stmt.awaited ||

@@ -414,3 +414,92 @@ test.each([
   expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test.each([
+  [
+    "branch",
+    `
+async function run(flag: boolean): Promise<number> {
+  let n = 2;
+  if (flag) {
+    n += 3;
+    console.log("first", n);
+  } else console.log("other", n);
+  await Promise.resolve();
+  if (n > 2) {
+    n *= 2;
+    console.log("resumed", n);
+  } else {
+    n -= 1;
+    console.log("kept", n);
+  }
+  return n;
+}
+run(true).then((value) => console.log("one", value));
+run(false).then((value) => console.log("two", value));
+queueMicrotask(() => console.log("queued"));
+console.log("end");
+`,
+    "first 5\nother 2\nend\nresumed 10\nkept 1\nqueued\none 10\ntwo 1\n",
+  ],
+  [
+    "final-await",
+    `
+function start(): Promise<number> {
+  console.log("called");
+  return Promise.resolve(7);
+}
+async function run(use: Promise<number>): Promise<number> {
+  console.log("run");
+  return await use;
+}
+run(start()).then((value) => console.log("returned",value));
+queueMicrotask(() => console.log("first"));
+console.log("end");
+`,
+    "called\nrun\nend\nfirst\nreturned 7\n",
+  ],
+  [
+    "void",
+    `
+async function pendingVoid(p: Promise<void>): Promise<void> {
+  console.log("enter pending");
+  return await p;
+}
+async function settledVoid(p: Promise<void>): Promise<void> {
+  console.log("enter settled");
+  return await p;
+}
+const pending = Promise.resolve().then(() => console.log("producer"));
+pendingVoid(pending).then(() => console.log("pending fulfilled"));
+settledVoid(Promise.resolve()).then(() => console.log("settled fulfilled"));
+queueMicrotask(() => console.log("queued"));
+console.log("end");
+`,
+    "enter pending\nenter settled\nend\nproducer\nqueued\nsettled fulfilled\npending fulfilled\n",
+  ],
+])("linear async sequencing with %s matches Node", (name, fixture, stdout) => {
+  const input = put("linear-" + name + ".ts", fixture);
+  const output = join(dir, "linear-" + name + ".go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "linear-" + name)).toBe(stdout);
+});
+
+test.each([
+  [
+    "branch-with-await",
+    "async function run(flag: boolean): Promise<void> { if (flag) { await Promise.resolve(); } } run(true);",
+  ],
+  [
+    "implicit-adoption",
+    "async function run(p: Promise<number>): Promise<number> { return p; } run(Promise.resolve(42));",
+  ],
+])("linear async rejects %s rather than approximating suspension", (name, ts) => {
+  const input = put("linear-unsupported-" + name + ".ts", ts);
+  const output = put("linear-unsupported-" + name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
