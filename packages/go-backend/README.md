@@ -52,6 +52,12 @@ the local runtime with a `replace` directive, as the integration test does.
 The test builds the executable with no CGO or dependency downloads and runs
 the same TypeScript input with Node.js to compare the observable result.
 
+The upstream experimental Dual-Run API also exercises the Go backend, through
+the test-only `dual-run-compiler.mjs` adapter. It builds the requested TypeScript
+with the normal Go source lane and links it without dependency downloads.
+The plain-program regression compares the two raw streams and exit status in
+addition to Dual-Run's normalized result; a build refusal is not a pass.
+
 ## Release gates
 
 Passing the develop workflow is a regression signal, not a completion claim.

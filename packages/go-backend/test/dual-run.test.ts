@@ -1,0 +1,32 @@
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { expect, test } from "vitest";
+import { dualRun } from "../../experimental/dual-run.js";
+import { makeHarness } from "./harness.js";
+
+const { dir, put, root } = makeHarness();
+const env = {
+  SCRIPTC_BIN: fileURLToPath(new URL("dual-run-compiler.mjs", import.meta.url)),
+  SCRIPTGO_DUAL_RUN_SCRATCH: dir,
+};
+
+test("the upstream Dual-Run API compares the native Go output of an unchanged corpus input", async () => {
+  const result = await dualRun(join(root, "tests", "corpus", "303-break-continue.ts"), {
+    cwd: dir,
+    env,
+  });
+  expect(result.equal, result.diff).toBe(true);
+  // The programmatic API normally normalizes node:test output. For this
+  // lane's plain corpus programs also require streams and status to match.
+  expect(result.native).toEqual(result.node);
+  expect(result.native.exitCode).toBe(0);
+  expect(result.native.stdout.split("\n")).toHaveLength(12);
+});
+
+test("upstream Dual-Run receives the Go backend diagnostic rather than a fake pass", async () => {
+  const input = put("dual-run-refused.ts", 'const pattern = /x/; console.log(pattern.test("x"));');
+  await expect(dualRun(input, { cwd: dir, env })).rejects.toMatchObject({
+    name: "DualRunBuildError",
+    stderr: expect.stringContaining("SC3002"),
+  });
+});
