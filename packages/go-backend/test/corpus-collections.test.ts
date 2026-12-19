@@ -657,3 +657,24 @@ try { console.log([1, stop(), 3].join("|")); } catch { console.log("caught"); }
   expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("typed trim and its legacy aliases use ECMAScript whitespace over UTF-16", () => {
+  const input = put(
+    "trim-ecmascript.ts",
+    `
+function sample(s: string): void {
+  console.log(s.trim().length, s.trimStart().length, s.trimEnd().length);
+}
+sample("\\ufeff \\r\\n😀\\u2028\\u2009");
+sample("\\ufeff\\u0085\\u0085\\u3000");
+sample("\\u200b\\u180e\\u2000");
+sample("\\u2028\\ufeff\\u00a0");
+console.log("\\ufeff\\uD800\\u2029".trim().charCodeAt(0));
+console.log("\\u00a0 x\\u200A".trimLeft().length, "\\u00a0 x\\u200A".trimRight().length);
+`,
+  );
+  const output = join(dir, "trim-ecmascript.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "trim-ecmascript")).toBe("2 4 6\n2 3 3\n2 3 2\n0 0 0\n55296\n2 3\n");
+});

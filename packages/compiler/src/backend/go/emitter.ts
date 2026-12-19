@@ -663,6 +663,16 @@ export function emitGoModule(mod: IrModule): string {
           if (e.operand.type.kind === "bool") return core("BooleanText", expr(e.operand));
           return fail(`string conversion of ${e.operand.type.kind}`, e.loc);
         case "strIntrinsic": {
+          if (
+            (e.method === "trim" || e.method === "trimStart" || e.method === "trimEnd") &&
+            e.args.length === 0 &&
+            e.receiver.type.kind === "string" &&
+            e.type.kind === "string"
+          ) {
+            const method =
+              e.method === "trim" ? "Trim" : e.method === "trimStart" ? "TrimStart" : "TrimEnd";
+            return `(${expr(e.receiver)}).${method}()`;
+          }
           if (e.method === "length" && !e.args.length) return `(${expr(e.receiver)}).Length()`;
           if ((e.method === "charAt" || e.method === "charCodeAt") && e.args.length <= 1) {
             const method = e.method === "charAt" ? "CharAt" : "CharCodeAt";
