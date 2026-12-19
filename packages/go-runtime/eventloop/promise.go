@@ -134,3 +134,19 @@ func Race[T any](queue *Microtasks, entries ...*Promise[T]) *Promise[T] {
 	}
 	return result
 }
+
+// New invokes a proven nonthrowing, resolve-only executor synchronously.
+// The resolver may escape to this queue and ignores every settlement after
+// the first. Rejection and adoption are excluded by the Go emitter.
+func New[T any](queue *Microtasks, executor func(func(T))) *Promise[T] {
+	result, fulfill := Pending[T](queue)
+	executor(fulfill)
+	return result
+}
+
+// NewVoid maps the JavaScript zero-argument resolver to the internal unit.
+func NewVoid(queue *Microtasks, executor func(func())) *Promise[struct{}] {
+	return New(queue, func(fulfill func(struct{})) {
+		executor(func() { fulfill(struct{}{}) })
+	})
+}

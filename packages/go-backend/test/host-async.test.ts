@@ -696,3 +696,89 @@ test.each([
   expect(result.stderr).toMatch(diagnostic);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("resolve-only Promise executors run synchronously and fulfill once", () => {
+  const input = put(
+    "resolve-only-promise.ts",
+    `
+console.log("start");
+const pending = new Promise<number>((resolve) => {
+  console.log("executor");
+  queueMicrotask(() => { resolve(7); resolve(8); });
+});
+pending.then((value) => console.log("pending", value));
+new Promise<number>((resolve) => { resolve(3); }).then((value) => console.log("ready", value));
+queueMicrotask(() => console.log("ordinary"));
+console.log("end");
+`,
+  );
+  const output = join(dir, "resolve-only-promise.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "resolve-only-promise")).toBe(
+    "start\nexecutor\nend\nready 3\nordinary\npending 7\n",
+  );
+});
+
+test("resolve-only void Promise executors allow pending and discarded results", () => {
+  const input = put(
+    "resolve-only-void-promise.ts",
+    `
+const pending = new Promise<void>((resolve) => {
+  console.log("pending");
+});
+pending.then(() => console.log("never"));
+new Promise<void>((resolve) => { console.log("discarded"); resolve(); });
+new Promise<void>((resolve) => { resolve(); }).then(() => console.log("ready"));
+queueMicrotask(() => console.log("ordinary"));
+console.log("end");
+`,
+  );
+  const output = join(dir, "resolve-only-void-promise.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "resolve-only-void-promise")).toBe(
+    "pending\ndiscarded\nend\nready\nordinary\n",
+  );
+});
+
+test.each([
+  [
+    "executor-reject.ts",
+    "const p = new Promise<number>((resolve, reject) => reject(new Error('no'))); p.then((n) => console.log(n));",
+  ],
+  [
+    "executor-throw.ts",
+    "const p = new Promise<number>((resolve) => { throw new Error('uncaught'); }); p.then((n) => console.log(n));",
+  ],
+  [
+    "executor-adopting.ts",
+    "const p = new Promise<number>((resolve) => resolve(Promise.resolve(4))); p.then((n) => console.log(n));",
+  ],
+])("unproved Promise executor preserves output: %s", (name, code) => {
+  const input = put(name, code);
+  const output = put(name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
+
+test("a captured function of the same shape gains no resolver privileges", () => {
+  const input = put(
+    "unrelated-resolver-shape.ts",
+    `
+function unrelated(resolve: () => void): void {
+  queueMicrotask(() => { resolve(); });
+}
+const lane = new Promise<void>((resolve) => { resolve(); });
+lane.then(() => console.log("expected"));
+unrelated(() => console.log("not a Promise resolver"));
+`,
+  );
+  const output = put("unrelated-resolver-shape.go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002:.*captured value of type func/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

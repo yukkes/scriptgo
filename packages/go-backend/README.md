@@ -39,7 +39,11 @@ general iterables, Promise.all rejections and thenable assimilation remain
 outside this subset. A nonempty literal Promise.race of one native
 scalar payload type or void settles on the first queued fulfillment
 reaction. General rejection, thenables and dynamic input lists are not
-supported by this lane. Reused or unhandled rejection, a bound rejection
+supported by this lane. A direct nonthrowing executor with only a scalar
+or void resolve binding runs synchronously, can resolve later through
+an admitted callback, and cannot settle twice. Reject, executor throws,
+and promise/thenable adoption do not enter that constructor lane.
+Reused or unhandled rejection, a bound rejection
 reason, and awaited returns are not provided. The initial
 timer lane accepts global one-shot setTimeout with a discarded handle,
 literal 0/1 ms delay, and a known nonthrowing zero-argument callback. It

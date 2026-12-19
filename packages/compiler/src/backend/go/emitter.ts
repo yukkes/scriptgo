@@ -19,6 +19,7 @@ import {
 } from "./handled-rejection.js";
 import { linearAsyncSegments } from "./linear-async.js";
 import { boundedScalarJoin } from "./literal-array-join.js";
+import { nativeExecutor, resolverCaptureProof } from "./promise-executor.js";
 import { isPromiseArrayPayload, isPromiseScalar, pureThenAdapter } from "./promise-then.js";
 
 export class UnsupportedGoIr extends Error {
@@ -505,6 +506,7 @@ export function emitGoModule(mod: IrModule): string {
   }
   let needsNumber = false;
   let consoleProof: ReturnType<typeof makeConsoleProof> | undefined;
+  let resolverCells: ReturnType<typeof resolverCaptureProof> | undefined;
   for (const g of mod.globals ?? []) {
     if (g.tdz || g.initFlag !== undefined) fail(`TDZ global ${g.name}`, g.source?.loc);
     output.push(`var ${globals.get(g.id)} ${goType(g.type, entryLoc)}`);
@@ -549,7 +551,13 @@ export function emitGoModule(mod: IrModule): string {
       boxed.has(id) ? `(*${local(id, loc)})` : local(id, loc);
     function cellType(id: string, loc: SrcLoc) {
       const type = fn.locals.find((l) => l.id === id)?.type ?? fail(`unknown cell ${id}`, loc);
-      if (type.kind !== "f64" && type.kind !== "bool" && type.kind !== "string")
+      if (
+        type.kind !== "f64" &&
+        type.kind !== "bool" &&
+        type.kind !== "string" &&
+        (type.kind !== "func" ||
+          !(resolverCells ??= resolverCaptureProof(mod)).get(fn.name)?.has(id))
+      )
         fail(`captured value of type ${type.kind}`, loc);
       return goType(type, loc);
     }
@@ -891,6 +899,17 @@ export function emitGoModule(mod: IrModule): string {
           const newValue = (args: string[]) =>
             `func() *${c.name} { sgObject := &${c.name}{}; ${name}(${["sgObject", ...args].join(", ")}); return sgObject }()`;
           return e.args.length === 0 ? newValue([]) : ordered(e.args, e.type, e.loc, newValue);
+        }
+        case "newPromise": {
+          const native = nativeExecutor(e);
+          if (native === undefined || mayThrow.has(native.closure.fnName))
+            return fail(
+              "Promise construction outside a nonthrowing native resolve-only closure",
+              e.loc,
+            );
+          // Evaluate the executor before invocation, then invoke at the
+          // construction site; only subsequent reactions are queued.
+          return `eventloop.${native.payload === "void" ? "NewVoid" : "New"}(&sgMicrotasks, ${expr(native.closure)})`;
         }
         case "intrinsic":
           if (e.name === "promise.race") return emitRace(e.args, e.type, e.loc);
@@ -2063,6 +2082,7 @@ export function emitGoModule(mod: IrModule): string {
             } else if (
               e.kind === "call" ||
               e.kind === "callValue" ||
+              e.kind === "newPromise" ||
               e.kind === "assignExpr" ||
               (e.kind === "libCall" &&
                 (e.fn === "timers.queueMicrotask" ||
