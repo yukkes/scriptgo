@@ -258,8 +258,10 @@ export function emitGoModule(mod: IrModule): string {
     if (throws) needsCore = true;
     const regions: number[] = [];
     type Target = {
-      kind: "loop" | "switch";
+      kind: "loop" | "switch" | "block";
       label: string;
+      names: readonly string[];
+      namedJump: boolean;
       breakTag: number;
       continueTag: number;
       exits: Set<"break" | "continue">;
@@ -765,11 +767,14 @@ export function emitGoModule(mod: IrModule): string {
       indent: string,
       header: string,
       children: () => string[],
+      names: readonly string[] = [],
     ): string[] {
       const number = nextTarget++;
       const target: Target = {
         kind,
         label: `sgTarget${number}`,
+        names,
+        namedJump: false,
         breakTag: number * 2 + 1,
         continueTag: number * 2 + 2,
         exits: new Set(),
@@ -777,7 +782,7 @@ export function emitGoModule(mod: IrModule): string {
       targets.push(target);
       try {
         const lines = children();
-        const label = target.exits.size > 0 ? `${target.label}: ` : "";
+        const label = target.namedJump || target.exits.size > 0 ? `${target.label}: ` : "";
         return [indent + label + header, ...lines, indent + "}"];
       } finally {
         targets.pop();
@@ -824,21 +829,36 @@ export function emitGoModule(mod: IrModule): string {
             add("}");
             break;
           case "block":
-            if (s.labels?.length) fail("labeled blocks", s.loc);
+            if (s.labels?.length) {
+              // Go cannot break a bare block; a one-shot labeled loop can
+              // carry that source target. Unlabeled JS jumps skip its wrapper.
+              lines.push(
+                ...targetLines(
+                  "block",
+                  indent,
+                  "for {",
+                  () => [...stmts(s.body, indent + "\t"), indent + "\tbreak"],
+                  s.labels,
+                ),
+              );
+              break;
+            }
             add("{");
             lines.push(...stmts(s.body, indent + "\t"));
             add("}");
             break;
           case "while":
-            if (s.labels?.length) fail("labeled loops", s.loc);
             lines.push(
-              ...targetLines("loop", indent, `for ${expr(s.cond)} {`, () =>
-                stmts(s.body, indent + "\t"),
+              ...targetLines(
+                "loop",
+                indent,
+                `for ${expr(s.cond)} {`,
+                () => stmts(s.body, indent + "\t"),
+                s.labels,
               ),
             );
             break;
           case "doWhile": {
-            if (s.labels?.length) fail("labeled loops", s.loc);
             // The post clause runs even on continue; a continue must not
             // bypass the condition, and the first iteration always runs.
             const first = `sgFirst${sequence++}`;
@@ -848,58 +868,77 @@ export function emitGoModule(mod: IrModule): string {
                 indent,
                 `for ${first} := true; ${first} || ${expr(s.cond)}; ${first} = false {`,
                 () => stmts(s.body, indent + "\t"),
+                s.labels,
               ),
             );
             break;
           }
           case "for": {
-            if (s.labels?.length) fail("labeled loops", s.loc);
             const pre = s.init === null ? "" : (scalarAssign(s.init) ?? "");
             const cond = s.cond === null ? "" : expr(s.cond);
             const post = s.update === null ? "" : (scalarAssign(s.update) ?? "");
             lines.push(
-              ...targetLines("loop", indent, `for ${pre}; ${cond}; ${post} {`, () =>
-                stmts(s.body, indent + "\t"),
+              ...targetLines(
+                "loop",
+                indent,
+                `for ${pre}; ${cond}; ${post} {`,
+                () => stmts(s.body, indent + "\t"),
+                s.labels,
               ),
             );
             break;
           }
           case "switch": {
-            if (s.labels?.length) fail("labeled switches", s.loc);
             if (s.disc.type.kind !== "f64" && s.disc.type.kind !== "bool")
               fail("non-scalar switch", s.loc);
             lines.push(
-              ...targetLines("switch", indent, `switch ${expr(s.disc)} {`, () => {
-                const entries: string[] = [];
-                for (const [i, c] of s.cases.entries()) {
-                  entries.push(indent + (c.test === null ? "default:" : `case ${expr(c.test)}:`));
-                  entries.push(...stmts(c.body, indent + "\t"));
-                  const last = c.body.at(-1)?.kind;
-                  if (
-                    i + 1 < s.cases.length &&
-                    last !== "break" &&
-                    last !== "continue" &&
-                    last !== "return"
-                  )
-                    entries.push(indent + "\tfallthrough");
-                }
-                return entries;
-              }),
+              ...targetLines(
+                "switch",
+                indent,
+                `switch ${expr(s.disc)} {`,
+                () => {
+                  const entries: string[] = [];
+                  for (const [i, c] of s.cases.entries()) {
+                    entries.push(indent + (c.test === null ? "default:" : `case ${expr(c.test)}:`));
+                    entries.push(...stmts(c.body, indent + "\t"));
+                    const last = c.body.at(-1)?.kind;
+                    if (
+                      i + 1 < s.cases.length &&
+                      last !== "break" &&
+                      last !== "continue" &&
+                      last !== "return"
+                    )
+                      entries.push(indent + "\tfallthrough");
+                  }
+                  return entries;
+                },
+                s.labels,
+              ),
             );
             break;
           }
           case "break":
           case "continue": {
-            if (s.label !== undefined) fail(`labeled ${s.kind}`, s.loc);
-            const dest = targets.findLastIndex(
-              (target) => s.kind === "break" || target.kind === "loop",
+            const name = s.label;
+            const dest = targets.findLastIndex((target) =>
+              name !== undefined
+                ? target.names.includes(name) && (s.kind === "break" || target.kind === "loop")
+                : s.kind === "continue"
+                  ? target.kind === "loop"
+                  : target.kind !== "block",
             );
             if (dest < 0) fail(`${s.kind} with no target`, s.loc);
+            const target = targets[dest]!;
             if (dest < (regions.at(-1) ?? 0)) {
-              const target = targets[dest]!;
               target.exits.add(s.kind);
               const tag = s.kind === "break" ? target.breakTag : target.continueTag;
               add(`return ${completionType()}{Jump: ${tag}}`);
+            } else if (
+              name !== undefined ||
+              targets.slice(dest + 1).some((t) => t.kind === "block")
+            ) {
+              target.namedJump = true;
+              add(`${s.kind} ${target.label}`);
             } else add(s.kind);
             break;
           }

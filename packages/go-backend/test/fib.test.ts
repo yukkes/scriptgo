@@ -83,7 +83,6 @@ test("official CLI lowers real TypeScript to IR 17 and a reproducible Go program
 test.each([
   ["type-error.ts", 'const n: number = "wrong"; console.log(n);', /TS2322|SC\d+/],
   ["unsupported.ts", 'const pattern = /x/; if (pattern.test("x")) console.log(1);', /SC3002/],
-  ["labeled.ts", "outer: while (true) { break outer; }", /SC3002/],
   ["uncaught.ts", "throw 1;", /SC3002.*escape the program entry/],
 ])("refusal preserves an existing output: %s", (name, source, error) => {
   const input = put(name, source);
@@ -640,4 +639,43 @@ while (j < 3) {
   const result = cli("build", entry, "--emit=go", "-o", source);
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   expect(runGo(source, entry, "finally-loop")).toBe("4\n144\n21\n1\n22\n3\n");
+});
+
+test("source labels target the correct loop, switch and block across finally", () => {
+  const entry = put(
+    "labels.ts",
+    `
+let total = 0;
+outer: for (let i = 0; i < 3; i++) {
+  inner: for (let j = 0; j < 3; j++) {
+    try { if (j === 1) continue outer; }
+    finally { total = total + 1; }
+    total = total + 100;
+  }
+}
+console.log(total);
+blockName: {
+  try { break blockName; } finally { total = total + 2; }
+  total = total + 999;
+}
+console.log(total);
+while (total < 315) {
+  innerBlock: { total = total + 3; break; }
+  total = total + 99;
+}
+console.log(total);
+let n = 0;
+stop: switch (1) {
+  case 1:
+    try { break stop; } finally { n = n + 1; }
+    n = n + 99;
+  default: n = n + 5;
+}
+console.log(n);
+`,
+  );
+  const source = join(dir, "labels.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "labels")).toBe("306\n308\n311\n1\n");
 });
