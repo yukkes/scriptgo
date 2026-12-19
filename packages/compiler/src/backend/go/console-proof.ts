@@ -71,7 +71,12 @@ export function makeConsoleProof(mod: IrModule) {
       case "toString":
         return e.operand.type.kind === "f64" || e.operand.type.kind === "bool";
       case "strIntrinsic":
-        return ["charAt", "slice", "substring"].includes(e.method) && child(e.receiver);
+        if (e.method === "padStart" || e.method === "padEnd")
+          return e.args.length === 2 && child(e.receiver) && child(e.args[1]!);
+        return (
+          ["charAt", "slice", "substring", "trim", "trimStart", "trimEnd"].includes(e.method) &&
+          child(e.receiver)
+        );
       case "varRef": {
         if (e.localId === self) return true;
         const global = globals.get(e.localId);

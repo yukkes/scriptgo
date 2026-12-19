@@ -51,7 +51,10 @@ operations remain unsupported. The backend rejects unsupported IR
 rather than falling back to another runtime. This is not a replacement for
 the upstream compiler or a general TypeScript compatibility claim. Numeric
 exponentiation uses ECMAScript special values and Go’s finite approximation;
-arbitrary finite powers need not be bit-identical to Node. Primitive
+arbitrary finite powers need not be bit-identical to Node. Typed string
+padStart/padEnd accept statically bounded numeric literal widths and
+primitive text fills. They preserve UTF-16 truncation, optional space fill,
+and argument order; unknown or oversized widths are explicitly refused. Primitive
 multi-argument console.log joins operands only when the first operand is
 not a format string or is proven percent-free; runtime substitution is
 still unsupported. Typed one-argument array indexOf/includes handle

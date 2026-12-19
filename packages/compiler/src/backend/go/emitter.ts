@@ -7,6 +7,7 @@ import {
 } from "../../ir/traverse.js";
 import { completesNormally, computeMayThrow } from "../may-throw.js";
 import { proveImmediateArrayStateReads } from "./array-state-reads.js";
+import { paddingHelpers, provenPad } from "./bounded-string-padding.js";
 import { makeConsoleProof } from "./console-proof.js";
 import { proveDenseArrayReads } from "./dense-array-reads.js";
 import {
@@ -113,11 +114,28 @@ export function emitGoModule(mod: IrModule): string {
       return e.args[0];
     return undefined;
   }
+  const typedPadding = paddingHelpers(mod);
   const rejectionHandlers = immediatelyHandledRejections(mod);
   const fulfillmentAdapters = new Map(mod.functions.map((f) => [f.name, pureThenAdapter(f)]));
   const linearAsync = new Map(mod.functions.map((f) => [f.name, linearAsyncSegments(f)]));
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
+    const pad = provenPad(e, typedPadding);
+    if (pad !== undefined) {
+      // The narrow constant width cannot create a JS RangeError; keep
+      // the receiver's and explicitly evaluated fill's own effects.
+      return {
+        kind: "seqExpr",
+        stmts: [pad.receiver, pad.fill].map((expr) => ({
+          kind: "exprStmt" as const,
+          expr: effectExpr(expr),
+          loc: expr.loc,
+        })),
+        result: { kind: "strLit", value: "", type: e.type, loc: e.loc },
+        type: e.type,
+        loc: e.loc,
+      };
+    }
     const join = boundedScalarJoin(e);
     if (join !== undefined) {
       // The bounded fresh array has no escaping reference or conversion
@@ -202,7 +220,9 @@ export function emitGoModule(mod: IrModule): string {
           // The recognized adapter only registers a synchronous queue
           // operation. Its vetted callback runs in a later microtask.
           body:
-            fulfillmentAdapters.get(f.name) !== undefined || linearAsync.get(f.name) !== undefined
+            fulfillmentAdapters.get(f.name) !== undefined ||
+            linearAsync.get(f.name) !== undefined ||
+            typedPadding.has(f.name)
               ? []
               : (rejectionHandlers.get(f.name) ?? f.body).map(effectStmt),
         })),
@@ -459,6 +479,9 @@ export function emitGoModule(mod: IrModule): string {
     output.push(`var ${globals.get(g.id)} ${goType(g.type, entryLoc)}`);
   }
   for (const fn of mod.functions) {
+    // Verified padding helpers are exclusively inlined at supported
+    // calls below. Other invocations or uses must refuse, not escape.
+    if (typedPadding.has(fn.name)) continue;
     if (fn.tier === "dynamic" || fn.jsEntry) fail(`a dynamic-tier function (${fn.name})`, fn.loc);
     const adapter = fulfillmentAdapters.get(fn.name);
     if (adapter !== undefined) {
@@ -623,6 +646,23 @@ export function emitGoModule(mod: IrModule): string {
     }
     function expr(e: IrExpr): string {
       goType(e.type, e.loc);
+      const pad = provenPad(e, typedPadding);
+      if (pad !== undefined) {
+        return ordered(
+          [pad.receiver, pad.fill],
+          e.type,
+          e.loc,
+          ([value, fill]) =>
+            `${value}.${pad.method === "padStart" ? "PadStart" : "PadEnd"}(${pad.target}, ${fill})`,
+        );
+      }
+      if (
+        (e.kind === "call" && typedPadding.has(e.callee)) ||
+        (e.kind === "strIntrinsic" && (e.method === "padStart" || e.method === "padEnd"))
+      )
+        return fail("string padding without a bounded literal target", e.loc);
+      if (e.kind === "closure" && typedPadding.has(e.fnName))
+        return fail("a first-class padding wrapper", e.loc);
       switch (e.kind) {
         case "numLit":
           if (Number.isNaN(e.value)) return core("NaN");

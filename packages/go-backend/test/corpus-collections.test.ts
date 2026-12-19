@@ -678,3 +678,50 @@ console.log("\\u00a0 x\\u200A".trimLeft().length, "\\u00a0 x\\u200A".trimRight()
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   expect(runGo(output, input, "trim-ecmascript")).toBe("2 4 6\n2 3 3\n2 3 2\n0 0 0\n55296\n2 3\n");
 });
+
+test("bounded typed padding preserves UTF-16, default fill and operand evaluation", () => {
+  const input = put(
+    "bounded-pad.ts",
+    `
+function source(): string { console.log("source"); return "wide"; }
+function fill(): string { console.log("fill"); return "😍"; }
+console.log(source().padStart(1, fill()));
+console.log("v".padStart(6, "ab"), "v".padEnd(6, "ab"));
+console.log("😀".padEnd(4, "!").length);
+console.log("x".padStart(2, "😀").charCodeAt(0), "x".padEnd(2, "😀").charCodeAt(1));
+console.log("x".padEnd(4.9, "-").length, "m".padStart(-2, "x"), "z".padStart(3));
+let held = "a";
+function change(): string { held = "after"; return "z"; }
+console.log(held.padStart(3, change()));
+console.log(held);
+`,
+  );
+  const output = join(dir, "bounded-pad.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "bounded-pad")).toBe(
+    "source\nfill\nwide\nababav vababa\n4\n55357 55357\n4 m   z\nzza\nafter\n",
+  );
+});
+
+test.each([
+  [
+    "unproven-padding.ts",
+    'function pad(width: number): string { return "x".padStart(width, "z"); } console.log(pad(3));',
+    /bounded literal target/,
+  ],
+  ["oversized-padding.ts", 'console.log("x".padEnd(1e9, "z"));', /bounded literal target/],
+  [
+    "format-padding.ts",
+    'console.log("".padStart(2, "%s"), "not literal");',
+    /potential format string/,
+  ],
+])("padding outside the supported lane does not replace output: %s", (name, code, detail) => {
+  const input = put(name, code);
+  const output = put(name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(result.stderr).toMatch(detail);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
