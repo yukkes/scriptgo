@@ -529,3 +529,60 @@ console.log(x.value);
   expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(source, "utf8")).toBe("keep\n");
 });
+
+test("numeric Map and Set operations normalize NaN and the signed zeros", () => {
+  const entry = put(
+    "numeric-map-set.ts",
+    `
+const m = new Map<number, number>();
+m.set(NaN, 7);
+m.set(-0, 9);
+m.set(0, 10);
+const ref = m;
+console.log(ref.size);
+const n = ref.get(NaN);
+if (n !== undefined) console.log(n + 0);
+if (ref.has(-0)) console.log(100);
+if (m.delete(0)) console.log(200);
+if (!ref.has(-0)) console.log(300);
+if (ref.get(0) === undefined) console.log(350);
+const s = new Set<number>();
+s.add(NaN);
+s.add(-0);
+s.add(0);
+console.log(s.size);
+if (s.has(0 / 0)) console.log(400);
+if (s.delete(0)) console.log(500);
+s.clear();
+console.log(s.size);
+function probe(n: number): number { console.log(n); return n; }
+const seeded = new Map<number, number>([[probe(1), probe(2)], [probe(1), probe(3)]]);
+const value = seeded.get(1);
+if (value !== undefined) console.log(value + 0);
+seeded.clear();
+console.log(seeded.size);
+`,
+  );
+  const source = join(dir, "numeric-map-set.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "numeric-map-set")).toBe(
+    "2\n7\n100\n200\n300\n350\n2\n400\n500\n0\n1\n2\n1\n3\n3\n0\n",
+  );
+});
+
+test("Map iteration is refused until insertion-order cursors are implemented", () => {
+  const entry = put(
+    "numeric-map-iter.ts",
+    `
+const map = new Map<number, number>();
+map.set(1, 2);
+for (const key of map.keys()) console.log(key);
+`,
+  );
+  const source = put("numeric-map-iter.go", "keep\n");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(source, "utf8")).toBe("keep\n");
+});

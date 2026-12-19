@@ -148,6 +148,15 @@ export function emitGoModule(mod: IrModule): string {
           return fail(`non-scalar array of ${type.elem.kind}`, loc);
         needsCore = true;
         return `*core.Array[${goType(type.elem, loc)}]`;
+      case "map":
+        if (type.key.kind !== "f64" || (type.value.kind !== "f64" && type.value.kind !== "bool"))
+          return fail("a Map outside numeric keys and numeric/boolean values", loc);
+        needsCore = true;
+        return `*core.NumberMap[${goType(type.value, loc)}]`;
+      case "set":
+        if (type.elem.kind !== "f64") return fail("a Set outside numeric elements", loc);
+        needsCore = true;
+        return "*core.NumberSet";
       default:
         return fail(`type ${type.kind}`, loc);
     }
@@ -449,6 +458,62 @@ export function emitGoModule(mod: IrModule): string {
           if (!e.elems.length) return no;
           const initializers = e.elems.map((v, i) => `sgArray.Set(${i}, ${expr(v)})`).join("; ");
           return `func() ${type} { sgArray := ${no}; ${initializers}; return sgArray }()`;
+        }
+        case "mapNew": {
+          if (e.type.kind !== "map") return fail("non-Map construction", e.loc);
+          const type = goType(e.type, e.loc);
+          const create = `core.NewNumberMap[${goType(e.type.value, e.loc)}]()`;
+          if (!e.seed?.length) return create;
+          const sets = e.seed.map(
+            ({ key, value }, i) =>
+              `sgKey${i} := ${expr(key)}; sgValue${i} := ${expr(value)}; sgMap.Set(sgKey${i}, sgValue${i})`,
+          );
+          return `func() ${type} { sgMap := ${create}; ${sets.join("; ")}; return sgMap }()`;
+        }
+        case "setNew":
+          if (e.seed !== undefined) return fail("Set construction from a seed iterable", e.loc);
+          return core("NewNumberSet");
+        case "mapIntrinsic":
+        case "setIntrinsic": {
+          const method = new Map([
+            ["set", "Set"],
+            ["add", "Add"],
+            ["has", "Has"],
+            ["delete", "Delete"],
+            ["size", "Size"],
+            ["clear", "Clear"],
+          ]).get(e.method);
+          if (
+            e.method === "get" &&
+            e.kind === "mapIntrinsic" &&
+            e.args.length === 1 &&
+            e.type.kind === "union" &&
+            e.receiver.type.kind === "map"
+          ) {
+            const u = union(e.type.unionId, e.loc);
+            const valueKind = e.receiver.type.value.kind;
+            const hit = u.def.arms.findIndex((arm) => arm.kind === valueKind);
+            const miss = u.def.arms.findIndex((arm) => arm.kind === "undefinedT");
+            if (hit < 0 || miss < 0) return fail("unexpected Map.get result union", e.loc);
+            const arm = u.def.arms[hit] ?? fail("unknown Map.get hit tag", e.loc);
+            const payload = unionField(arm) ?? fail("non-scalar Map.get payload", e.loc);
+            return ordered(
+              [e.receiver, ...e.args],
+              e.type,
+              e.loc,
+              ([m, key]) =>
+                `func() ${u.name} { if sgHit, sgPresent := ${m}.Get(${key}); sgPresent { return ${u.name}{Tag: ${hit}, ${payload}: sgHit} }; return ${u.name}{Tag: ${miss}} }()`,
+            );
+          }
+          if (method === undefined)
+            return fail(`iteration or collection method ${e.method}`, e.loc);
+          if (!e.args.length) return `(${expr(e.receiver)}).${method}()`;
+          return ordered(
+            [e.receiver, ...e.args],
+            e.type,
+            e.loc,
+            ([receiver, ...args]) => `${receiver}.${method}(${args.join(", ")})`,
+          );
         }
         case "arrIntrinsic":
           if (e.method !== "length" || e.args.length > 0)
@@ -838,7 +903,12 @@ export function emitGoModule(mod: IrModule): string {
               const fn = e.args[0].type.kind === "f64" ? "ConsoleNumber" : "ConsoleText";
               const call = core(fn, "os.Stdout", valueAt(e.args[0], add));
               add(`if err := ${call}; err != nil { os.Exit(1) }`);
-            } else if (e.kind === "call" || e.kind === "callValue") {
+            } else if (
+              e.kind === "call" ||
+              e.kind === "callValue" ||
+              e.kind === "mapIntrinsic" ||
+              e.kind === "setIntrinsic"
+            ) {
               const evaluated = evaluate(e, add, true);
               if (evaluated) add(evaluated);
             } else fail(`statement expression ${e.kind}`, e.loc);
