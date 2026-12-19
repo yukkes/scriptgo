@@ -994,6 +994,12 @@ export function emitGoModule(mod: IrModule): string {
                 `${value}.LastIndexOf(${needle}, ${position ?? core("Infinity")})`,
             );
           }
+          if (e.fn === "insp.f64") {
+            const numeric = e.args[0];
+            if (e.type.kind !== "string" || e.args.length !== 1 || numeric?.type.kind !== "f64")
+              return fail("a typed number inspection signature", e.loc);
+            return core("InspectNumberText", expr(numeric));
+          }
           if (e.fn === "insp.dynS") {
             const value = primitiveInspectorValue(e);
             if (value === undefined)

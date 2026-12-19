@@ -962,3 +962,32 @@ console.log(get(1) === 1);
   expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("unchanged upstream numeric Map keys preserve SameValueZero and scalar inspection", () => {
+  const entry = join(root, "tests", "corpus", "521-map-number-keys.ts");
+  const source = join(dir, "typed-map-numkeys.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "typed-map-numkeys")).toContain(
+    "stored zero key prints as: 0 true\n",
+  );
+});
+
+test("typed numeric inspection preserves signed zero unlike string conversion", () => {
+  const entry = put(
+    "number-inspect-text.ts",
+    `
+function observe(x: number | boolean): void { console.log("inspect", x); }
+observe(-0); observe(0); observe(0 / 0); observe(1 / 0); observe(-1 / 0);
+observe(1e-7); observe(1e21); observe(true);
+console.log("coerce", String(-0), String(0));
+`,
+  );
+  const source = join(dir, "number-inspect-text.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(source, "utf8")).toContain("core.InspectNumberText");
+  expect(runGo(source, entry, "number-inspect-text")).toBe(
+    "inspect -0\ninspect 0\ninspect NaN\ninspect Infinity\ninspect -Infinity\ninspect 1e-7\ninspect 1e+21\ninspect true\ncoerce 0 0\n",
+  );
+});
