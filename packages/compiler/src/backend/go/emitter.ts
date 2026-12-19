@@ -578,6 +578,9 @@ export function emitGoModule(mod: IrModule): string {
     if (arm.kind === "bool") return "Boolean";
     if (arm.kind === "string") return "Text";
   }
+  function nativeScalarSet(type: IrType): boolean {
+    return type.kind === "set" && (type.elem.kind === "string" || type.elem.kind === "f64");
+  }
   function record(shapeId: string, loc: SrcLoc) {
     const r = records.get(shapeId) ?? fail(`undeclared record ${shapeId}`, loc);
     const { shape } = r;
@@ -592,6 +595,7 @@ export function emitGoModule(mod: IrModule): string {
         (field) =>
           field.optional ||
           (!["f64", "bool", "string"].includes(field.type.kind) &&
+            !nativeScalarSet(field.type) &&
             callbackFieldUnion(field.type) === undefined),
       )
     )
@@ -2222,11 +2226,20 @@ export function emitGoModule(mod: IrModule): string {
             return fail("non-scalar record literal", e.loc);
           const shapeId = e.type.shapeId;
           const r = record(shapeId, e.loc);
+          if (
+            r.shape.fields.some(
+              (member) =>
+                nativeScalarSet(member.type) && !e.fields.some((f) => f.name === member.name),
+            )
+          )
+            return fail("a missing required native Set field", e.loc);
           const stores = e.fields.map((f) => {
             if (f.overflow) return fail("record overflow fields", e.loc);
             const goField = field(shapeId, f.name, e.loc);
             const member = r.shape.fields.find((item) => item.name === f.name)!;
             const callback = callbackFieldUnion(member.type);
+            if (nativeScalarSet(member.type) && !typeEquals(f.value.type, member.type))
+              return fail("a native Set field initializer with a different type", f.value.loc);
             if (f.value.kind === "fieldAbsent") {
               if (callback === undefined || f.value.unionId !== callback)
                 return fail("absence on an unsupported record field", e.loc);
@@ -2250,8 +2263,19 @@ export function emitGoModule(mod: IrModule): string {
             return fail("a presence query outside a native optional callback field", e.loc);
           return `(${expr(e.obj)}).${field(e.shapeId, e.field, e.loc)}Present`;
         }
-        case "recordGet":
+        case "recordGet": {
+          const r = record(e.shapeId, e.loc);
+          const member = r.shape.fields.find((f) => f.name === e.field);
+          if (
+            member !== undefined &&
+            nativeScalarSet(member.type) &&
+            (e.obj.type.kind !== "record" ||
+              e.obj.type.shapeId !== e.shapeId ||
+              !typeEquals(e.type, member.type))
+          )
+            return fail("a native Set field read with a different type", e.loc);
           return `(${expr(e.obj)}).${field(e.shapeId, e.field, e.loc)}`;
+        }
         case "bin": {
           const op = e.op === "===" ? "==" : e.op === "!==" ? "!=" : e.op;
           const binary = (finish: (names: string[]) => string) =>
@@ -2272,6 +2296,8 @@ export function emitGoModule(mod: IrModule): string {
             e.left.type.className === e.right.type.className &&
             equality
           )
+            return binary(([a, b]) => `(${a} ${op} ${b})`);
+          if (equality && nativeScalarSet(e.left.type) && typeEquals(e.left.type, e.right.type))
             return binary(([a, b]) => `(${a} ${op} ${b})`);
           if (e.left.type.kind !== "f64" || e.right.type.kind !== "f64")
             return fail("non-number binary operands", e.loc);
@@ -2806,6 +2832,13 @@ export function emitGoModule(mod: IrModule): string {
             const r = record(s.shapeId, s.loc);
             const goField = field(s.shapeId, s.field, s.loc);
             const member = r.shape.fields.find((item) => item.name === s.field)!;
+            if (
+              nativeScalarSet(member.type) &&
+              (s.obj.type.kind !== "record" ||
+                s.obj.type.shapeId !== s.shapeId ||
+                !typeEquals(s.value.type, member.type))
+            )
+              return fail("a native Set field write with a different type", s.value.loc);
             const optional = callbackFieldUnion(member.type);
             const prefix = `{ sgReceiver := ${expr(s.obj)}; sgReceiver.${goField} = `;
             if (s.value.kind === "fieldAbsent") {
