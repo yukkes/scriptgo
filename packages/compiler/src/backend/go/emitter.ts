@@ -7,6 +7,7 @@ import {
 } from "../../ir/traverse.js";
 import { completesNormally, computeMayThrow } from "../may-throw.js";
 import { proveDenseArrayReads } from "./dense-array-reads.js";
+import { linearAsyncSegments } from "./linear-async.js";
 import { isPromiseScalar, pureThenAdapter } from "./promise-then.js";
 
 export class UnsupportedGoIr extends Error {
@@ -39,6 +40,7 @@ export function emitGoModule(mod: IrModule): string {
     );
   }
   const fulfillmentAdapters = new Map(mod.functions.map((f) => [f.name, pureThenAdapter(f)]));
+  const linearAsync = new Map(mod.functions.map((f) => [f.name, linearAsyncSegments(f)]));
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
     return mapExprChildren(e, effectExpr, effectStmt);
@@ -78,7 +80,10 @@ export function emitGoModule(mod: IrModule): string {
           ...f,
           // The recognized adapter only registers a synchronous queue
           // operation. Its vetted callback runs in a later microtask.
-          body: fulfillmentAdapters.get(f.name) !== undefined ? [] : f.body.map(effectStmt),
+          body:
+            fulfillmentAdapters.get(f.name) !== undefined || linearAsync.get(f.name) !== undefined
+              ? []
+              : f.body.map(effectStmt),
         })),
       }).fns
     : new Set<string>();
@@ -293,7 +298,8 @@ export function emitGoModule(mod: IrModule): string {
       );
       continue;
     }
-    if (fn.classCaptures?.length || fn.async || fn.generator)
+    const segments = linearAsync.get(fn.name);
+    if (fn.classCaptures?.length || (fn.async && segments === undefined) || fn.generator)
       fail(`non-scalar function ${fn.name}`, fn.loc);
     const locals = new Map(fn.locals.map((local, i) => [local.id, `sgLocal${i}`]));
     const local = (id: string, loc: SrcLoc) =>
@@ -1352,13 +1358,16 @@ export function emitGoModule(mod: IrModule): string {
       return lines;
     }
 
-    const signature = throws
-      ? result
-        ? ` (${result}, *core.Thrown)`
-        : " *core.Thrown"
-      : result
-        ? ` ${result}`
-        : "";
+    const signature =
+      segments !== undefined
+        ? ` ${goType({ kind: "promise", inner: fn.returnType }, fn.loc)}`
+        : throws
+          ? result
+            ? ` (${result}, *core.Thrown)`
+            : " *core.Thrown"
+          : result
+            ? ` ${result}`
+            : "";
     output.push(
       `func ${functions.get(fn.name)}(${[...captures, ...params].join(", ")})${signature} {`,
     );
@@ -1377,8 +1386,58 @@ export function emitGoModule(mod: IrModule): string {
         output.push(`\t_ = ${name}`);
       }
     }
-    output.push(...stmts(fn.body, "\t"));
-    if (throws && !result && completesNormally(fn.body)) output.push("\treturn nil");
+    if (segments === undefined) output.push(...stmts(fn.body, "\t"));
+    else {
+      const checkedExpr = (e: IrExpr): boolean => {
+        if (e.kind === "call" && mayThrow.has(e.callee))
+          fail("a throwing synchronous step in linear async", e.loc);
+        return everyExprChild(e, checkedExpr, checkedStmt);
+      };
+      const checkedStmt = (s: IrStmt): boolean => everyStmtChild(s, checkedExpr, checkedStmt);
+      const emitSegments = (position: number, indent: string): string[] => {
+        const part = segments[position]!;
+        const lines: string[] = [];
+        let returned = false;
+        for (const s of part.prefix) {
+          checkedStmt(s);
+          if (s.kind === "return") {
+            const value = s.value === null ? "struct{}{}" : expr(s.value);
+            lines.push(indent + `sgFulfill(${value})`);
+            returned = true;
+          } else lines.push(...stmts([s], indent));
+        }
+        const pause = part.suspend;
+        if (pause !== undefined) {
+          const awaited = pause.expression.value;
+          checkedExpr(awaited);
+          const target = expr(awaited);
+          const promise =
+            awaited.type.kind === "promise"
+              ? target
+              : `eventloop.Resolve(&sgMicrotasks, ${target})`;
+          lines.push(
+            indent +
+              `eventloop.Await(${promise}, func(sgAwaited ${goType(pause.expression.type, pause.expression.loc)}) {`,
+            ...(boxed.has(pause.binding)
+              ? [
+                  indent +
+                    `\t${local(pause.binding, pause.expression.loc)} = new(${cellType(pause.binding, pause.expression.loc)})`,
+                ]
+              : []),
+            indent + `\t${slot(pause.binding, pause.expression.loc)} = sgAwaited`,
+            ...emitSegments(position + 1, indent + "\t"),
+            indent + "})",
+          );
+        } else if (!returned) lines.push(indent + "sgFulfill(struct{}{})");
+        return lines;
+      };
+      output.push(
+        `\tsgAsyncResult, sgFulfill := eventloop.Pending[${result || "struct{}"}](&sgMicrotasks)`,
+      );
+      output.push(...emitSegments(0, "\t"), "\treturn sgAsyncResult");
+    }
+    if (segments === undefined && throws && !result && completesNormally(fn.body))
+      output.push("\treturn nil");
     output.push("}");
   }
 

@@ -27,3 +27,20 @@ func TestPromiseReactionsShareMicrotaskFIFO(t *testing.T) {
 		t.Fatalf("got %v, want %v", order, want)
 	}
 }
+
+func TestAwaitSubscribesOnBothSidesOfSettlement(t *testing.T) {
+	var queue Microtasks
+	p, settle := Pending[int](&queue)
+	var result []int
+	Await(p, func(n int) { result = append(result, n) })
+	settle(4)
+	settle(5)
+	Await(p, func(n int) { result = append(result, n) })
+	if len(result) != 0 {
+		t.Fatal("await resumed synchronously")
+	}
+	queue.Drain()
+	if !slices.Equal(result, []int{4, 4}) {
+		t.Fatalf("got %v, want original settlement twice", result)
+	}
+}

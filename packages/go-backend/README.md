@@ -14,10 +14,11 @@ name, message and identity, UTF-16 text indexing/ranges/search, and plain
 classes with direct methods. Error stack, options and subclasses are outside this subset. The Go runtime does not depend on a JavaScript engine.
 The unsupported surface includes the upstream dynamic tier, general
 `any`/`unknown` object semantics, class inheritance and prototype mutation, regular expressions,
-ordinary async functions and most Node host APIs. Nonthrowing queueMicrotask
-callbacks and typed scalar Promise.resolve/then fulfillment share one FIFO
-after synchronous entry. Promise rejection/thenable assimilation, nextTick,
-timers and I/O ordering are not provided. The lexical POSIX node:path subset
+general async control flow and most Node host APIs. Nonthrowing queueMicrotask
+callbacks, typed scalar Promise.resolve/then fulfillment, and straight-line
+async awaits of scalar promises share one FIFO after synchronous entry. Promise rejection,
+thenable assimilation, awaited returns, nextTick, timers and I/O ordering are
+not provided. The lexical POSIX node:path subset
 covers basename, dirname, extname, isAbsolute, normalize and join without
 filesystem access. Windows path operations and cwd-dependent resolve and
 relative are unsupported. The backend rejects unsupported IR

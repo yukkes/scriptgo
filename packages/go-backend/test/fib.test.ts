@@ -1077,11 +1077,40 @@ console.log(0);
   expect(runGo(source, entry, "promise-reactions")).toBe("0\n4\n5\n14\n7\ntext\n6\n");
 });
 
+test("linear scalar async runs its prefix immediately and resumes each await through the FIFO", () => {
+  const entry = put(
+    "linear-async.ts",
+    `
+async function run(input: Promise<number>): Promise<number> {
+  console.log("start");
+  const a = await input;
+  console.log(a);
+  queueMicrotask(() => console.log("captured", a));
+  const b = await Promise.resolve(a + 1);
+  console.log(b);
+  return b + 1;
+}
+const output = run(Promise.resolve(3));
+queueMicrotask(() => console.log("other"));
+output.then((value) => console.log(value));
+console.log("end");
+`,
+  );
+  const source = join(dir, "linear-async.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "linear-async")).toBe("start\nend\n3\nother\ncaptured 3\n4\n5\n");
+});
+
 test.each([
   ["promise-rejection.ts", "const p = Promise.reject(7);"],
   ["promise-adoption.ts", "Promise.resolve(7).then((n) => Promise.resolve(n + 1));"],
   ["promise-throw.ts", "Promise.resolve(7).then(() => { throw 9; });"],
   ["ordinary-async.ts", "async function run(): Promise<number> { return 9; } run();"],
+  [
+    "branching-async.ts",
+    "async function run(flag: boolean): Promise<number> { if (flag) return await Promise.resolve(9); return 0; } run(true);",
+  ],
 ])("unsupported Promise or async behavior fails without replacing output: %s", (name, input) => {
   const entry = put(name, input);
   const source = put(name + ".go", "unchanged\n");

@@ -1,0 +1,70 @@
+import type { IrExpr, IrFunction, IrStmt } from "../../ir/ir.js";
+import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+import { isPromiseScalar } from "./promise-then.js";
+
+export type LinearAwait = {
+  binding: string;
+  expression: Extract<IrExpr, { kind: "awaitExpr" }>;
+};
+export type LinearSegment = {
+  prefix: IrStmt[];
+  suspend?: LinearAwait;
+};
+
+/** The scoped Promise runtime can suspend sequential scalar code without
+ * real Go goroutines. Branches, loops, rejection, and nested suspension
+ * are not silently accepted by this straight-line planning pass. */
+export function linearAsyncSegments(fn: IrFunction): LinearSegment[] | undefined {
+  if (
+    !fn.async ||
+    fn.generator !== undefined ||
+    fn.asyncCacheGlobal !== undefined ||
+    fn.asyncCycleCacheGlobal !== undefined ||
+    fn.captures?.length ||
+    fn.classCaptures?.length ||
+    (fn.returnType.kind !== "void" && !isPromiseScalar(fn.returnType))
+  )
+    return;
+  const synchronous = (e: IrExpr): boolean =>
+    e.kind !== "awaitExpr" &&
+    e.kind !== "awaitUnionExpr" &&
+    e.kind !== "yieldExpr" &&
+    everyExprChild(e, synchronous, ordinary);
+  const ordinary = (s: IrStmt): boolean =>
+    (s.kind === "varDecl" || s.kind === "assign" || s.kind === "exprStmt") &&
+    everyStmtChild(s, synchronous, ordinary);
+  const out: LinearSegment[] = [];
+  let prefix: IrStmt[] = [];
+  for (const [position, stmt] of fn.body.entries()) {
+    if (stmt.kind === "varDecl" && stmt.init?.kind === "awaitExpr") {
+      const awaited = stmt.init;
+      const target = awaited.value.type;
+      const inner = target.kind === "promise" ? target.inner : target;
+      if (
+        !isPromiseScalar(inner) ||
+        awaited.type.kind !== inner.kind ||
+        !synchronous(awaited.value)
+      )
+        return;
+      out.push({ prefix, suspend: { binding: stmt.localId, expression: awaited } });
+      prefix = [];
+      continue;
+    }
+    if (stmt.kind === "return") {
+      if (
+        position + 1 !== fn.body.length ||
+        stmt.awaited ||
+        (stmt.value === null && fn.returnType.kind !== "void") ||
+        (stmt.value !== null &&
+          (stmt.value.type.kind !== fn.returnType.kind || !synchronous(stmt.value)))
+      )
+        return;
+      prefix.push(stmt);
+    } else if (ordinary(stmt)) prefix.push(stmt);
+    else return;
+  }
+  if (out.length === 0 || (fn.returnType.kind !== "void" && prefix.at(-1)?.kind !== "return"))
+    return;
+  out.push({ prefix });
+  return out;
+}

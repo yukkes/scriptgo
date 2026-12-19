@@ -14,6 +14,15 @@ func Resolve[T any](queue *Microtasks, value T) *Promise[T] {
 	return &Promise[T]{queue: queue, value: value, fulfilled: true}
 }
 
+// Pending returns the single-settlement completion of a supported async
+// activation. Its continuations use the same queue as Promise.then.
+func Pending[T any](queue *Microtasks) (*Promise[T], func(T)) {
+	p := &Promise[T]{queue: queue}
+	return p, p.fulfill
+}
+
+func Await[T any](p *Promise[T], continuation func(T)) { p.afterFulfillment(continuation) }
+
 func (p *Promise[T]) afterFulfillment(callback func(T)) {
 	if p.fulfilled {
 		p.queue.Enqueue(func() { callback(p.value) })
@@ -23,6 +32,9 @@ func (p *Promise[T]) afterFulfillment(callback func(T)) {
 }
 
 func (p *Promise[T]) fulfill(value T) {
+	if p.fulfilled {
+		return
+	}
 	p.fulfilled = true
 	p.value = value
 	for _, callback := range p.waiting {
