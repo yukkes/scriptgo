@@ -102,12 +102,15 @@ directory or filesystem. Resolve, relative, and general spread join remain
 unsupported.
 Typed string existsSync follows links and answers false on path errors.
 General Buffer and URL path dispatch is not included.
-Typed string readFileSync supports literal UTF-8, ASCII, Latin-1/binary
-and UTF-16LE/UCS-2 encodings in a local bindingless catch. ASCII masks
+Typed string readFileSync supports literal UTF-8, ASCII, Latin-1/binary,
+UTF-16LE/UCS-2, hex, base64 and base64url encodings in a local bindingless
+catch. Hex is lowercase; base64 is padded and base64url is unpadded.
+The optional hex and base64 packages only link when selected. ASCII masks
 the high bit; UTF-16LE preserves code units, including a BOM or lone
 surrogate, and drops a final odd byte. Observable file-error objects,
-other encodings, and other file operations remain unsupported. The backend rejects unsupported IR
-rather than falling back to another runtime. This is not a replacement for
+dynamic encodings, Buffer results, and other file operations remain
+unsupported. The backend rejects unsupported IR rather than falling back
+to another runtime. This is not a replacement for
 the upstream compiler or a general TypeScript compatibility claim. Numeric
 exponentiation uses ECMAScript special values and Go’s finite approximation;
 arbitrary finite powers need not be bit-identical to Node. Typed optional

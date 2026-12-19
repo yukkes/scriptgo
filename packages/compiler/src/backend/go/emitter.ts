@@ -635,6 +635,8 @@ export function emitGoModule(mod: IrModule): string {
   let needsPosixPath = false;
   let needsWin32Path = false;
   let needsFSRead = false;
+  let needsFSHex = false;
+  let needsFSBase64 = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
   let forEachReads: ReadonlySet<IrExpr> | undefined;
   let stateReads: ReadonlySet<IrExpr> | undefined;
@@ -645,15 +647,18 @@ export function emitGoModule(mod: IrModule): string {
     ["endsWith", "EndsWith"],
   ]);
   const fileReadTextHelpers = new Map([
-    ["utf8", "UTF8"],
-    ["utf-8", "UTF8"],
-    ["ascii", "ASCII"],
-    ["latin1", "Latin1"],
-    ["binary", "Latin1"],
-    ["utf16le", "UTF16LE"],
-    ["utf-16le", "UTF16LE"],
-    ["ucs2", "UTF16LE"],
-    ["ucs-2", "UTF16LE"],
+    ["utf8", { family: "fsread", helper: "UTF8" }],
+    ["utf-8", { family: "fsread", helper: "UTF8" }],
+    ["ascii", { family: "fsread", helper: "ASCII" }],
+    ["latin1", { family: "fsread", helper: "Latin1" }],
+    ["binary", { family: "fsread", helper: "Latin1" }],
+    ["utf16le", { family: "fsread", helper: "UTF16LE" }],
+    ["utf-16le", { family: "fsread", helper: "UTF16LE" }],
+    ["ucs2", { family: "fsread", helper: "UTF16LE" }],
+    ["ucs-2", { family: "fsread", helper: "UTF16LE" }],
+    ["hex", { family: "fshex", helper: "Read" }],
+    ["base64", { family: "fsbase64", helper: "Read" }],
+    ["base64url", { family: "fsbase64", helper: "ReadURL" }],
   ]);
   const pathLibraries = new Map([
     ["path.basename", { family: "pathposix", helper: "Basename", arity: 2, result: "string" }],
@@ -2266,10 +2271,12 @@ export function emitGoModule(mod: IrModule): string {
           );
         if (discardsHostError.at(-1) !== true)
           return fail("readFileSync without a local catch that discards the error payload", e.loc);
-        needsFSRead = true;
+        if (format.family === "fshex") needsFSHex = true;
+        else if (format.family === "fsbase64") needsFSBase64 = true;
+        else needsFSRead = true;
         const value = discard ? "_" : `sgFSValue${sequence++}`;
         const ok = `sgFSOk${sequence++}`;
-        add(`${value}, ${ok} := fsread.${format}(${expr(path)})`);
+        add(`${value}, ${ok} := ${format.family}.${format.helper}(${expr(path)})`);
         add(`if !${ok} { ${throwing(core("ThrowValue", core("Undefined")))} }`);
         return discard ? "" : value;
       }
@@ -2899,6 +2906,8 @@ export function emitGoModule(mod: IrModule): string {
       ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/node/pathwin32"']
       : []),
     ...(needsFSRead ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/node/fsread"'] : []),
+    ...(needsFSHex ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/node/fshex"'] : []),
+    ...(needsFSBase64 ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/node/fsbase64"'] : []),
   ];
   const imports =
     importPaths.length > 0 ? ["", "import (", ...importPaths, ")", ""].join("\n") : "";

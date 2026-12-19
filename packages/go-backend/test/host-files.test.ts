@@ -417,14 +417,56 @@ try {
   );
 });
 
-test("a text encoding outside the declared readFileSync subset preserves output", () => {
+test("dynamic text encoding is not silently coerced and preserves output", () => {
   const entry = put(
     "file-encoding-refused.ts",
-    'import { readFileSync } from "node:fs"; try { console.log(readFileSync("missing", "hex")); } catch { console.log("caught"); }',
+    `import { readFileSync } from "node:fs";
+function read(encoding: "utf8" | "hex"): void {
+  try { console.log(readFileSync("missing", encoding)); } catch { console.log("caught"); }
+}
+read("hex");`,
   );
   const source = put("file-encoding-refused.go", "unchanged\n");
   const result = cli("build", entry, "--emit=go", "-o", source);
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(/SC3002.*supported literal text encoding/);
   expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});
+
+test("typed hex and base64 file encoding match Node without affecting binary reads", () => {
+  writeFileSync(join(dir, "two.bin"), Buffer.from([0xff, 0xee]));
+  writeFileSync(join(dir, "all.bin"), Buffer.from(Array.from({ length: 256 }, (_, i) => i)));
+  writeFileSync(join(dir, "empty.bin"), Buffer.alloc(0));
+  const entry = put(
+    "encoded-file.ts",
+    `
+import { readFileSync } from "node:fs";
+try {
+ const hex = readFileSync("./two.bin", "hex");
+ const base64 = readFileSync("./two.bin", "base64");
+ const url = readFileSync("./two.bin", "base64url");
+ console.log("short",hex,base64,url);
+ const whole = readFileSync("./all.bin", "hex");
+ const all64 = readFileSync("./all.bin","base64");
+ const allurl = readFileSync("./all.bin","base64url");
+ console.log("whole", whole.length, all64.length, allurl.length);
+ console.log("suffix", whole.slice(-8), all64.slice(-8), allurl.slice(-8));
+ const eh = readFileSync("./empty.bin","hex");
+ const eu = readFileSync("./empty.bin","base64url");
+ console.log("empty",eh.length,eu.length);
+ readFileSync("./missing.bin","base64");
+ console.log("unexpected");
+} catch { console.log("caught"); } finally { console.log("finally"); }
+`,
+  );
+  const source = join(dir, "encoded-file.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const go = readFileSync(source, "utf8");
+  expect(go).toContain("fshex.Read");
+  expect(go).toContain("fsbase64.Read");
+  expect(go).toContain("fsbase64.ReadURL");
+  expect(runGo(source, entry, "encoded-file")).toBe(
+    "short ffee /+4= _-4\nwhole 512 344 342\nsuffix fcfdfeff /P3+/w== r7_P3-_w\nempty 0 0\ncaught\nfinally\n",
+  );
 });
