@@ -6,6 +6,7 @@ import {
   mapStmtChildren,
 } from "../../ir/traverse.js";
 import { completesNormally, computeMayThrow } from "../may-throw.js";
+import { proveBoundedArrayPush } from "./array-bounded-push.js";
 import { proveImmediateArrayStateReads } from "./array-state-reads.js";
 import { boundedJSONScalar } from "./bounded-json-scalar.js";
 import { paddingHelpers, provenPad } from "./bounded-string-padding.js";
@@ -21,6 +22,7 @@ import { linearAsyncSegments } from "./linear-async.js";
 import { boundedScalarJoin } from "./literal-array-join.js";
 import { nativeExecutor, resolverCaptureProof } from "./promise-executor.js";
 import { isPromiseArrayPayload, isPromiseScalar, pureThenAdapter } from "./promise-then.js";
+import { proveDenseSetSeeds } from "./set-array-seed.js";
 
 export class UnsupportedGoIr extends Error {
   constructor(
@@ -507,6 +509,8 @@ export function emitGoModule(mod: IrModule): string {
   let needsNumber = false;
   let consoleProof: ReturnType<typeof makeConsoleProof> | undefined;
   let resolverCells: ReturnType<typeof resolverCaptureProof> | undefined;
+  let setSeeds: ReturnType<typeof proveDenseSetSeeds> | undefined;
+  let boundedPushes: ReturnType<typeof proveBoundedArrayPush> | undefined;
   for (const g of mod.globals ?? []) {
     if (g.tdz || g.initFlag !== undefined) fail(`TDZ global ${g.name}`, g.source?.loc);
     output.push(`var ${globals.get(g.id)} ${goType(g.type, entryLoc)}`);
@@ -1335,14 +1339,18 @@ export function emitGoModule(mod: IrModule): string {
           if (e.type.kind !== "set") return fail("non-Set construction", e.loc);
           const type = goType(e.type, e.loc);
           const keyKind = e.type.elem.kind;
-          const create = core(`New${collectionKeyKind(e.type.elem, e.loc)}Set`);
+          const family = collectionKeyKind(e.type.elem, e.loc);
+          const create = core(`New${family}Set`);
           if (e.seed === undefined) return create;
           if (
             e.seed.kind !== "arrayLit" ||
             e.seed.spreads?.length ||
             e.seed.elems.some((item) => item.type.kind !== keyKind)
-          )
-            return fail("Set construction outside a dense scalar literal seed", e.loc);
+          ) {
+            if (!(setSeeds ??= proveDenseSetSeeds(mod)).has(e))
+              return fail("Set construction outside a proven dense scalar seed", e.loc);
+            return core(`${family}SetFromDense`, expr(e.seed));
+          }
           if (e.seed.elems.length === 0) return create;
           return ordered(e.seed.elems, e.type, e.loc, (keys) => {
             const add = keys.map((k) => `sgSet.Add(${k})`).join("; ");
@@ -1431,6 +1439,21 @@ export function emitGoModule(mod: IrModule): string {
                 });
                 return core("JoinText", expr(join.separator), ...parts);
               },
+            );
+          }
+          if (e.method === "push") {
+            if (
+              !(boundedPushes ??= proveBoundedArrayPush(
+                mod,
+                (setSeeds ??= proveDenseSetSeeds(mod)),
+              )).has(e)
+            )
+              return fail("Array.push without a bounded fresh scalar receiver", e.loc);
+            return ordered(
+              [e.receiver, ...e.args],
+              e.type,
+              e.loc,
+              ([array, ...args]) => `${array}.PushBounded(${args.join(", ")})`,
             );
           }
           if (e.method === "length" && e.args.length === 0) return `(${expr(e.receiver)}).Length()`;
@@ -2089,6 +2112,7 @@ export function emitGoModule(mod: IrModule): string {
               e.kind === "call" ||
               e.kind === "callValue" ||
               e.kind === "newPromise" ||
+              (e.kind === "arrIntrinsic" && e.method === "push") ||
               e.kind === "assignExpr" ||
               (e.kind === "libCall" &&
                 (e.fn === "timers.queueMicrotask" ||

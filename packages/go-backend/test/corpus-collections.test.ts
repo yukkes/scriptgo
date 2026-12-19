@@ -991,3 +991,54 @@ console.log("coerce", String(-0), String(0));
     "inspect -0\ninspect 0\ninspect NaN\ninspect Infinity\ninspect -Infinity\ninspect 1e-7\ninspect 1e+21\ninspect true\ncoerce 0 0\n",
   );
 });
+
+test("unchanged upstream Set seeding snapshots dense arrays and preserves order", () => {
+  const entry = join(root, "tests", "corpus", "528-set-seeded.ts");
+  const source = join(dir, "set-seed-from-array.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(source, "utf8")).toMatch(/NumberSetFromDense/);
+  expect(runGo(source, entry, "set-seed-from-array").split("\n")).toHaveLength(12);
+});
+
+test("bounded push saves correct length across several statement uses", () => {
+  const entry = put(
+    "bounded-array-push.ts",
+    `
+const values = [1];
+values.push(2);
+values.push(3);
+console.log("len", values.length);
+`,
+  );
+  const source = join(dir, "bounded-array-push.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "bounded-array-push")).toBe("len 3\n");
+});
+
+test.each([
+  [
+    "hole-seed.ts",
+    "const a = [1, 2]; const alias = a; alias.length = 3; console.log(new Set(a).size);",
+    /SC3002:.*outside a proven dense scalar seed/,
+  ],
+  [
+    "unproved-push-after-call.ts",
+    `
+const a = [1];
+function grow(): number { a.length = 4294967295; return 1; }
+function fresh(): number[] { return [grow()]; }
+const other = new Set(fresh());
+a.push(2);
+`,
+    /SC3002:.*Array.push without a bounded fresh scalar receiver/,
+  ],
+])("unproved array alias or reentry preserves output: %s", (name, code, diagnostic) => {
+  const entry = put(name, code);
+  const source = put(name + ".go", "unchanged\n");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(diagnostic);
+  expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});

@@ -134,3 +134,28 @@ func ArrayFromDense[T any](values []T) *Array[T] {
 	}
 	return out
 }
+
+// eachDense is used after the emitter proves that a seed is freshly
+// allocated or borrowed immediately after a dense literal. Holes and
+// present undefined are not silently read as zero or omitted.
+func (a *Array[T]) eachDense(visit func(T)) {
+	for i := uint32(0); i < a.length; i++ {
+		slot, present := a.slots[i]
+		if !present || slot.undefined {
+			panic("scriptgo: unsupported non-dense collection seed")
+		}
+		visit(slot.value)
+	}
+}
+
+// PushBounded is emitted only when the current length and every appended
+// value are proven within the canonical array range.
+func (a *Array[T]) PushBounded(values ...T) float64 {
+	if uint64(a.length)+uint64(len(values)) > 4294967295 {
+		panic("scriptgo: invalid length at validated array push")
+	}
+	for _, value := range values {
+		a.Set(float64(a.length), value)
+	}
+	return a.Length()
+}

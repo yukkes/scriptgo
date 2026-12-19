@@ -27,3 +27,10 @@ func (s *TextSet) IterStart() float64      { return s.keys.IterStart() }
 func (s *TextSet) IterCount() float64      { return s.keys.IterCount() }
 func (s *TextSet) IterLive(i float64) bool { return s.keys.IterLive(i) }
 func (s *TextSet) IterKey(i float64) Text  { return s.keys.IterKey(i) }
+
+// TextSetFromDense inserts in seed order without retaining the array.
+func TextSetFromDense(seed *Array[Text]) *TextSet {
+	out := NewTextSet()
+	seed.eachDense(func(key Text) { out.Add(key) })
+	return out
+}

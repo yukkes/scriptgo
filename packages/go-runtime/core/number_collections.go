@@ -48,3 +48,10 @@ func (s *NumberSet) IterStart() float64        { return s.keys.IterStart() }
 func (s *NumberSet) IterCount() float64        { return s.keys.IterCount() }
 func (s *NumberSet) IterLive(i float64) bool   { return s.keys.IterLive(i) }
 func (s *NumberSet) IterKey(i float64) float64 { return s.keys.IterKey(i) }
+
+// NumberSetFromDense inserts in seed order without retaining the array.
+func NumberSetFromDense(seed *Array[float64]) *NumberSet {
+	out := NewNumberSet()
+	seed.eachDense(func(key float64) { out.Add(key) })
+	return out
+}
