@@ -120,6 +120,10 @@ parseInt and Number.parseInt accept a numeric radix or the default; the
 exact radixes round once, and the other radixes follow the pinned Node
 chunked approximation (which can differ between architectures). General
 ToString coercion is not provided by these lanes.
+Typed string replace supports the first literal string match and the
+ECMAScript replacement tokens when a small UTF-16 result bound is proven.
+Regex and callback replacements, replaceAll, and unbounded results
+are not admitted. Surrogate matches follow Node's code-unit behavior.
 Primitive JSON.stringify covers numbers, booleans, null, and text whose
 UTF-16 expansion can be statically bounded. It preserves well-formed JSON
 escaping of lone surrogate units without HTML escaping. Unbounded text,

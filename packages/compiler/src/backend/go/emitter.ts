@@ -1215,6 +1215,32 @@ export function emitGoModule(mod: IrModule): string {
           }
           return fail(`expression intrinsic ${e.name}`, e.loc);
         case "libCall": {
+          if (e.fn === "str.replaceLiteral") {
+            const [text, needle, replacement, all] = e.args;
+            const textLimit = text === undefined ? undefined : boundedTextUnits(text);
+            const replLimit = replacement === undefined ? undefined : boundedTextUnits(replacement);
+            if (
+              e.type.kind !== "string" ||
+              e.args.length !== 4 ||
+              text?.type.kind !== "string" ||
+              needle?.type.kind !== "string" ||
+              replacement?.type.kind !== "string" ||
+              all?.kind !== "boolLit" ||
+              all.value ||
+              textLimit === undefined ||
+              replLimit === undefined ||
+              textLimit + Math.max(textLimit, 1) * replLimit > 1_048_576
+            )
+              return fail("String.replace outside the bounded literal-string lane", e.loc);
+            if (text.kind === "strLit" && needle.kind === "strLit" && replacement.kind === "strLit")
+              return literalText(text.value.replace(needle.value, replacement.value));
+            return ordered(
+              [text, needle, replacement],
+              e.type,
+              e.loc,
+              ([receiver, search, subst]) => `${receiver}.ReplaceLiteral(${search}, ${subst})`,
+            );
+          }
           if (e.fn === "num.parseInt") {
             const [text, radix] = e.args;
             if (

@@ -500,3 +500,43 @@ test.each([
   expect(readFileSync(output, "utf8")).toContain("core.ParseIntPrefix");
   expect(runGo(output, input, name).trimEnd().split("\n")).toHaveLength(lines);
 });
+
+test("bounded string replace follows Node's literal UTF-16 match and substitution rules", () => {
+  const input = put(
+    "bounded-string-replace.ts",
+    `
+let n = 0;
+function observedNeedle(): string { n++; console.log("needle", n); return "b"; }
+function observedReplacement(): boolean { n++; console.log("replacement", n); return true; }
+console.log("first", "abcabc".replace("ab", "X"));
+console.log("substitutions", "left-M-right".replace("M", "[$$][$&][$\`][$'][$1][$<name>]"));
+console.log("empty", "😀".replace("", "$&-$'-"), "abc".replace("", "$\`$$"));
+console.log("effect", "abc".replace(observedNeedle(), observedReplacement() ? "X" : "Y"), n);
+console.log("skip", "abc".replace("z", "<$&>"));
+const split = "😀".replace("\\ud83d", "!");
+console.log("split units", split.length, split.charCodeAt(0), split.charCodeAt(1));
+`,
+  );
+  const output = join(dir, "bounded-string-replace.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain(".ReplaceLiteral(");
+  expect(runGo(output, input, "bounded-string-replace")).toBe(
+    "first Xcabc\nsubstitutions left-[$][M][left-][-right][$1][$<name>]-right\nempty -😀-😀 $abc\nneedle 1\nreplacement 2\neffect aXc 2\nskip abc\nsplit units 2 33 56832\n",
+  );
+});
+
+test.each([
+  ["replace-all", 'console.log("aaba".replaceAll("a", "b"));'],
+  [
+    "unbounded",
+    'function f(s: string): string { return s.replace("x", "yy"); } console.log(f("xxx"));',
+  ],
+])("unproved first string replacement preserves output: %s", (name, ts) => {
+  const input = put("unsupported-string-" + name + ".ts", ts);
+  const output = put("unsupported-string-" + name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*bounded literal-string lane/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
