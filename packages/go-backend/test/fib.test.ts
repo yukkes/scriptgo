@@ -571,18 +571,29 @@ console.log(seeded.size);
   );
 });
 
-test("Map iteration is refused until insertion-order cursors are implemented", () => {
+test("Map/Set live cursors preserve forward order across deletion, reinsertion and clear", () => {
   const entry = put(
     "numeric-map-iter.ts",
     `
-const map = new Map<number, number>();
-map.set(1, 2);
-for (const key of map.keys()) console.log(key);
+const m = new Map<number, number>([[1, 10], [2, 20], [3, 30]]);
+for (const key of m.keys()) {
+  console.log(key);
+  if (key === 1) { m.delete(2); m.set(4, 40); m.set(2, 22); }
+}
+for (const value of m.values()) {
+  console.log(value);
+  if (value === 30) break;
+}
+const s = new Set<number>();
+s.add(-0); s.add(2);
+for (const key of s.values()) {
+  console.log(key);
+  if (key === 0) { s.clear(); s.add(3); }
+}
 `,
   );
-  const source = put("numeric-map-iter.go", "keep\n");
+  const source = join(dir, "numeric-map-iter.go");
   const result = cli("build", entry, "--emit=go", "-o", source);
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toMatch(/SC3002/);
-  expect(readFileSync(source, "utf8")).toBe("keep\n");
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "numeric-map-iter")).toBe("1\n3\n4\n2\n10\n30\n0\n3\n");
 });

@@ -1,5 +1,10 @@
 import type { IrExpr, IrModule, IrStmt, IrType, SrcLoc } from "../../ir/ir.js";
-import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+import {
+  everyExprChild,
+  everyStmtChild,
+  mapExprChildren,
+  mapStmtChildren,
+} from "../../ir/traverse.js";
 import { completesNormally, computeMayThrow } from "../may-throw.js";
 
 export class UnsupportedGoIr extends Error {
@@ -32,7 +37,43 @@ export function emitGoModule(mod: IrModule): string {
     );
   }
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
-  const mayThrow = explicit ? computeMayThrow(mod).fns : new Set<string>();
+  function effectExpr(e: IrExpr): IrExpr {
+    return mapExprChildren(e, effectExpr, effectStmt);
+  }
+  function effectStmt(s: IrStmt): IrStmt {
+    if (
+      s.kind === "tryCatch" &&
+      s.finallyBody === null &&
+      s.catchLocalId !== null &&
+      s.catchBody?.length === 2 &&
+      !s.dropFinallyErrors &&
+      !s.suppressFinallyErrors
+    ) {
+      const [cleanup, rethrow] = s.catchBody;
+      if (
+        cleanup?.kind === "exprStmt" &&
+        (cleanup.expr.kind === "mapIntrinsic" || cleanup.expr.kind === "setIntrinsic") &&
+        cleanup.expr.method === "iterExit" &&
+        cleanup.expr.receiver.kind === "varRef" &&
+        cleanup.expr.args.length === 0 &&
+        rethrow?.kind === "rethrow" &&
+        rethrow.localId === s.catchLocalId
+      ) {
+        // This exact compiler-generated handler performs a nonthrowing
+        // cursor release and rethrows the same value. Its propagation
+        // effect is exactly that of the guarded body. Keep the real
+        // handler in emission, but don't seed it as an independent throw.
+        return { kind: "block", body: s.tryBody.map(effectStmt), loc: s.loc };
+      }
+    }
+    return mapStmtChildren(s, effectExpr, effectStmt);
+  }
+  const mayThrow = explicit
+    ? computeMayThrow({
+        ...mod,
+        functions: mod.functions.map((f) => ({ ...f, body: f.body.map(effectStmt) })),
+      }).fns
+    : new Set<string>();
   if (mayThrow.has(mod.entry)) fail("an exception that can escape the program entry");
   // The frontend emits built-in shape tables even for scalar programs. Reject
   // unsupported values at their use, not the mere presence of metadata.
@@ -215,19 +256,20 @@ export function emitGoModule(mod: IrModule): string {
     const result = goType(fn.returnType, fn.loc);
     const throws = mayThrow.has(fn.name);
     if (throws) needsCore = true;
-    let regionDepth = 0;
+    const regions: number[] = [];
+    const targets: ("loop" | "switch")[] = [];
     const completionType = () => {
       needsCore = true;
       return `core.Flow[${result || "struct{}"}]`;
     };
     function returning(value?: string) {
-      if (regionDepth > 0)
+      if (regions.length > 0)
         return `return ${completionType()}{Returned: true${value === undefined ? "" : `, Value: ${value}`}}`;
       if (throws) return value === undefined ? "return nil" : `return ${value}, nil`;
       return value === undefined ? "return" : `return ${value}`;
     }
     function throwing(payload: string) {
-      if (regionDepth > 0) return `return ${completionType()}{Thrown: ${payload}}`;
+      if (regions.length > 0) return `return ${completionType()}{Thrown: ${payload}}`;
       if (!throws) return 'panic("scriptgo: exception escaped a nonthrowing function")';
       return result ? `return *new(${result}), ${payload}` : `return ${payload}`;
     }
@@ -482,6 +524,13 @@ export function emitGoModule(mod: IrModule): string {
             ["delete", "Delete"],
             ["size", "Size"],
             ["clear", "Clear"],
+            ["iterEnter", "IterEnter"],
+            ["iterExit", "IterExit"],
+            ["iterStart", "IterStart"],
+            ["iterCount", "IterCount"],
+            ["iterLive", "IterLive"],
+            ["iterKey", "IterKey"],
+            ["iterValue", "IterValue"],
           ]).get(e.method);
           if (
             e.method === "get" &&
@@ -691,7 +740,7 @@ export function emitGoModule(mod: IrModule): string {
     }
     function completion(body: readonly IrStmt[], indent: string): string {
       const type = completionType();
-      regionDepth++;
+      regions.push(targets.length);
       try {
         const lines = stmts(body, indent + "\t");
         if (completesNormally(body)) lines.push(indent + `\treturn ${type}{}`);
@@ -699,10 +748,22 @@ export function emitGoModule(mod: IrModule): string {
           lines.push(indent + '\tpanic("scriptgo: abrupt completion invariant")');
         return [`func() ${type} {`, ...lines, indent + "}()"].join("\n");
       } finally {
-        regionDepth--;
+        regions.pop();
       }
     }
 
+    function jumpBody(
+      body: readonly IrStmt[],
+      indent: string,
+      target: "loop" | "switch",
+    ): string[] {
+      targets.push(target);
+      try {
+        return stmts(body, indent);
+      } finally {
+        targets.pop();
+      }
+    }
     function eThrowName(e: IrExpr): string {
       switch (e.type.kind) {
         case "f64":
@@ -740,7 +801,7 @@ export function emitGoModule(mod: IrModule): string {
           case "while":
             if (s.labels?.length) fail("labeled loops", s.loc);
             add(`for ${expr(s.cond)} {`);
-            lines.push(...stmts(s.body, indent + "\t"));
+            lines.push(...jumpBody(s.body, indent + "\t", "loop"));
             add("}");
             break;
           case "doWhile": {
@@ -749,7 +810,7 @@ export function emitGoModule(mod: IrModule): string {
             // bypass the condition, and the first iteration always runs.
             const first = `sgFirst${sequence++}`;
             add(`for ${first} := true; ${first} || ${expr(s.cond)}; ${first} = false {`);
-            lines.push(...stmts(s.body, indent + "\t"));
+            lines.push(...jumpBody(s.body, indent + "\t", "loop"));
             add("}");
             break;
           }
@@ -759,7 +820,7 @@ export function emitGoModule(mod: IrModule): string {
             const cond = s.cond === null ? "" : expr(s.cond);
             const post = s.update === null ? "" : (scalarAssign(s.update) ?? "");
             add(`for ${pre}; ${cond}; ${post} {`);
-            lines.push(...stmts(s.body, indent + "\t"));
+            lines.push(...jumpBody(s.body, indent + "\t", "loop"));
             add("}");
             break;
           }
@@ -770,7 +831,7 @@ export function emitGoModule(mod: IrModule): string {
             add(`switch ${expr(s.disc)} {`);
             for (const [i, c] of s.cases.entries()) {
               add(c.test === null ? "default:" : `case ${expr(c.test)}:`);
-              lines.push(...stmts(c.body, indent + "\t"));
+              lines.push(...jumpBody(c.body, indent + "\t", "switch"));
               const last = c.body.at(-1)?.kind;
               if (
                 i + 1 < s.cases.length &&
@@ -784,7 +845,11 @@ export function emitGoModule(mod: IrModule): string {
             break;
           case "break":
           case "continue":
-            if (s.label !== undefined || regionDepth > 0)
+            if (
+              s.label !== undefined ||
+              targets.findLastIndex((t) => s.kind === "break" || t === "loop") <
+                (regions.at(-1) ?? 0)
+            )
               fail(`${s.kind} crossing a label or an exception region`, s.loc);
             add(s.kind);
             break;
