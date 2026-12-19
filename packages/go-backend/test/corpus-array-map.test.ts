@@ -26,6 +26,67 @@ console.log(labels[7], labels[1]);
 
 test.each([
   [
+    "chains",
+    `
+const nums = [1, 2, 3];
+const keep = nums.filter((n) => n > 1);
+const flags = nums.map((n) => "n" + n).map((s) => s.length > 1);
+console.log("flags", flags.length, flags[1]);
+console.log("keep", keep.length, nums.length);
+const rows = [[1, 2], [3]];
+const lengths = rows.map((r) => r.length);
+console.log("rows", lengths[0], lengths[1]);
+`,
+    "flags 3 true\nkeep 2 3\nrows 2 1\n",
+  ],
+  [
+    "consumers",
+    `
+const nums = [1, 2, 3];
+const keep = nums.filter((n) => n > 1);
+const labels = nums.map((n) => "n" + n);
+console.log("keep", keep.length, nums.length);
+console.log(labels[0], labels[2]);
+const rows = [[1, 2], [3]];
+const lengths = rows.map((r) => r.length);
+console.log("rows", lengths[0], lengths[1]);
+`,
+    "keep 2 3\nn1 n3\nrows 2 1\n",
+  ],
+])(
+  "closed pure array helpers retain cached length, order and fresh outputs: %s",
+  (name, ts, stdout) => {
+    const input = put(name + ".ts", ts);
+    const output = join(dir, name + ".go");
+    const result = cli("build", input, "--emit=go", "-o", output);
+    expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+    const go = readFileSync(output, "utf8");
+    expect(go).toContain(".GetPresent(");
+    expect(go).not.toContain(".ResizeValid(");
+    expect(runGo(output, input, name)).toBe(stdout);
+  },
+);
+
+test.each([
+  [
+    "effectful-map",
+    `
+const source = [1, 2];
+let seen = 0;
+const result = source.map((n) => { seen += n; return n; });
+console.log("result", result.length, seen);
+`,
+  ],
+  [
+    "borrowed-row",
+    `
+const row = [1, 2];
+const source = [row, [3]];
+const lengths = source.map((r) => r.length);
+console.log("lengths", lengths[0], lengths[1]);
+`,
+  ],
+  [
     "borrowed-map",
     `
 function transform(source: number[]): number[] { return source.map((n) => n * 2); }

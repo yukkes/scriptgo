@@ -15,24 +15,38 @@ function scalarArray(t: IrExpr["type"]) {
     t.kind === "array" && !t.optionalElements && ["f64", "string", "bool"].includes(t.elem.kind)
   );
 }
-function immutableDense(e: IrExpr) {
+function sourceArray(t: IrExpr["type"], depth = 0): boolean {
   return (
-    e.kind === "arrayLit" &&
-    e.type.kind === "array" &&
-    scalarArray(e.type) &&
-    !e.spreads?.length &&
-    e.elems.every(
-      (v) =>
-        (v.kind === "numLit" || v.kind === "boolLit" || v.kind === "strLit") &&
-        typeEquals(v.type, e.type.kind === "array" ? e.type.elem : e.type),
-    )
+    depth <= 4 &&
+    t.kind === "array" &&
+    !t.optionalElements &&
+    (["f64", "string", "bool"].includes(t.elem.kind) || sourceArray(t.elem, depth + 1))
+  );
+}
+function immutableDense(e: IrExpr, depth = 0): boolean {
+  if (
+    depth > 4 ||
+    e.kind !== "arrayLit" ||
+    e.type.kind !== "array" ||
+    !sourceArray(e.type) ||
+    e.spreads?.length
+  )
+    return false;
+  const elem = e.type.elem;
+  return e.elems.every(
+    (v) =>
+      typeEquals(v.type, elem) &&
+      (v.kind === "numLit" ||
+        v.kind === "boolLit" ||
+        v.kind === "strLit" ||
+        immutableDense(v, depth + 1)),
   );
 }
 
-/** Prove the exact cached-length scalar map produced by the frontend.
- * Its source is dense and unaliased at every callsite and its pure
- * scalar callback cannot touch the array. Reserving and resizing the
- * fresh result are unnecessary because every index receives one value. */
+/** Prove the exact cached-length dense map/filter loops produced by the frontend.
+ * Their source is dense and unaliased at every callsite, and the pure
+ * callback cannot mutate it. A map writes each result index exactly once;
+ * a filter appends at most one value per original index. */
 export function proveClosedScalarMaps(mod: IrModule) {
   const reads = new Set<IrExpr>();
   const writes = new Set<IrStmt>();
@@ -42,8 +56,8 @@ export function proveClosedScalarMaps(mod: IrModule) {
   type Plan = {
     read: IrExpr;
     write: IrStmt;
-    reserve: IrStmt;
-    final: IrStmt;
+    reserve?: IrStmt;
+    final?: IrStmt;
     formal: IrExpr["type"];
     result: IrExpr["type"];
     calls: number;
@@ -52,21 +66,26 @@ export function proveClosedScalarMaps(mod: IrModule) {
   const plans = new Map<string, Plan>();
   const match = (f: IrFunction): Plan | undefined => {
     if (
-      !f.name.startsWith("%arr.loop.") ||
+      (!f.name.startsWith("%arr.loop.") && !f.name.startsWith("%arr.fused.")) ||
       f.async ||
       f.generator ||
       f.tier === "dynamic" ||
       f.captures?.length ||
       f.classCaptures?.length ||
       f.params.length !== 1 ||
-      f.body.length !== 6 ||
+      (f.body.length !== 6 && f.body.length !== 4) ||
       f.returnType.kind !== "array" ||
       !scalarArray(f.returnType)
     )
       return;
     const p = f.params[0]!;
-    if (p.type.kind !== "array" || !scalarArray(p.type)) return;
-    const [length, out, reserve, loop, finish, result] = f.body;
+    if (p.type.kind !== "array" || !sourceArray(p.type)) return;
+    const filtering = f.body.length === 4;
+    const [length, out] = f.body;
+    const reserve = filtering ? undefined : f.body[2];
+    const loop = f.body[filtering ? 2 : 3];
+    const finish = filtering ? undefined : f.body[4];
+    const result = f.body[filtering ? 3 : 5];
     if (
       length?.kind !== "varDecl" ||
       length.init?.kind !== "arrIntrinsic" ||
@@ -114,7 +133,7 @@ export function proveClosedScalarMaps(mod: IrModule) {
         number(n.else_, 0)
       );
     }
-    if (!resize(reserve, true) || !resize(finish, false)) return;
+    if (!filtering && (!resize(reserve, true) || !resize(finish, false))) return;
     const { init, cond, update, body } = loop;
     if (
       init?.kind !== "varDecl" ||
@@ -139,33 +158,27 @@ export function proveClosedScalarMaps(mod: IrModule) {
       guard.cond.kind !== "arrayHas" ||
       !ref(guard.cond.arr, p.localId) ||
       !ref(guard.cond.index, init.localId) ||
-      guard.then.length !== 3
+      (filtering ? guard.then.length !== 2 : guard.then.length < 3 || guard.then.length > 34)
     )
       return;
-    const [loaded, mapped, write] = guard.then;
+    const [loaded, mapped] = guard.then;
+    const write = guard.then.at(-1);
     if (
       loaded?.kind !== "varDecl" ||
       loaded.init?.kind !== "arrayGet" ||
       !typeEquals(loaded.init.type, p.type.elem) ||
       !ref(loaded.init.arr, p.localId) ||
-      !ref(loaded.init.index, init.localId) ||
-      mapped?.kind !== "varDecl" ||
-      mapped.init === null ||
-      !typeEquals(mapped.init.type, f.returnType.elem) ||
-      write?.kind !== "arraySet" ||
-      !ref(write.arr, array) ||
-      !ref(write.index, init.localId) ||
-      !ref(write.value, mapped.localId) ||
-      !typeEquals(write.value.type, f.returnType.elem)
+      !ref(loaded.init.index, init.localId)
     )
       return;
     const scalar = loaded.localId;
     const index = init.localId;
+    const ready = new Set([scalar, index]);
     let fuel = 256;
     function expr(v: IrExpr): boolean {
       if (--fuel < 0) return false;
       if (v.kind === "numLit" || v.kind === "boolLit" || v.kind === "strLit") return true;
-      if (v.kind === "varRef") return v.localId === scalar || v.localId === index;
+      if (v.kind === "varRef") return v.type.kind !== "array" && ready.has(v.localId);
       if (v.kind === "bin")
         return (
           ["+", "-", "*", "/", "%", "<", "<=", ">", ">=", "===", "!=="].includes(v.op) &&
@@ -174,11 +187,71 @@ export function proveClosedScalarMaps(mod: IrModule) {
         );
       if (v.kind === "strConcat") return expr(v.left) && expr(v.right);
       if (v.kind === "toString" || v.kind === "toBool") return expr(v.operand);
+      if (v.kind === "arrIntrinsic" && v.method === "length" && !v.args.length)
+        return (
+          v.receiver.kind === "varRef" &&
+          v.receiver.localId === scalar &&
+          v.receiver.type.kind === "array"
+        );
       if (v.kind === "strIntrinsic" && v.method === "length" && !v.args.length)
         return expr(v.receiver);
       return false;
     }
-    if (!expr(mapped.init)) return;
+    if (filtering) {
+      if (
+        !scalarArray(p.type) ||
+        !typeEquals(f.returnType, p.type) ||
+        mapped?.kind !== "if" ||
+        mapped.cond.type.kind !== "bool" ||
+        mapped.else_ !== null ||
+        mapped.then.length !== 1 ||
+        !expr(mapped.cond)
+      )
+        return;
+      const append = mapped.then[0];
+      if (
+        append?.kind !== "arraySet" ||
+        !ref(append.arr, array) ||
+        !ref(append.value, scalar) ||
+        append.index.kind !== "arrIntrinsic" ||
+        append.index.method !== "length" ||
+        append.index.args.length !== 0 ||
+        !ref(append.index.receiver, array)
+      )
+        return;
+      return {
+        read: loaded.init,
+        write: append,
+        formal: p.type,
+        result: f.returnType,
+        calls: 0,
+        valid: true,
+      };
+    }
+    let last: string | undefined;
+    for (const phase of guard.then.slice(1, -1)) {
+      if (
+        phase.kind !== "varDecl" ||
+        phase.init === null ||
+        ready.has(phase.localId) ||
+        !["f64", "bool", "string"].includes(phase.init.type.kind) ||
+        !expr(phase.init)
+      )
+        return;
+      ready.add(phase.localId);
+      last = phase.localId;
+    }
+    if (
+      last === undefined ||
+      write?.kind !== "arraySet" ||
+      !ref(write.arr, array) ||
+      !ref(write.index, index) ||
+      !ref(write.value, last) ||
+      !typeEquals(write.value.type, f.returnType.elem) ||
+      reserve === undefined ||
+      finish === undefined
+    )
+      return;
     return {
       read: loaded.init,
       write,
@@ -196,6 +269,56 @@ export function proveClosedScalarMaps(mod: IrModule) {
   }
 
   if (plans.size === 0) return { reads, writes, skipResizes, maps };
+  // Another lowered array helper may observe the source without
+  // escaping or mutating it. Inspect its parameter usage, not its name alone.
+  const readers = new Map<string, IrExpr["type"]>();
+  for (const f of mod.functions) {
+    if (
+      (!f.name.startsWith("%arr.loop.") && !f.name.startsWith("%arr.fused.")) ||
+      f.async ||
+      f.generator ||
+      f.tier === "dynamic" ||
+      f.captures?.length ||
+      f.classCaptures?.length ||
+      f.params.length !== 1
+    )
+      continue;
+    const p = f.params[0]!;
+    if (!scalarArray(p.type)) continue;
+    let used = false;
+    function expr(e: IrExpr): boolean {
+      if (
+        e.kind === "arrIntrinsic" &&
+        e.method === "length" &&
+        !e.args.length &&
+        ref(e.receiver, p.localId)
+      ) {
+        used = true;
+        return true;
+      }
+      if (
+        (e.kind === "arrayGet" || e.kind === "arrayHas" || e.kind === "arrayState") &&
+        ref(e.arr, p.localId)
+      ) {
+        used = true;
+        return expr(e.index);
+      }
+      if (
+        (e.kind === "varRef" || e.kind === "assignExpr" || e.kind === "incDec") &&
+        e.localId === p.localId
+      )
+        return false;
+      if ((e.kind === "closure" || e.kind === "classRef") && e.captures?.includes(p.localId))
+        return false;
+      return everyExprChild(e, expr, stmt);
+    }
+    function stmt(s: IrStmt): boolean {
+      if ("localId" in s && s.localId === p.localId) return false;
+      if (s.kind === "tryCatch" && s.catchLocalId === p.localId) return false;
+      return everyStmtChild(s, expr, stmt);
+    }
+    if (f.body.every(stmt) && used) readers.set(f.name, p.type);
+  }
   type Fact = {
     write: number;
     initializer?: { owner: IrFunction; pos: number; value: IrExpr };
@@ -205,7 +328,7 @@ export function proveClosedScalarMaps(mod: IrModule) {
   const facts = new Map<string, Fact>();
   const calls: { plan: Plan; source: IrExpr }[] = [];
   for (const g of mod.globals ?? [])
-    if (!g.mutable && !g.tdz && g.initFlag === undefined && scalarArray(g.type))
+    if (!g.mutable && !g.tdz && g.initFlag === undefined && sourceArray(g.type))
       facts.set(g.id, { write: 0, uses: [], escapes: false });
   function walk(owner: IrFunction, pos: number, top: IrStmt) {
     const lose = (id: string) => {
@@ -229,7 +352,7 @@ export function proveClosedScalarMaps(mod: IrModule) {
             !typeEquals(e.args[0]!.type, plan.formal)
           ) {
             plan.valid = false;
-            return true;
+            return everyExprChild(e, expr, stmt);
           }
           const source = e.args[0]!;
           calls.push({ plan, source });
@@ -240,6 +363,30 @@ export function proveClosedScalarMaps(mod: IrModule) {
               return true;
             }
           }
+        }
+      }
+      if (
+        e.kind === "call" &&
+        readers.has(e.callee) &&
+        e.args.length === 1 &&
+        e.args[0]?.kind === "varRef"
+      ) {
+        const fact = facts.get(e.args[0].localId);
+        if (fact && typeEquals(e.args[0].type, readers.get(e.callee)!)) {
+          fact.uses.push({ owner, pos });
+          return true;
+        }
+      }
+      if (
+        e.kind === "arrIntrinsic" &&
+        e.method === "length" &&
+        !e.args.length &&
+        e.receiver.kind === "varRef"
+      ) {
+        const fact = facts.get(e.receiver.localId);
+        if (fact) {
+          fact.uses.push({ owner, pos });
+          return true;
         }
       }
       if (e.kind === "varRef" || e.kind === "incDec" || e.kind === "assignExpr") lose(e.localId);
@@ -272,18 +419,31 @@ export function proveClosedScalarMaps(mod: IrModule) {
     )
       closed.add(id);
   }
+  // Composing two exact proofs is safe only while the inner result is still fresh.
+  // Never infer density here for a variable holding an arbitrary call result.
+  function denseSource(e: IrExpr, depth = 0): boolean {
+    if (depth > 16) return false;
+    if (immutableDense(e) || (e.kind === "varRef" && closed.has(e.localId))) return true;
+    if (e.kind !== "call" || e.args.length !== 1) return false;
+    const p = plans.get(e.callee);
+    return (
+      p !== undefined &&
+      typeEquals(e.type, p.result) &&
+      typeEquals(e.args[0]!.type, p.formal) &&
+      denseSource(e.args[0]!, depth + 1)
+    );
+  }
   for (const { plan, source } of calls) {
     plan.calls++;
-    if (!immutableDense(source) && !(source.kind === "varRef" && closed.has(source.localId)))
-      plan.valid = false;
+    if (!denseSource(source)) plan.valid = false;
   }
   for (const [name, p] of plans)
     if (p.valid && p.calls > 0) {
-      maps.add(name);
+      if (p.reserve !== undefined) maps.add(name);
       reads.add(p.read);
       writes.add(p.write);
-      skipResizes.add(p.reserve);
-      skipResizes.add(p.final);
+      if (p.reserve !== undefined) skipResizes.add(p.reserve);
+      if (p.final !== undefined) skipResizes.add(p.final);
     }
   return { reads, writes, skipResizes, maps };
 }

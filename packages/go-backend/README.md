@@ -39,8 +39,10 @@ The output retains the loop's live length check; aliasing, holes,
 non-progressing growth and unproved capacity are refused.
 A closed dense scalar map with a pure typed callback preserves the
 cached-length visit order and produces an ordinary fresh result array.
-Borrowed, aliased and potentially undefined input elements are not part
-of this lane. A closed mapped text result can also use the plain console
+Pure filters and chains of pure maps keep that order. Closed nested
+literals may be mapped when the callback only reads a row’s length.
+Borrowed, aliased and potentially undefined elements and effectful
+callbacks are outside this lane. A closed mapped text result can also use the plain console
 path when all callback outputs are proven percent-free. Sparse reversal
 visits stored slots, not the logical length. Arbitrary seed iterables
 and potentially overflowing Array.push are not admitted. The
