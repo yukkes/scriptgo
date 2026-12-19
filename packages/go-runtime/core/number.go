@@ -1,0 +1,45 @@
+package core
+
+import "math"
+
+func NaN() float64          { return math.NaN() }
+func Infinity() float64     { return math.Inf(1) }
+func NegativeZero() float64 { return math.Copysign(0, -1) }
+
+func NumberTruth(n float64) bool { return n != 0 && !math.IsNaN(n) }
+
+func Remainder(a, b float64) float64 { return math.Mod(a, b) }
+
+// uint32FromNumber implements ECMAScript ToUint32. Reduce the truncated
+// magnitude before converting: Go's out-of-range float-to-int conversion
+// is implementation-specific. Reapply the sign in the modulo-2^32 ring.
+func uint32FromNumber(n float64) uint32 {
+	if n == 0 || math.IsNaN(n) || math.IsInf(n, 0) {
+		return 0
+	}
+	a := uint32(math.Mod(math.Trunc(math.Abs(n)), 0x1p32))
+	if n < 0 {
+		return -a
+	}
+	return a
+}
+
+func BitAnd(a, b float64) float64 {
+	return float64(int32(uint32FromNumber(a) & uint32FromNumber(b)))
+}
+func BitOr(a, b float64) float64 {
+	return float64(int32(uint32FromNumber(a) | uint32FromNumber(b)))
+}
+func BitXor(a, b float64) float64 {
+	return float64(int32(uint32FromNumber(a) ^ uint32FromNumber(b)))
+}
+func BitNot(a float64) float64 { return float64(int32(^uint32FromNumber(a))) }
+func ShiftLeft(a, b float64) float64 {
+	return float64(int32(uint32FromNumber(a) << (uint32FromNumber(b) & 31)))
+}
+func ShiftRight(a, b float64) float64 {
+	return float64(int32(uint32FromNumber(a)) >> (uint32FromNumber(b) & 31))
+}
+func ShiftRightUnsigned(a, b float64) float64 {
+	return float64(uint32FromNumber(a) >> (uint32FromNumber(b) & 31))
+}

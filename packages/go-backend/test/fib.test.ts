@@ -29,6 +29,34 @@ function put(name: string, content: string): string {
   return path;
 }
 
+function runGo(source: string, entry: string, stem: string): string {
+  put(
+    "go.mod",
+    `module scriptgo-fib-test\n\ngo 1.24\n\nrequire github.com/yukkes/scriptgo/packages/go-runtime v0.0.0\n\nreplace github.com/yukkes/scriptgo/packages/go-runtime => ${JSON.stringify(runtime)}\n`,
+  );
+  const binary = join(dir, stem + (process.platform === "win32" ? ".exe" : ""));
+  const result = spawnSync("go", ["build", "-trimpath", "-ldflags=-s -w", "-o", binary, source], {
+    cwd: dir,
+    encoding: "utf8",
+    timeout: 90_000,
+    env: { ...process.env, CGO_ENABLED: "0", GOWORK: "off", GOTOOLCHAIN: "local", GOPROXY: "off" },
+  });
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const native = spawnSync(binary, [], { cwd: dir, encoding: "utf8", timeout: 15_000 });
+  const oracle = spawnSync(process.execPath, [entry], {
+    cwd: dir,
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  expect([native.error, native.status, native.stderr]).toEqual([undefined, 0, ""]);
+  expect([native.status, native.stdout, native.stderr]).toEqual([
+    oracle.status,
+    oracle.stdout,
+    oracle.stderr,
+  ]);
+  return native.stdout;
+}
+
 test("official CLI lowers real TypeScript to IR 17 and a reproducible Go program", () => {
   const entry = put("fib.ts", fib);
   const first = join(dir, "main.go");
@@ -49,35 +77,7 @@ test("official CLI lowers real TypeScript to IR 17 and a reproducible Go program
   );
   expect(readFileSync(first)).toEqual(readFileSync(second));
 
-  put(
-    "go.mod",
-    `module scriptgo-fib-test\n\ngo 1.24\n\nrequire github.com/yukkes/scriptgo/packages/go-runtime v0.0.0\n\nreplace github.com/yukkes/scriptgo/packages/go-runtime => ${JSON.stringify(runtime)}\n`,
-  );
-  const binary = join(dir, process.platform === "win32" ? "fib.exe" : "fib");
-  const result = spawnSync("go", ["build", "-trimpath", "-ldflags=-s -w", "-o", binary, first], {
-    cwd: dir,
-    encoding: "utf8",
-    timeout: 90_000,
-    env: { ...process.env, CGO_ENABLED: "0", GOWORK: "off", GOTOOLCHAIN: "local", GOPROXY: "off" },
-  });
-  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
-  const native = spawnSync(binary, [], { cwd: dir, encoding: "utf8", timeout: 15_000 });
-  const oracle = spawnSync(process.execPath, [entry], {
-    cwd: dir,
-    encoding: "utf8",
-    timeout: 15_000,
-  });
-  expect([native.error, native.status, native.stdout, native.stderr]).toEqual([
-    undefined,
-    0,
-    "55\n",
-    "",
-  ]);
-  expect([native.status, native.stdout, native.stderr]).toEqual([
-    oracle.status,
-    oracle.stdout,
-    oracle.stderr,
-  ]);
+  expect(runGo(first, entry, "fib")).toBe("55\n");
 });
 
 test.each([
@@ -99,4 +99,43 @@ test("explicit LLVM source lane remains usable", () => {
   const result = cli("build", input, "--emit=llvm", "-o", out);
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   expect(readFileSync(out, "utf8")).toContain("define");
+});
+
+test("numeric edge cases agree with Node across the actual Go output path", () => {
+  const entry = put(
+    "number.ts",
+    `
+function check(a: number, b: number): void {
+  console.log(a / b);
+  console.log(a % b);
+  console.log(a & b);
+  console.log(a | b);
+  console.log(a ^ b);
+  console.log(a << b);
+  console.log(a >> b);
+  console.log(a >>> b);
+  console.log(~a);
+  if (a) console.log(1); else console.log(0);
+}
+check(-4, 2);
+check(-0, 0);
+check(-1, 32);
+check(-4294967297, -1);
+check(9007199254740991, 33);
+check(0 / 0, 1);
+check(1 / 0, -2);
+console.log(0.000001);
+console.log(0.0000001);
+console.log(100000000000000000000);
+console.log(1e21);
+`,
+  );
+  const source = join(dir, "number.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const actual = runGo(source, entry, "number");
+  expect(actual.split("\n")).toHaveLength(75);
+  expect(actual).toContain("-0\n");
+  expect(actual).toContain("NaN\n");
+  expect(actual).toContain("Infinity\n");
 });

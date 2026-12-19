@@ -1,0 +1,53 @@
+package core
+
+import (
+	"math"
+	"testing"
+)
+
+func TestNumberConversions(t *testing.T) {
+	for _, c := range []struct {
+		number float64
+		want   uint32
+	}{
+		{math.NaN(), 0},
+		{math.Inf(-1), 0},
+		{math.Copysign(0, -1), 0},
+		{-0.99, 0},
+		{-1.9, 4294967295},
+		{-4294967297, 4294967295},
+		{4294967297, 1},
+		{9007199254740991, 4294967295},
+		{math.MaxFloat64, 0},
+	} {
+		if got := uint32FromNumber(c.number); got != c.want {
+			t.Errorf("ToUint32(%v) = %d, want %d", c.number, got, c.want)
+		}
+	}
+	if NumberTruth(NaN()) || NumberTruth(NegativeZero()) || !NumberTruth(Infinity()) {
+		t.Fatal("number truthiness mismatch")
+	}
+	if !math.Signbit(Remainder(-4, 2)) || !math.IsNaN(Remainder(1, 0)) {
+		t.Fatal("remainder sign or NaN mismatch")
+	}
+}
+
+func TestBitOperations(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		got  float64
+		want float64
+	}{
+		{"and", BitAnd(-1, 0x80000000), -2147483648},
+		{"or", BitOr(0x100000001, 2), 3},
+		{"xor", BitXor(-1, 0x7fffffff), -2147483648},
+		{"not", BitNot(0), -1},
+		{"shl", ShiftLeft(1, -1), -2147483648},
+		{"shr", ShiftRight(-2, 33), -1},
+		{"ushr", ShiftRightUnsigned(-1, 32), 4294967295},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s got %v, want %v", c.name, c.got, c.want)
+		}
+	}
+}
