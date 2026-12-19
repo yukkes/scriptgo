@@ -217,3 +217,36 @@ if (alias !== p) console.log(1);
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   expect(runGo(source, entry, "records")).toBe("2\n3\n16\n1323\n23\n30\n31\n0\n31\n30\n1\n");
 });
+
+test("scalar union values preserve the frontend tags and narrowing", () => {
+  const entry = put(
+    "union.ts",
+    `
+function choose(n: number): number | undefined {
+  if (n < 0) return undefined;
+  return n + 1;
+}
+function read(x: number | undefined): number {
+  if (x === undefined) return -10;
+  return x + 2;
+}
+function nullable(n: number): number | null {
+  if (n === 0) return null;
+  return n;
+}
+function readNullable(x: number | null): number {
+  if (x !== null) return x * 2;
+  return -20;
+}
+console.log(read(choose(-1)));
+console.log(read(choose(3)));
+console.log(read(choose(0)));
+console.log(readNullable(nullable(0)));
+console.log(readNullable(nullable(4)));
+`,
+  );
+  const source = join(dir, "union.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "union")).toBe("-10\n6\n3\n-20\n8\n");
+});

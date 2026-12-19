@@ -26,6 +26,27 @@ export function emitGoModule(mod: IrModule): string {
     (mod.records ?? []).map((shape, index) => [shape.id, { shape, name: `sgRecord${index}` }]),
   );
   const usedRecords = new Set<string>();
+  const unions = new Map(
+    (mod.unions ?? []).map((def, index) => [def.id, { def, name: `sgUnion${index}` }]),
+  );
+  const usedUnions = new Set<string>();
+  function union(id: string, loc: SrcLoc) {
+    const u = unions.get(id) ?? fail(`undeclared union ${id}`, loc);
+    if (
+      u.def.discriminant ||
+      u.def.arms.some(
+        (a) =>
+          a.kind !== "f64" && a.kind !== "bool" && a.kind !== "nullT" && a.kind !== "undefinedT",
+      )
+    )
+      fail(`non-scalar union ${id}`, loc);
+    usedUnions.add(id);
+    return u;
+  }
+  function unionField(arm: IrType): "Number" | "Boolean" | undefined {
+    if (arm.kind === "f64") return "Number";
+    if (arm.kind === "bool") return "Boolean";
+  }
   function record(shapeId: string, loc: SrcLoc) {
     const r = records.get(shapeId) ?? fail(`undeclared record ${shapeId}`, loc);
     const { shape } = r;
@@ -59,6 +80,8 @@ export function emitGoModule(mod: IrModule): string {
         return "";
       case "record":
         return `*${record(type.shapeId, loc).name}`;
+      case "union":
+        return union(type.unionId, loc).name;
       default:
         return fail(`type ${type.kind}`, loc);
     }
@@ -137,6 +160,27 @@ export function emitGoModule(mod: IrModule): string {
           const name = functions.get(e.callee) ?? fail(`callee ${e.callee}`, e.loc);
           if (e.args.length < 2) return `${name}(${e.args.map(expr).join(", ")})`;
           return ordered(e.args, e.type, e.loc, (args) => `${name}(${args.join(", ")})`);
+        }
+        case "unionWrap": {
+          const u = union(e.unionId, e.loc);
+          const arm = u.def.arms[e.tag] ?? fail("unknown union tag", e.loc);
+          const slot = unionField(arm);
+          if (e.value.type.kind !== arm.kind) return fail("wrong union payload type", e.loc);
+          if (slot === undefined && e.value.kind !== "unitLit")
+            return fail("a nonliteral unit payload", e.loc);
+          const payload = slot === undefined ? "" : `, ${slot}: ${expr(e.value)}`;
+          return `${u.name}{Tag: ${e.tag}${payload}}`;
+        }
+        case "unionNarrow": {
+          const u = union(e.unionId, e.loc);
+          const arm = u.def.arms[e.tag] ?? fail("unknown union tag", e.loc);
+          const slot = unionField(arm) ?? fail("standalone undefined or null", e.loc);
+          return `func() ${goType(e.type, e.loc)} { sgUnion := ${expr(e.value)}; if sgUnion.Tag != ${e.tag} { panic("scriptgo: invalid union narrowing") }; return sgUnion.${slot} }()`;
+        }
+        case "unionIsTag": {
+          const u = union(e.unionId, e.loc);
+          if (!u.def.arms[e.tag]) return fail("unknown union tag", e.loc);
+          return `((${expr(e.value)}).Tag ${e.negated ? "!=" : "=="} ${e.tag})`;
         }
         case "recordLit": {
           if (e.type.kind !== "record" || e.nullProto)
@@ -330,6 +374,16 @@ export function emitGoModule(mod: IrModule): string {
     output.push(...stmts(fn.body, "\t"), "}");
   }
 
+  const unionDeclarations = [...usedUnions].map((id) => {
+    const { name, def } = union(id, entryLoc);
+    // Use value storage; the TS union wrapper's allocation is not observable.
+    const fields = [
+      ...(def.arms.some((a) => a.kind === "f64") ? ["\tNumber float64"] : []),
+      "\tTag uint8",
+      ...(def.arms.some((a) => a.kind === "bool") ? ["\tBoolean bool"] : []),
+    ];
+    return [`type ${name} struct {`, ...fields, "}"].join("\n");
+  });
   const recordDeclarations = [...usedRecords].map((id) => {
     const { name, shape } = record(id, entryLoc);
     const members = shape.fields.map((f, index) => `\tField${index} ${goType(f.type, entryLoc)}`);
@@ -346,6 +400,7 @@ export function emitGoModule(mod: IrModule): string {
     "package main",
     imports,
     ...(needsNumber ? ["func sgNumber(n float64) float64 { return n }"] : []),
+    ...unionDeclarations,
     ...recordDeclarations,
     ...output,
     `func main() { ${entry}() }`,
