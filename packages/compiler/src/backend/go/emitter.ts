@@ -14,7 +14,13 @@ import {
 } from "../../ir/traverse.js";
 import { completesNormally, computeMayThrow } from "../may-throw.js";
 import { numericConsoleProof } from "./numeric-console-proof.js";
-import { optionalRecordTag, proveOptionalRecordReads } from "./optional-record-proof.js";
+import {
+  nativeScalarArray,
+  optionalArrayTag,
+  optionalPlainReferenceTag,
+  optionalRecordTag,
+  proveOptionalPlainReferenceReads,
+} from "./optional-record-proof.js";
 import { proveBoundedArrayFrom } from "./bounded-array-from.js";
 import { proveBoundedArrayPush } from "./array-bounded-push.js";
 import { proveMonotoneArrayGrowth } from "./monotone-array-growth.js";
@@ -543,7 +549,9 @@ export function emitGoModule(mod: IrModule): string {
   }
   function nullableNativeHandleTag(arms: readonly IrType[]): number | undefined {
     return (
-      optionalNativePromiseTag(arms) ?? optionalVoidCallbackTag(arms) ?? optionalRecordTag(arms)
+      optionalNativePromiseTag(arms) ??
+      optionalVoidCallbackTag(arms) ??
+      optionalPlainReferenceTag(arms)
     );
   }
   function union(id: string, loc: SrcLoc) {
@@ -675,8 +683,11 @@ export function emitGoModule(mod: IrModule): string {
         return `*core.Array[${goType(type.elem, loc)}]`;
       case "map": {
         const kind = collectionKeyKind(type.key, loc);
-        if (!["f64", "bool", "string", "record"].includes(type.value.kind))
-          return fail("a Map outside scalar and plain record values", loc);
+        if (
+          !["f64", "bool", "string", "record"].includes(type.value.kind) &&
+          !nativeScalarArray(type.value)
+        )
+          return fail("a Map outside scalar, plain record or scalar array values", loc);
         needsCore = true;
         return `*core.${kind}Map[${goType(type.value, loc)}]`;
       }
@@ -714,7 +725,7 @@ export function emitGoModule(mod: IrModule): string {
   let needsFSBase64 = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
   let numericConsole: ReturnType<typeof numericConsoleProof> | undefined;
-  let guardedRecords: ReadonlySet<IrExpr> | undefined;
+  let guardedReferences: ReadonlySet<IrExpr> | undefined;
   let monotoneGrowth: ReturnType<typeof proveMonotoneArrayGrowth> | undefined;
   let forEachReads: ReadonlySet<IrExpr> | undefined;
   let stateReads: ReadonlySet<IrExpr> | undefined;
@@ -1840,13 +1851,13 @@ export function emitGoModule(mod: IrModule): string {
           if (!e.seed?.length) return create;
           const mapType = e.type;
           if (
-            mapType.value.kind === "record" &&
+            (mapType.value.kind === "record" || nativeScalarArray(mapType.value)) &&
             e.seed.some(
               ({ key, value }) =>
                 !typeEquals(key.type, mapType.key) || !typeEquals(value.type, mapType.value),
             )
           )
-            return fail("a Map record seed with a different key or value type", e.loc);
+            return fail("a Map reference seed with a different key or value type", e.loc);
           const sets = e.seed.map(
             ({ key, value }, i) =>
               `sgKey${i} := ${expr(key)}; sgValue${i} := ${expr(value)}; sgMap.Set(sgKey${i}, sgValue${i})`,
@@ -1881,12 +1892,12 @@ export function emitGoModule(mod: IrModule): string {
             e.kind === "mapIntrinsic" &&
             e.method === "set" &&
             e.receiver.type.kind === "map" &&
-            e.receiver.type.value.kind === "record" &&
+            (e.receiver.type.value.kind === "record" || nativeScalarArray(e.receiver.type.value)) &&
             (e.args.length !== 2 ||
               !typeEquals(e.args[0]!.type, e.receiver.type.key) ||
               !typeEquals(e.args[1]!.type, e.receiver.type.value))
           )
-            return fail("a Map record write with a different key or value type", e.loc);
+            return fail("a Map reference write with a different key or value type", e.loc);
           const method = new Map([
             ["set", "Set"],
             ["add", "Add"],
@@ -1915,13 +1926,13 @@ export function emitGoModule(mod: IrModule): string {
             const miss = u.def.arms.findIndex((arm) => arm.kind === "undefinedT");
             if (hit < 0 || miss < 0) return fail("unexpected Map.get result union", e.loc);
             const arm = u.def.arms[hit] ?? fail("unknown Map.get hit tag", e.loc);
-            if (valueKind === "record") {
+            if (valueKind === "record" || nativeScalarArray(e.receiver.type.value)) {
               if (
-                optionalRecordTag(u.def.arms) !== hit ||
+                optionalPlainReferenceTag(u.def.arms) !== hit ||
                 !typeEquals(arm, e.receiver.type.value) ||
                 !typeEquals(e.args[0]!.type, e.receiver.type.key)
               )
-                return fail("unexpected plain record Map.get result", e.loc);
+                return fail("unexpected native reference Map.get result", e.loc);
               return ordered(
                 [e.receiver, ...e.args],
                 e.type,
@@ -2146,9 +2157,9 @@ export function emitGoModule(mod: IrModule): string {
             e.value.type.unionId === e.unionId
           )
             return `func() ${goType(arm, e.loc)} { sgPromise := ${expr(e.value)}; if sgPromise == nil { panic("scriptgo: invalid optional promise narrowing") }; return sgPromise }()`;
-          if (optionalRecordTag(u.def.arms) === e.tag) {
-            if (!(guardedRecords ??= proveOptionalRecordReads(mod)).has(e))
-              return fail("optional record narrowing without a stable presence guard", e.loc);
+          if (optionalPlainReferenceTag(u.def.arms) === e.tag) {
+            if (!(guardedReferences ??= proveOptionalPlainReferenceReads(mod)).has(e))
+              return fail(`optional ${arm.kind} narrowing without a stable presence guard`, e.loc);
             return expr(e.value);
           }
           if (nullableNativeHandleTag(u.def.arms) !== undefined)
@@ -2166,7 +2177,7 @@ export function emitGoModule(mod: IrModule): string {
             e.right.type.unionId !== e.unionId
           )
             return fail("mismatched tagged union equality operands", e.loc);
-          if (optionalRecordTag(u.def.arms) !== undefined)
+          if (optionalPlainReferenceTag(u.def.arms) !== undefined)
             return ordered(
               [e.left, e.right],
               e.type,
@@ -2408,6 +2419,29 @@ export function emitGoModule(mod: IrModule): string {
             const goField = field(shape.shapeId, fieldRead.field, e.loc);
             return `func() ${result.name} { sgChain := ${expr(e.receiver)}; if sgChain == nil { return ${result.name}{Tag:${miss}} }; return ${result.name}{Tag:${projected.tag}, ${payload}: sgChain.${goField}} }()`;
           }
+          const arrayTag = optionalArrayTag(source.def.arms);
+          if (arrayTag !== undefined) {
+            const shape = source.def.arms[arrayTag]!;
+            const wrapped = e.body;
+            const miss = result.def.arms.findIndex((arm) => arm.kind === "undefinedT");
+            if (
+              result.def.arms.length !== 2 ||
+              miss < 0 ||
+              result.def.arms[1 - miss]?.kind !== "f64" ||
+              wrapped.kind !== "unionWrap" ||
+              wrapped.unionId !== e.type.unionId ||
+              wrapped.tag !== 1 - miss ||
+              wrapped.value.kind !== "arrIntrinsic" ||
+              wrapped.value.method !== "length" ||
+              wrapped.value.args.length !== 0 ||
+              wrapped.value.type.kind !== "f64" ||
+              wrapped.value.receiver.kind !== "chainRecv" ||
+              wrapped.value.receiver.id !== e.id ||
+              !typeEquals(wrapped.value.receiver.type, shape)
+            )
+              return fail("optional array chaining outside a direct length read", e.loc);
+            return `func() ${result.name} { sgChain := ${expr(e.receiver)}; if sgChain == nil { return ${result.name}{Tag:${miss}} }; return ${result.name}{Tag:${wrapped.tag}, Number: sgChain.Length()} }()`;
+          }
           const callbackTag = optionalVoidCallbackTag(source.def.arms);
           if (callbackTag !== undefined) {
             const callback = source.def.arms[callbackTag];
@@ -2502,7 +2536,8 @@ export function emitGoModule(mod: IrModule): string {
           if (e.operand.type.kind === "string") return `(${expr(e.operand)} != "")`;
           if (e.operand.type.kind === "union" && e.type.kind === "bool") {
             const u = union(e.operand.type.unionId, e.loc);
-            if (optionalRecordTag(u.def.arms) !== undefined) return `(${expr(e.operand)} != nil)`;
+            if (optionalPlainReferenceTag(u.def.arms) !== undefined)
+              return `(${expr(e.operand)} != nil)`;
             if (nullableNativeHandleTag(u.def.arms) !== undefined)
               return fail("truthiness outside a scalar value union", e.loc);
             const cases = u.def.arms.map((arm, tag) => {
@@ -3285,7 +3320,7 @@ export function emitGoModule(mod: IrModule): string {
   });
   const unionDeclarations = [...usedUnions].map((id) => {
     const { name, def } = union(id, entryLoc);
-    const recordTag = optionalRecordTag(def.arms);
+    const recordTag = optionalPlainReferenceTag(def.arms);
     if (recordTag !== undefined) return `type ${name} = ${goType(def.arms[recordTag]!, entryLoc)}`;
     const callbackTag = optionalVoidCallbackTag(def.arms);
     if (callbackTag !== undefined)

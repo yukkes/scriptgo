@@ -93,10 +93,10 @@ console.log(m.size);
 `,
   ],
   [
-    "unproved-array",
+    "unproved-nested-array",
     `
-const m = new Map<string, number[]>();
-m.set("row", [1, 2]);
+const m = new Map<string, number[][]>();
+m.set("row", [[1, 2]]);
 console.log(m.size);
 `,
   ],
@@ -106,7 +106,7 @@ console.log(m.size);
   const result = cli("build", input, "--emit=go", "-o", output);
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(
-    /SC3002.*(?:collection key outside number and string|a Map outside scalar and plain record values)/,
+    /SC3002.*(?:collection key outside number and string|a Map outside scalar, plain record or scalar array values)/,
   );
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });

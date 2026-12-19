@@ -15,17 +15,33 @@ export function optionalRecordTag(arms: readonly IrType[]): number | undefined {
   if (tag >= 0 && arms[1 - tag]?.kind === "undefinedT") return tag;
 }
 
-/** The nil sentinel can never be projected as a record. Only an immutable
+export function nativeScalarArray(t: IrType): boolean {
+  return (
+    t.kind === "array" && !t.optionalElements && ["f64", "bool", "string"].includes(t.elem.kind)
+  );
+}
+
+export function optionalArrayTag(arms: readonly IrType[]): number | undefined {
+  if (arms.length !== 2) return;
+  const tag = arms.findIndex(nativeScalarArray);
+  if (tag >= 0 && arms[1 - tag]?.kind === "undefinedT") return tag;
+}
+
+export function optionalPlainReferenceTag(arms: readonly IrType[]): number | undefined {
+  return optionalRecordTag(arms) ?? optionalArrayTag(arms);
+}
+
+/** The nil sentinel can never be projected as a reference. Only an immutable
  * unboxed binding tested along every path reaching this read is admitted.
- * Calls can alter the record's fields, but cannot rebind this noncaptured binding. */
-export function proveOptionalRecordReads(mod: IrModule): ReadonlySet<IrExpr> {
+ * Calls can alter the referenced data, but cannot rebind this noncaptured binding. */
+export function proveOptionalPlainReferenceReads(mod: IrModule): ReadonlySet<IrExpr> {
   const accepted = new Set<IrExpr>();
   const denied = new Set<IrExpr>();
-  const unions = new Map<string, { tag: number; record: IrType }>();
+  const unions = new Map<string, { tag: number; reference: IrType }>();
   for (const u of mod.unions ?? []) {
     if (u.discriminant) continue;
-    const tag = optionalRecordTag(u.arms);
-    if (tag !== undefined) unions.set(u.id, { tag, record: u.arms[tag]! });
+    const tag = optionalPlainReferenceTag(u.arms);
+    if (tag !== undefined) unions.set(u.id, { tag, reference: u.arms[tag]! });
   }
   if (unions.size === 0) return accepted;
 
@@ -103,7 +119,7 @@ export function proveOptionalRecordReads(mod: IrModule): ReadonlySet<IrExpr> {
             x.value.type.unionId === x.unionId &&
             present.has(x.value.localId) &&
             initialized.has(x.value.localId) &&
-            typeEquals(x.type, u.record)
+            typeEquals(x.type, u.reference)
           )
             accepted.add(x);
           else denied.add(x);
