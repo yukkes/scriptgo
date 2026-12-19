@@ -41,6 +41,35 @@ export function emitGoModule(mod: IrModule): string {
     (mod.records ?? []).map((shape, index) => [shape.id, { shape, name: `sgRecord${index}` }]),
   );
   const usedRecords = new Set<string>();
+  const classes = new Map(
+    (mod.classes ?? []).map((shape, i) => [shape.name, { shape, name: `sgClass${i}` }]),
+  );
+  const usedClasses = new Set<string>();
+  const plainClassMetadata = new Set([
+    "name",
+    "jsName",
+    "jsLength",
+    "fields",
+    "methods",
+    "prototypeNames",
+    "loc",
+    "genericOf",
+  ]);
+  function staticClass(name: string, loc: SrcLoc) {
+    const c = classes.get(name) ?? fail(`undeclared class ${name}`, loc);
+    if (
+      Object.keys(c.shape).some((key) => !plainClassMetadata.has(key)) ||
+      c.shape.fields.some((field) => !["f64", "bool", "string"].includes(field.type.kind))
+    )
+      fail(`non-plain class ${name}`, loc);
+    usedClasses.add(name);
+    return c;
+  }
+  function classField(className: string, key: string, loc: SrcLoc): string {
+    const c = staticClass(className, loc);
+    const index = c.shape.fields.findIndex((field) => field.name === key);
+    return index < 0 ? fail(`unknown class field ${key}`, loc) : `Field${index}`;
+  }
   const unions = new Map(
     (mod.unions ?? []).map((def, index) => [def.id, { def, name: `sgUnion${index}` }]),
   );
@@ -104,6 +133,8 @@ export function emitGoModule(mod: IrModule): string {
         return "";
       case "record":
         return `*${record(type.shapeId, loc).name}`;
+      case "object":
+        return `*${staticClass(type.className, loc).name}`;
       case "union":
         return union(type.unionId, loc).name;
       case "func": {
@@ -327,6 +358,36 @@ export function emitGoModule(mod: IrModule): string {
           if (e.args.length < 2) return `${name}(${e.args.map(expr).join(", ")})`;
           return ordered(e.args, e.type, e.loc, (args) => `${name}(${args.join(", ")})`);
         }
+        case "new": {
+          const c = staticClass(e.className, e.loc);
+          const ctorName = `%${e.className}.constructor`;
+          const ctor =
+            declarations.get(ctorName) ??
+            fail(`class without a known constructor (${e.className})`, e.loc);
+          const receiver = ctor.params[0]?.type;
+          if (
+            ctor.returnType.kind !== "void" ||
+            receiver?.kind !== "object" ||
+            receiver.className !== e.className ||
+            ctor.params.length !== e.args.length + 1 ||
+            mayThrow.has(ctorName) ||
+            ctor.captures?.length
+          )
+            return fail(`non-plain constructor for ${e.className}`, e.loc);
+          const name =
+            functions.get(ctorName) ?? fail(`unknown constructor for ${e.className}`, e.loc);
+          const newValue = (args: string[]) =>
+            `func() *${c.name} { sgObject := &${c.name}{}; ${name}(${["sgObject", ...args].join(", ")}); return sgObject }()`;
+          return e.args.length === 0 ? newValue([]) : ordered(e.args, e.type, e.loc, newValue);
+        }
+        case "fieldGet":
+          return `(${expr(e.obj)}).${classField(e.className, e.field, e.loc)}`;
+        case "instanceOf":
+          if (e.value.type.kind !== "object")
+            return fail("an instanceof test outside plain classes", e.loc);
+          staticClass(e.className, e.loc);
+          if (e.value.type.className === e.className) return `(${expr(e.value)} != nil)`;
+          return `func() bool { _ = ${expr(e.value)}; return false }()`;
         case "closure": {
           if (e.type.kind !== "func" || e.adapts) return fail("function identity adapters", e.loc);
           const name = functions.get(e.fnName) ?? fail(`closure target ${e.fnName}`, e.loc);
@@ -488,6 +549,13 @@ export function emitGoModule(mod: IrModule): string {
             e.left.type.kind === "record" &&
             e.right.type.kind === "record" &&
             e.left.type.shapeId === e.right.type.shapeId &&
+            equality
+          )
+            return binary(([a, b]) => `(${a} ${op} ${b})`);
+          if (
+            e.left.type.kind === "object" &&
+            e.right.type.kind === "object" &&
+            e.left.type.className === e.right.type.className &&
             equality
           )
             return binary(([a, b]) => `(${a} ${op} ${b})`);
@@ -746,6 +814,13 @@ export function emitGoModule(mod: IrModule): string {
             add(`{ sgArray := ${expr(s.arr)}; sgArray.ResizeValid(${expr(len)}) }`);
             break;
           }
+          case "fieldSet":
+            if (s.sloppy || s.define || s.attributesChecked)
+              fail("a class field write needing property descriptors", s.loc);
+            add(
+              `{ sgReceiver := ${expr(s.obj)}; sgReceiver.${classField(s.className, s.field, s.loc)} = ${expr(s.value)} }`,
+            );
+            break;
           case "recordSet":
             add(
               `{ sgReceiver := ${expr(s.obj)}; sgReceiver.${field(s.shapeId, s.field, s.loc)} = ${expr(s.value)} }`,
@@ -806,6 +881,14 @@ export function emitGoModule(mod: IrModule): string {
     output.push("}");
   }
 
+  const classDeclarations = [...usedClasses].map((id) => {
+    const { shape, name } = staticClass(id, entryLoc);
+    const fields = shape.fields.map((f, i) => `\tField${i} ${goType(f.type, shape.loc)}`);
+    // Go may give two zero-sized allocations the same address. Even a
+    // fieldless JavaScript instance has its own identity.
+    if (!fields.length) fields.push("\tidentity byte");
+    return [`type ${name} struct {`, ...fields, "}"].join("\n");
+  });
   const unionDeclarations = [...usedUnions].map((id) => {
     const { name, def } = union(id, entryLoc);
     // Use value storage; the TS union wrapper's allocation is not observable.
@@ -832,6 +915,7 @@ export function emitGoModule(mod: IrModule): string {
     "package main",
     imports,
     ...(needsNumber ? ["func sgNumber(n float64) float64 { return n }"] : []),
+    ...classDeclarations,
     ...unionDeclarations,
     ...recordDeclarations,
     ...output,

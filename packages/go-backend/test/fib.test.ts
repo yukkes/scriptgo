@@ -478,3 +478,54 @@ test.each([
   if (expected) expect(output).toBe(expected);
   else expect(output).toMatch(/^\d+\n$/);
 });
+
+test("plain classes preserve direct methods, constructor effects and instance identity", () => {
+  const entry = put(
+    "plain-class.ts",
+    `
+class Counter {
+  value: number;
+  constructor(n: number) { this.value = n; }
+  add(n: number): number {
+    this.value = this.value + n;
+    return this.value;
+  }
+}
+function arg(n: number): number { console.log(n); return n; }
+const first = new Counter(arg(1));
+const alias = first;
+const other = new Counter(arg(10));
+console.log(alias.add(2));
+console.log(first.value);
+console.log(other.add(2));
+if (first === alias) console.log(100);
+if (first !== other) console.log(200);
+if (first instanceof Counter) console.log(300);
+class Empty {}
+const empty1 = new Empty();
+const empty2 = new Empty();
+if (empty1 !== empty2) console.log(400);
+`,
+  );
+  const source = join(dir, "plain-class.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "plain-class")).toBe("1\n10\n3\n3\n12\n100\n200\n300\n400\n");
+});
+
+test("class inheritance is refused rather than laid out as an unrelated object", () => {
+  const entry = put(
+    "class-inheritance.ts",
+    `
+class Base { value = 1; }
+class Derived extends Base {}
+const x = new Derived();
+console.log(x.value);
+`,
+  );
+  const source = put("class-inheritance.go", "keep\n");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(source, "utf8")).toBe("keep\n");
+});

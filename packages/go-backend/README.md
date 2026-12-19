@@ -8,10 +8,10 @@ Go toolchain or link an executable.
 
 The currently tested subset includes scalar arithmetic, scalar control flow,
 typed records and scalar tagged unions, canonical sparse scalar array indices,
-simple closures over scalar cells, selected caught scalar exceptions, and basic
-UTF-16 text operations. The Go runtime does not depend on a JavaScript engine.
+simple closures over scalar cells, selected caught scalar exceptions, basic
+UTF-16 text operations, and plain classes with direct methods. The Go runtime does not depend on a JavaScript engine.
 The unsupported surface includes the upstream dynamic tier, general
-`any`/`unknown` object semantics, classes and prototypes, regular expressions,
+`any`/`unknown` object semantics, class inheritance and prototype mutation, regular expressions,
 async functions and the Node host API. The backend rejects unsupported IR
 rather than falling back to another runtime. This is not a replacement for
 the upstream compiler or a general TypeScript compatibility claim.
