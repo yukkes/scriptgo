@@ -21,10 +21,10 @@ cells, caught scalar exceptions, plain Errors with
 name, message and identity, UTF-16 text indexing, ranges, forward and
 reverse search, whitespace trimming, surrogate checks and repair, and plain
 classes with direct methods. Error stack, options and subclasses are outside this subset. The Go runtime does not depend on a JavaScript engine.
-Typed POSIX path.parse produces a fresh five-field record with UTF-16
-spelling, without filesystem access. Typed POSIX path.format consumes
-a record with all five plain string fields (including parsed records). Win32 parse/format, dynamic
-property cases, and general optional object fields are not included.
+Typed POSIX and Win32 path.parse produce a fresh five-field record with
+UTF-16 spelling, without filesystem access. Typed path.format consumes a
+record with all five plain string fields, including parsed records. Dynamic
+property cases and general optional object fields are not included.
 The unsupported surface includes the upstream dynamic tier, general
 `any`/`unknown` object semantics, class inheritance and prototype mutation, regular expressions,
 general async control flow and most Node host APIs. Nonthrowing queueMicrotask

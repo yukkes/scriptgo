@@ -5,7 +5,7 @@ const names = ["root", "dir", "base", "ext", "name"] as const;
 /** Recognize the actual typed frontend adapter. This may bypass its
  * temporary array because all five scalar slots are immediately copied
  * from one path.parse result into the fresh record. */
-export function posixParsedPath(fn: IrFunction) {
+export function typedParsedPath(fn: IrFunction) {
   if (
     !fn.name.startsWith("%path.parse.") ||
     fn.returnType.kind !== "record" ||
@@ -26,7 +26,7 @@ export function posixParsedPath(fn: IrFunction) {
     param?.type.kind !== "string" ||
     initial?.kind !== "varDecl" ||
     initial.init?.kind !== "libCall" ||
-    initial.init.fn !== "path.parse" ||
+    (initial.init.fn !== "path.parse" && initial.init.fn !== "path.win32Parse") ||
     initial.init.type.kind !== "array" ||
     initial.init.type.elem.kind !== "string" ||
     initial.init.type.optionalElements ||
@@ -60,5 +60,9 @@ export function posixParsedPath(fn: IrFunction) {
     seen.add(value.index.value);
     fields.push({ name, index: value.index.value });
   }
-  return { shapeId: fn.returnType.shapeId, fields };
+  return {
+    shapeId: fn.returnType.shapeId,
+    fields,
+    family: initial.init.fn === "path.parse" ? "pathposix" : "pathwin32",
+  } as const;
 }

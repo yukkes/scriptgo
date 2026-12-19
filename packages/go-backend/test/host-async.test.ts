@@ -812,16 +812,35 @@ console.log("UTF16", unicode.name.charCodeAt(0), unicode.ext.length);
   );
 });
 
-test("typed POSIX path.parse does not accidentally select the win32 decoder", () => {
+test("typed Win32 path.parse and format preserve roots, UNC shares, and UTF-16", () => {
   const entry = put(
-    "unsupported-win32-parse.ts",
-    'import { win32 } from "node:path"; console.log(win32.parse("C:/x.y").ext);',
+    "win-parsed-path.ts",
+    `
+import { parse, format } from "node:path/win32";
+function print(value: string): void {
+  const p = parse(value);
+  console.log(p.root + "|" + p.dir + "|" + p.base + "|" + p.ext + "|" + p.name + "|" + format(p));
+}
+for (const s of ["", "C:", "C:/", "C:\\\\a\\\\..", "C:/mix\\\\f.é", "a:b.", "x\\\\a:b.",
+   "\\\\\\\\server\\\\share", "\\\\\\\\server\\\\share\\\\a\\\\main.js", "\\\\\\\\server", "\\\\\\\\?\\\\C:\\\\notes.md", "dir/\\ud801.dat"]) {
+  print(s);
+}
+const p = parse("C:/a/file.txt");
+const q = parse("C:/a/file.txt");
+p.ext = ".ignored";
+console.log("independent", p === q, q.ext, format(q));
+`,
   );
-  const output = put("unsupported-win32-parse.go", "unchanged\n");
+  const output = join(dir, "win-parsed-path.go");
   const result = cli("build", entry, "--emit=go", "-o", output);
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toMatch(/SC3002:.*path.win32Parse/);
-  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const generated = readFileSync(output, "utf8");
+  expect(generated).toContain("pathwin32.Parse(path)");
+  expect(generated).toContain("pathwin32.Format");
+  expect(generated).not.toContain("pathposix.Parse");
+  expect(runGo(output, entry, "win-parsed-path")).toBe(
+    "|||||\nC:|C:||||C:\nC:/|C:/||||C:/\nC:\\|C:\\a|..||..|C:\\a\\..\nC:/|C:/mix|f.é|.é|f|C:/mix\\f.é\na:|a:|b.|.|b|a:b.\n|x|a:b.|.|a:b|x\\a:b.\n\\\\server\\share|\\\\server\\share||||\\\\server\\share\n\\\\server\\share\\|\\\\server\\share\\a|main.js|.js|main|\\\\server\\share\\a\\main.js\n\\|\\|server||server|\\server\n\\\\?\\C:\\|\\\\?\\C:\\|notes.md|.md|notes|\\\\?\\C:\\notes.md\n|dir|�.dat|.dat|�|dir\\�.dat\nindependent false .txt C:/a\\file.txt\n",
+  );
 });
 
 test("typed POSIX path.format round-trips ParsedPath and uses plain string defaults", () => {

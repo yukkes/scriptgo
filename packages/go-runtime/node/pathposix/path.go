@@ -203,18 +203,5 @@ func Parse(s text) [5]text {
 // Format combines already-lowered plain string fields without interpreting
 // separators or reading object properties or the filesystem.
 func Format(root, dir, base, name, ext text) text {
-	if len(dir) == 0 {
-		dir = root
-	}
-	if len(base) == 0 {
-		if len(ext) != 0 && unit(ext, 0) != '.' {
-			base = name + dot + ext
-		} else {
-			base = name + ext
-		}
-	}
-	if len(dir) == 0 || dir == root {
-		return dir + base
-	}
-	return dir + slash + base
+	return core.FormatPathFields(root, dir, base, name, ext, slash)
 }

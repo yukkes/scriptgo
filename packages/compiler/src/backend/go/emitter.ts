@@ -21,7 +21,7 @@ import {
 } from "./handled-rejection.js";
 import { linearAsyncSegments } from "./linear-async.js";
 import { boundedScalarJoin } from "./literal-array-join.js";
-import { posixParsedPath } from "./posix-parsed-path.js";
+import { typedParsedPath } from "./posix-parsed-path.js";
 import { nativeExecutor, resolverCaptureProof } from "./promise-executor.js";
 import { isPromiseArrayPayload, isPromiseScalar, pureThenAdapter } from "./promise-then.js";
 import { proveDenseSetSeeds } from "./set-array-seed.js";
@@ -474,6 +474,7 @@ export function emitGoModule(mod: IrModule): string {
     ["path.format", { family: "pathposix", helper: "Format", arity: 5, result: "string" }],
     ["path.win32Basename", { family: "pathwin32", helper: "Basename", arity: 2, result: "string" }],
     ["path.win32Dirname", { family: "pathwin32", helper: "Dirname", arity: 1, result: "string" }],
+    ["path.win32Format", { family: "pathwin32", helper: "Format", arity: 5, result: "string" }],
     ["path.win32Extname", { family: "pathwin32", helper: "Extname", arity: 1, result: "string" }],
     [
       "path.win32IsAbsolute",
@@ -520,7 +521,7 @@ export function emitGoModule(mod: IrModule): string {
     output.push(`var ${globals.get(g.id)} ${goType(g.type, entryLoc)}`);
   }
   for (const fn of mod.functions) {
-    const parsedPath = posixParsedPath(fn);
+    const parsedPath = typedParsedPath(fn);
     if (parsedPath !== undefined) {
       const r = record(parsedPath.shapeId, fn.loc);
       if (
@@ -528,13 +529,14 @@ export function emitGoModule(mod: IrModule): string {
         r.shape.fields.some((member) => member.type.kind !== "string")
       )
         fail("a ParsedPath output outside the pinned scalar record", fn.loc);
-      needsPosixPath = true;
+      if (parsedPath.family === "pathwin32") needsWin32Path = true;
+      else needsPosixPath = true;
       needsCore = true;
       const values = parsedPath.fields.map(
         ({ name, index }) => `${field(parsedPath.shapeId, name, fn.loc)}: parts[${index}]`,
       );
       output.push(
-        `func ${functions.get(fn.name)}(path core.Text) *${r.name} { parts := pathposix.Parse(path); return &${r.name}{${values.join(", ")}} }`,
+        `func ${functions.get(fn.name)}(path core.Text) *${r.name} { parts := ${parsedPath.family}.Parse(path); return &${r.name}{${values.join(", ")}} }`,
       );
       continue;
     }

@@ -123,13 +123,36 @@ func Basename(s, suffix text) text {
 
 func Extname(s text) text {
 	start, end := component(s, drivePrefix(s))
-	if s[start:end] == dot+dot {
+	return partExtname(s[start:end])
+}
+
+func partExtname(base text) text {
+	if base == dot+dot {
 		return ""
 	}
-	for i := end - 2; i > start; i -= 2 {
-		if unit(s, i) == '.' {
-			return s[i:end]
+	for i := len(base) - 2; i > 0; i -= 2 {
+		if unit(base, i) == '.' {
+			return base[i:]
 		}
 	}
 	return ""
+}
+
+// Parse preserves the Win32 device/UNC root and the original separators.
+func Parse(s text) [5]text {
+	prefix := root(s)
+	start, end := component(s, prefix)
+	rt := s[:prefix]
+	dir := rt
+	if start > prefix {
+		dir = s[:start-2]
+	}
+	base := s[start:end]
+	ext := partExtname(base)
+	return [5]text{rt, dir, base, ext, base[:len(base)-len(ext)]}
+}
+
+// Format does not normalize its string fields or consult the host filesystem.
+func Format(root, dir, base, name, ext text) text {
+	return core.FormatPathFields(root, dir, base, name, ext, "\x00\\")
 }
