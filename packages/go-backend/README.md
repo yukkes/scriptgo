@@ -6,7 +6,8 @@ TypeScript checker and lowering, then emits Go from the typed IR. The
 backend is unchanged. This experiment emits source only; it does not select a
 Go toolchain or link an executable.
 
-The currently tested subset includes scalar arithmetic, scalar control flow,
+The currently tested subset includes scalar arithmetic (including typed
+binary16 rounding, truncation and square root), scalar control flow,
 plain typed records with scalar fields, scalar tagged unions, canonical sparse
 scalar array indices,
 validated dense nested-array cursors over unaliased rows and plain record slots,

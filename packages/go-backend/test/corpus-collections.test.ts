@@ -1170,3 +1170,28 @@ test.each([
   expect(result.stderr).toMatch(/SC3002:.*without a bounded dense numeric source/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("typed f16round trunc and sqrt preserve binary64 observations", () => {
+  const input = put(
+    "half-rounding.ts",
+    `
+const scalars = [
+  0, -0, Infinity, -Infinity, NaN, 5e-324, -5e-324, -0.9, 7.9,
+  2 ** -25, -(2 ** -25), 2 ** -24, -(2 ** -24), 2 ** -14 - 2 ** -25,
+  1 + 2 ** -11, 1 + 2 ** -11 + 2 ** -52, 1 + 3 * 2 ** -11,
+  65504, 65519.99999, 65520, -65520, -9, 9, 1e300,
+];
+for (const n of scalars) console.log("typed", Math.f16round(n), Math.trunc(n), Math.sqrt(n));
+`,
+  );
+  const output = join(dir, "half-rounding.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const generated = readFileSync(output, "utf8");
+  expect(generated).toContain("core.RoundFloat16");
+  expect(generated).toContain("core.SquareRoot");
+  expect(generated).toContain("core.Truncate");
+  expect(runGo(output, input, "half-rounding")).toBe(
+    "typed 0 0 0\ntyped -0 -0 -0\ntyped Infinity Infinity Infinity\ntyped -Infinity -Infinity NaN\ntyped NaN NaN NaN\ntyped 0 0 2.2227587494850775e-162\ntyped -0 -0 NaN\ntyped -0.89990234375 -0 NaN\ntyped 7.8984375 7 2.8106938645110393\ntyped 0 0 0.00017263349150062197\ntyped -0 -0 NaN\ntyped 5.960464477539063e-8 0 0.000244140625\ntyped -5.960464477539063e-8 -0 NaN\ntyped 0.00006103515625 0 0.007810592418479683\ntyped 1 1 1.0002441108299513\ntyped 1.0009765625 1 1.0002441108299516\ntyped 1.001953125 1 1.0007321538503697\ntyped 65504 65504 255.93749236874226\ntyped 65504 65519 255.96874807288486\ntyped Infinity 65520 255.9687480924185\ntyped -Infinity -65520 NaN\ntyped -9 -9 NaN\ntyped 9 9 3\ntyped Infinity 1e+300 1e+150\n",
+  );
+});
