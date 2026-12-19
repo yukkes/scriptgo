@@ -2519,23 +2519,32 @@ export function emitGoModule(mod: IrModule): string {
           const awaited = pause.expression.value;
           checkedExpr(awaited);
           const target = expr(awaited);
+          const binding = pause.binding;
+          if (binding === undefined && awaited.type.kind !== "promise") {
+            lines.push(
+              indent + `_ = ${target}`,
+              indent + "sgMicrotasks.Enqueue(func() {",
+              ...emitSegments(position + 1, indent + "\t"),
+              indent + "})",
+            );
+            return lines;
+          }
           const promise =
             awaited.type.kind === "promise"
               ? target
               : `eventloop.Resolve(&sgMicrotasks, ${target})`;
-          lines.push(
-            indent +
-              `eventloop.Await(${promise}, func(sgAwaited ${goType(pause.expression.type, pause.expression.loc)}) {`,
-            ...(boxed.has(pause.binding)
-              ? [
-                  indent +
-                    `\t${local(pause.binding, pause.expression.loc)} = new(${cellType(pause.binding, pause.expression.loc)})`,
-                ]
-              : []),
-            indent + `\t${slot(pause.binding, pause.expression.loc)} = sgAwaited`,
-            ...emitSegments(position + 1, indent + "\t"),
-            indent + "})",
-          );
+          const argName = binding === undefined ? "_" : "sgAwaited";
+          const argType = goType(pause.expression.type, pause.expression.loc) || "struct{}";
+          lines.push(indent + `eventloop.Await(${promise}, func(${argName} ${argType}) {`);
+          if (binding !== undefined) {
+            if (boxed.has(binding))
+              lines.push(
+                indent +
+                  `\t${local(binding, pause.expression.loc)} = new(${cellType(binding, pause.expression.loc)})`,
+              );
+            lines.push(indent + `\t${slot(binding, pause.expression.loc)} = sgAwaited`);
+          }
+          lines.push(...emitSegments(position + 1, indent + "\t"), indent + "})");
         } else if (!returned) lines.push(indent + "sgFulfill(struct{}{})");
         return lines;
       };

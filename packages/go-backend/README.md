@@ -33,7 +33,11 @@ The unsupported surface includes the upstream dynamic tier, general
 general async control flow and most Node host APIs. Nonthrowing queueMicrotask
 callbacks, typed scalar or void Promise fulfillment (including ignored
 values and the observable undefined payload), and straight-line async
-awaits of scalar promises share one FIFO after synchronous entry.
+awaits share one FIFO after synchronous entry. A standalone await can
+discard a typed native promise result (including void) or a supported
+non-Promise scalar. The scalar path evaluates the operand before yielding
+once, without allocating an unused promise. Nested suspension, adopting
+returns, and potentially rejecting operands are outside this lane.
 Primitive dynamic console inspection is available when caught exceptions
 cannot cross into the Go dynamic representation; arbitrary object and
 Error inspection are not included. For a direct primitive

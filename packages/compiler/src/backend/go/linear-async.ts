@@ -3,7 +3,7 @@ import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 import { isPromiseScalar } from "./promise-then.js";
 
 export type LinearAwait = {
-  binding: string;
+  binding?: string;
   expression: Extract<IrExpr, { kind: "awaitExpr" }>;
 };
 export type LinearSegment = {
@@ -33,20 +33,97 @@ export function linearAsyncSegments(fn: IrFunction): LinearSegment[] | undefined
   const ordinary = (s: IrStmt): boolean =>
     (s.kind === "varDecl" || s.kind === "assign" || s.kind === "exprStmt") &&
     everyStmtChild(s, synchronous, ordinary);
+  // An ignored `await` of a non-Promise scalar is lowered by the
+  // pinned frontend as evaluate/async.hop/read. Prove the hidden local
+  // has no other observer before folding that sequence into one job.
+  function discardedScalarHop(e: IrExpr | null | undefined): LinearAwait["expression"] | undefined {
+    if (
+      e?.kind !== "seqExpr" ||
+      e.diverges ||
+      e.generatorDelegate ||
+      e.stmts.length !== 2 ||
+      !isPromiseScalar(e.type)
+    )
+      return;
+    const [evaluate, hop] = e.stmts;
+    if (
+      evaluate?.kind !== "varDecl" ||
+      evaluate.init?.type.kind !== e.type.kind ||
+      !evaluate.localId.startsWith("%awaited.") ||
+      hop?.kind !== "exprStmt" ||
+      hop.expr.kind !== "libCall" ||
+      hop.expr.fn !== "async.hop" ||
+      hop.expr.type.kind !== "void" ||
+      hop.expr.args.length !== 0 ||
+      e.result.kind !== "varRef" ||
+      e.result.type.kind !== e.type.kind ||
+      e.result.localId !== evaluate.localId
+    )
+      return;
+    const id = evaluate.localId;
+    const local = fn.locals.find((item) => item.id === id);
+    if (
+      local?.type.kind !== e.type.kind ||
+      local.boxed ||
+      local.mutable ||
+      local.tdz ||
+      fn.params.some((item) => item.localId === id)
+    )
+      return;
+    const hiddenExpr = (other: IrExpr): boolean =>
+      other === e
+        ? hiddenExpr(evaluate.init!)
+        : !(other.kind === "varRef" && other.localId === id) &&
+          !(other.kind === "assignExpr" && other.localId === id) &&
+          !(other.kind === "incDec" && other.localId === id) &&
+          !(
+            (other.kind === "closure" || other.kind === "classRef") &&
+            other.captures?.includes(id)
+          ) &&
+          everyExprChild(other, hiddenExpr, hiddenStmt);
+    const hiddenStmt = (other: IrStmt): boolean =>
+      !(
+        (other.kind === "varDecl" ||
+          other.kind === "assign" ||
+          other.kind === "forOf" ||
+          other.kind === "rethrow") &&
+        other.localId === id
+      ) &&
+      !(other.kind === "tryCatch" && other.catchLocalId === id) &&
+      everyStmtChild(other, hiddenExpr, hiddenStmt);
+    if (!fn.body.every(hiddenStmt)) return;
+    return { kind: "awaitExpr", value: evaluate.init, type: e.type, loc: e.loc };
+  }
   const out: LinearSegment[] = [];
   let prefix: IrStmt[] = [];
   for (const [position, stmt] of fn.body.entries()) {
-    if (stmt.kind === "varDecl" && stmt.init?.kind === "awaitExpr") {
-      const awaited = stmt.init;
+    const candidate =
+      stmt.kind === "varDecl" ? stmt.init : stmt.kind === "exprStmt" ? stmt.expr : null;
+    const awaited =
+      candidate?.kind === "awaitExpr"
+        ? candidate
+        : stmt.kind === "exprStmt"
+          ? discardedScalarHop(candidate)
+          : undefined;
+    if (awaited !== undefined) {
       const target = awaited.value.type;
       const inner = target.kind === "promise" ? target.inner : target;
+      const binding = stmt.kind === "varDecl" ? stmt.localId : undefined;
       if (
-        !isPromiseScalar(inner) ||
+        !(
+          isPromiseScalar(inner) ||
+          (binding === undefined && target.kind === "promise" && inner.kind === "void")
+        ) ||
+        awaited.adopt ||
+        awaited.unobserved ||
         awaited.type.kind !== inner.kind ||
         !synchronous(awaited.value)
       )
         return;
-      out.push({ prefix, suspend: { binding: stmt.localId, expression: awaited } });
+      out.push({
+        prefix,
+        suspend: { ...(binding === undefined ? {} : { binding }), expression: awaited },
+      });
       prefix = [];
       continue;
     }

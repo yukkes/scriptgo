@@ -367,3 +367,50 @@ console.log("end");
     "sync\neager\nend\nnumeric -0\nunit undefined\ntext 😀\nqueued\nafter\n",
   );
 });
+
+test("discarded typed awaits preserve eager operand effects and queue order", () => {
+  const input = put(
+    "discarded-awaits.ts",
+    `
+function value(): number { console.log("eager"); return 7; }
+function plain(): string { console.log("plain eager"); return "x"; }
+async function work(): Promise<void> {
+  console.log("start");
+  await Promise.resolve();
+  console.log("void");
+  await Promise.resolve(value());
+  console.log("discard");
+  await Promise.resolve().then(() => console.log("produce"));
+  console.log("resumed");
+  await plain();
+  console.log("direct");
+}
+work().then(() => console.log("done"));
+queueMicrotask(() => console.log("first"));
+console.log("end");
+`,
+  );
+  const output = join(dir, "discarded-awaits.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toMatch(/_ = sgFunc\d+\(\)\n\s*sgMicrotasks\.Enqueue/);
+  expect(runGo(output, input, "discarded-awaits")).toBe(
+    "start\nend\nvoid\neager\nfirst\ndiscard\nproduce\nresumed\nplain eager\ndirect\ndone\n",
+  );
+});
+
+test.each([
+  [
+    "throw",
+    "function boom(): number { throw 1; } async function run(): Promise<void> { await boom(); } run();",
+  ],
+  ["reject", "async function run(): Promise<void> { await Promise.reject(1); } run();"],
+  ["non-scalar", "async function run(): Promise<void> { await { value: 1 }; } run();"],
+])("a discarded await still refuses an unsupported value: %s", (name, source) => {
+  const input = put("discarded-await-" + name + ".ts", source);
+  const output = put("discarded-await-" + name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
