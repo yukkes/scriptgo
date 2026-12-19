@@ -175,6 +175,10 @@ export function emitGoModule(mod: IrModule): string {
       case "record":
         return `*${record(type.shapeId, loc).name}`;
       case "object":
+        if (type.className === "%Error") {
+          needsCore = true;
+          return "*core.JSError";
+        }
         return `*${staticClass(type.className, loc).name}`;
       case "union":
         return union(type.unionId, loc).name;
@@ -461,8 +465,27 @@ export function emitGoModule(mod: IrModule): string {
             `func() *${c.name} { sgObject := &${c.name}{}; ${name}(${["sgObject", ...args].join(", ")}); return sgObject }()`;
           return e.args.length === 0 ? newValue([]) : ordered(e.args, e.type, e.loc, newValue);
         }
-        case "fieldGet":
+        case "libCall":
+          if (e.fn === "error.new" && e.type.kind === "object" && e.type.className === "%Error") {
+            if (e.args.length === 0) return core("NewError");
+            if (e.args.length === 1 && e.args[0]?.type.kind === "string")
+              return core("NewErrorMessage", expr(e.args[0]));
+            return fail("Error construction with a non-string message or options", e.loc);
+          }
+          return fail(`expression library call ${e.fn}`, e.loc);
+        case "fieldGet": {
+          if (e.className === "%Error") {
+            const name = new Map([
+              ["name", "Name"],
+              ["%namePresent", "HasName"],
+              ["message", "Message"],
+              ["%messagePresent", "HasMessage"],
+            ]).get(e.field);
+            if (name === undefined) return fail(`Error field ${e.field}`, e.loc);
+            return `(${expr(e.obj)}).${name}()`;
+          }
           return `(${expr(e.obj)}).${classField(e.className, e.field, e.loc)}`;
+        }
         case "instanceOf":
           if (e.value.type.kind !== "object")
             return fail("an instanceof test outside plain classes", e.loc);
@@ -654,8 +677,14 @@ export function emitGoModule(mod: IrModule): string {
           return `(${expr(e.value)}).Value`;
         case "caughtTest": {
           const v = expr(e.value);
-          const tested =
-            e.test === "dynamic" ? `(${v}).Dynamic` : scalarTest(`(${v}).Value`, e.test, e.loc);
+          let tested: string;
+          if (e.test === "instanceof" && e.className === "%Error") {
+            needsCore = true;
+            tested = `((${v}).Value.Tag == core.ErrorTag)`;
+          } else {
+            tested =
+              e.test === "dynamic" ? `(${v}).Dynamic` : scalarTest(`(${v}).Value`, e.test, e.loc);
+          }
           return e.negated ? `(!${tested})` : tested;
         }
         case "caughtNarrow": {
@@ -666,7 +695,9 @@ export function emitGoModule(mod: IrModule): string {
                 ? "NarrowBoolean"
                 : e.type.kind === "string"
                   ? "NarrowText"
-                  : fail(`caught payload ${e.type.kind}`, e.loc);
+                  : e.type.kind === "object" && e.type.className === "%Error"
+                    ? "NarrowError"
+                    : fail(`caught payload ${e.type.kind}`, e.loc);
           return `(${expr(e.value)}).Value.${name}()`;
         }
         case "recordLit": {
@@ -830,6 +861,9 @@ export function emitGoModule(mod: IrModule): string {
           return "ThrowText";
         case "dyn":
           return "ThrowValue";
+        case "object":
+          if (e.type.className === "%Error") return "ThrowError";
+          return fail(`throw payload of class ${e.type.className}`, e.loc);
         default:
           return fail(`throw payload of type ${e.type.kind}`, e.loc);
       }

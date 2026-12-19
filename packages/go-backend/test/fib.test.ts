@@ -84,6 +84,7 @@ test.each([
   ["type-error.ts", 'const n: number = "wrong"; console.log(n);', /TS2322|SC\d+/],
   ["unsupported.ts", 'const pattern = /x/; if (pattern.test("x")) console.log(1);', /SC3002/],
   ["uncaught.ts", "throw 1;", /SC3002.*escape the program entry/],
+  ["error-stack.ts", 'console.log(new Error("stop").stack);', /SC3002/],
 ])("refusal preserves an existing output: %s", (name, source, error) => {
   const input = put(name, source);
   const to = put(name + ".go", "keep this file exactly\n");
@@ -461,6 +462,37 @@ console.log(caughtFinally());
   const result = cli("build", entry, "--emit=go", "-o", source);
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   expect(runGo(source, entry, "exceptions")).toBe("99\n1\n99\n8\n4\n6\n9\n");
+});
+
+test("plain Error remains the same object across catch, rethrow and finally", () => {
+  const entry = put(
+    "error-payload.ts",
+    `
+function msg(): string { console.log("message evaluated"); return "stop"; }
+const kept = new Error(msg());
+try {
+  try {
+    try { throw kept; } catch (error) { throw error; }
+  } finally { console.log("finally"); }
+} catch (error) {
+  if (error instanceof Error) {
+    console.log(error.name);
+    console.log(error.message);
+    console.log(error === kept);
+  }
+}
+try { throw new Error(); }
+catch (error) { if (error instanceof Error) console.log(error.message); }
+try { throw 9; }
+catch (error) { if (error instanceof Error) console.log("wrong"); else console.log("not Error"); }
+`,
+  );
+  const source = join(dir, "error-payload.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "error-payload")).toBe(
+    "message evaluated\nfinally\nError\nstop\ntrue\n\nnot Error\n",
+  );
 });
 
 test("array iteration observes holes and reads length again after growth", () => {

@@ -19,6 +19,21 @@ func TestScalarValuesAndThrownUnits(t *testing.T) {
 	}
 }
 
+func TestThrownErrorIdentity(t *testing.T) {
+	empty, withEmptyMessage := NewError(), NewErrorMessage("")
+	if empty == withEmptyMessage || empty.HasName() || empty.HasMessage() || !withEmptyMessage.HasMessage() {
+		t.Fatal("Error constructor lost own property presence or object identity")
+	}
+	original := NewErrorMessage(asciiText("ouch"))
+	thrown := ThrowError(original)
+	if thrown.Dynamic || thrown.Value.NarrowError() != original || !thrown.Value.Truthy() ||
+		!ScalarEqual(thrown.Value, ErrorValue(original)) ||
+		ScalarEqual(thrown.Value, ErrorValue(NewErrorMessage(asciiText("ouch")))) ||
+		original.Name().UTF8() != "Error" || original.Message().UTF8() != "ouch" {
+		t.Fatal("wrong Error payload, identity, or properties")
+	}
+}
+
 var scalarResult bool
 
 func BenchmarkScalarValEquality(b *testing.B) {

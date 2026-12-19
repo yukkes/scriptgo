@@ -6,9 +6,10 @@ const (
 	NumberTag
 	BooleanTag
 	TextTag
+	ErrorTag
 )
 
-// Val is a tagged value slice for scalar any/unknown and exception payloads.
+// Val is a tagged value slice for scalar any/unknown and supported exceptions.
 // Numbers, booleans and the two unit values carry no heap-backed payload.
 type Val struct {
 	Tag uint8
@@ -28,7 +29,15 @@ func Boolean(b bool) Val {
 	}
 	return Val{Tag: BooleanTag, Num: n}
 }
-func TextValue(s Text) Val { return Val{Tag: TextTag, Ptr: s} }
+func TextValue(s Text) Val      { return Val{Tag: TextTag, Ptr: s} }
+func ErrorValue(e *JSError) Val { return Val{Tag: ErrorTag, Ptr: e} }
+
+func (v Val) NarrowError() *JSError {
+	if v.Tag != ErrorTag {
+		panic("scriptgo: invalid Error catch narrowing")
+	}
+	return v.Ptr.(*JSError)
+}
 
 func (v Val) NarrowNumber() float64 {
 	if v.Tag != NumberTag {
@@ -62,6 +71,8 @@ func (v Val) Truthy() bool {
 		return v.Num != 0
 	case TextTag:
 		return v.NarrowText() != ""
+	case ErrorTag:
+		return true
 	default:
 		panic("scriptgo: invalid scalar value tag")
 	}
@@ -78,6 +89,8 @@ func ScalarEqual(a, b Val) bool {
 		return a.Num == b.Num
 	case TextTag:
 		return a.NarrowText() == b.NarrowText()
+	case ErrorTag:
+		return a.NarrowError() == b.NarrowError()
 	default:
 		panic("scriptgo: invalid scalar equality tag")
 	}

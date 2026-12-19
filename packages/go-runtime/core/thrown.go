@@ -11,6 +11,7 @@ type Thrown struct {
 func ThrowNumber(n float64) *Thrown { return &Thrown{Value: Number(n)} }
 func ThrowBoolean(b bool) *Thrown   { return &Thrown{Value: Boolean(b)} }
 func ThrowText(s Text) *Thrown      { return &Thrown{Value: TextValue(s)} }
+func ThrowError(e *JSError) *Thrown { return &Thrown{Value: ErrorValue(e)} }
 func ThrowValue(v Val) *Thrown      { return &Thrown{Value: v, Dynamic: true} }
 
 // Flow snapshots a function's return or throw across a try/finally region.
