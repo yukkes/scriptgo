@@ -6,6 +6,7 @@ import {
   mapStmtChildren,
 } from "../../ir/traverse.js";
 import { completesNormally, computeMayThrow } from "../may-throw.js";
+import { proveDenseArrayReads } from "./dense-array-reads.js";
 
 export class UnsupportedGoIr extends Error {
   constructor(
@@ -215,6 +216,7 @@ export function emitGoModule(mod: IrModule): string {
   let needsConsole = false;
   let needsCore = false;
   let needsMicrotasks = false;
+  let denseReads: ReadonlySet<IrExpr> | undefined;
   const numberHelpers = new Map<string, string>([
     ["%", "Remainder"],
     ["**", "Exponentiate"],
@@ -641,8 +643,11 @@ export function emitGoModule(mod: IrModule): string {
           return ordered([e.arr, e.index], e.type, e.loc, ([a, i]) => `${a}.Has(${i})`);
         case "arrayState":
         case "arrayGet":
-          if (validatedArrayRead === 0)
-            return fail("an array read without the pinned IR's state-1 proof", e.loc);
+          if (
+            validatedArrayRead === 0 &&
+            !(e.kind === "arrayGet" && (denseReads ??= proveDenseArrayReads(mod)).has(e))
+          )
+            return fail("an array read without a state-1 or dense cursor proof", e.loc);
           return ordered(
             [e.arr, e.index],
             e.type,

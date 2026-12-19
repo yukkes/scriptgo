@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, expect, test } from "vitest";
+import { proveDenseArrayReads } from "../../compiler/src/backend/go/dense-array-reads.js";
+import { emitGoModule } from "../../compiler/src/backend/go/emitter.js";
+import type { IrModule, IrStmt } from "../../compiler/src/ir/ir.js";
+import { everyStmtChild } from "../../compiler/src/ir/traverse.js";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const dir = mkdtempSync(join(tmpdir(), "scriptgo-fib-"));
@@ -607,6 +611,45 @@ test.each([
   const output = runGo(source, entry, name);
   if (expected) expect(output).toBe(expected);
   else expect(output).toMatch(/^\d+\n$/);
+});
+
+test("unchanged upstream integer-bitwise arithmetic agrees with Node through both dense cursors", () => {
+  const entry = join(root, "tests", "corpus", "2973-integer-bitwise-arithmetic.ts");
+  const source = join(dir, "2973.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "2973").split("\n")).toHaveLength(192);
+});
+
+test("dense cursor proof refuses the unchanged loop shape when the array becomes mutable", () => {
+  const entry = join(root, "tests", "corpus", "2973-integer-bitwise-arithmetic.ts");
+  const ir = join(dir, "2973.ir.json");
+  const result = cli("build", entry, "--emit=ir", "-o", ir);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const mod = JSON.parse(readFileSync(ir, "utf8")) as IrModule;
+  const valid = proveDenseArrayReads(mod);
+  expect(valid.size).toBe(2);
+  let changed = false;
+  const replaceOne = (stmt: IrStmt): boolean => {
+    const first = stmt.kind === "for" ? stmt.body[0] : undefined;
+    const read = first?.kind === "varDecl" ? first.init : null;
+    if (!changed && stmt.kind === "for" && read?.kind === "arrayGet" && valid.has(read)) {
+      // Add an otherwise well-typed delete with the same array/cursor as
+      // the original read. Future iterations can no longer assume density.
+      stmt.body.push({
+        kind: "arrayDelete",
+        arr: { ...read.arr },
+        index: { ...read.index },
+        loc: stmt.loc,
+      });
+      changed = true;
+    }
+    return everyStmtChild(stmt, () => true, replaceOne);
+  };
+  for (const fn of mod.functions) fn.body.every(replaceOne);
+  expect(changed).toBe(true);
+  expect(proveDenseArrayReads(mod).size).toBe(1);
+  expect(() => emitGoModule(mod)).toThrow(/an array read without a state-1 or dense cursor proof/);
 });
 
 test("plain classes preserve direct methods, constructor effects and instance identity", () => {
