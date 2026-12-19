@@ -26,7 +26,8 @@ exponentiation uses ECMAScript special values and Go’s finite approximation;
 arbitrary finite powers need not be bit-identical to Node.
 
 A small regression lane includes the unmodified upstream `101-arithmetic.ts`,
-`300-if-else.ts`, `301-while.ts`, `2937-bitwise-hot-loop.ts`,
+`300-if-else.ts`, `301-while.ts`, `303-break-continue.ts`, `305-truthiness.ts`,
+`2937-bitwise-hot-loop.ts`,
 `2973-integer-bitwise-arithmetic.ts` and `5321-integer-closed-arithmetic-loops.ts`
 programs. They compare Go output
 with Node locally and in the develop workflow. This selection is not the

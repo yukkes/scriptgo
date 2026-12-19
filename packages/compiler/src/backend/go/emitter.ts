@@ -912,12 +912,22 @@ export function emitGoModule(mod: IrModule): string {
           if (e.op === "~" && e.operand.type.kind === "f64") return core("BitNot", expr(e.operand));
           if (e.op === "!" && e.operand.type.kind === "bool") return `(!${expr(e.operand)})`;
           return fail(`unary operator ${e.op} on ${e.operand.type.kind}`, e.loc);
-        case "logical":
+        case "logical": {
+          if (e.left.type.kind !== e.type.kind || e.right.type.kind !== e.type.kind)
+            return fail("mixed-representation logical operands", e.loc);
           if (e.type.kind === "bool") return `(${expr(e.left)} ${e.op} ${expr(e.right)})`;
-          return fail(`logical operator on ${e.type.kind}`, e.loc);
+          if (e.type.kind !== "f64" && e.type.kind !== "string")
+            return fail(`logical operator on ${e.type.kind}`, e.loc);
+          const truthy = e.type.kind === "f64" ? core("NumberTruth", "sgLeft") : '(sgLeft != "")';
+          const keep = e.op === "||" ? truthy : `!${truthy}`;
+          // Return the original operand so NaN, -0, and empty text keep
+          // their value; evaluating the left again could add side effects.
+          return `func() ${goType(e.type, e.loc)} { sgLeft := ${expr(e.left)}; if ${keep} { return sgLeft }; return ${expr(e.right)} }()`;
+        }
         case "toBool":
           if (e.operand.type.kind === "bool") return expr(e.operand);
           if (e.operand.type.kind === "f64") return core("NumberTruth", expr(e.operand));
+          if (e.operand.type.kind === "string") return `(${expr(e.operand)} != "")`;
           return fail(`truthiness on ${e.operand.type.kind}`, e.loc);
         default:
           return fail(`expression ${e.kind}`, e.loc);
@@ -1032,7 +1042,7 @@ export function emitGoModule(mod: IrModule): string {
     }
     function stmts(body: readonly IrStmt[], indent: string): string[] {
       const lines: string[] = [];
-      for (const s of body) {
+      for (const [position, s] of body.entries()) {
         const add = (line: string) => lines.push(indent + line);
         switch (s.kind) {
           case "if":
@@ -1198,9 +1208,11 @@ export function emitGoModule(mod: IrModule): string {
             // The upstream checker inserts this after typed functions
             // whose compound statements return on every source path.
             if (
-              !explicit ||
               s.code !== "SC9002" ||
-              !s.message.startsWith("unreachable: a non-void function completed without returning")
+              !s.message.startsWith(
+                "unreachable: a non-void function completed without returning",
+              ) ||
+              completesNormally(body.slice(0, position))
             )
               fail(`runtime fence ${s.code}`, s.loc);
             add('panic("scriptgo: nonvoid return invariant")');

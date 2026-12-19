@@ -697,6 +697,31 @@ test("unchanged upstream integer-bitwise arithmetic agrees with Node through bot
   expect(runGo(source, entry, "2973").split("\n")).toHaveLength(192);
 });
 
+test.each([
+  ["303-break-continue", 11],
+  ["305-truthiness", 51],
+])("unchanged upstream %s preserves exact control and scalar values", (name, lines) => {
+  const entry = join(root, "tests", "corpus", name + ".ts");
+  const source = join(dir, name + ".go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, name).split("\n")).toHaveLength(lines + 1);
+});
+
+test("a typed missing-return fence is rejected if loop mutation makes it reachable", () => {
+  const input = join(root, "tests", "corpus", "303-break-continue.ts");
+  const ir = join(dir, "303.ir.json");
+  const result = cli("build", input, "--emit=ir", "-o", ir);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const mod = JSON.parse(readFileSync(ir, "utf8")) as IrModule;
+  const fn = mod.functions.find((f) => f.sourceName === "firstMultiple");
+  const loop = fn?.body.find((s) => s.kind === "while");
+  expect(loop?.cond).toMatchObject({ kind: "boolLit", value: true });
+  if (loop?.cond.kind !== "boolLit") throw new Error("expected original literal loop");
+  loop.cond.value = false;
+  expect(() => emitGoModule(mod)).toThrow(/runtime fence SC9002/);
+});
+
 test("unchanged upstream closed arithmetic loops preserve rounding and signed zero", () => {
   const entry = join(root, "tests", "corpus", "5321-integer-closed-arithmetic-loops.ts");
   const source = join(dir, "5321.go");
