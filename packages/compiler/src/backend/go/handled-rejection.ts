@@ -31,7 +31,41 @@ export function immediateCatchCallee(e: IrExpr): string | undefined {
   return undefined;
 }
 
-function handlerBody(fn: IrFunction): IrStmt[] | undefined {
+interface RecoveryPlan {
+  body: IrStmt[];
+  reasonInspections: ReadonlySet<IrExpr>;
+}
+
+function exactReasonProjector(f: IrFunction | undefined): boolean {
+  const param = f?.params[0];
+  if (
+    f === undefined ||
+    f.name !== "%caught.dynamicValue" ||
+    f.async ||
+    f.generator ||
+    f.tier === "dynamic" ||
+    f.jsEntry ||
+    f.captures?.length ||
+    f.classCaptures?.length ||
+    f.params.length !== 1 ||
+    param?.type.kind !== "caught" ||
+    f.returnType.kind !== "dyn" ||
+    f.body.length !== 1
+  )
+    return false;
+  const ret = f.body[0];
+  return (
+    ret?.kind === "return" &&
+    !ret.awaited &&
+    ret.value?.kind === "caughtToDyn" &&
+    ret.value.type.kind === "dyn" &&
+    ret.value.value.kind === "varRef" &&
+    ret.value.value.type.kind === "caught" &&
+    ret.value.value.localId === param.localId
+  );
+}
+
+function handlerBody(fn: IrFunction, canProjectReason: boolean): RecoveryPlan | undefined {
   const [guard] = fn.body;
   const [source] = fn.params;
   if (
@@ -50,7 +84,6 @@ function handlerBody(fn: IrFunction): IrStmt[] | undefined {
     fn.body.length !== 1 ||
     guard?.kind !== "tryCatch" ||
     guard.finallyBody !== null ||
-    guard.catchLocalId !== null ||
     guard.catchBody === null ||
     guard.tryBody.length !== 2 ||
     guard.dropFinallyErrors ||
@@ -69,33 +102,74 @@ function handlerBody(fn: IrFunction): IrStmt[] | undefined {
     done.awaited
   )
     return;
-  const noSource = (e: IrExpr): boolean =>
-    !(e.kind === "varRef" && e.localId === source.localId) &&
-    !(e.kind === "assignExpr" && e.localId === source.localId) &&
-    !(e.kind === "incDec" && e.localId === source.localId) &&
-    !((e.kind === "closure" || e.kind === "classRef") && e.captures?.includes(source.localId)) &&
-    e.kind !== "awaitExpr" &&
-    everyExprChild(e, noSource, noMalformedReturn);
+  const binder = guard.catchLocalId;
+  if (binder !== null) {
+    const local = fn.locals.find((l) => l.id === binder);
+    if (!canProjectReason || local?.type.kind !== "caught" || local.mutable || local.boxed) return;
+  }
+  const inspections = new Set<IrExpr>();
+  function isReasonInspection(e: IrExpr): boolean {
+    if (
+      binder === null ||
+      e.kind !== "libCall" ||
+      e.fn !== "insp.dynS" ||
+      e.args.length !== 2 ||
+      e.args[1]?.kind !== "numLit" ||
+      e.type.kind !== "string"
+    )
+      return false;
+    const projection = e.args[0];
+    return (
+      projection?.kind === "call" &&
+      projection.callee === "%caught.dynamicValue" &&
+      projection.args.length === 1 &&
+      projection.type.kind === "dyn" &&
+      projection.args[0]?.kind === "varRef" &&
+      projection.args[0].type.kind === "caught" &&
+      projection.args[0].localId === binder
+    );
+  }
+  const protectedId = (id: string | null | undefined) =>
+    id === source.localId || (binder !== null && id === binder);
+  const noSource = (e: IrExpr): boolean => {
+    if (isReasonInspection(e)) {
+      inspections.add(e);
+      return true;
+    }
+    return (
+      !(e.kind === "varRef" && protectedId(e.localId)) &&
+      !(e.kind === "assignExpr" && protectedId(e.localId)) &&
+      !(e.kind === "incDec" && protectedId(e.localId)) &&
+      !((e.kind === "closure" || e.kind === "classRef") && e.captures?.some(protectedId)) &&
+      e.kind !== "awaitExpr" &&
+      everyExprChild(e, noSource, noMalformedReturn)
+    );
+  };
   const noMalformedReturn = (s: IrStmt): boolean =>
     !(s.kind === "return" && (s.value !== null || s.awaited)) &&
-    !(s.kind === "tryCatch" && s.catchLocalId === source.localId) &&
-    !(s.kind === "rethrow" && s.localId === source.localId) &&
+    !(s.kind === "tryCatch" && s.catchLocalId !== null && protectedId(s.catchLocalId)) &&
+    !(s.kind === "rethrow" && protectedId(s.localId)) &&
     !(
       (s.kind === "assign" || s.kind === "varDecl" || s.kind === "forOf") &&
-      s.localId === source.localId
+      protectedId(s.localId)
     ) &&
     everyStmtChild(s, noSource, noMalformedReturn);
-  return guard.catchBody.every(noMalformedReturn) ? guard.catchBody : undefined;
+  return guard.catchBody.every(noMalformedReturn)
+    ? { body: guard.catchBody, reasonInspections: inspections }
+    : undefined;
 }
 
-/** A discard-only rejection immediately sent into its only catcher has
- * no observable rejected object. Leave all captures, escaped promises,
- * and reusable catch adapters to a future general rejection state. */
-export function immediatelyHandledRejections(mod: IrModule): ReadonlyMap<string, IrStmt[]> {
-  const candidates = new Map<string, IrStmt[]>();
+/** An immediate, nonescaping rejection has no observable rejected object.
+ * A bound primitive reason may only be read through the pinned inspection
+ * projection. Leave other uses and reusable catch adapters to a general
+ * rejection state. */
+export function immediatelyHandledRejections(mod: IrModule): ReadonlyMap<string, RecoveryPlan> {
+  const candidates = new Map<string, RecoveryPlan>();
+  const projectors = mod.functions.filter((f) => f.name === "%caught.dynamicValue");
+  const canProjectReason = projectors.length === 1 && exactReasonProjector(projectors[0]);
   for (const fn of mod.functions) {
-    const body = handlerBody(fn);
-    if (body !== undefined) candidates.set(fn.name, body);
+    const plan = handlerBody(fn, canProjectReason);
+    if (plan !== undefined) candidates.set(fn.name, plan);
   }
   if (candidates.size === 0) return candidates;
   const used = new Set<string>();

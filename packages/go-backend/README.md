@@ -37,9 +37,11 @@ awaits of scalar promises share one FIFO after synchronous entry.
 Primitive dynamic console inspection is available when caught exceptions
 cannot cross into the Go dynamic representation; arbitrary object and
 Error inspection are not included. For a direct primitive
-`Promise.reject(reason).catch(() => { ... })` with no captured state, a
+`Promise.reject(reason).catch(handler)` with no captured state, a
 nonthrowing void handler schedules one recovery reaction; the reason's
-evaluation stays synchronous. The original rejected Promise cannot escape
+evaluation stays synchronous. A bound primitive reason can be inspected
+through the matching typed console projection, but arbitrary uses of
+the catch binding are not provided. The original rejected Promise cannot escape
 in this form, and the returned Promise fulfills with undefined after the
 handler. A direct nonempty Promise.all literal of native void promises
 can wait for all inputs when the frontend proves the values array is
@@ -55,8 +57,7 @@ supported by this lane. A direct nonthrowing executor with only a scalar
 or void resolve binding runs synchronously, can resolve later through
 an admitted callback, and cannot settle twice. Reject, executor throws,
 and promise/thenable adoption do not enter that constructor lane.
-Reused or unhandled rejection, a bound rejection
-reason, and awaited returns are not provided. The initial
+Reused or unhandled rejection and awaited returns are not provided. The initial
 timer lane accepts global one-shot setTimeout with a discarded handle,
 literal 0/1 ms delay, and a known nonthrowing zero-argument callback. It
 drains microtasks between callbacks; general timer and I/O ordering,

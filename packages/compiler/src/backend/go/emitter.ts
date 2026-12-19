@@ -133,9 +133,7 @@ export function emitGoModule(mod: IrModule): string {
       return e.args[0];
   }
   let safeCodePoints: ReturnType<typeof proveNonliteralCodePoints> | undefined;
-  function provenCharacterCodes(
-    e: IrExpr,
-  ):
+  function provenCharacterCodes(e: IrExpr):
     | {
         values: IrExpr[];
         constant: string | undefined;
@@ -220,10 +218,17 @@ export function emitGoModule(mod: IrModule): string {
   }
   const typedPadding = paddingHelpers(mod);
   const rejectionHandlers = immediatelyHandledRejections(mod);
+  const primitiveRejectionInspections = new Set(
+    [...rejectionHandlers.values()].flatMap(({ reasonInspections }) => [...reasonInspections]),
+  );
   const fulfillmentAdapters = new Map(mod.functions.map((f) => [f.name, pureThenAdapter(f)]));
   const linearAsync = new Map(mod.functions.map((f) => [f.name, linearAsyncSegments(f)]));
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
+    if (primitiveRejectionInspections.has(e)) {
+      // The exact, primitive-only reason inspection cannot call JavaScript.
+      return { kind: "strLit", value: "", type: e.type, loc: e.loc };
+    }
     const index = scalarIndexedRead(e);
     if (index !== undefined) {
       if (e.kind === "toString") return { ...e, operand: index };
@@ -362,7 +367,7 @@ export function emitGoModule(mod: IrModule): string {
             linearAsync.get(f.name) !== undefined ||
             typedPadding.has(f.name)
               ? []
-              : (rejectionHandlers.get(f.name) ?? f.body).map(effectStmt),
+              : (rejectionHandlers.get(f.name)?.body ?? f.body).map(effectStmt),
         })),
       }
     : undefined;
@@ -1237,6 +1242,8 @@ export function emitGoModule(mod: IrModule): string {
             return core("InspectNumberText", expr(numeric));
           }
           if (e.fn === "insp.dynS") {
+            if (rejectionHandler?.reasonInspections.has(e))
+              return core("InspectScalar", "sgRejectValue");
             const value = primitiveInspectorValue(e);
             if (value === undefined)
               return fail("dynamic inspection that is not proven scalar-only", e.loc);
@@ -2447,7 +2454,7 @@ export function emitGoModule(mod: IrModule): string {
     const parameters =
       rejectionHandler === undefined
         ? [...captures, ...params].join(", ")
-        : `_ ${goType({ kind: "dyn" }, fn.loc)}`;
+        : `${rejectionHandler.reasonInspections.size === 0 ? "_" : "sgRejectValue"} ${goType({ kind: "dyn" }, fn.loc)}`;
     output.push(`func ${functions.get(fn.name)}(${parameters})${signature} {`);
     for (const l of fn.locals) {
       if (l.tdz) fail(`TDZ binding ${l.name}`, fn.loc);
@@ -2467,7 +2474,7 @@ export function emitGoModule(mod: IrModule): string {
     if (rejectionHandler !== undefined) {
       output.push(
         "\treturn eventloop.RecoverHandledVoid(&sgMicrotasks, func() {",
-        ...stmts(rejectionHandler, "\t\t"),
+        ...stmts(rejectionHandler.body, "\t\t"),
         "\t})",
       );
     } else if (segments === undefined) output.push(...stmts(fn.body, "\t"));

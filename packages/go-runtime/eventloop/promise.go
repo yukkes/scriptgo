@@ -67,9 +67,9 @@ func ThenIgnoringVoid[A any](parent *Promise[A], callback func()) *Promise[struc
 	})
 }
 
-// RecoverHandledVoid is used only for a rejection proven to be observed
-// synchronously by a nonthrowing, payload-discarding catch callback.
-// There is no externally reachable rejected Promise in that lowering.
+// RecoverHandledVoid schedules a nonthrowing catch registered immediately on
+// its only rejection producer. When the generated callback can inspect a
+// primitive reason, it captures that value directly. No rejected Promise escapes.
 func RecoverHandledVoid(queue *Microtasks, callback func()) *Promise[struct{}] {
 	p, fulfill := Pending[struct{}](queue)
 	queue.Enqueue(func() {
