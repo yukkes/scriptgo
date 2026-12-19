@@ -640,3 +640,80 @@ test.each([
   expect(result.stderr).toMatch(/SC3002|SC1090/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test.each([
+  [
+    "loop",
+    `
+async function nullHop(): Promise<void> {}
+async function rounds(label: string, count: number): Promise<number> {
+  console.log("begin", label);
+  let sum = 0;
+  for (let i = 0; i < count; i++) {
+    console.log("before", label, i);
+    await nullHop();
+    sum += i + 1;
+    console.log("after", label, i, sum);
+  }
+  console.log("finish", label, sum);
+  return sum;
+}
+rounds("a", 2).then((n) => console.log("done a", n));
+rounds("b", 1).then((n) => console.log("done b", n));
+rounds("zero", 0).then((n) => console.log("done zero", n));
+queueMicrotask(() => console.log("queued"));
+console.log("end");
+`,
+    "begin a\nbefore a 0\nbegin b\nbefore b 0\nbegin zero\nfinish zero 0\nend\nafter a 0 1\nbefore a 1\nafter b 0 1\nfinish b 1\ndone zero 0\nqueued\nafter a 1 3\nfinish a 3\ndone b 1\ndone a 3\n",
+  ],
+  [
+    "stress",
+    `
+async function nullHop(): Promise<void> {}
+async function run(count: number): Promise<number> {
+  let sum = 0;
+  for (let i = 0; i < count; i++) {
+    await nullHop();
+    sum = (sum + i + 1) | 0;
+  }
+  return sum;
+}
+run(50000).then((n) => console.log("sum", n));
+queueMicrotask(() => console.log("queued"));
+console.log("end");
+`,
+    "end\nqueued\nsum 1250025000\n",
+  ],
+])("a counted async loop with a mandatory void await matches Node: %s", (name, fixture, stdout) => {
+  const input = put("async-loop-" + name + ".ts", fixture);
+  const output = join(dir, "async-loop-" + name + ".go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toMatch(/var sgAsyncLoop\d+ func\(\)/);
+  expect(runGo(output, input, "async-loop-" + name)).toBe(stdout);
+});
+
+test.each([
+  [
+    "break",
+    "async function pause(): Promise<void> {} async function run(): Promise<void> { for (let i = 0; i < 3; i++) { if (i === 1) break; await pause(); } } run();\n",
+  ],
+  [
+    "capture",
+    "async function pause(): Promise<void> {} async function run(): Promise<void> { for (let i = 0; i < 3; i++) { await pause(); queueMicrotask(() => console.log(i)); } } run();\n",
+  ],
+  [
+    "no-suspension",
+    "async function pause(): Promise<void> {} async function run(): Promise<void> { for (let i = 0; i < 3; i++) console.log(i); await pause(); } run();\n",
+  ],
+])(
+  "an async loop outside the mandatory-await lane refuses without replacing output: %s",
+  (name, ts) => {
+    const input = put("unsupported-async-loop-" + name + ".ts", ts);
+    const output = put("unsupported-async-loop-" + name + ".go", "unchanged\n");
+    const result = cli("build", input, "--emit=go", "-o", output);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/SC3002/);
+    expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+  },
+);

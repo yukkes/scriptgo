@@ -7,14 +7,23 @@ export type LinearAwait = {
   settles?: true;
   expression: Extract<IrExpr, { kind: "awaitExpr" | "awaitUnionExpr" }>;
 };
+type AsyncCountedLoop = {
+  init: Extract<IrStmt, { kind: "varDecl" }>;
+  cond: IrExpr;
+  update: Extract<IrStmt, { kind: "assign" }>;
+  before: IrStmt[];
+  awaited: Extract<IrExpr, { kind: "awaitExpr" }>;
+  after: IrStmt[];
+};
 export type LinearSegment = {
   prefix: IrStmt[];
   suspend?: LinearAwait;
+  loop?: AsyncCountedLoop;
 };
 
 /** The scoped Promise runtime can suspend sequential scalar code without
- * real Go goroutines. Branches, loops, rejection, and nested suspension
- * are not silently accepted by this straight-line planning pass. */
+ * real Go goroutines. Only the explicitly planned branches and counted
+ * loops join this continuation lane; rejection and nested suspension do not. */
 export function linearAsyncSegments(fn: IrFunction): LinearSegment[] | undefined {
   if (
     !fn.async ||
@@ -97,9 +106,65 @@ export function linearAsyncSegments(fn: IrFunction): LinearSegment[] | undefined
     if (!fn.body.every(hiddenStmt)) return;
     return { kind: "awaitExpr", value: evaluate.init, type: e.type, loc: e.loc };
   }
+  function countedLoop(s: Extract<IrStmt, { kind: "for" }>): AsyncCountedLoop | undefined {
+    const { init, cond, update } = s;
+    if (
+      s.labels?.length ||
+      init?.kind !== "varDecl" ||
+      init.init?.type.kind !== "f64" ||
+      cond?.type.kind !== "bool" ||
+      update?.kind !== "assign" ||
+      update.localId !== init.localId ||
+      update.initializes ||
+      update.value.type.kind !== "f64" ||
+      !ordinary(init) ||
+      !synchronous(cond) ||
+      !ordinary(update)
+    )
+      return;
+    const index = fn.locals.find((local) => local.id === init.localId);
+    if (
+      index?.type.kind !== "f64" ||
+      index.boxed ||
+      index.tdz ||
+      fn.params.some((param) => param.localId === init.localId)
+    )
+      return;
+    const before: IrStmt[] = [],
+      after: IrStmt[] = [];
+    let awaited: AsyncCountedLoop["awaited"] | undefined;
+    for (const step of s.body) {
+      if (step.kind === "exprStmt" && step.expr.kind === "awaitExpr") {
+        if (
+          awaited !== undefined ||
+          step.expr.adopt ||
+          step.expr.unobserved ||
+          step.expr.type.kind !== "void" ||
+          step.expr.value.type.kind !== "promise" ||
+          step.expr.value.type.inner.kind !== "void" ||
+          !synchronous(step.expr.value)
+        )
+          return;
+        awaited = step.expr;
+      } else {
+        // No branch may jump around the one mandatory suspension.
+        if (!ordinary(step)) return;
+        (awaited === undefined ? before : after).push(step);
+      }
+    }
+    if (awaited === undefined) return;
+    return { init, cond, update, before, awaited, after };
+  }
   const out: LinearSegment[] = [];
   let prefix: IrStmt[] = [];
   for (const [position, stmt] of fn.body.entries()) {
+    if (stmt.kind === "for") {
+      const loop = countedLoop(stmt);
+      if (loop === undefined) return;
+      out.push({ prefix, loop });
+      prefix = [];
+      continue;
+    }
     const candidate =
       stmt.kind === "varDecl" ? stmt.init : stmt.kind === "exprStmt" ? stmt.expr : null;
     if (stmt.kind === "exprStmt" && candidate?.kind === "awaitUnionExpr") {

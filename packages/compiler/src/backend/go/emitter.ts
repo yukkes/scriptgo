@@ -2607,6 +2607,33 @@ export function emitGoModule(mod: IrModule): string {
             returned = true;
           } else lines.push(...stmts([s], indent));
         }
+        const loop = part.loop;
+        if (loop !== undefined) {
+          const again = `sgAsyncLoop${sequence++}`;
+          checkedStmt(loop.init);
+          checkedExpr(loop.cond);
+          checkedExpr(loop.awaited.value);
+          loop.before.forEach(checkedStmt);
+          loop.after.forEach(checkedStmt);
+          checkedStmt(loop.update);
+          lines.push(
+            ...stmts([loop.init], indent),
+            indent + `var ${again} func()`,
+            indent + `${again} = func() {`,
+            indent + `\tif !(${expr(loop.cond)}) {`,
+            ...emitSegments(position + 1, indent + "\t\t"),
+            indent + "\t\treturn",
+            indent + "\t}",
+            ...stmts(loop.before, indent + "\t"),
+            indent + `\teventloop.Await(${expr(loop.awaited.value)}, func(_ struct{}) {`,
+            ...stmts([...loop.after, loop.update], indent + "\t\t"),
+            indent + `\t\t${again}()`,
+            indent + "\t})",
+            indent + "}",
+            indent + `${again}()`,
+          );
+          return lines;
+        }
         const pause = part.suspend;
         if (pause !== undefined) {
           const awaited = pause.expression.value;
@@ -2665,7 +2692,11 @@ export function emitGoModule(mod: IrModule): string {
         } else if (!returned) lines.push(indent + "sgFulfill(struct{}{})");
         return lines;
       };
-      if (segments.length === 1 && segments[0]!.suspend === undefined) {
+      if (
+        segments.length === 1 &&
+        segments[0]!.suspend === undefined &&
+        segments[0]!.loop === undefined
+      ) {
         let value = "struct{}{}";
         for (const s of segments[0]!.prefix) {
           checkedStmt(s);

@@ -50,6 +50,11 @@ union, where an absent value takes one ordinary microtask hop rather
 than materializing a promise. A present native promise parks normally
 until fulfillment. Other optional-promise operations, general equality,
 and other union arms are not part of this lane.
+A counted async for loop may have a plain numeric counter, synchronous
+condition and update, and one mandatory native void Promise await per
+iteration. Before/after steps remain synchronous, and resumption queues
+the next iteration without accumulating stack frames. Captured counters,
+loop jumps, and branch-dependent suspension are not admitted.
 Primitive dynamic console inspection is available when caught exceptions
 cannot cross into the Go dynamic representation; arbitrary object and
 Error inspection are not included. For a direct primitive
