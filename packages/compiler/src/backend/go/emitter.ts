@@ -584,6 +584,17 @@ export function emitGoModule(mod: IrModule): string {
     ["startsWith", "StartsWith"],
     ["endsWith", "EndsWith"],
   ]);
+  const fileReadTextHelpers = new Map([
+    ["utf8", "UTF8"],
+    ["utf-8", "UTF8"],
+    ["ascii", "ASCII"],
+    ["latin1", "Latin1"],
+    ["binary", "Latin1"],
+    ["utf16le", "UTF16LE"],
+    ["utf-16le", "UTF16LE"],
+    ["ucs2", "UTF16LE"],
+    ["ucs-2", "UTF16LE"],
+  ]);
   const pathLibraries = new Map([
     ["path.basename", { family: "pathposix", helper: "Basename", arity: 2, result: "string" }],
     ["path.dirname", { family: "pathposix", helper: "Dirname", arity: 1, result: "string" }],
@@ -2041,20 +2052,26 @@ export function emitGoModule(mod: IrModule): string {
     function evaluate(e: IrExpr, add: (line: string) => void, discard = false): string {
       if (e.kind === "libCall" && e.fn === "fs.readFileEncoded") {
         const [path, encoding] = e.args;
+        const format =
+          encoding?.kind === "strLit"
+            ? fileReadTextHelpers.get(encoding.value.toLowerCase())
+            : undefined;
         if (
           e.args.length !== 2 ||
           e.type.kind !== "string" ||
           path?.type.kind !== "string" ||
-          encoding?.kind !== "strLit" ||
-          !["utf8", "utf-8"].includes(encoding.value.toLowerCase())
+          format === undefined
         )
-          return fail("readFileSync outside a literal UTF-8 encoding and a string path", e.loc);
+          return fail(
+            "readFileSync outside a supported literal text encoding and a string path",
+            e.loc,
+          );
         if (discardsHostError.at(-1) !== true)
           return fail("readFileSync without a local catch that discards the error payload", e.loc);
         needsFSRead = true;
         const value = discard ? "_" : `sgFSValue${sequence++}`;
         const ok = `sgFSOk${sequence++}`;
-        add(`${value}, ${ok} := fsread.UTF8(${expr(path)})`);
+        add(`${value}, ${ok} := fsread.${format}(${expr(path)})`);
         add(`if !${ok} { ${throwing(core("ThrowValue", core("Undefined")))} }`);
         return discard ? "" : value;
       }

@@ -374,3 +374,57 @@ console.log("order", win32.join(get("one"), get("two"), get("three")), calls);
   expect(actual.split("\n")).toHaveLength(27);
   expect(actual.endsWith("order one\\two\\three 3\n")).toBe(true);
 });
+
+test("typed file text reads preserve ASCII masking, Latin-1 and UTF-16LE units", () => {
+  writeFileSync(join(dir, "bytes.bin"), Buffer.from(Array.from({ length: 256 }, (_, i) => i)));
+  writeFileSync(
+    join(dir, "wide.bin"),
+    Buffer.from([
+      0xff, 0xfe, 0, 0, 0x41, 0, 0, 0xd8, 0x21, 0, 0, 0xdc, 0x3e, 0xd8, 0xa6, 0xdd, 0xff, 0xff,
+      0xee,
+    ]),
+  );
+  const input = put(
+    "file-encodings.ts",
+    `
+import { readFileSync } from "node:fs";
+function name(path: string): string { console.log("name", path); return path; }
+try {
+ const a = readFileSync(name("./bytes.bin"),"ascii");
+ const l = readFileSync("./bytes.bin","latin1");
+ const b = readFileSync("./bytes.bin","binary");
+ const u = readFileSync("./wide.bin","utf16le");
+ const k = readFileSync("./wide.bin","utf-16le");
+ const s = readFileSync("./wide.bin","ucs2");
+ const c = readFileSync("./wide.bin","ucs-2");
+ console.log("byte widths",a.length,l.length,a.charCodeAt(128),a.charCodeAt(255),l.charCodeAt(128),l.charCodeAt(255),l===b);
+ console.log("wide widths",u.length,u===k,u===s,u===c);
+ console.log("wide units",u.charCodeAt(0),u.charCodeAt(1),u.charCodeAt(2),u.charCodeAt(3),u.charCodeAt(4),u.charCodeAt(5),u.charCodeAt(6),u.charCodeAt(7),u.charCodeAt(8));
+ readFileSync("./missing.bin", "latin1");
+ console.log("not reached");
+} catch { console.log("caught"); } finally { console.log("finally"); }
+`,
+  );
+  const source = join(dir, "file-encodings.go");
+  const result = cli("build", input, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const go = readFileSync(source, "utf8");
+  expect(go).toContain("fsread.ASCII");
+  expect(go).toContain("fsread.Latin1");
+  expect(go).toContain("fsread.UTF16LE");
+  expect(runGo(source, input, "file-encodings")).toBe(
+    "name ./bytes.bin\nbyte widths 256 256 0 127 128 255 true\nwide widths 9 true true true\nwide units 65279 0 65 55296 33 56320 55358 56742 65535\ncaught\nfinally\n",
+  );
+});
+
+test("a text encoding outside the declared readFileSync subset preserves output", () => {
+  const entry = put(
+    "file-encoding-refused.ts",
+    'import { readFileSync } from "node:fs"; try { console.log(readFileSync("missing", "hex")); } catch { console.log("caught"); }',
+  );
+  const source = put("file-encoding-refused.go", "unchanged\n");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*supported literal text encoding/);
+  expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});

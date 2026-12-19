@@ -79,9 +79,11 @@ directory or filesystem. Resolve, relative, and general spread join remain
 unsupported.
 Typed string existsSync follows links and answers false on path errors.
 General Buffer and URL path dispatch is not included.
-UTF-8 readFileSync with a string path is supported
-in a local bindingless catch; observable file-error objects and other file
-operations remain unsupported. The backend rejects unsupported IR
+Typed string readFileSync supports literal UTF-8, ASCII, Latin-1/binary
+and UTF-16LE/UCS-2 encodings in a local bindingless catch. ASCII masks
+the high bit; UTF-16LE preserves code units, including a BOM or lone
+surrogate, and drops a final odd byte. Observable file-error objects,
+other encodings, and other file operations remain unsupported. The backend rejects unsupported IR
 rather than falling back to another runtime. This is not a replacement for
 the upstream compiler or a general TypeScript compatibility claim. Numeric
 exponentiation uses ECMAScript special values and Go’s finite approximation;
