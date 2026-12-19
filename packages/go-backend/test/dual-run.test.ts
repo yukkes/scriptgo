@@ -74,3 +74,41 @@ test.each([
     });
   },
 );
+
+test("a local string stays unformatted when its initializer and every loop update preserve it", async () => {
+  const input = put(
+    "format-loop-invariant.ts",
+    `
+function label(n: number): string {
+  let s = "row";
+  for (let i = 0; i < n; i++) s += ` +
+      "`:${i}`" +
+      `;
+  return s;
+}
+for (let i = 0; i < 3; i++) console.log(label(i), i);
+`,
+  );
+  const result = await dualRun(input, { cwd: dir, env });
+  expect(result.equal, result.diff).toBe(true);
+  expect(result.native).toEqual(result.node);
+  expect(result.native.stdout).toBe("row 0\nrow:0 1\nrow:0:1 2\n");
+});
+
+test("local reassignment cannot hide an unknown format fragment", async () => {
+  const input = put(
+    "format-loop-unknown.ts",
+    `
+function show(suffix: string): void {
+  let s = "row";
+  s += suffix;
+  console.log(s, "tail");
+}
+show("%s");
+`,
+  );
+  await expect(dualRun(input, { cwd: dir, env })).rejects.toMatchObject({
+    name: "DualRunBuildError",
+    stderr: expect.stringMatching(/SC3002.*potential format string/),
+  });
+});

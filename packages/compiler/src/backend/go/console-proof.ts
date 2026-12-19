@@ -1,7 +1,12 @@
 import type { IrExpr, IrFunction, IrModule, IrStmt } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 
-type Assignment = { value: IrExpr | undefined; fn: IrFunction; count: number };
+type Assignment = {
+  first: IrExpr | undefined;
+  later: (IrExpr | undefined)[];
+  fn: IrFunction;
+  declared: boolean;
+};
 type Usage = Map<string, Assignment>;
 
 function ref(e: IrExpr | undefined, localId: string) {
@@ -22,18 +27,20 @@ export function makeConsoleProof(mod: IrModule) {
     const returned: IrExpr[] = [];
     returns.set(fn, returned);
 
-    const store = (id: string, value?: IrExpr) => {
+    const store = (id: string, value?: IrExpr, declared = false) => {
       const usages = globals.has(id) ? globalUse : local;
       const prior = usages.get(id);
-      usages.set(id, { value, fn, count: (prior?.count ?? 0) + 1 });
+      if (prior === undefined) usages.set(id, { first: value, later: [], fn, declared });
+      else prior.later.push(value);
     };
     const visitExpression = (e: IrExpr): boolean => {
-      if (e.kind === "assignExpr" || e.kind === "incDec") store(e.localId);
+      if (e.kind === "assignExpr") store(e.localId, e.value);
+      if (e.kind === "incDec") store(e.localId);
       return everyExprChild(e, visitExpression, visitStatement);
     };
     const visitStatement = (s: IrStmt): boolean => {
       if (s.kind === "assign") store(s.localId, s.value);
-      if (s.kind === "varDecl") store(s.localId, s.init ?? undefined);
+      if (s.kind === "varDecl") store(s.localId, s.init ?? undefined, true);
       if (s.kind === "forOf") store(s.localId);
       if (s.kind === "tryCatch" && s.catchLocalId !== null) store(s.catchLocalId);
       if (s.kind === "return" && s.value !== null) returned.push(s.value);
@@ -45,9 +52,14 @@ export function makeConsoleProof(mod: IrModule) {
   const active = new Set<string>();
   const safeReturns = new Map<string, boolean>();
   let remaining = 0;
-  const noPercent = (e: IrExpr, fn: IrFunction, safeParams: ReadonlySet<string>): boolean => {
+  const noPercent = (
+    e: IrExpr,
+    fn: IrFunction,
+    safeParams: ReadonlySet<string>,
+    self?: string,
+  ): boolean => {
     if (--remaining < 0 || e.type.kind !== "string") return false;
-    const child = (arg: IrExpr) => noPercent(arg, fn, safeParams);
+    const child = (arg: IrExpr) => noPercent(arg, fn, safeParams, self);
     switch (e.kind) {
       case "strLit":
         return !e.value.includes("%");
@@ -61,6 +73,7 @@ export function makeConsoleProof(mod: IrModule) {
       case "strIntrinsic":
         return ["charAt", "slice", "substring"].includes(e.method) && child(e.receiver);
       case "varRef": {
+        if (e.localId === self) return true;
         const global = globals.get(e.localId);
         const table = global === undefined ? localUse.get(fn) : globalUse;
         const store = table?.get(e.localId);
@@ -71,19 +84,29 @@ export function makeConsoleProof(mod: IrModule) {
           return safeParams.has(e.localId) && store === undefined && !local?.boxed;
         }
         if (
-          store?.count !== 1 ||
-          store.value === undefined ||
+          store?.first === undefined ||
           local?.boxed ||
           global?.tdz ||
           global?.mutable ||
-          (global !== undefined && global.initFlag !== undefined)
+          (global !== undefined && global.initFlag !== undefined) ||
+          (store.later.length !== 0 && (global !== undefined || !store.declared))
         )
           return false;
         const key = JSON.stringify(["write", store.fn.name, e.localId]);
         if (active.has(key)) return false;
         active.add(key);
         try {
-          return noPercent(store.value, store.fn, global === undefined ? safeParams : new Set());
+          const params = global === undefined ? safeParams : new Set<string>();
+          // A local initialized without '%' stays safe only when every
+          // later write preserves the invariant assuming the old value.
+          // Never propagate this temporary assumption while tracing other
+          // bindings, or while analyzing a callee's own body.
+          return (
+            noPercent(store.first, store.fn, params) &&
+            store.later.every(
+              (value) => value !== undefined && noPercent(value, store.fn, params, e.localId),
+            )
+          );
         } finally {
           active.delete(key);
         }
