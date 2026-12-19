@@ -18,11 +18,12 @@ function arrayRank(type: IrType): number {
     const inner = arrayRank(type.elem);
     return inner < 0 ? -1 : inner + 1;
   }
-  return type.kind === "f64" || type.kind === "bool" || type.kind === "string" ? 0 : -1;
+  return ["f64", "bool", "string", "record"].includes(type.kind) ? 0 : -1;
 }
 
 function sameElementType(a: IrType, b: IrType): boolean {
   if (a.kind === "array" && b.kind === "array") return sameElementType(a.elem, b.elem);
+  if (a.kind === "record" && b.kind === "record") return a.shapeId === b.shapeId;
   return a.kind === b.kind && arrayRank(a) === 0;
 }
 

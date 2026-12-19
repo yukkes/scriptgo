@@ -445,3 +445,45 @@ console.log(f.bits);
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   expect(runGo(source, entry, "record-compound-order")).toBe("6\ncaught 3\n3\n");
 });
+
+test("dense arrays of plain records preserve UTF-16 fields, aliases and identity", () => {
+  const input = put(
+    "reference-element-arrays.ts",
+    `
+type Book = { id: number; label: string; read: boolean };
+const a: Book = { id: 1, label: "😀", read: false };
+const b: Book = { id: 2, label: "二", read: false };
+const rows: Book[][] = [[a, b], [b], []];
+for (const row of rows) for (const book of row) {
+  if (book === a) book.read = true;
+  if (book === b) book.label = book.label + "!";
+  console.log(book.id, book.label, book.read);
+}
+console.log(a.id, a.label, a.read);
+console.log(b.label);
+`,
+  );
+  const source = join(dir, "reference-element-arrays.go");
+  const result = cli("build", input, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, input, "reference-element-arrays")).toBe(
+    "1 😀 true\n2 二! false\n2 二!! false\n1 😀 true\n二!!\n",
+  );
+});
+
+test("optional fields cannot enter the plain record storage layout", () => {
+  const input = put(
+    "optional-record-field.ts",
+    `
+interface Item { id: number; label?: string }
+function show(item: Item): void { console.log(item.id); }
+const items: Item[] = [{ id: 1 }, { id: 2, label: "two" }];
+for (const item of items) show(item);
+`,
+  );
+  const source = put("optional-record-field.go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});

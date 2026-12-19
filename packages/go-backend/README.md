@@ -7,8 +7,10 @@ backend is unchanged. This experiment emits source only; it does not select a
 Go toolchain or link an executable.
 
 The currently tested subset includes scalar arithmetic, scalar control flow,
-typed records and scalar tagged unions, canonical sparse scalar array indices,
-validated dense nested-array cursors over unaliased rows, number/string Map and
+plain typed records with scalar fields, scalar tagged unions, canonical sparse
+scalar array indices,
+validated dense nested-array cursors over unaliased rows and plain record slots,
+number/string Map and
 Set keys, live collection cursors, closures over scalar
 cells, caught scalar exceptions, plain Errors with
 name, message and identity, UTF-16 text indexing/ranges/search, and plain
