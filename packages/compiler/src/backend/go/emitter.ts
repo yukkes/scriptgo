@@ -122,6 +122,41 @@ export function emitGoModule(mod: IrModule): string {
       return e.args[0];
     return undefined;
   }
+  function provenCharacterCodes(
+    e: IrExpr,
+  ): { values: IrExpr[]; constant: string | undefined } | undefined {
+    if (
+      e.kind !== "libCall" ||
+      (e.fn !== "string.fromCharCode" && e.fn !== "string.fromCodePoint") ||
+      e.type.kind !== "string" ||
+      e.args.length !== 1
+    )
+      return;
+    const pack = e.args[0];
+    if (
+      pack?.kind !== "arrayLit" ||
+      pack.type.kind !== "array" ||
+      pack.type.elem.kind !== "f64" ||
+      pack.spreads?.length ||
+      pack.elems.length > 256 ||
+      pack.elems.some((value) => value.type.kind !== "f64")
+    )
+      return;
+    const values = pack.elems;
+    const literal = values.every((val) => val.kind === "numLit");
+    if (e.fn === "string.fromCodePoint") {
+      if (
+        !literal ||
+        values.some((val) => !Number.isInteger(val.value) || val.value < 0 || val.value > 0x10ffff)
+      )
+        return;
+      return { values, constant: String.fromCodePoint(...values.map((val) => val.value)) };
+    }
+    return {
+      values,
+      constant: literal ? String.fromCharCode(...values.map((val) => val.value)) : undefined,
+    };
+  }
   let denseIndexed: ReturnType<typeof proveDenseIndexedScalarReads> | undefined;
   function scalarIndexedRead(e: IrExpr) {
     if (
@@ -155,6 +190,22 @@ export function emitGoModule(mod: IrModule): string {
           kind: "exprStmt" as const,
           expr: effectExpr(expr),
           loc: expr.loc,
+        })),
+        result: { kind: "strLit", value: "", type: e.type, loc: e.loc },
+        type: e.type,
+        loc: e.loc,
+      };
+    }
+    const characterCodes = provenCharacterCodes(e);
+    if (characterCodes !== undefined) {
+      // Bounded numeric packs and proven valid literal code points have
+      // no conversion hooks or length overflow; retain operand effects.
+      return {
+        kind: "seqExpr",
+        stmts: characterCodes.values.map((value) => ({
+          kind: "exprStmt" as const,
+          expr: effectExpr(value),
+          loc: value.loc,
         })),
         result: { kind: "strLit", value: "", type: e.type, loc: e.loc },
         type: e.type,
@@ -1069,6 +1120,16 @@ export function emitGoModule(mod: IrModule): string {
           }
           return fail(`expression intrinsic ${e.name}`, e.loc);
         case "libCall": {
+          if (e.fn === "string.fromCharCode" || e.fn === "string.fromCodePoint") {
+            const codes = provenCharacterCodes(e);
+            if (codes === undefined)
+              return fail(
+                "character codes outside a bounded numeric pack or valid literal code points",
+                e.loc,
+              );
+            if (codes.constant !== undefined) return literalText(codes.constant);
+            return ordered(codes.values, e.type, e.loc, (args) => core("FromCharCodes", ...args));
+          }
           if (e.fn === "fs.existsSync") {
             const path = e.args[0];
             if (e.type.kind !== "bool" || e.args.length !== 1 || path?.type.kind !== "string")

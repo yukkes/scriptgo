@@ -1226,3 +1226,52 @@ console.log((n ^ (lhs() << 4)) >>> rhs(), n);
   expect(actual.split("\n")).toHaveLength(30);
   expect(actual.endsWith("29 2\n28 2\n")).toBe(true);
 });
+
+test("bounded number character codes preserve UTF-16, wrapping, and evaluation order", () => {
+  const entry = put(
+    "character-codes.ts",
+    `
+console.log(String.fromCharCode().length);
+console.log(String.fromCharCode(65, 66, 67));
+console.log("pair", String.fromCharCode(0xd83d, 0xde00), String.fromCharCode(0xd83d, 0xde00).length);
+console.log("point", String.fromCodePoint(69, 0x1f9ea, 0xd800).length);
+console.log("literal-unit", String.fromCodePoint(0xd800).charCodeAt(0));
+function code(n: number): string { return String.fromCharCode(n); }
+for (const n of [0, -0, -1, -1.9, 65.9, 65536+66, NaN, Infinity, -Infinity, 549755813952, 9007199254740991])
+  console.log("code", n, code(n).charCodeAt(0));
+const mixed = String.fromCharCode(65, 0, 0xd800, 0xdc01);
+console.log("layout", mixed.length, mixed.charCodeAt(1), mixed.charCodeAt(2), mixed.charCodeAt(3));
+let count = 64;
+function next(): number { count += 1; console.log("arg", count); return count; }
+console.log("order", String.fromCharCode(next(), next(), next()), count);
+`,
+  );
+  const output = join(dir, "character-codes.go");
+  const result = cli("build", entry, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const generated = readFileSync(output, "utf8");
+  expect(generated).toContain("core.FromCharCodes");
+  expect(generated).not.toContain("core.FromCodePoints");
+  const actual = runGo(output, entry, "character-codes");
+  expect(actual.split("\n")).toHaveLength(22);
+  expect(actual.endsWith("arg 65\narg 66\narg 67\norder ABC 67\n")).toBe(true);
+});
+
+test.each([
+  [
+    "dynamic-character-pack.ts",
+    "function print(codes: number[]): void { console.log(String.fromCharCode(...codes)); } print([65]);",
+  ],
+  [
+    "dynamic-code-point.ts",
+    "function print(n: number): void { console.log(String.fromCodePoint(n)); } print(65);",
+  ],
+  ["invalid-literal-code-point.ts", "console.log(String.fromCodePoint(0x110000));"],
+])("unproved character codes preserve existing output: %s", (name, text) => {
+  const input = put(name, text);
+  const output = put(name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

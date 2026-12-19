@@ -87,7 +87,10 @@ abs, floor, ceil, round, sign, fround, clz32 and imul implement ECMAScript
 numeric rounding, signed zeros, and wrapping. Nested bitwise expressions over
 a small tree of numeric literals or plain reads keep intermediate 32-bit values
 without changing signed shifts or effectful operand order. Unimplemented
-transcendentals still produce diagnostics. Typed string
+transcendentals still produce diagnostics. Typed numeric
+String.fromCharCode accepts bounded direct packs, and String.fromCodePoint
+accepts only statically valid literal code points. Dynamic spreads and
+runtime RangeError behavior remain outside that lane. Typed string
 padStart/padEnd accept statically bounded numeric literal widths and
 primitive text fills. They preserve UTF-16 truncation, optional space fill,
 and argument order; unknown or oversized widths are explicitly refused.
