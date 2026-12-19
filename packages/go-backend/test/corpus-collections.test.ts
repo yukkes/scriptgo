@@ -1275,3 +1275,60 @@ test.each([
   expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("scalar optional chains short-circuit and snapshot original UTF-16 receivers", () => {
+  const entry = put(
+    "scalar-optional-chain.ts",
+    String.raw`
+function inspect(s: string, i: number): void {
+ const a = s.at(i);
+ const c = s.codePointAt(i);
+ console.log("at", i, a?.charCodeAt(0) ?? -1, c ?? -1);
+}
+for (const p of [-10, -5, -4, -3, -2, -1.9, -1, -0.6, -0, 0, 0.8, 1, 2, 3, 4, 5, NaN, Infinity, -Infinity])
+  inspect("A😀\ud800Z", p);
+inspect("", 0);
+inspect("\udc00\ud800", 0);
+inspect("\udc00\ud800", 1);
+let receivers = 0;
+let indexes = 0;
+function receiver(which: number): string | null | undefined {
+ receivers += 1;
+ if (which === 0) return null;
+ if (which === 1) return undefined;
+ if (which === 2) return "";
+ return "ABC";
+}
+function index(): number { indexes += 1; return 0; }
+function run(which: number): number { return receiver(which)?.slice(1)?.charCodeAt(index()) ?? -1; }
+for (const mode of [0, 1, 2, 3]) console.log("optional", run(mode), receivers, indexes);
+let watched = "A";
+function readWatched(flag: boolean): string | undefined { return flag ? watched : undefined; }
+function overwrite(): number { watched = "Z"; return 0; }
+console.log("snapshot", readWatched(true)?.charCodeAt(overwrite()) ?? -1, watched);
+`,
+  );
+  const output = join(dir, "scalar-optional-chain.go");
+  const result = cli("build", entry, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain("switch sgChain");
+  const actual = runGo(output, entry, "scalar-optional-chain");
+  expect(actual.split("\n")).toHaveLength(28);
+  expect(
+    actual.endsWith(
+      "optional -1 1 0\noptional -1 2 0\noptional NaN 3 1\noptional 66 4 2\nsnapshot 65 Z\n",
+    ),
+  ).toBe(true);
+});
+
+test("mixed scalar optional-chain receivers still preserve existing output", () => {
+  const entry = put(
+    "mixed-optional-chain.ts",
+    'function render(x: string | number | undefined): string { return x?.toString() ?? "-"; } console.log(render(12), render("x"), render(undefined));',
+  );
+  const output = put("mixed-optional-chain.go", "unchanged\n");
+  const result = cli("build", entry, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

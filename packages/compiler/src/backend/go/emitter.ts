@@ -849,6 +849,8 @@ export function emitGoModule(mod: IrModule): string {
       );
     }
 
+    let chainSequence = 0;
+    const scalarChains = new Map<string, { code: string; kind: IrType["kind"] }>();
     function expr(e: IrExpr): string {
       goType(e.type, e.loc);
       const index = scalarIndexedRead(e);
@@ -1839,6 +1841,49 @@ export function emitGoModule(mod: IrModule): string {
           }
           if (e.op === "!" && e.operand.type.kind === "bool") return `(!${expr(e.operand)})`;
           return fail(`unary operator ${e.op} on ${e.operand.type.kind}`, e.loc);
+        case "chainRecv": {
+          const active = scalarChains.get(e.id);
+          if (active === undefined || active.kind !== e.type.kind)
+            return fail("an unmatched scalar optional-chain receiver", e.loc);
+          return active.code;
+        }
+        case "optChain": {
+          if (
+            e.receiver.type.kind !== "union" ||
+            e.type.kind !== "union" ||
+            e.body.type.kind !== "union" ||
+            e.body.type.unionId !== e.type.unionId ||
+            scalarChains.has(e.id)
+          )
+            return fail("optional chaining outside a scalar optional union", e.loc);
+          const source = union(e.receiver.type.unionId, e.loc);
+          const result = union(e.type.unionId, e.loc);
+          const absent: number[] = [];
+          const present: { tag: number; field: string; kind: IrType["kind"] }[] = [];
+          for (const [tag, arm] of source.def.arms.entries()) {
+            const field = unionField(arm);
+            if (field !== undefined) present.push({ tag, field, kind: arm.kind });
+            else if (arm.kind === "nullT" || arm.kind === "undefinedT") absent.push(tag);
+          }
+          const undefinedTag = result.def.arms.findIndex((arm) => arm.kind === "undefinedT");
+          if (
+            present.length !== 1 ||
+            absent.length === 0 ||
+            present.length + absent.length !== source.def.arms.length ||
+            undefinedTag < 0
+          )
+            return fail("optional chaining outside a scalar optional union", e.loc);
+          const payload = present[0]!;
+          const variable = `sgChain${chainSequence++}`;
+          const receiver = expr(e.receiver);
+          scalarChains.set(e.id, { code: `${variable}.${payload.field}`, kind: payload.kind });
+          try {
+            const body = expr(e.body);
+            return `func() ${result.name} { ${variable} := ${receiver}; switch ${variable}.Tag { case ${payload.tag}: return ${body}; case ${absent.join(",")}: return ${result.name}{Tag:${undefinedTag}} }; panic("scriptgo: invalid optional-chain tag") }()`;
+          } finally {
+            scalarChains.delete(e.id);
+          }
+        }
         case "nullish": {
           if (e.left.type.kind !== "union" || e.right.type.kind !== e.type.kind)
             return fail("nullish fallback outside a scalar optional union", e.loc);

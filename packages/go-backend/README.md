@@ -82,7 +82,10 @@ the upstream compiler or a general TypeScript compatibility claim. Numeric
 exponentiation uses ECMAScript special values and Go’s finite approximation;
 arbitrary finite powers need not be bit-identical to Node. Typed optional
 scalar nullish fallback evaluates its right side only for null or undefined;
-mixed-result unions remain outside that lane. Typed Math
+mixed-result unions remain outside that lane. Optional chaining over one
+scalar plus null/undefined snapshots its receiver once and skips member
+operands for either nullish value. Mixed payloads, dynamic receivers, and
+void calls remain outside that lane. Typed Math
 abs, floor, ceil, round, sign, fround, clz32 and imul implement ECMAScript
 numeric rounding, signed zeros, and wrapping. Nested bitwise expressions over
 a small tree of numeric literals or plain reads keep intermediate 32-bit values
