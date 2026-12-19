@@ -9,7 +9,13 @@ const ref = (e: IrExpr, localId: string): boolean => e.kind === "varRef" && e.lo
 /** Recognize only the pinned frontend's scalar fulfillment adapter for
  * Promise.then. All ordinary async functions and richer adapters still
  * require real suspension/rejection, and must not enter this lowering. */
-type Adapter = "Then" | "ThenVoid" | "ThenIgnoring" | "ThenIgnoringVoid";
+type Adapter =
+  | "Then"
+  | "ThenVoid"
+  | "ThenIgnoring"
+  | "ThenIgnoringVoid"
+  | "ThenUndefined"
+  | "ThenUndefinedVoid";
 export function pureThenAdapter(fn: IrFunction): Adapter | undefined {
   if (
     !fn.async ||
@@ -23,6 +29,13 @@ export function pureThenAdapter(fn: IrFunction): Adapter | undefined {
     return;
   const [source, callback] = fn.params;
   const ignored = callback?.type.kind === "func" && callback.type.params.length === 0;
+  const passesUndefined =
+    source?.type.kind === "promise" &&
+    source.type.inner.kind === "void" &&
+    callback?.type.kind === "func" &&
+    callback.type.params.length === 1 &&
+    callback.type.params[0]?.kind === "dyn";
+  const ignoresPayload = ignored || passesUndefined;
   if (
     source?.type.kind !== "promise" ||
     (source.type.inner.kind !== "void" && !isPromiseScalar(source.type.inner)) ||
@@ -31,7 +44,7 @@ export function pureThenAdapter(fn: IrFunction): Adapter | undefined {
     callback.type.restAbi ||
     callback.type.argumentsAll ||
     callback.type.argumentsPresence ||
-    (!ignored &&
+    (!ignoresPayload &&
       (source.type.inner.kind === "void" ||
         callback.type.params.length !== 1 ||
         callback.type.params[0]?.kind !== source.type.inner.kind)) ||
@@ -42,9 +55,9 @@ export function pureThenAdapter(fn: IrFunction): Adapter | undefined {
 
   const [awaited, next, tail] = fn.body;
   const suspension =
-    ignored && awaited?.kind === "exprStmt"
+    ignoresPayload && awaited?.kind === "exprStmt"
       ? awaited.expr
-      : !ignored && awaited?.kind === "varDecl"
+      : !ignoresPayload && awaited?.kind === "varDecl"
         ? awaited.init
         : undefined;
   if (
@@ -78,12 +91,27 @@ export function pureThenAdapter(fn: IrFunction): Adapter | undefined {
     call.type.kind !== fn.returnType.kind ||
     call.receiver ||
     call.untyped ||
-    !ref(call.callee, callback.localId) ||
-    (ignored
+    !ref(call.callee, callback.localId)
+  )
+    return;
+
+  if (passesUndefined) {
+    const [arg] = call.args;
+    if (
+      call.args.length !== 1 ||
+      arg?.kind !== "dynFrom" ||
+      arg.value.kind !== "unitLit" ||
+      arg.value.unit !== "undefined"
+    )
+      return;
+    return fn.returnType.kind === "void" ? "ThenUndefinedVoid" : "ThenUndefined";
+  }
+  if (
+    ignored
       ? call.args.length !== 0
       : call.args.length !== 1 ||
         awaited?.kind !== "varDecl" ||
-        !ref(call.args[0]!, awaited.localId))
+        !ref(call.args[0]!, awaited.localId)
   )
     return;
   if (ignored) return fn.returnType.kind === "void" ? "ThenIgnoringVoid" : "ThenIgnoring";

@@ -18,9 +18,12 @@ classes with direct methods. Error stack, options and subclasses are outside thi
 The unsupported surface includes the upstream dynamic tier, general
 `any`/`unknown` object semantics, class inheritance and prototype mutation, regular expressions,
 general async control flow and most Node host APIs. Nonthrowing queueMicrotask
-callbacks, typed scalar or void Promise fulfillment (including callbacks
-that ignore the value), and straight-line async awaits of scalar promises
-share one FIFO after synchronous entry. Promise rejection,
+callbacks, typed scalar or void Promise fulfillment (including ignored
+values and the observable undefined payload), and straight-line async
+awaits of scalar promises share one FIFO after synchronous entry.
+Primitive dynamic console inspection is available when caught exceptions
+cannot cross into the Go dynamic representation; arbitrary object and
+Error inspection are not included. Promise rejection,
 thenable assimilation and awaited returns are not provided. The initial
 timer lane accepts global one-shot setTimeout with a discarded handle,
 literal 0/1 ms delay, and a known nonthrowing zero-argument callback. It

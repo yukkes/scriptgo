@@ -80,10 +80,49 @@ export function emitGoModule(mod: IrModule): string {
       everyStmtChild(s, noExceptionExpression, noExceptionStatement)
     );
   }
+  // In the supported Go IR, caughtToDyn is the bridge that can expose
+  // a caught Error to dyn. Other lowered dyn values are scalar/unit.
+  // Do not use the small scalar inspector if such a crossing is possible.
+  function plainDynamicExpression(e: IrExpr): boolean {
+    return (
+      e.kind !== "caughtToDyn" && everyExprChild(e, plainDynamicExpression, plainDynamicStatement)
+    );
+  }
+  function plainDynamicStatement(s: IrStmt): boolean {
+    return everyStmtChild(s, plainDynamicExpression, plainDynamicStatement);
+  }
+  let plainDynamic: boolean | undefined;
+  const scalarInspectionAllowed = () =>
+    (plainDynamic ??= mod.functions.every((f) => f.body.every(plainDynamicStatement)));
+  function primitiveInspectorValue(e: IrExpr): IrExpr | undefined {
+    if (
+      e.kind === "libCall" &&
+      e.fn === "insp.dynS" &&
+      e.type.kind === "string" &&
+      e.args.length === 2 &&
+      e.args[0]?.type.kind === "dyn" &&
+      e.args[1]?.kind === "numLit" &&
+      scalarInspectionAllowed()
+    )
+      return e.args[0];
+    return undefined;
+  }
   const fulfillmentAdapters = new Map(mod.functions.map((f) => [f.name, pureThenAdapter(f)]));
   const linearAsync = new Map(mod.functions.map((f) => [f.name, linearAsyncSegments(f)]));
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
+    const inspected = primitiveInspectorValue(e);
+    if (inspected !== undefined) {
+      // The generic runtime inspector can reenter JS. The Go primitive
+      // projection cannot; retain the operand's own effects in the graph.
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "exprStmt", expr: effectExpr(inspected), loc: inspected.loc }],
+        result: { kind: "strLit", value: "", type: e.type, loc: e.loc },
+        type: e.type,
+        loc: e.loc,
+      };
+    }
     return mapExprChildren(e, effectExpr, effectStmt);
   }
   function effectStmt(s: IrStmt): IrStmt {
@@ -377,9 +416,15 @@ export function emitGoModule(mod: IrModule): string {
       const [source, callback] = fn.params;
       const args = `p ${goType(source!.type, fn.loc)}, callback ${goType(callback!.type, fn.loc)}`;
       const ret = goType({ kind: "promise", inner: fn.returnType }, fn.loc);
-      output.push(
-        `func ${functions.get(fn.name)}(${args}) ${ret} { return eventloop.${adapter}(p, callback) }`,
-      );
+      let reaction = `eventloop.${adapter}(p, callback)`;
+      if (adapter === "ThenUndefined" || adapter === "ThenUndefinedVoid") {
+        const undefinedValue = core("Undefined");
+        reaction =
+          adapter === "ThenUndefinedVoid"
+            ? `eventloop.ThenIgnoringVoid(p, func() { callback(${undefinedValue}) })`
+            : `eventloop.ThenIgnoring(p, func() ${goType(fn.returnType, fn.loc)} { return callback(${undefinedValue}) })`;
+      }
+      output.push(`func ${functions.get(fn.name)}(${args}) ${ret} { return ${reaction} }`);
       continue;
     }
     const segments = linearAsync.get(fn.name);
@@ -675,6 +720,12 @@ export function emitGoModule(mod: IrModule): string {
           }
           return fail(`expression intrinsic ${e.name}`, e.loc);
         case "libCall": {
+          if (e.fn === "insp.dynS") {
+            const value = primitiveInspectorValue(e);
+            if (value === undefined)
+              return fail("dynamic inspection that is not proven scalar-only", e.loc);
+            return core("InspectScalar", expr(value));
+          }
           const path = posixPathLibraries.get(e.fn);
           if (path !== undefined) {
             if (
@@ -863,15 +914,15 @@ export function emitGoModule(mod: IrModule): string {
               (stmt) =>
                 (stmt.kind === "block" && stmt.body.length === 0 && !stmt.labels?.length) ||
                 (stmt.kind === "exprStmt" &&
-                  stmt.expr.kind === "call" &&
-                  stmt.expr.type.kind === "void"),
+                  ((stmt.expr.kind === "call" && stmt.expr.type.kind === "void") ||
+                    ["numLit", "boolLit", "strLit", "unitLit"].includes(stmt.expr.kind))),
             )
           ) {
             // Resolving a void argument still evaluates that argument
             // synchronously. Keep its vetted direct calls before Resolve,
             // while continuing to refuse a throwing nested expression.
             const before = e.stmts.flatMap((stmt) =>
-              stmt.kind === "exprStmt" ? [expr(stmt.expr)] : [],
+              stmt.kind === "exprStmt" && stmt.expr.kind === "call" ? [expr(stmt.expr)] : [],
             );
             const resolved = expr(e.result);
             return before.length === 0

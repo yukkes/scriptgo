@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { expect, test } from "vitest";
 import { makeHarness } from "./harness.js";
 
-const { dir, cli, put, runGo } = makeHarness();
+const { root, dir, cli, put, runGo } = makeHarness();
 
 test("queueMicrotask drains after synchronous work and appended jobs stay FIFO", () => {
   const entry = put(
@@ -358,5 +358,57 @@ try {
   const result = cli("build", input, "--emit=go", "-o", output);
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
+
+test("unchanged upstream void Promise delivers undefined and keeps argument effects", () => {
+  const input = join(root, "tests", "corpus", "promise-resolve-void.ts");
+  const output = join(dir, "promise-resolve-void.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "promise-resolve-void")).toBe(
+    "argument 1\nsync 1\nfulfilled undefined 1\nundefined undefined\n",
+  );
+});
+
+test("primitive-only dynamic inspection preserves numeric, unit, boolean, and text spellings", () => {
+  const input = put(
+    "inspect-primitives.ts",
+    `
+function show(x: unknown): void { console.log("value", x); }
+show(undefined);
+show(null);
+show(-0);
+show(0 / 0);
+show(1 / 0);
+show(false);
+show(true);
+show("😀");
+try { throw 1; } catch { console.log("handled"); }
+`,
+  );
+  const output = join(dir, "inspect-primitives.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "inspect-primitives")).toBe(
+    "value undefined\nvalue null\nvalue -0\nvalue NaN\nvalue Infinity\nvalue false\nvalue true\nvalue 😀\nhandled\n",
+  );
+});
+
+test("a caught Error cannot accidentally use scalar-only inspection", () => {
+  const input = put(
+    "inspect-caught-error.ts",
+    `
+function show(x: unknown): void { console.log("value", x); }
+function stop(): void { throw new Error("stop"); }
+try { stop(); } catch (value) {
+  try { show(value); } catch { console.log("format error"); }
+}
+`,
+  );
+  const output = put("inspect-caught-error.go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*dynamic inspection that is not proven scalar-only/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
