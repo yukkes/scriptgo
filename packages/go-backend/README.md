@@ -40,7 +40,8 @@ awaits share one FIFO after synchronous entry. A standalone await can
 discard a typed native promise result (including void) or a supported
 non-Promise scalar. The scalar path evaluates the operand before yielding
 once, without allocating an unused promise. Synchronous if/else branches
-may run between suspensions. A terminal explicit return await can complete
+may run between suspensions or complete early with a typed return. A
+terminal explicit return await can complete
 with the result of a typed native scalar or void promise. An async
 function with no suspension returns an already-fulfilled native Promise
 after its nonthrowing synchronous body. Suspension in branches, implicit
@@ -48,8 +49,10 @@ promise adoption, and potentially rejecting operands are outside this lane.
 A standalone await also accepts the exact Promise<void> | undefined
 union, where an absent value takes one ordinary microtask hop rather
 than materializing a promise. A present native promise parks normally
-until fulfillment. Other optional-promise operations, general equality,
-and other union arms are not part of this lane.
+until fulfillment. A bound await of the exact Promise<T> | undefined
+union, for string, number or boolean T, preserves the tagged T | undefined
+result. Nested awaits, general equality, rejecting inputs and other
+union arms are not part of this lane.
 A counted async for loop may have a plain numeric counter, synchronous
 condition and update, and one mandatory native void Promise await per
 iteration. Before/after steps remain synchronous, and resumption queues

@@ -43,6 +43,22 @@ export function linearAsyncSegments(fn: IrFunction): LinearSegment[] | undefined
   const ordinary = (s: IrStmt): boolean =>
     (s.kind === "varDecl" || s.kind === "assign" || s.kind === "exprStmt" || s.kind === "if") &&
     everyStmtChild(s, synchronous, ordinary);
+  const plainReturn = (s: Extract<IrStmt, { kind: "return" }>): boolean =>
+    !s.awaited &&
+    (s.value === null
+      ? fn.returnType.kind === "void"
+      : fn.returnType.kind !== "void" &&
+        s.value.type.kind === fn.returnType.kind &&
+        synchronous(s.value));
+  const provenBranch = (s: IrStmt): boolean =>
+    s.kind === "if"
+      ? s.cond.type.kind === "bool" &&
+        synchronous(s.cond) &&
+        s.then.every(provenBranch) &&
+        (s.else_ === null || s.else_.every(provenBranch))
+      : s.kind === "return"
+        ? plainReturn(s)
+        : ordinary(s);
   // An ignored `await` of a non-Promise scalar is lowered by the
   // pinned frontend as evaluate/async.hop/read. Prove the hidden local
   // has no other observer before folding that sequence into one job.
@@ -167,14 +183,20 @@ export function linearAsyncSegments(fn: IrFunction): LinearSegment[] | undefined
     }
     const candidate =
       stmt.kind === "varDecl" ? stmt.init : stmt.kind === "exprStmt" ? stmt.expr : null;
-    if (stmt.kind === "exprStmt" && candidate?.kind === "awaitUnionExpr") {
+    if (candidate?.kind === "awaitUnionExpr") {
+      const binding = stmt.kind === "varDecl" ? stmt.localId : undefined;
       if (
-        candidate.type.kind !== "void" ||
+        (binding === undefined
+          ? candidate.type.kind !== "void"
+          : candidate.type.kind !== "union") ||
         candidate.value.type.kind !== "union" ||
         !synchronous(candidate.value)
       )
         return;
-      out.push({ prefix, suspend: { expression: candidate } });
+      out.push({
+        prefix,
+        suspend: { ...(binding === undefined ? {} : { binding }), expression: candidate },
+      });
       prefix = [];
       continue;
     }
@@ -233,7 +255,7 @@ export function linearAsyncSegments(fn: IrFunction): LinearSegment[] | undefined
       )
         return;
       prefix.push(stmt);
-    } else if (ordinary(stmt)) prefix.push(stmt);
+    } else if (provenBranch(stmt)) prefix.push(stmt);
     else return;
   }
   if (fn.returnType.kind !== "void" && prefix.at(-1)?.kind !== "return") return;

@@ -435,3 +435,153 @@ run();
   expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test.each([
+  [
+    "optional",
+    `
+async function hop(): Promise<void> {}
+async function pending(label: string): Promise<string> {
+  console.log("start", label);
+  await hop();
+  return label;
+}
+async function read(p: Promise<string> | undefined): Promise<string> {
+  console.log("before");
+  const got: string | undefined = await p;
+  console.log("after", got === undefined);
+  return got ?? "(miss)";
+}
+async function main(): Promise<void> {
+  const pendingValue = await read(pending("name"));
+  console.log("pending", pendingValue);
+  const missingValue = await read(undefined);
+  console.log("missing", missingValue);
+  const settledValue = await read(Promise.resolve("ready"));
+  console.log("settled", settledValue);
+}
+main();
+`,
+    "start name\nbefore\nafter false\npending name\nbefore\nafter true\nmissing (miss)\nbefore\nafter false\nsettled ready\n",
+  ],
+  [
+    "scalars",
+    `
+async function hop(): Promise<void> {}
+async function pending(n: number): Promise<number> { console.log("pending"); await hop(); return n; }
+async function readNumber(p: Promise<number> | undefined): Promise<number> {
+ const got: number | undefined = await p;
+ console.log("number", got === undefined, 1 / (got ?? 1));
+ return got ?? 2;
+}
+async function readBool(p: Promise<boolean> | undefined): Promise<boolean> {
+ const got: boolean | undefined = await p;
+ console.log("bool", got === undefined, got ?? true);
+ return got ?? true;
+}
+async function main(): Promise<void> {
+ const started = readNumber(pending(-0));
+ const absent = readNumber(undefined);
+ const realFalse = readBool(Promise.resolve(false));
+ const missing = readBool(undefined);
+ console.log("sync");
+ await started; await absent; await realFalse; await missing;
+ console.log("done");
+}
+main();
+`,
+    "pending\nsync\nnumber true 1\nbool false false\nbool true true\nnumber false -Infinity\ndone\n",
+  ],
+  [
+    "narrowed",
+    `
+async function hop(): Promise<void> {}
+async function fetch(name: string): Promise<string> { await hop(); return name; }
+async function readThrough(p: Promise<string> | undefined): Promise<string> {
+ const got = await p;
+ if (got === undefined) return "(miss)";
+ return got;
+}
+async function main(): Promise<void> {
+ const hit = await readThrough(fetch("name"));
+ const miss = await readThrough(undefined);
+ console.log("both",hit,miss);
+}
+main();
+`,
+    "both name (miss)\n",
+  ],
+  [
+    "branches",
+    `
+async function hop(): Promise<void> {}
+async function eager(x: number): Promise<number> {
+  if (x < 0) return 3;
+  console.log("eager fallthrough");
+  return 4;
+}
+async function late(x: number): Promise<number> {
+  if (x > 2) return 5;
+  console.log("before");
+  await hop();
+  if (x > 0) {
+    if (x === 1) return 6;
+    return 7;
+  }
+  console.log("later");
+  return 8;
+}
+async function voidEarly(x: boolean): Promise<void> {
+  if (x) return;
+  await hop();
+  console.log("too early?");
+}
+async function main(): Promise<void> {
+  const a = await eager(-1); const b = await eager(1);
+  console.log("eager", a, b);
+  const p = late(1);
+  const susp = late(0);
+  const fast = await late(9);
+  const q = await p; const z = await susp;
+  console.log("late", fast, q, z);
+  await voidEarly(true);
+  console.log("done");
+}
+main();
+`,
+    "eager fallthrough\neager 3 4\nbefore\nbefore\nlater\nlate 5 6 8\ndone\n",
+  ],
+])(
+  "typed optional scalar await and synchronous first returns match Node: %s",
+  (name, ts, stdout) => {
+    const input = put("typed-optional-and-early-" + name + ".ts", ts);
+    const output = join(dir, "typed-optional-and-early-" + name + ".go");
+    const result = cli("build", input, "--emit=go", "-o", output);
+    expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+    const generated = readFileSync(output, "utf8");
+    expect(generated).not.toContain("asyncresult");
+    expect(runGo(output, input, "typed-optional-and-early-" + name)).toBe(stdout);
+  },
+);
+
+test.each([
+  [
+    "mixed-result",
+    "async function read(p: Promise<string> | number): Promise<void> { const v = await p; console.log(typeof v); } read(0);",
+  ],
+  [
+    "throwing-return",
+    'function boom(): number { throw new Error("x"); } async function main(f: boolean): Promise<number> { if (f) return boom(); return 0; } main(true);',
+  ],
+  [
+    "branch-await",
+    "async function hop(): Promise<void> {} async function run(f: boolean): Promise<void> { if (f) { await hop(); return; } } run(true);",
+  ],
+])("ineligible optional await or early return still leaves output intact: %s", (name, ts) => {
+  const input = put("unsupported-typed-optional-and-early-" + name + ".ts", ts);
+  const output = put("unsupported-typed-optional-and-early-" + name + ".go", "untouched\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002|SC1090/);
+  expect(readFileSync(output, "utf8")).toBe("untouched\n");
+});
