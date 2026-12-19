@@ -15,9 +15,12 @@ func ThrowValue(v Val) *Thrown      { return &Thrown{Value: v, Dynamic: true} }
 
 // Flow snapshots a function's return or throw across a try/finally region.
 // Its zero value means normal fallthrough. Finally overrides only when it
-// returns or throws itself; ordinary fallthrough preserves the earlier flow.
+// returns, throws or jumps itself; ordinary fallthrough preserves the
+// earlier flow. A Jump identifies a statically resolved enclosing loop or
+// switch target across the region boundary.
 type Flow[T any] struct {
 	Value    T
 	Thrown   *Thrown
+	Jump     uint32
 	Returned bool
 }

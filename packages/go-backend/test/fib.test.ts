@@ -597,3 +597,47 @@ for (const key of s.values()) {
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   expect(runGo(source, entry, "numeric-map-iter")).toBe("1\n3\n4\n2\n10\n30\n0\n3\n");
 });
+
+test("finally runs across loop jumps and may replace either break or continue", () => {
+  const entry = put(
+    "finally-loop.ts",
+    `
+let i = 0;
+let sum = 0;
+while (i < 6) {
+  i = i + 1;
+  try {
+    try {
+      if (i === 1) continue;
+      if (i === 2) break;
+      if (i === 4) continue;
+    } finally {
+      sum = sum + 10;
+    }
+  } finally {
+    sum = sum + 1;
+    if (i === 2) continue;
+    if (i === 4) break;
+  }
+  sum = sum + 100;
+}
+console.log(i);
+console.log(sum);
+let j = 0;
+while (j < 3) {
+  j = j + 1;
+  switch (j) {
+    case 1:
+      try { break; } finally { console.log(21); }
+    case 2:
+      try { continue; } finally { console.log(22); }
+  }
+  console.log(j);
+}
+`,
+  );
+  const source = join(dir, "finally-loop.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "finally-loop")).toBe("4\n144\n21\n1\n22\n3\n");
+});

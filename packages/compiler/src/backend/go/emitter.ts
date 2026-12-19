@@ -257,7 +257,15 @@ export function emitGoModule(mod: IrModule): string {
     const throws = mayThrow.has(fn.name);
     if (throws) needsCore = true;
     const regions: number[] = [];
-    const targets: ("loop" | "switch")[] = [];
+    type Target = {
+      kind: "loop" | "switch";
+      label: string;
+      breakTag: number;
+      continueTag: number;
+      exits: Set<"break" | "continue">;
+    };
+    const targets: Target[] = [];
+    let nextTarget = 0;
     const completionType = () => {
       needsCore = true;
       return `core.Flow[${result || "struct{}"}]`;
@@ -752,17 +760,40 @@ export function emitGoModule(mod: IrModule): string {
       }
     }
 
-    function jumpBody(
-      body: readonly IrStmt[],
+    function targetLines(
+      kind: Target["kind"],
       indent: string,
-      target: "loop" | "switch",
+      header: string,
+      children: () => string[],
     ): string[] {
+      const number = nextTarget++;
+      const target: Target = {
+        kind,
+        label: `sgTarget${number}`,
+        breakTag: number * 2 + 1,
+        continueTag: number * 2 + 2,
+        exits: new Set(),
+      };
       targets.push(target);
       try {
-        return stmts(body, indent);
+        const lines = children();
+        const label = target.exits.size > 0 ? `${target.label}: ` : "";
+        return [indent + label + header, ...lines, indent + "}"];
       } finally {
         targets.pop();
       }
+    }
+    function processJump(pending: string, add: (line: string) => void) {
+      const local = regions.at(-1) ?? 0;
+      for (const destination of targets.slice(local)) {
+        if (destination.exits.has("break"))
+          add(`if ${pending}.Jump == ${destination.breakTag} { break ${destination.label} }`);
+        if (destination.exits.has("continue"))
+          add(`if ${pending}.Jump == ${destination.continueTag} { continue ${destination.label} }`);
+      }
+      if (regions.length > 0)
+        add(`if ${pending}.Jump != 0 { return ${completionType()}{Jump: ${pending}.Jump} }`);
+      else add(`if ${pending}.Jump != 0 { panic("scriptgo: unresolved abrupt target") }`);
     }
     function eThrowName(e: IrExpr): string {
       switch (e.type.kind) {
@@ -800,18 +831,25 @@ export function emitGoModule(mod: IrModule): string {
             break;
           case "while":
             if (s.labels?.length) fail("labeled loops", s.loc);
-            add(`for ${expr(s.cond)} {`);
-            lines.push(...jumpBody(s.body, indent + "\t", "loop"));
-            add("}");
+            lines.push(
+              ...targetLines("loop", indent, `for ${expr(s.cond)} {`, () =>
+                stmts(s.body, indent + "\t"),
+              ),
+            );
             break;
           case "doWhile": {
             if (s.labels?.length) fail("labeled loops", s.loc);
             // The post clause runs even on continue; a continue must not
             // bypass the condition, and the first iteration always runs.
             const first = `sgFirst${sequence++}`;
-            add(`for ${first} := true; ${first} || ${expr(s.cond)}; ${first} = false {`);
-            lines.push(...jumpBody(s.body, indent + "\t", "loop"));
-            add("}");
+            lines.push(
+              ...targetLines(
+                "loop",
+                indent,
+                `for ${first} := true; ${first} || ${expr(s.cond)}; ${first} = false {`,
+                () => stmts(s.body, indent + "\t"),
+              ),
+            );
             break;
           }
           case "for": {
@@ -819,40 +857,52 @@ export function emitGoModule(mod: IrModule): string {
             const pre = s.init === null ? "" : (scalarAssign(s.init) ?? "");
             const cond = s.cond === null ? "" : expr(s.cond);
             const post = s.update === null ? "" : (scalarAssign(s.update) ?? "");
-            add(`for ${pre}; ${cond}; ${post} {`);
-            lines.push(...jumpBody(s.body, indent + "\t", "loop"));
-            add("}");
+            lines.push(
+              ...targetLines("loop", indent, `for ${pre}; ${cond}; ${post} {`, () =>
+                stmts(s.body, indent + "\t"),
+              ),
+            );
             break;
           }
-          case "switch":
+          case "switch": {
             if (s.labels?.length) fail("labeled switches", s.loc);
             if (s.disc.type.kind !== "f64" && s.disc.type.kind !== "bool")
               fail("non-scalar switch", s.loc);
-            add(`switch ${expr(s.disc)} {`);
-            for (const [i, c] of s.cases.entries()) {
-              add(c.test === null ? "default:" : `case ${expr(c.test)}:`);
-              lines.push(...jumpBody(c.body, indent + "\t", "switch"));
-              const last = c.body.at(-1)?.kind;
-              if (
-                i + 1 < s.cases.length &&
-                last !== "break" &&
-                last !== "continue" &&
-                last !== "return"
-              )
-                add("\tfallthrough");
-            }
-            add("}");
+            lines.push(
+              ...targetLines("switch", indent, `switch ${expr(s.disc)} {`, () => {
+                const entries: string[] = [];
+                for (const [i, c] of s.cases.entries()) {
+                  entries.push(indent + (c.test === null ? "default:" : `case ${expr(c.test)}:`));
+                  entries.push(...stmts(c.body, indent + "\t"));
+                  const last = c.body.at(-1)?.kind;
+                  if (
+                    i + 1 < s.cases.length &&
+                    last !== "break" &&
+                    last !== "continue" &&
+                    last !== "return"
+                  )
+                    entries.push(indent + "\tfallthrough");
+                }
+                return entries;
+              }),
+            );
             break;
+          }
           case "break":
-          case "continue":
-            if (
-              s.label !== undefined ||
-              targets.findLastIndex((t) => s.kind === "break" || t === "loop") <
-                (regions.at(-1) ?? 0)
-            )
-              fail(`${s.kind} crossing a label or an exception region`, s.loc);
-            add(s.kind);
+          case "continue": {
+            if (s.label !== undefined) fail(`labeled ${s.kind}`, s.loc);
+            const dest = targets.findLastIndex(
+              (target) => s.kind === "break" || target.kind === "loop",
+            );
+            if (dest < 0) fail(`${s.kind} with no target`, s.loc);
+            if (dest < (regions.at(-1) ?? 0)) {
+              const target = targets[dest]!;
+              target.exits.add(s.kind);
+              const tag = s.kind === "break" ? target.breakTag : target.continueTag;
+              add(`return ${completionType()}{Jump: ${tag}}`);
+            } else add(s.kind);
             break;
+          }
           case "return":
             if (s.awaited) fail("awaited return", s.loc);
             add(returning(s.value === null ? undefined : valueAt(s.value, add)));
@@ -880,10 +930,13 @@ export function emitGoModule(mod: IrModule): string {
             if (s.finallyBody !== null) {
               const done = `sgFinally${sequence++}`;
               add(`${done} := ${completion(s.finallyBody, indent)}`);
-              add(`if ${done}.Thrown != nil || ${done}.Returned { ${pending} = ${done} }`);
+              add(
+                `if ${done}.Thrown != nil || ${done}.Returned || ${done}.Jump != 0 { ${pending} = ${done} }`,
+              );
             }
             add(`if ${pending}.Thrown != nil { ${throwing(`${pending}.Thrown`)} }`);
             add(`if ${pending}.Returned { ${returning(result ? `${pending}.Value` : undefined)} }`);
+            processJump(pending, add);
             break;
           }
           case "runtimeFence":
