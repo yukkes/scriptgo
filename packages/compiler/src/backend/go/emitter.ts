@@ -218,7 +218,7 @@ export function emitGoModule(mod: IrModule): string {
         return `func(${type.params.map((p) => goType(p, loc)).join(", ")})${result ? ` ${result}` : ""}`;
       }
       case "array":
-        if (!["f64", "bool", "string"].includes(type.elem.kind))
+        if (!["f64", "bool", "string", "array"].includes(type.elem.kind))
           return fail(`non-scalar array of ${type.elem.kind}`, loc);
         needsCore = true;
         return `*core.Array[${goType(type.elem, loc)}]`;

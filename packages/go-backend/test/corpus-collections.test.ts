@@ -334,3 +334,80 @@ console.log(n);
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   expect(runGo(source, entry, "labels")).toBe("306\n308\n311\n1\n");
 });
+
+test("validated array cursors support repeated reads, fresh results, and unaliased nested rows", () => {
+  const entry = put(
+    "dense-nested.ts",
+    `
+const nums: number[] = [1, 2, 3];
+let sum = 0;
+for (const n of nums) sum += n;
+for (const n of nums) sum += n * 10;
+console.log(sum);
+const grid: number[][] = [[1, 2], [3, 4, 5], [6], []];
+for (const row of grid) {
+  let subtotal = 0;
+  for (const cell of row) {
+    if (cell === 4) break;
+    subtotal += cell;
+  }
+  console.log(subtotal, row.length);
+}
+function fresh(): number[] {
+  console.log("fresh");
+  return [9, 10];
+}
+for (const n of fresh()) console.log(n);
+`,
+  );
+  const source = join(dir, "dense-nested.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "dense-nested")).toBe("66\n3 2\n3 3\n6 1\n0 0\nfresh\n9\n10\n");
+  const ir = join(dir, "dense-nested.ir.json");
+  const emitIr = cli("build", entry, "--emit=ir", "-o", ir);
+  expect([emitIr.error, emitIr.status, emitIr.stderr]).toEqual([undefined, 0, ""]);
+  const mod = JSON.parse(readFileSync(ir, "utf8")) as IrModule;
+  const valid = proveDenseArrayReads(mod);
+  expect(valid.size).toBe(5);
+  let introducedHole = false;
+  function alterRow(s: IrStmt): boolean {
+    const row = s.kind === "for" ? s.body[0] : undefined;
+    if (
+      !introducedHole &&
+      s.kind === "for" &&
+      row?.kind === "varDecl" &&
+      row.init?.kind === "arrayGet" &&
+      row.init.type.kind === "array"
+    ) {
+      s.body.splice(1, 0, {
+        kind: "arraySetLength",
+        arr: { kind: "varRef", localId: row.localId, type: row.init.type, loc: row.loc },
+        length: { kind: "numLit", value: 10, type: { kind: "f64" }, loc: row.loc },
+        loc: row.loc,
+      });
+      introducedHole = true;
+    }
+    return everyStmtChild(s, () => true, alterRow);
+  }
+  for (const fn of mod.functions) fn.body.every(alterRow);
+  expect(introducedHole).toBe(true);
+  expect(proveDenseArrayReads(mod).size).toBe(4);
+  expect(() => emitGoModule(mod)).toThrow(/an array read without a state-1 or dense cursor proof/);
+});
+
+test("mutating a row during an earlier traversal never proves a later row dense", () => {
+  const entry = put(
+    "mutated-grid.ts",
+    `
+const grid: number[][] = [[1]];
+for (const row of grid) row.length = 2;
+for (const row of grid) for (const value of row) console.log(value);
+`,
+  );
+  const ir = join(dir, "mutated-grid.ir.json");
+  const result = cli("build", entry, "--emit=ir", "-o", ir);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const mod = JSON.parse(readFileSync(ir, "utf8")) as IrModule;
+  expect([...proveDenseArrayReads(mod)].map((read) => read.type.kind)).toEqual(["array", "array"]);
+});

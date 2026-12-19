@@ -8,7 +8,8 @@ Go toolchain or link an executable.
 
 The currently tested subset includes scalar arithmetic, scalar control flow,
 typed records and scalar tagged unions, canonical sparse scalar array indices,
-number/string Map and Set keys, live collection cursors, closures over scalar
+validated dense nested-array cursors over unaliased rows, number/string Map and
+Set keys, live collection cursors, closures over scalar
 cells, caught scalar exceptions, plain Errors with
 name, message and identity, UTF-16 text indexing/ranges/search, and plain
 classes with direct methods. Error stack, options and subclasses are outside this subset. The Go runtime does not depend on a JavaScript engine.
