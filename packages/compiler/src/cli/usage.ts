@@ -127,7 +127,7 @@ export const CLI_OPTION_DOCS: Readonly<Record<string, CliOptionDoc>> = {
       {
         term: "--emit <kind>",
         help: [
-          "primary output: ir, llvm, asm, obj, or exe",
+          "primary output: ir, go, llvm, asm, obj, or exe",
           "(default: exe). asm/obj use the matching platform helper",
         ],
       },

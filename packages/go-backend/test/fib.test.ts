@@ -1,0 +1,102 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, expect, test } from "vitest";
+
+const root = fileURLToPath(new URL("../../../", import.meta.url));
+const dir = mkdtempSync(join(tmpdir(), "scriptgo-fib-"));
+const runtime = join(root, "packages", "go-runtime");
+const cli = (...args: string[]) =>
+  spawnSync(process.execPath, ["--import", "tsx", "packages/cli/src/main.ts", ...args], {
+    cwd: root,
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+const fib = `function fib(n: number): number {
+  if (n < 2) return n;
+  return fib(n - 1) + fib(n - 2);
+}
+console.log(fib(10));
+`;
+function put(name: string, content: string): string {
+  const path = join(dir, name);
+  writeFileSync(path, content);
+  return path;
+}
+
+test("official CLI lowers real TypeScript to IR 17 and a reproducible Go program", () => {
+  const entry = put("fib.ts", fib);
+  const first = join(dir, "main.go");
+  const second = join(dir, "another.go");
+  const ir = join(dir, "fib.ir.json");
+  for (const [flag, out] of [
+    ["--emit=ir", ir],
+    ["--emit=go", first],
+    ["--backend=go", second],
+  ]) {
+    const result = cli("build", entry, flag!, "-o", out!);
+    expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  }
+  const module = JSON.parse(readFileSync(ir, "utf8"));
+  expect(module).toMatchObject({ irVersion: 17, entry: "%main" });
+  expect(module.functions).toEqual(
+    expect.arrayContaining([expect.objectContaining({ name: "fib", returnType: { kind: "f64" } })]),
+  );
+  expect(readFileSync(first)).toEqual(readFileSync(second));
+
+  put(
+    "go.mod",
+    `module scriptgo-fib-test\n\ngo 1.24\n\nrequire github.com/yukkes/scriptgo/packages/go-runtime v0.0.0\n\nreplace github.com/yukkes/scriptgo/packages/go-runtime => ${JSON.stringify(runtime)}\n`,
+  );
+  const binary = join(dir, process.platform === "win32" ? "fib.exe" : "fib");
+  const result = spawnSync("go", ["build", "-trimpath", "-ldflags=-s -w", "-o", binary, first], {
+    cwd: dir,
+    encoding: "utf8",
+    timeout: 90_000,
+    env: { ...process.env, CGO_ENABLED: "0", GOWORK: "off", GOTOOLCHAIN: "local", GOPROXY: "off" },
+  });
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const native = spawnSync(binary, [], { cwd: dir, encoding: "utf8", timeout: 15_000 });
+  const oracle = spawnSync(process.execPath, [entry], {
+    cwd: dir,
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  expect([native.error, native.status, native.stdout, native.stderr]).toEqual([
+    undefined,
+    0,
+    "55\n",
+    "",
+  ]);
+  expect([native.status, native.stdout, native.stderr]).toEqual([
+    oracle.status,
+    oracle.stdout,
+    oracle.stderr,
+  ]);
+});
+
+test.each([
+  ["type-error.ts", 'const n: number = "wrong"; console.log(n);', /TS2322|SC\d+/],
+  ["unsupported.ts", 'console.log("unsupported");', /SC3002/],
+])("refusal preserves an existing output: %s", (name, source, error) => {
+  const input = put(name, source);
+  const to = put(name + ".go", "keep this file exactly\n");
+  const result = cli("build", input, "--emit=go", "-o", to);
+  expect(result.error).toBeUndefined();
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(error);
+  expect(readFileSync(to, "utf8")).toBe("keep this file exactly\n");
+});
+
+test("explicit LLVM source lane remains usable", () => {
+  const input = put("old.ts", fib);
+  const out = join(dir, "old.ll");
+  const result = cli("build", input, "--emit=llvm", "-o", out);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(out, "utf8")).toContain("define");
+});

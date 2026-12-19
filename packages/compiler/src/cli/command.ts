@@ -537,8 +537,8 @@ async function main(args: string[], host: CliHost): Promise<number> {
   }
   const wasmFiles = wasmArgs.map((file) => resolve(file));
   const ffiProfilePath = values.ffi !== undefined ? resolve(values.ffi) : undefined;
-  if (values.backend !== undefined && values.backend !== "llvm") {
-    fail(`unknown backend "${values.backend}" (supported: llvm)\n\n${USAGE}`);
+  if (values.backend !== undefined && values.backend !== "llvm" && values.backend !== "go") {
+    fail(`unknown backend "${values.backend}" (supported: llvm, go)\n\n${USAGE}`);
   }
   const optimization = values.optimization;
   if (optimization !== undefined && !isNativeOptimization(optimization)) {

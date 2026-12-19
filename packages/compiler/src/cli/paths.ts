@@ -2,10 +2,11 @@ import { basename, dirname, join, resolve } from "node:path";
 import { configuredTargetPlatform as sourceTargetPlatform } from "../backend/target-platform.js";
 export { wasiEnvironment, wasiPreopens } from "./wasi-paths.js";
 
-export type CliOutputKind = "ir" | "llvm" | "asm" | "obj" | "exe";
+export type CliOutputKind = "ir" | "go" | "llvm" | "asm" | "obj" | "exe";
 
 const POSIX_SUFFIXES: Record<CliOutputKind, string> = {
   ir: ".ir.json",
+  go: ".go",
   llvm: ".ll",
   asm: ".s",
   obj: ".o",

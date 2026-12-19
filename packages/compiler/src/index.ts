@@ -1,3 +1,4 @@
+import { emitGoModule, UnsupportedGoIr } from "./backend/go/emitter.js";
 import { setShapeOverlayMemoDir, shapeOverlayEnabled } from "./frontend/shape-inference/index.js";
 import { jsInferenceEnabled } from "./frontend/js-inference.js";
 import {
@@ -1409,13 +1410,18 @@ async function prepareExecutableInput(
   const { mod, sourceTexts } = prepared;
   // The island steps (executable/islands.ts): the libnode record, the
   // deferral probe and the module tree.
-  const islands = finishNodeIslands(mod, entryPath, {
-    outputKind,
-    outPath: opts.outPath,
-    libnode: opts.libnode,
-    target: () => libnodeTarget(process.env),
-    ...(prepared.nodeIslandUse !== undefined ? { nodeIslandUse: prepared.nodeIslandUse } : {}),
-  });
+  const islands =
+    outputKind === "go"
+      ? { ok: true as const, moduleData: undefined }
+      : finishNodeIslands(mod, entryPath, {
+          outputKind,
+          outPath: opts.outPath,
+          libnode: opts.libnode,
+          target: () => libnodeTarget(process.env),
+          ...(prepared.nodeIslandUse !== undefined
+            ? { nodeIslandUse: prepared.nodeIslandUse }
+            : {}),
+        });
   if (!islands.ok) return { ok: false, diagnostics: [islands.diagnostic], sourceTexts };
   const nodeIslandModuleData = islands.moduleData;
   if (warningSink !== undefined && prepared.warnings.length > 0) {
@@ -1447,6 +1453,29 @@ async function prepareExecutableInput(
       ? { conversionTrace: true }
       : {};
 
+  if (outputKind === "go") {
+    let source: string;
+    try {
+      source = emitGoModule(mod);
+    } catch (error) {
+      if (!(error instanceof UnsupportedGoIr)) throw error;
+      return {
+        ok: false,
+        diagnostics: [{ ...nativeCodegenDiag("SC3002", error.message, entryPath), loc: error.loc }],
+        sourceTexts,
+      };
+    }
+    await mkdir(dirname(opts.outPath), { recursive: true });
+    const tempDir = await mkdtemp(privateSiblingPath(opts.outPath, "go"));
+    try {
+      const temp = join(tempDir, "artifact");
+      await writeFile(temp, source, { flag: "wx" });
+      await rename(temp, opts.outPath);
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+    return { ok: true, artifact: { kind: "go", path: opts.outPath } };
+  }
   if (outputKind === "ir") {
     await mkdir(dirname(opts.outPath), { recursive: true });
     await writeTextParts(opts.outPath, serializeModuleParts(mod, compilerOwnedFileRoots()));
@@ -2009,14 +2038,14 @@ async function compileTracked(
   const outputKind = opts.outputKind ?? "exe";
   if (
     (opts.backend !== undefined && opts.backend !== "llvm") ||
-    !["ir", "llvm", "asm", "obj", "exe"].includes(outputKind)
+    !["ir", "go", "llvm", "asm", "obj", "exe"].includes(outputKind)
   ) {
     return {
       ok: false,
       diagnostics: [
         nativeCodegenDiag(
           "SC3002",
-          "LLVM is the only backend; supported outputs are ir, llvm, asm, obj, and exe",
+          "supported outputs are ir, go, llvm, asm, obj, and exe",
           entryPath,
         ),
       ],

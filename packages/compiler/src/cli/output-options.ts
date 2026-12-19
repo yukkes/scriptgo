@@ -31,7 +31,7 @@ export type OutputOptionResolution =
     }
   | { ok: false; message: string };
 
-const SOURCE_KINDS = new Set<CliOutputKind>(["ir", "llvm"]);
+const SOURCE_KINDS = new Set<CliOutputKind>(["ir", "go", "llvm"]);
 const NATIVE_ARTIFACT_KINDS = new Set<CliOutputKind>(["asm", "obj"]);
 
 /** Pure compatibility/validation matrix for build/run output selection. */
@@ -39,14 +39,15 @@ export function resolveOutputOptions(
   command: "build" | "run",
   values: OutputOptionValues,
 ): OutputOptionResolution {
-  if (values.backend !== undefined && values.backend !== "llvm") {
-    return { ok: false, message: `unknown backend "${values.backend}" (supported: llvm)` };
+  if (values.backend !== undefined && values.backend !== "llvm" && values.backend !== "go") {
+    return { ok: false, message: `unknown backend "${values.backend}" (supported: llvm, go)` };
   }
-  const backend = values.backend as "llvm" | undefined;
+  const backend = values.backend;
   const rawEmit = values.emit;
   if (
     rawEmit !== undefined &&
     rawEmit !== "ir" &&
+    rawEmit !== "go" &&
     rawEmit !== "llvm" &&
     rawEmit !== "asm" &&
     rawEmit !== "obj" &&
@@ -54,10 +55,16 @@ export function resolveOutputOptions(
   ) {
     return {
       ok: false,
-      message: `unknown emit kind "${rawEmit}" (supported: ir, llvm, asm, obj, exe)`,
+      message: `unknown emit kind "${rawEmit}" (supported: ir, go, llvm, asm, obj, exe)`,
     };
   }
-  const emit = (rawEmit ?? "exe") as CliOutputKind;
+  if (backend === "go" && rawEmit !== undefined && rawEmit !== "go") {
+    return { ok: false, message: "--backend=go currently supports only --emit=go" };
+  }
+  if (backend === "llvm" && rawEmit === "go") {
+    return { ok: false, message: "--emit=go cannot be combined with --backend=llvm" };
+  }
+  const emit = (rawEmit ?? (backend === "go" ? "go" : "exe")) as CliOutputKind;
   if (command === "run" && emit !== "exe") {
     return { ok: false, message: `scriptc run requires --emit=exe` };
   }
@@ -122,7 +129,9 @@ export function resolveOutputOptions(
     ok: true,
     outputKind,
     cliOutputKind: emit,
-    ...(emit === "ir" && backend === undefined ? {} : { backend: "llvm" as const }),
+    ...(emit === "go" || (emit === "ir" && backend === undefined)
+      ? {}
+      : { backend: "llvm" as const }),
     emitIr: values.emitIr && emit === "exe",
     deprecateEmitIr: values.emitIr,
   };

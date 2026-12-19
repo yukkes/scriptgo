@@ -11,7 +11,7 @@ import type { TierMode } from "./frontend/tier-analysis.js";
 import type { NodeIslandOptions } from "./node-islands/policy.js";
 import type { Defines } from "./frontend/defines.js";
 
-export type CompileOutputKind = "ir" | "llvm" | "asm" | "obj" | "exe";
+export type CompileOutputKind = "ir" | "go" | "llvm" | "asm" | "obj" | "exe";
 
 export interface CompileBaseOptions {
   /** The Node island policy's command-line half (`--node-islands`,
@@ -174,6 +174,7 @@ export interface CompileRequestOptions extends CompileBaseOptions {
 
 export type CompileArtifact =
   | { kind: "ir"; path: string }
+  | { kind: "go"; path: string }
   | { kind: "llvm"; path: string }
   | { kind: "asm"; path: string }
   | { kind: "obj"; path: string; nativeLinkInfo?: NativeLinkInfo }
@@ -218,7 +219,7 @@ export interface CompileWarnings {
 export type CompileSourceResult =
   | ({
       ok: true;
-      artifact: Extract<CompileArtifact, { kind: "ir" | "llvm" | "asm" | "obj" }>;
+      artifact: Extract<CompileArtifact, { kind: "ir" | "go" | "llvm" | "asm" | "obj" }>;
     } & CompileWarnings)
   | CompileFailure;
 
