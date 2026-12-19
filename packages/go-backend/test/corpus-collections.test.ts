@@ -1195,3 +1195,34 @@ for (const n of scalars) console.log("typed", Math.f16round(n), Math.trunc(n), M
     "typed 0 0 0\ntyped -0 -0 -0\ntyped Infinity Infinity Infinity\ntyped -Infinity -Infinity NaN\ntyped NaN NaN NaN\ntyped 0 0 2.2227587494850775e-162\ntyped -0 -0 NaN\ntyped -0.89990234375 -0 NaN\ntyped 7.8984375 7 2.8106938645110393\ntyped 0 0 0.00017263349150062197\ntyped -0 -0 NaN\ntyped 5.960464477539063e-8 0 0.000244140625\ntyped -5.960464477539063e-8 -0 NaN\ntyped 0.00006103515625 0 0.007810592418479683\ntyped 1 1 1.0002441108299513\ntyped 1.0009765625 1 1.0002441108299516\ntyped 1.001953125 1 1.0007321538503697\ntyped 65504 65504 255.93749236874226\ntyped 65504 65519 255.96874807288486\ntyped Infinity 65520 255.9687480924185\ntyped -Infinity -65520 NaN\ntyped -9 -9 NaN\ntyped 9 9 3\ntyped Infinity 1e+300 1e+150\n",
   );
 });
+
+test("pure nested bitwise expressions preserve signed shifts, overflow and effectful fallback", () => {
+  const input = put(
+    "pure-bitwise-effects.ts",
+    `
+let n = 0;
+function lhs(): number { n = 7; return n; }
+function rhs(): number { n = 2; return n; }
+let x = 1;
+const possibilities = [0, -0, -1.2, 0xffff_ffff, 2 ** 63, -(2 ** 63), NaN, Infinity, 2 ** 64 + 4096];
+for (const y of possibilities) {
+  console.log((y ^ (y << 13)) >>> 0, (~(y | (y >>> 7))) >> x);
+  console.log((y << (y >> 3)) | (y & ((0xffffffff << 2) >> x)));
+  console.log(~((0xffffffff << 31) >> (x & 31)), ((0xffffffff << 31) >>> 31) >>> 0);
+  x += 1;
+}
+console.log((lhs() ^ (n << 4)) >>> rhs(), n);
+console.log((n ^ (lhs() << 4)) >>> rhs(), n);
+`,
+  );
+  const output = join(dir, "pure-bitwise-effects.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const generated = readFileSync(output, "utf8");
+  expect(generated).toContain("core.Uint32Bits");
+  expect(generated).toContain("core.Uint32Literal(4294967295)");
+  expect(generated).toContain("core.ShiftRightUnsigned");
+  const actual = runGo(output, input, "pure-bitwise-effects");
+  expect(actual.split("\n")).toHaveLength(30);
+  expect(actual.endsWith("29 2\n28 2\n")).toBe(true);
+});

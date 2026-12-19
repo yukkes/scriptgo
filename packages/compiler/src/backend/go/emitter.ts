@@ -496,12 +496,12 @@ export function emitGoModule(mod: IrModule): string {
     ["math.clz32", { helper: "LeadingZeros32", arity: 1, result: "f64" }],
     ["math.imul", { helper: "MultiplyInt32", arity: 2, result: "f64" }],
     ["num.isNaN", { helper: "NumberIsNaN", arity: 1, result: "bool" }],
-    ["math.trunc", { helper: "Truncate", arity: 1, result: "f64" }],
     ["math.max", { helper: "Maximum", arity: 2, result: "f64" }],
     ["math.min", { helper: "Minimum", arity: 2, result: "f64" }],
     ["num.sameValue", { helper: "NumberSameValue", arity: 2, result: "bool" }],
     ["number.isSafeInteger", { helper: "NumberIsSafeInteger", arity: 1, result: "bool" }],
   ]);
+  const bitOperations = new Set(["&", "|", "^", "<<", ">>", ">>>"]);
   const numberHelpers = new Map<string, string>([
     ["%", "Remainder"],
     ["**", "Exponentiate"],
@@ -648,6 +648,62 @@ export function emitGoModule(mod: IrModule): string {
       const declarations = values.map((value, i) => `${names[i]} := ${expr(value)}`).join("; ");
       const result = goType(type, loc);
       return `func()${result ? ` ${result}` : ""} { ${declarations}; ${result ? "return " : ""}${finish(names)} }()`;
+    }
+    // A Number-valued bitwise result becomes exactly the same uint32 if it
+    // feeds another bitwise operation. Keep it in that representation across
+    // a small pure tree; materialize the JS signedness only at the root.
+    function pureBitTree(root: IrExpr): string | undefined {
+      const unsigned = root.kind === "bin" && root.op === ">>>";
+      let budget = 64;
+      let operations = 0;
+      const reads = new Map<string, { value: string; uses: number }>();
+      function rawBits(e: IrExpr): { value: string; literal?: number } | undefined {
+        if (--budget < 0 || e.type.kind !== "f64") return;
+        if (e.kind === "numLit") {
+          const literal = e.value >>> 0;
+          return { value: core("Uint32Literal", String(literal)), literal };
+        }
+        if (e.kind === "varRef" && !boxed.has(e.localId)) {
+          const binding = slot(e.localId, e.loc);
+          let read = reads.get(binding);
+          if (read === undefined) {
+            read = { value: `sgBit${reads.size}`, uses: 0 };
+            reads.set(binding, read);
+          }
+          read.uses++;
+          return { value: `@${read.value}@` };
+        }
+        if (e.kind === "unary" && e.op === "~") {
+          operations++;
+          const operand = rawBits(e.operand);
+          return operand && { value: `(^${operand.value})` };
+        }
+        if (e.kind !== "bin" || !bitOperations.has(e.op)) return;
+        operations++;
+        const left = rawBits(e.left);
+        const right = rawBits(e.right);
+        if (left === undefined || right === undefined) return;
+        if (e.op === "<<" || e.op === ">>" || e.op === ">>>") {
+          const count =
+            right.literal === undefined ? `(${right.value} & 31)` : String(right.literal & 31);
+          if (count === "0") return left;
+          if (e.op === ">>") return { value: `uint32(int32(${left.value}) >> ${count})` };
+          return { value: `(${left.value} ${e.op === "<<" ? "<<" : ">>"} ${count})` };
+        }
+        return { value: `(${left.value} ${e.op} ${right.value})` };
+      }
+      const result = rawBits(root);
+      if (result === undefined || operations < 2) return;
+      let value = unsigned ? `float64(${result.value})` : `float64(int32(${result.value}))`;
+      const repeated: string[] = [];
+      for (const [binding, read] of reads) {
+        const bits = core("Uint32Bits", binding);
+        if (read.uses > 1) repeated.push(`${read.value} := ${bits}`);
+        value = value.split(`@${read.value}@`).join(read.uses > 1 ? read.value : bits);
+      }
+      return repeated.length
+        ? `func() float64 { ${repeated.join("; ")}; return ${value} }()`
+        : value;
     }
     function ordinaryIndex(e: IrExpr): boolean {
       return (
@@ -1689,6 +1745,10 @@ export function emitGoModule(mod: IrModule): string {
             return binary(([a, b]) => `(${a} ${op} ${b})`);
           if (e.left.type.kind !== "f64" || e.right.type.kind !== "f64")
             return fail("non-number binary operands", e.loc);
+          if (e.type.kind === "f64" && bitOperations.has(op)) {
+            const fused = pureBitTree(e);
+            if (fused !== undefined) return fused;
+          }
           const helper = numberHelpers.get(op);
           if (e.type.kind === "f64" && helper !== undefined)
             return binary((args) => core(helper, ...args));
@@ -1700,7 +1760,10 @@ export function emitGoModule(mod: IrModule): string {
         }
         case "unary":
           if (e.op === "-" && e.operand.type.kind === "f64") return `(-${expr(e.operand)})`;
-          if (e.op === "~" && e.operand.type.kind === "f64") return core("BitNot", expr(e.operand));
+          if (e.op === "~" && e.operand.type.kind === "f64") {
+            const fused = pureBitTree(e);
+            return fused ?? core("BitNot", expr(e.operand));
+          }
           if (e.op === "!" && e.operand.type.kind === "bool") return `(!${expr(e.operand)})`;
           return fail(`unary operator ${e.op} on ${e.operand.type.kind}`, e.loc);
         case "nullish": {

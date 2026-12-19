@@ -83,7 +83,9 @@ arbitrary finite powers need not be bit-identical to Node. Typed optional
 scalar nullish fallback evaluates its right side only for null or undefined;
 mixed-result unions remain outside that lane. Typed Math
 abs, floor, ceil, round, sign, fround, clz32 and imul implement ECMAScript
-numeric rounding, signed zeros, and wrapping. Unimplemented
+numeric rounding, signed zeros, and wrapping. Nested bitwise expressions over
+a small tree of numeric literals or plain reads keep intermediate 32-bit values
+without changing signed shifts or effectful operand order. Unimplemented
 transcendentals still produce diagnostics. Typed string
 padStart/padEnd accept statically bounded numeric literal widths and
 primitive text fills. They preserve UTF-16 truncation, optional space fill,

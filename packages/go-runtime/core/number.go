@@ -74,6 +74,13 @@ func uint32FromLargeNumber(n float64) uint32 {
 	return low
 }
 
+// Uint32Bits converts a Number to the raw 32-bit bitwise representation.
+func Uint32Bits(n float64) uint32 { return uint32FromNumber(n) }
+
+// Uint32Literal delays constant evaluation until optimization: Go rejects
+// compile-time overflowing constants that a runtime uint32 shift wraps.
+func Uint32Literal(n uint32) uint32 { return n }
+
 func BitAnd(a, b float64) float64 {
 	return float64(int32(uint32FromNumber(a) & uint32FromNumber(b)))
 }
