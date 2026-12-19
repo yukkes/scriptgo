@@ -638,3 +638,61 @@ test("an inferred Promise.all tuple is not replaced with a different result layo
   expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("typed Promise.race chooses the first reaction, not the first input or synchronous completion", () => {
+  const input = put(
+    "typed-race.ts",
+    `
+async function late(): Promise<number> {
+  const n = await Promise.resolve(1);
+  console.log("late", n);
+  return n;
+}
+console.log("start");
+Promise.race([late(), Promise.resolve(2)]).then((n) => console.log("winner", n));
+Promise.race([Promise.resolve(8), Promise.resolve(9)]).then((n) => console.log("ready", n));
+queueMicrotask(() => console.log("micro"));
+console.log("end");
+`,
+  );
+  const output = join(dir, "typed-race.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "typed-race")).toBe("start\nend\nlate 1\nmicro\nwinner 2\nready 8\n");
+});
+
+test("typed void Promise.race settles once even with a reused native input", () => {
+  const input = put(
+    "typed-race-void.ts",
+    `
+const reused = Promise.resolve();
+Promise.race([reused, reused]).then(() => console.log("race"));
+queueMicrotask(() => console.log("micro"));
+console.log("sync");
+`,
+  );
+  const output = join(dir, "typed-race-void.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "typed-race-void")).toBe("sync\nmicro\nrace\n");
+});
+
+test.each([
+  [
+    "race-rejecting.ts",
+    "Promise.race([Promise.reject(7), Promise.resolve(2)]).then((value) => console.log(value));",
+    /SC3002/,
+  ],
+  [
+    "race-dynamic-list.ts",
+    "const list = [Promise.resolve(1)]; Promise.race(list).then((value) => console.log(value));",
+    /SC2020/,
+  ],
+])("unproved Promise.race preserves output: %s", (name, code, diagnostic) => {
+  const input = put(name, code);
+  const output = put(name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(diagnostic);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

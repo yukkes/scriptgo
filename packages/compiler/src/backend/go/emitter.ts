@@ -675,6 +675,28 @@ export function emitGoModule(mod: IrModule): string {
       if (kind === "truthy") return `(${value}).Truthy()`;
       return fail(`dynamic test ${kind}`, loc);
     }
+    function emitRace(entries: readonly IrExpr[], type: IrType, loc: SrcLoc): string {
+      if (
+        type.kind !== "promise" ||
+        (type.inner.kind !== "void" && !isPromiseScalar(type.inner)) ||
+        entries.length === 0
+      )
+        return fail("Promise.race outside a nonempty native scalar or void literal", loc);
+      const payload = type.inner.kind;
+      if (
+        !entries.every(
+          (value) => value.type.kind === "promise" && value.type.inner.kind === payload,
+        )
+      )
+        return fail("mixed or rejecting Promise.race entries", loc);
+      return ordered(
+        entries,
+        type,
+        loc,
+        (values) => `eventloop.Race(&sgMicrotasks, ${values.join(", ")})`,
+      );
+    }
+
     function expr(e: IrExpr): string {
       goType(e.type, e.loc);
       const index = scalarIndexedRead(e);
@@ -871,6 +893,7 @@ export function emitGoModule(mod: IrModule): string {
           return e.args.length === 0 ? newValue([]) : ordered(e.args, e.type, e.loc, newValue);
         }
         case "intrinsic":
+          if (e.name === "promise.race") return emitRace(e.args, e.type, e.loc);
           if (e.name === "promise.all") {
             const entries = e.args[0];
             if (
@@ -1141,6 +1164,47 @@ export function emitGoModule(mod: IrModule): string {
         }
         case "seqExpr": {
           const type = goType(e.type, e.loc);
+          if (
+            !e.diverges &&
+            !e.generatorDelegate &&
+            e.type.kind === "promise" &&
+            e.result.kind === "intrinsic" &&
+            e.result.name === "promise.race" &&
+            e.result.type.kind === "promise" &&
+            e.result.type.inner.kind === e.type.inner.kind &&
+            e.stmts.length === e.result.args.length
+          ) {
+            const args = e.result.args;
+            const ids = new Set<string>();
+            const values: IrExpr[] = [];
+            for (const [i, item] of e.stmts.entries()) {
+              const ref = args[i];
+              if (
+                item.kind !== "varDecl" ||
+                item.init?.type.kind !== "promise" ||
+                item.init.type.inner.kind !== e.type.inner.kind ||
+                !item.localId.startsWith("%raceArg.") ||
+                ids.has(item.localId) ||
+                boxed.has(item.localId) ||
+                ref?.kind !== "varRef" ||
+                ref.localId !== item.localId
+              )
+                return fail(
+                  "a Promise.race argument sequence outside the pinned typed shape",
+                  e.loc,
+                );
+              ids.add(item.localId);
+              values.push(item.init);
+            }
+            // Keep the argument temporaries and evaluate them left to
+            // right before registering any reaction, including when an
+            // initializer's own expression is effectful.
+            const initializers = values.map(
+              (value, i) =>
+                `${slot((args[i] as Extract<IrExpr, { kind: "varRef" }>).localId, value.loc)} = ${expr(value)}`,
+            );
+            return `func() ${type} { ${initializers.join("; ")}; return ${emitRace(args, e.type, e.loc)} }()`;
+          }
           if (
             e.type.kind === "promise" &&
             e.type.inner.kind === "void" &&

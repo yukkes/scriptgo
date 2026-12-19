@@ -123,3 +123,14 @@ func AllCollect[T, R any](queue *Microtasks, collect func([]T) R, entries ...*Pr
 	}
 	return result
 }
+
+// Race installs a reaction per native input; the first observed
+// fulfillment settles the result. Subsequent jobs still run but cannot
+// overwrite it. The compiler refuses general rejecting or dynamic inputs.
+func Race[T any](queue *Microtasks, entries ...*Promise[T]) *Promise[T] {
+	result, fulfill := Pending[T](queue)
+	for _, entry := range entries {
+		entry.afterFulfillment(fulfill)
+	}
+	return result
+}
