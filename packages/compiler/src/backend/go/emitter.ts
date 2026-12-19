@@ -656,6 +656,15 @@ export function emitGoModule(mod: IrModule): string {
           if (
             e.name === "promise.resolve" &&
             e.type.kind === "promise" &&
+            e.type.inner.kind === "void" &&
+            e.args.length === 0
+          ) {
+            needsMicrotasks = true;
+            return "eventloop.Resolve(&sgMicrotasks, struct{}{})";
+          }
+          if (
+            e.name === "promise.resolve" &&
+            e.type.kind === "promise" &&
             e.args.length === 1 &&
             e.args[0] !== undefined &&
             e.args[0].type.kind === e.type.inner.kind &&
@@ -840,6 +849,35 @@ export function emitGoModule(mod: IrModule): string {
         }
         case "seqExpr": {
           const type = goType(e.type, e.loc);
+          if (
+            e.type.kind === "promise" &&
+            e.type.inner.kind === "void" &&
+            !e.generatorDelegate &&
+            !e.diverges &&
+            e.result.kind === "intrinsic" &&
+            e.result.name === "promise.resolve" &&
+            e.result.type.kind === "promise" &&
+            e.result.type.inner.kind === "void" &&
+            e.result.args.length === 0 &&
+            e.stmts.every(
+              (stmt) =>
+                (stmt.kind === "block" && stmt.body.length === 0 && !stmt.labels?.length) ||
+                (stmt.kind === "exprStmt" &&
+                  stmt.expr.kind === "call" &&
+                  stmt.expr.type.kind === "void"),
+            )
+          ) {
+            // Resolving a void argument still evaluates that argument
+            // synchronously. Keep its vetted direct calls before Resolve,
+            // while continuing to refuse a throwing nested expression.
+            const before = e.stmts.flatMap((stmt) =>
+              stmt.kind === "exprStmt" ? [expr(stmt.expr)] : [],
+            );
+            const resolved = expr(e.result);
+            return before.length === 0
+              ? resolved
+              : `func() ${type} { ${before.join("; ")}; return ${resolved} }()`;
+          }
           const [heldIndex] = e.stmts;
           if (
             e.type.kind === "bool" &&

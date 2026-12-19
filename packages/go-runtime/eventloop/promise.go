@@ -55,3 +55,14 @@ func ThenVoid[A any](parent *Promise[A], callback func(A)) *Promise[struct{}] {
 		return struct{}{}
 	})
 }
+
+func ThenIgnoring[A, B any](parent *Promise[A], callback func() B) *Promise[B] {
+	return Then(parent, func(A) B { return callback() })
+}
+
+func ThenIgnoringVoid[A any](parent *Promise[A], callback func()) *Promise[struct{}] {
+	return ThenIgnoring(parent, func() struct{} {
+		callback()
+		return struct{}{}
+	})
+}

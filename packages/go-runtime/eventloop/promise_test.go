@@ -44,3 +44,31 @@ func TestAwaitSubscribesOnBothSidesOfSettlement(t *testing.T) {
 		t.Fatalf("got %v, want original settlement twice", result)
 	}
 }
+
+func TestIgnoredAndUnitPromiseReactionsWaitForTheirTurn(t *testing.T) {
+	var queue Microtasks
+	var trace []string
+	unit := Resolve(&queue, struct{}{})
+	ThenIgnoringVoid(unit, func() { trace = append(trace, "unit") })
+	pending, settle := Pending[int](&queue)
+	child := ThenIgnoring(pending, func() int {
+		trace = append(trace, "pending")
+		return 7
+	})
+	ThenVoid(child, func(n int) {
+		if n != 7 {
+			t.Fatalf("ignored reaction's child = %d, want 7", n)
+		}
+		trace = append(trace, "child")
+	})
+	queue.Drain()
+	if !slices.Equal(trace, []string{"unit"}) {
+		t.Fatalf("before settlement = %q", trace)
+	}
+	settle(999)
+	queue.Enqueue(func() { trace = append(trace, "queued") })
+	queue.Drain()
+	if want := []string{"unit", "pending", "queued", "child"}; !slices.Equal(trace, want) {
+		t.Fatalf("after settlement = %q, want %q", trace, want)
+	}
+}

@@ -320,3 +320,43 @@ test.each([
   expect(result.stderr).toMatch(message);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("void Promise fulfillment and ignored values still use one microtask turn", () => {
+  const input = put(
+    "void-fulfillment.ts",
+    `
+console.log("sync");
+Promise.resolve().then(() => console.log("void"));
+Promise.resolve(undefined).then(() => 7).then((n) => console.log(n));
+Promise.resolve(1).then(() => console.log("ignored"));
+let order = 0;
+function step(): void { order++; console.log("argument", order); }
+Promise.resolve(step()).then(() => console.log("effect settled", order));
+queueMicrotask(() => console.log("micro"));
+console.log("end");
+`,
+  );
+  const output = join(dir, "void-fulfillment.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "void-fulfillment")).toBe(
+    "sync\nargument 1\nend\nvoid\nignored\neffect settled 1\nmicro\n7\n",
+  );
+});
+
+test("an unsupported throwing Promise argument is not discarded", () => {
+  const input = put(
+    "throwing-void-fulfillment.ts",
+    `
+function stop(): void { throw 1; }
+try {
+  Promise.resolve(stop()).then(() => console.log("never"));
+} catch { console.log("caught"); }
+`,
+  );
+  const output = put("throwing-void-fulfillment.go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
