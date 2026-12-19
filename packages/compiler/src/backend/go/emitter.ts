@@ -117,12 +117,30 @@ export function emitGoModule(mod: IrModule): string {
           if (e.op === "~" && e.operand.type.kind === "f64") return core("BitNot", expr(e.operand));
           if (e.op === "!" && e.operand.type.kind === "bool") return `(!${expr(e.operand)})`;
           return fail(`unary operator ${e.op} on ${e.operand.type.kind}`, e.loc);
+        case "logical":
+          if (e.type.kind === "bool") return `(${expr(e.left)} ${e.op} ${expr(e.right)})`;
+          return fail(`logical operator on ${e.type.kind}`, e.loc);
         case "toBool":
           if (e.operand.type.kind === "bool") return expr(e.operand);
           if (e.operand.type.kind === "f64") return core("NumberTruth", expr(e.operand));
           return fail(`truthiness on ${e.operand.type.kind}`, e.loc);
         default:
           return fail(`expression ${e.kind}`, e.loc);
+      }
+    }
+
+    let sequence = 0;
+    function scalarAssign(stmt: IrStmt): string | undefined {
+      switch (stmt.kind) {
+        case "varDecl":
+          return stmt.init === null
+            ? undefined
+            : `${local(stmt.localId, stmt.loc)} = ${expr(stmt.init)}`;
+        case "assign":
+          if (stmt.initializes) return fail("TDZ initialization", stmt.loc);
+          return `${local(stmt.localId, stmt.loc)} = ${expr(stmt.value)}`;
+        default:
+          return fail(`a loop clause using ${stmt.kind}`, stmt.loc);
       }
     }
 
@@ -139,6 +157,62 @@ export function emitGoModule(mod: IrModule): string {
               lines.push(...stmts(s.else_, indent + "\t"));
             }
             add("}");
+            break;
+          case "block":
+            if (s.labels?.length) fail("labeled blocks", s.loc);
+            add("{");
+            lines.push(...stmts(s.body, indent + "\t"));
+            add("}");
+            break;
+          case "while":
+            if (s.labels?.length) fail("labeled loops", s.loc);
+            add(`for ${expr(s.cond)} {`);
+            lines.push(...stmts(s.body, indent + "\t"));
+            add("}");
+            break;
+          case "doWhile": {
+            if (s.labels?.length) fail("labeled loops", s.loc);
+            // The post clause runs even on continue; a continue must not
+            // bypass the condition, and the first iteration always runs.
+            const first = `sgFirst${sequence++}`;
+            add(`for ${first} := true; ${first} || ${expr(s.cond)}; ${first} = false {`);
+            lines.push(...stmts(s.body, indent + "\t"));
+            add("}");
+            break;
+          }
+          case "for": {
+            if (s.labels?.length) fail("labeled loops", s.loc);
+            const pre = s.init === null ? "" : (scalarAssign(s.init) ?? "");
+            const cond = s.cond === null ? "" : expr(s.cond);
+            const post = s.update === null ? "" : (scalarAssign(s.update) ?? "");
+            add(`for ${pre}; ${cond}; ${post} {`);
+            lines.push(...stmts(s.body, indent + "\t"));
+            add("}");
+            break;
+          }
+          case "switch":
+            if (s.labels?.length) fail("labeled switches", s.loc);
+            if (s.disc.type.kind !== "f64" && s.disc.type.kind !== "bool")
+              fail("non-scalar switch", s.loc);
+            add(`switch ${expr(s.disc)} {`);
+            for (const [i, c] of s.cases.entries()) {
+              add(c.test === null ? "default:" : `case ${expr(c.test)}:`);
+              lines.push(...stmts(c.body, indent + "\t"));
+              const last = c.body.at(-1)?.kind;
+              if (
+                i + 1 < s.cases.length &&
+                last !== "break" &&
+                last !== "continue" &&
+                last !== "return"
+              )
+                add("\tfallthrough");
+            }
+            add("}");
+            break;
+          case "break":
+          case "continue":
+            if (s.label !== undefined) fail(`labeled ${s.kind}`, s.loc);
+            add(s.kind);
             break;
           case "return":
             if (s.awaited) fail("awaited return", s.loc);

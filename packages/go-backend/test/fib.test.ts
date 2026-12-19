@@ -83,6 +83,7 @@ test("official CLI lowers real TypeScript to IR 17 and a reproducible Go program
 test.each([
   ["type-error.ts", 'const n: number = "wrong"; console.log(n);', /TS2322|SC\d+/],
   ["unsupported.ts", 'console.log("unsupported");', /SC3002/],
+  ["labeled.ts", "outer: while (true) { break outer; }", /SC3002/],
 ])("refusal preserves an existing output: %s", (name, source, error) => {
   const input = put(name, source);
   const to = put(name + ".go", "keep this file exactly\n");
@@ -138,4 +139,52 @@ console.log(1e21);
   expect(actual).toContain("-0\n");
   expect(actual).toContain("NaN\n");
   expect(actual).toContain("Infinity\n");
+});
+
+test("scalar loops and switches preserve updates, continue and lazy case evaluation", () => {
+  const entry = put(
+    "flow.ts",
+    `
+function loops(n: number): number {
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    if (i === 1) continue;
+    total = total + i;
+  }
+  let j = 0;
+  do {
+    j = j + 1;
+    if (j < 3) continue;
+    total = total + j;
+  } while (j < 3);
+  while (total < 20) {
+    total = total + 2;
+    if (total === 18) break;
+  }
+  return total;
+}
+function printProbe(n: number): number {
+  console.log(n);
+  return n;
+}
+function cases(n: number): void {
+  switch (printProbe(n)) {
+    case printProbe(1): console.log(10); break;
+    default: console.log(20);
+    case printProbe(3): console.log(30);
+    case printProbe(4): console.log(40); break;
+  }
+}
+console.log(loops(5));
+cases(1);
+cases(3);
+cases(5);
+`,
+  );
+  const source = join(dir, "flow.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "flow")).toBe(
+    "18\n1\n1\n10\n3\n1\n3\n30\n40\n5\n1\n3\n4\n20\n30\n40\n",
+  );
 });
