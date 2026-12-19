@@ -560,3 +560,83 @@ test.each([
   expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test.each([
+  [
+    "optional",
+    `
+function maybe(flag: boolean): Promise<void> | undefined {
+  console.log("choose", flag);
+  if (flag) return Promise.resolve();
+  return undefined;
+}
+async function observe(flag: boolean): Promise<void> {
+  console.log("before", flag);
+  await maybe(flag);
+  console.log("after", flag);
+}
+observe(false).then(() => console.log("done false"));
+observe(true).then(() => console.log("done true"));
+queueMicrotask(() => console.log("queue"));
+console.log("end");
+`,
+    "before false\nchoose false\nbefore true\nchoose true\nend\nafter false\nafter true\nqueue\ndone false\ndone true\n",
+  ],
+  [
+    "pending",
+    `
+function maybe(flag: boolean, p: Promise<void>): Promise<void> | undefined {
+  if (flag) return p;
+  return undefined;
+}
+async function observe(name: string, p: Promise<void> | undefined): Promise<void> {
+  console.log("before", name, p === undefined);
+  await p;
+  console.log("after", name);
+}
+async function fresh(): Promise<void> {
+  let p: Promise<void> | undefined;
+  await p;
+  console.log("local undefined");
+}
+const produced = Promise.resolve().then(() => console.log("produced"));
+observe("pending", maybe(true, produced)).then(() => console.log("done pending"));
+observe("absent", maybe(false, produced)).then(() => console.log("done absent"));
+fresh().then(() => console.log("done fresh"));
+queueMicrotask(() => console.log("queued"));
+console.log("end");
+`,
+    "before pending false\nbefore absent true\nend\nproduced\nafter absent\nlocal undefined\nqueued\nafter pending\ndone absent\ndone fresh\ndone pending\n",
+  ],
+])("a standalone optional void promise await matches Node: %s", (name, fixture, stdout) => {
+  const input = put("optional-void-" + name + ".ts", fixture);
+  const output = join(dir, "optional-void-" + name + ".go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toMatch(
+    /type sgUnion\d+ = \*eventloop\.Promise\[struct\{\}\]/,
+  );
+  expect(runGo(output, input, "optional-void-" + name)).toBe(stdout);
+});
+
+test.each([
+  [
+    "numeric",
+    "function choose(f: boolean): Promise<number> | undefined { if (f) return Promise.resolve(1); return undefined; } async function run(): Promise<void> { await choose(true); } run();",
+  ],
+  [
+    "null",
+    "function choose(f: boolean): Promise<void> | null { if (f) return Promise.resolve(); return null; } async function run(): Promise<void> { await choose(true); } run();",
+  ],
+  [
+    "general-identity",
+    "function same(a: Promise<void> | undefined, b: Promise<void> | undefined): boolean { return a === b; } console.log(same(Promise.resolve(), undefined));",
+  ],
+])("an optional promise outside the standalone void lane safely refuses: %s", (name, ts) => {
+  const input = put("unsupported-optional-void-" + name + ".ts", ts);
+  const output = put("unsupported-optional-void-" + name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002|SC1090/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

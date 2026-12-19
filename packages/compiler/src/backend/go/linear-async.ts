@@ -5,7 +5,7 @@ import { isPromiseScalar } from "./promise-then.js";
 export type LinearAwait = {
   binding?: string;
   settles?: true;
-  expression: Extract<IrExpr, { kind: "awaitExpr" }>;
+  expression: Extract<IrExpr, { kind: "awaitExpr" | "awaitUnionExpr" }>;
 };
 export type LinearSegment = {
   prefix: IrStmt[];
@@ -37,7 +37,9 @@ export function linearAsyncSegments(fn: IrFunction): LinearSegment[] | undefined
   // An ignored `await` of a non-Promise scalar is lowered by the
   // pinned frontend as evaluate/async.hop/read. Prove the hidden local
   // has no other observer before folding that sequence into one job.
-  function discardedScalarHop(e: IrExpr | null | undefined): LinearAwait["expression"] | undefined {
+  function discardedScalarHop(
+    e: IrExpr | null | undefined,
+  ): Extract<IrExpr, { kind: "awaitExpr" }> | undefined {
     if (
       e?.kind !== "seqExpr" ||
       e.diverges ||
@@ -100,6 +102,17 @@ export function linearAsyncSegments(fn: IrFunction): LinearSegment[] | undefined
   for (const [position, stmt] of fn.body.entries()) {
     const candidate =
       stmt.kind === "varDecl" ? stmt.init : stmt.kind === "exprStmt" ? stmt.expr : null;
+    if (stmt.kind === "exprStmt" && candidate?.kind === "awaitUnionExpr") {
+      if (
+        candidate.type.kind !== "void" ||
+        candidate.value.type.kind !== "union" ||
+        !synchronous(candidate.value)
+      )
+        return;
+      out.push({ prefix, suspend: { expression: candidate } });
+      prefix = [];
+      continue;
+    }
     const awaited =
       candidate?.kind === "awaitExpr"
         ? candidate

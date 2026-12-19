@@ -45,6 +45,11 @@ with the result of a typed native scalar or void promise. An async
 function with no suspension returns an already-fulfilled native Promise
 after its nonthrowing synchronous body. Suspension in branches, implicit
 promise adoption, and potentially rejecting operands are outside this lane.
+A standalone await also accepts the exact Promise<void> | undefined
+union, where an absent value takes one ordinary microtask hop rather
+than materializing a promise. A present native promise parks normally
+until fulfillment. Other optional-promise operations, general equality,
+and other union arms are not part of this lane.
 Primitive dynamic console inspection is available when caught exceptions
 cannot cross into the Go dynamic representation; arbitrary object and
 Error inspection are not included. For a direct primitive

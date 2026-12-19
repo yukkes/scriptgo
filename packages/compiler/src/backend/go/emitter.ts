@@ -448,18 +448,26 @@ export function emitGoModule(mod: IrModule): string {
   );
   const usedUnions = new Set<string>();
   const unionEquality = new Map<string, string>();
+  // The single void-Promise/undefined union is represented as its
+  // native promise pointer, with nil denoting the undefined arm.
+  function optionalVoidPromiseTag(arms: readonly IrType[]): number | undefined {
+    if (arms.length !== 2) return;
+    const tag = arms.findIndex((arm) => arm.kind === "promise" && arm.inner.kind === "void");
+    return tag >= 0 && arms[1 - tag]?.kind === "undefinedT" ? tag : undefined;
+  }
   function union(id: string, loc: SrcLoc) {
     const u = unions.get(id) ?? fail(`undeclared union ${id}`, loc);
     if (
       u.def.discriminant ||
-      u.def.arms.some(
-        (a) =>
-          a.kind !== "f64" &&
-          a.kind !== "bool" &&
-          a.kind !== "string" &&
-          a.kind !== "nullT" &&
-          a.kind !== "undefinedT",
-      )
+      (optionalVoidPromiseTag(u.def.arms) === undefined &&
+        u.def.arms.some(
+          (a) =>
+            a.kind !== "f64" &&
+            a.kind !== "bool" &&
+            a.kind !== "string" &&
+            a.kind !== "nullT" &&
+            a.kind !== "undefinedT",
+        ))
     )
       fail(`non-scalar union ${id}`, loc);
     usedUnions.add(id);
@@ -1838,6 +1846,14 @@ export function emitGoModule(mod: IrModule): string {
         case "unionWrap": {
           const u = union(e.unionId, e.loc);
           const arm = u.def.arms[e.tag] ?? fail("unknown union tag", e.loc);
+          const promiseTag = optionalVoidPromiseTag(u.def.arms);
+          if (promiseTag !== undefined) {
+            if (!typeEquals(e.value.type, arm))
+              return fail("wrong optional void-promise payload", e.loc);
+            if (e.tag === promiseTag) return `${u.name}(${expr(e.value)})`;
+            if (e.value.kind === "unitLit" && e.value.unit === "undefined") return `${u.name}(nil)`;
+            return fail("nonliteral optional void-promise absence", e.loc);
+          }
           const slot = unionField(arm);
           if (e.value.type.kind !== arm.kind) return fail("wrong union payload type", e.loc);
           if (slot === undefined && e.value.kind !== "unitLit")
@@ -1848,6 +1864,8 @@ export function emitGoModule(mod: IrModule): string {
         case "unionNarrow": {
           const u = union(e.unionId, e.loc);
           const arm = u.def.arms[e.tag] ?? fail("unknown union tag", e.loc);
+          if (optionalVoidPromiseTag(u.def.arms) !== undefined)
+            return fail("standalone optional void-promise narrowing", e.loc);
           const slot = unionField(arm) ?? fail("standalone undefined or null", e.loc);
           return `func() ${goType(e.type, e.loc)} { sgUnion := ${expr(e.value)}; if sgUnion.Tag != ${e.tag} { panic("scriptgo: invalid union narrowing") }; return sgUnion.${slot} }()`;
         }
@@ -1861,6 +1879,8 @@ export function emitGoModule(mod: IrModule): string {
             e.right.type.unionId !== e.unionId
           )
             return fail("mismatched tagged union equality operands", e.loc);
+          if (optionalVoidPromiseTag(u.def.arms) !== undefined)
+            return fail("general optional void-promise identity", e.loc);
           const helper = u.name + (e.sameValue ? "SameValue" : "Equals");
           if (!unionEquality.has(helper)) {
             // Share each shape/mode's compare rather than growing emitted
@@ -1890,6 +1910,11 @@ export function emitGoModule(mod: IrModule): string {
         case "unionIsTag": {
           const u = union(e.unionId, e.loc);
           if (!u.def.arms[e.tag]) return fail("unknown union tag", e.loc);
+          const promiseTag = optionalVoidPromiseTag(u.def.arms);
+          if (promiseTag !== undefined) {
+            const nonNil = (e.tag === promiseTag) !== Boolean(e.negated);
+            return `(${expr(e.value)} ${nonNil ? "!=" : "=="} nil)`;
+          }
           return `((${expr(e.value)}).Tag ${e.negated ? "!=" : "=="} ${e.tag})`;
         }
         case "dynFrom":
@@ -2010,6 +2035,11 @@ export function emitGoModule(mod: IrModule): string {
             return fail("optional chaining outside a scalar optional union", e.loc);
           const source = union(e.receiver.type.unionId, e.loc);
           const result = union(e.type.unionId, e.loc);
+          if (
+            optionalVoidPromiseTag(source.def.arms) !== undefined ||
+            optionalVoidPromiseTag(result.def.arms) !== undefined
+          )
+            return fail("optional chaining over a void promise", e.loc);
           const absent: number[] = [];
           const present: { tag: number; field: string; kind: IrType["kind"] }[] = [];
           for (const [tag, arm] of source.def.arms.entries()) {
@@ -2040,6 +2070,8 @@ export function emitGoModule(mod: IrModule): string {
           if (e.left.type.kind !== "union" || e.right.type.kind !== e.type.kind)
             return fail("nullish fallback outside a scalar optional union", e.loc);
           const u = union(e.left.type.unionId, e.loc);
+          if (optionalVoidPromiseTag(u.def.arms) !== undefined)
+            return fail("nullish coalescing over a void promise", e.loc);
           const present = u.def.arms.flatMap((arm, tag) =>
             arm.kind === e.type.kind && unionField(arm) !== undefined ? [{ tag, arm }] : [],
           );
@@ -2580,6 +2612,26 @@ export function emitGoModule(mod: IrModule): string {
           const awaited = pause.expression.value;
           checkedExpr(awaited);
           const target = expr(awaited);
+          if (pause.expression.kind === "awaitUnionExpr") {
+            if (awaited.type.kind !== "union" || pause.binding !== undefined || pause.settles)
+              return fail(
+                "an optional await outside the void statement lane",
+                pause.expression.loc,
+              );
+            const optional = union(awaited.type.unionId, awaited.loc);
+            if (optionalVoidPromiseTag(optional.def.arms) !== pause.expression.promiseTag)
+              return fail("await outside the optional void-promise lane", pause.expression.loc);
+            lines.push(
+              indent + `sgOptional := ${target}`,
+              indent + "sgResume := func(_ struct{}) {",
+              ...emitSegments(position + 1, indent + "\t"),
+              indent + "}",
+              indent + "if sgOptional == nil {",
+              indent + "\tsgMicrotasks.Enqueue(func() { sgResume(struct{}{}) })",
+              indent + "} else { eventloop.Await(sgOptional, sgResume) }",
+            );
+            return lines;
+          }
           const binding = pause.binding;
           if (binding === undefined && awaited.type.kind !== "promise") {
             lines.push(
@@ -2644,6 +2696,10 @@ export function emitGoModule(mod: IrModule): string {
   });
   const unionDeclarations = [...usedUnions].map((id) => {
     const { name, def } = union(id, entryLoc);
+    if (optionalVoidPromiseTag(def.arms) !== undefined) {
+      needsMicrotasks = true;
+      return `type ${name} = *eventloop.Promise[struct{}]`;
+    }
     // Use value storage; the TS union wrapper's allocation is not observable.
     const fields = [
       ...(def.arms.some((a) => a.kind === "string")
