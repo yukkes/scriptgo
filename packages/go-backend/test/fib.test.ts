@@ -180,6 +180,31 @@ console.log(mark(2) ** mark(3));
   );
 });
 
+test("numeric builtins preserve NaN priority, signed zeros and safe integers", () => {
+  const entry = put(
+    "numeric-builtins.ts",
+    `
+function probe(a: number, b: number): void {
+  console.log(Math.max(a, b), Math.min(a, b), Object.is(a, b), Number.isSafeInteger(a));
+}
+probe(1 / 0, 0 / 0);
+probe(-1 / 0, 0 / 0);
+probe(0 / 0, 0 / 0);
+probe(-0, 0);
+probe(-0, -0);
+probe(9007199254740991, 1);
+probe(9007199254740992, 1);
+probe(1.5, 1);
+`,
+  );
+  const source = join(dir, "numeric-builtins.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "numeric-builtins")).toBe(
+    "NaN NaN false false\nNaN NaN false false\nNaN NaN true false\n0 -0 false true\n-0 -0 true true\n9007199254740991 1 false true\n9007199254740992 1 false false\n1.5 1 false false\n",
+  );
+});
+
 test("plain console arguments use Node spacing, primitive inspection and left-to-right evaluation", () => {
   const entry = put(
     "console-fields.ts",
@@ -619,6 +644,14 @@ test("unchanged upstream integer-bitwise arithmetic agrees with Node through bot
   const result = cli("build", entry, "--emit=go", "-o", source);
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   expect(runGo(source, entry, "2973").split("\n")).toHaveLength(192);
+});
+
+test("unchanged upstream closed arithmetic loops preserve rounding and signed zero", () => {
+  const entry = join(root, "tests", "corpus", "5321-integer-closed-arithmetic-loops.ts");
+  const source = join(dir, "5321.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "5321").split("\n")).toHaveLength(23);
 });
 
 test("dense cursor proof refuses the unchanged loop shape when the array becomes mutable", () => {

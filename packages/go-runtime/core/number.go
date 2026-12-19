@@ -20,6 +20,32 @@ func Exponentiate(base, exponent float64) float64 {
 	return math.Pow(base, exponent)
 }
 
+func Maximum(a, b float64) float64 {
+	// Go gives an infinite extremum priority over NaN; JavaScript does not.
+	if math.IsNaN(a) || math.IsNaN(b) {
+		return math.NaN()
+	}
+	return math.Max(a, b)
+}
+
+func Minimum(a, b float64) float64 {
+	if math.IsNaN(a) || math.IsNaN(b) {
+		return math.NaN()
+	}
+	return math.Min(a, b)
+}
+
+func NumberSameValue(a, b float64) bool {
+	if a == 0 && b == 0 {
+		return math.Signbit(a) == math.Signbit(b)
+	}
+	return a == b || (math.IsNaN(a) && math.IsNaN(b))
+}
+
+func NumberIsSafeInteger(n float64) bool {
+	return math.Abs(n) <= 9007199254740991 && math.Trunc(n) == n
+}
+
 // uint32FromNumber implements ECMAScript ToUint32. Reduce the truncated
 // magnitude before converting: Go's out-of-range float-to-int conversion
 // is implementation-specific. Reapply the sign in the modulo-2^32 ring.

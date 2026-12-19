@@ -217,6 +217,12 @@ export function emitGoModule(mod: IrModule): string {
   let needsCore = false;
   let needsMicrotasks = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
+  const numericLibraries = new Map([
+    ["math.max", { helper: "Maximum", arity: 2, result: "f64" }],
+    ["math.min", { helper: "Minimum", arity: 2, result: "f64" }],
+    ["num.sameValue", { helper: "NumberSameValue", arity: 2, result: "bool" }],
+    ["number.isSafeInteger", { helper: "NumberIsSafeInteger", arity: 1, result: "bool" }],
+  ]);
   const numberHelpers = new Map<string, string>([
     ["%", "Remainder"],
     ["**", "Exponentiate"],
@@ -468,7 +474,17 @@ export function emitGoModule(mod: IrModule): string {
             `func() *${c.name} { sgObject := &${c.name}{}; ${name}(${["sgObject", ...args].join(", ")}); return sgObject }()`;
           return e.args.length === 0 ? newValue([]) : ordered(e.args, e.type, e.loc, newValue);
         }
-        case "libCall":
+        case "libCall": {
+          const math = numericLibraries.get(e.fn);
+          if (math !== undefined) {
+            if (
+              e.args.length !== math.arity ||
+              e.type.kind !== math.result ||
+              e.args.some((a) => a.type.kind !== "f64")
+            )
+              return fail(`numeric signature for ${e.fn}`, e.loc);
+            return ordered(e.args, e.type, e.loc, (args) => core(math.helper, ...args));
+          }
           if (e.fn === "timers.queueMicrotask") {
             const callback = e.args[0];
             if (
@@ -489,6 +505,7 @@ export function emitGoModule(mod: IrModule): string {
             return fail("Error construction with a non-string message or options", e.loc);
           }
           return fail(`expression library call ${e.fn}`, e.loc);
+        }
         case "fieldGet": {
           if (e.className === "%Error") {
             const name = new Map([
