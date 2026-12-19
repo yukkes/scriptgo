@@ -13,8 +13,8 @@ validated dense nested-array cursors over unaliased rows and plain record slots,
 number/string Map and
 Set keys, live collection cursors, closures over scalar
 cells, caught scalar exceptions, plain Errors with
-name, message and identity, UTF-16 text indexing/ranges/search and ECMAScript
-whitespace trimming, and plain
+name, message and identity, UTF-16 text indexing, ranges, forward and
+reverse search, whitespace trimming, surrogate checks and repair, and plain
 classes with direct methods. Error stack, options and subclasses are outside this subset. The Go runtime does not depend on a JavaScript engine.
 The unsupported surface includes the upstream dynamic tier, general
 `any`/`unknown` object semantics, class inheritance and prototype mutation, regular expressions,
@@ -51,7 +51,9 @@ operations remain unsupported. The backend rejects unsupported IR
 rather than falling back to another runtime. This is not a replacement for
 the upstream compiler or a general TypeScript compatibility claim. Numeric
 exponentiation uses ECMAScript special values and Go’s finite approximation;
-arbitrary finite powers need not be bit-identical to Node. Typed Math
+arbitrary finite powers need not be bit-identical to Node. Typed optional
+scalar nullish fallback evaluates its right side only for null or undefined;
+mixed-result unions remain outside that lane. Typed Math
 abs, floor, ceil, round, sign, fround, clz32 and imul implement ECMAScript
 numeric rounding, signed zeros, and wrapping. Unimplemented
 transcendentals still produce diagnostics. Typed string
@@ -85,8 +87,8 @@ A small regression lane includes the unmodified upstream `101-arithmetic.ts`,
 `2937-bitwise-hot-loop.ts`,
 `2973-integer-bitwise-arithmetic.ts`, `5321-integer-closed-arithmetic-loops.ts`,
 `402-string-functions.ts`, `403-void-and-params.ts`, `404-rc-stress.ts`,
-`511-array-indexof-includes.ts`, `1521-string-trim-pad-static.ts`, and
-`2997-math-integer-float.ts`
+`511-array-indexof-includes.ts`, `1521-string-trim-pad-static.ts`,
+`2997-math-integer-float.ts`, and `3020-string-last-index-position.ts`
 programs. They compare Go output
 with Node locally and in the develop workflow. This selection is not the
 full upstream dual-run corpus.

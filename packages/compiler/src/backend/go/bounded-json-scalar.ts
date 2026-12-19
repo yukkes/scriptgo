@@ -39,7 +39,12 @@ function textBound(root: IrExpr): number | undefined {
             return e.method === "slice" ? Math.max(b - a, 0) : Math.abs(b - a);
           return bound(e.receiver);
         }
-        if (e.method === "trim" || e.method === "trimStart" || e.method === "trimEnd")
+        if (
+          e.method === "trim" ||
+          e.method === "trimStart" ||
+          e.method === "trimEnd" ||
+          e.method === "toWellFormed"
+        )
           return bound(e.receiver);
         return;
       default:

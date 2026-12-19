@@ -754,6 +754,13 @@ export function emitGoModule(mod: IrModule): string {
           return fail(`string conversion of ${e.operand.type.kind}`, e.loc);
         case "strIntrinsic": {
           if (
+            e.args.length === 0 &&
+            e.receiver.type.kind === "string" &&
+            ((e.method === "isWellFormed" && e.type.kind === "bool") ||
+              (e.method === "toWellFormed" && e.type.kind === "string"))
+          )
+            return `(${expr(e.receiver)}).${e.method === "isWellFormed" ? "IsWellFormed" : "ToWellFormed"}()`;
+          if (
             (e.method === "trim" || e.method === "trimStart" || e.method === "trimEnd") &&
             e.args.length === 0 &&
             e.receiver.type.kind === "string" &&
@@ -882,6 +889,24 @@ export function emitGoModule(mod: IrModule): string {
           }
           return fail(`expression intrinsic ${e.name}`, e.loc);
         case "libCall": {
+          if (e.fn === "string.lastIndexOf" || e.fn === "string.lastIndexOfFrom") {
+            const explicit = e.fn === "string.lastIndexOfFrom";
+            if (
+              e.args.length !== (explicit ? 3 : 2) ||
+              e.type.kind !== "f64" ||
+              e.args[0]?.type.kind !== "string" ||
+              e.args[1]?.type.kind !== "string" ||
+              (explicit && e.args[2]?.type.kind !== "f64")
+            )
+              return fail("a typed string lastIndexOf signature", e.loc);
+            return ordered(
+              e.args,
+              e.type,
+              e.loc,
+              ([value, needle, position]) =>
+                `${value}.LastIndexOf(${needle}, ${position ?? core("Infinity")})`,
+            );
+          }
           if (e.fn === "insp.dynS") {
             const value = primitiveInspectorValue(e);
             if (value === undefined)
@@ -1476,6 +1501,24 @@ export function emitGoModule(mod: IrModule): string {
           if (e.op === "~" && e.operand.type.kind === "f64") return core("BitNot", expr(e.operand));
           if (e.op === "!" && e.operand.type.kind === "bool") return `(!${expr(e.operand)})`;
           return fail(`unary operator ${e.op} on ${e.operand.type.kind}`, e.loc);
+        case "nullish": {
+          if (e.left.type.kind !== "union" || e.right.type.kind !== e.type.kind)
+            return fail("nullish fallback outside a scalar optional union", e.loc);
+          const u = union(e.left.type.unionId, e.loc);
+          const present = u.def.arms.flatMap((arm, tag) =>
+            arm.kind === e.type.kind && unionField(arm) !== undefined ? [{ tag, arm }] : [],
+          );
+          const absent = u.def.arms.flatMap((arm, tag) =>
+            arm.kind === "undefinedT" || arm.kind === "nullT" ? [tag] : [],
+          );
+          if (
+            present.length !== 1 ||
+            absent.length === 0 ||
+            absent.length + 1 !== u.def.arms.length
+          )
+            return fail("nullish fallback outside a scalar optional union", e.loc);
+          return `func() ${goType(e.type, e.loc)} { sgOptional := ${expr(e.left)}; switch sgOptional.Tag { case ${present[0]!.tag}: return sgOptional.${unionField(present[0]!.arm)}; case ${absent.join(",")}: return ${expr(e.right)} }; panic("scriptgo: invalid optional union tag") }()`;
+        }
         case "logical": {
           if (e.left.type.kind !== e.type.kind || e.right.type.kind !== e.type.kind)
             return fail("mixed-representation logical operands", e.loc);

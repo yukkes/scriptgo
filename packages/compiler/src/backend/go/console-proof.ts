@@ -76,8 +76,9 @@ export function makeConsoleProof(mod: IrModule) {
         if (e.method === "padStart" || e.method === "padEnd")
           return e.args.length === 2 && child(e.receiver) && child(e.args[1]!);
         return (
-          ["charAt", "slice", "substring", "trim", "trimStart", "trimEnd"].includes(e.method) &&
-          child(e.receiver)
+          ["charAt", "slice", "substring", "trim", "trimStart", "trimEnd", "toWellFormed"].includes(
+            e.method,
+          ) && child(e.receiver)
         );
       case "varRef": {
         if (e.localId === self) return true;

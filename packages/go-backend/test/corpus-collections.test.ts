@@ -891,3 +891,74 @@ test("a missing transcendental is not silently replaced by different rounding", 
   expect(result.stderr).toMatch(/SC3002.*math\.log/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("unchanged upstream 3020 keeps lastIndexOf positions and optional undefined", () => {
+  const input = join(root, "tests", "corpus", "3020-string-last-index-position.ts");
+  const output = join(dir, "3020-string-last-index-position.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const stdout = runGo(output, input, "3020-string-last-index-position");
+  expect(stdout.split("\n")).toHaveLength(25);
+  expect(stdout.endsWith("4 4\n2 4\n")).toBe(true);
+});
+
+test("UTF-16 repair preserves valid pairs and reverse search rejects odd byte offsets", () => {
+  const input = put(
+    "utf16-wellformed.ts",
+    `
+function sample(s: string): void {
+  console.log(s.isWellFormed(), s.toWellFormed().isWellFormed(), s.length, s.toWellFormed().length);
+}
+sample("");
+sample("abc");
+sample("漢😀");
+sample("\\uD800");
+sample("\\uDC00");
+sample("x\\uD800\\uD83D\\uDE00\\uDC00y");
+const s = "\\uD800\\uD83D\\uDE00\\uDC00";
+console.log(s.toWellFormed().charCodeAt(0), s.toWellFormed().charCodeAt(1), s.toWellFormed().charCodeAt(2), s.toWellFormed().charCodeAt(3));
+console.log("a\\u0100\\u6100".lastIndexOf("a"), "\\u0100\\u6100".lastIndexOf("a"), "a\\u0100\\u6100".lastIndexOf("", 0/0));
+console.log("😀x😀y".lastIndexOf("\\ud83d"), "😀x😀y".lastIndexOf("\\ude00", 2), "😀x😀y".lastIndexOf("\\ude00", Infinity));
+`,
+  );
+  const output = join(dir, "utf16-wellformed.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "utf16-wellformed")).toBe(
+    "true true 0 0\ntrue true 3 3\ntrue true 3 3\nfalse true 1 1\nfalse true 1 1\nfalse true 6 6\n65533 55357 56832 65533\n0 -1 3\n3 1 4\n",
+  );
+});
+
+test("typed optional nullish fallback evaluates each operand at most once and retains falsy values", () => {
+  const input = put(
+    "optional-nullish-order.ts",
+    `
+let count = 0;
+function pick(value: boolean): number | undefined { count += 1; return value ? 0 : undefined; }
+function fallback(): number { count += 10; return 7; }
+console.log(pick(true) ?? fallback(), count, pick(false) ?? fallback(), count);
+function text(value: boolean): string | null { return value ? "" : null; }
+console.log((text(true) ?? "fallback").length, (text(false) ?? "fallback").length);
+`,
+  );
+  const output = join(dir, "optional-nullish-order.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "optional-nullish-order")).toBe("0 1 7 12\n0 8\n");
+});
+
+test("a mixed-result nullish union stays explicitly unsupported", () => {
+  const input = put(
+    "mixed-nullish.ts",
+    `
+function value(key: number): number | string | undefined { return key === 1 ? 1 : key === 2 ? "two" : undefined; }
+function get(key: number): number | string { return value(key) ?? "fallback"; }
+console.log(get(1) === 1);
+`,
+  );
+  const output = put("mixed-nullish.go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

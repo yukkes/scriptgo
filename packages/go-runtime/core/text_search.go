@@ -65,3 +65,35 @@ func (s Text) StartsWith(needle Text, position float64) bool {
 func (s Text) EndsWith(needle Text, position float64) bool {
 	return strings.HasSuffix(string(s[:s.textOffset(position, false)]), string(needle))
 }
+
+// LastIndexOf considers UTF-16 starting positions at or below position.
+// A byte-level match at an odd offset crosses two code-unit boundaries.
+func (s Text) LastIndexOf(needle Text, position float64) float64 {
+	if len(needle) > len(s) {
+		return -1
+	}
+	start := len(s)
+	if !math.IsNaN(position) {
+		start = s.textOffset(position, false)
+	}
+	if len(needle) == 0 {
+		return float64(start / 2)
+	}
+	maxStart := len(s) - len(needle)
+	if start > maxStart {
+		start = maxStart
+	}
+	for end := start + len(needle); end >= len(needle); {
+		found := strings.LastIndex(string(s[:end]), string(needle))
+		if found < 0 {
+			return -1
+		}
+		if found&1 == 0 {
+			return float64(found / 2)
+		}
+		// Cut off this odd candidate while retaining all earlier starts,
+		// including earlier overlapping matches on valid boundaries.
+		end = found + len(needle) - 1
+	}
+	return -1
+}
