@@ -270,3 +270,53 @@ test.each([
   expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test.each([
+  [
+    "mts",
+    "start\nend\nmicro\n1\ntick\ntick-from-micro\nmicro-from-tick\ntimer\ntimer-tick\ntimer-micro\n",
+  ],
+  [
+    "cts",
+    "start\nend\ntick\nmicro\n1\nmicro-from-tick\ntick-from-micro\ntimer\ntimer-tick\ntimer-micro\n",
+  ],
+])("nextTick matches %s bootstrap and the checkpoint after a timer", (ext, expected) => {
+  const input = put(
+    "next-tick." + ext,
+    `
+console.log("start");
+process.nextTick(() => {
+  console.log("tick");
+  queueMicrotask(() => console.log("micro-from-tick"));
+});
+queueMicrotask(() => {
+  console.log("micro");
+  process.nextTick(() => console.log("tick-from-micro"));
+});
+Promise.resolve(1).then((n: number) => console.log(n));
+setTimeout(() => {
+  console.log("timer");
+  queueMicrotask(() => console.log("timer-micro"));
+  process.nextTick(() => console.log("timer-tick"));
+}, 0);
+console.log("end");
+`,
+  );
+  const output = join(dir, "next-tick-" + ext + ".go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "next-tick-" + ext)).toBe(expected);
+});
+
+test.each([
+  ["next-tick-unknown.ts", "process.nextTick(() => console.log(1));", /explicit.*mts.*cts/],
+  ["next-tick-throw.cts", "process.nextTick(() => { throw 1; });", /throwing function/],
+])("nextTick preserves output on refusal: %s", (name, code, message) => {
+  const input = put(name, code);
+  const output = put(name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(result.stderr).toMatch(message);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

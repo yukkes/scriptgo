@@ -24,8 +24,13 @@ thenable assimilation and awaited returns are not provided. The initial
 timer lane accepts global one-shot setTimeout with a discarded handle,
 literal 0/1 ms delay, and a known nonthrowing zero-argument callback. It
 drains microtasks between callbacks; general timer and I/O ordering,
-cancellation, setInterval, and nextTick are not provided. Timing is not a
-wall-clock guarantee (see the [pinned Node timer documentation](https://nodejs.org/download/release/v24.22.1/docs/api/timers.html#settimeoutcallback-delay-args)).
+cancellation and setInterval are not provided. Timing is not a wall-clock
+guarantee (see the [pinned Node timer documentation](https://nodejs.org/download/release/v24.22.1/docs/api/timers.html#settimeoutcallback-delay-args)).
+A separate process.nextTick queue supports known nonthrowing callbacks
+for explicit .mts and .cts entry files, including Node's different initial
+ESM/CommonJS queue order and normal tick-first timer checkpoints. The Go
+backend does not guess the bootstrap mode of an ordinary .ts entry. See the
+[pinned Node process documentation](https://nodejs.org/download/release/v24.22.1/docs/api/process.html#when-to-use-queuemicrotask-vs-processnexttick).
 The lexical POSIX node:path subset
 covers basename, dirname, extname, isAbsolute, normalize and join without
 filesystem access. Windows path operations and cwd-dependent resolve and

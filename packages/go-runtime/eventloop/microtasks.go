@@ -13,6 +13,9 @@ func (q *Microtasks) Enqueue(callback func()) {
 	q.pending = append(q.pending, callback)
 }
 
+// Pending reports whether another turn has queued work.
+func (q *Microtasks) Pending() bool { return len(q.pending) != 0 }
+
 // Drain runs the preexisting batch before newly queued callbacks. Alternating
 // buffers release completed callbacks and avoid growth from long chains that
 // keep scheduling a bounded batch.

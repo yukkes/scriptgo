@@ -26,7 +26,13 @@ func (q *Minimum) Schedule(callback func()) {
 // callback. Reuse two buffers; timers enqueued inside a callback cannot
 // precede existing timers with the same delay.
 func (q *Minimum) Drain(microtasks *eventloop.Microtasks) {
-	microtasks.Drain()
+	q.DrainTurns(microtasks.Drain)
+}
+
+// DrainTurns supplies the full nextTick/microtask checkpoint after each
+// callback when a program needs the additional independent queue.
+func (q *Minimum) DrainTurns(checkpoint func()) {
+	checkpoint()
 	var batch []task
 	for len(q.pending) != 0 {
 		batch, q.pending = q.pending, batch[:0]
@@ -36,7 +42,7 @@ func (q *Minimum) Drain(microtasks *eventloop.Microtasks) {
 				time.Sleep(delay)
 			}
 			item.run()
-			microtasks.Drain()
+			checkpoint()
 		}
 	}
 }
