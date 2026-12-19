@@ -70,6 +70,8 @@ export function makeConsoleProof(mod: IrModule) {
         return child(e.then) && child(e.else_);
       case "toString":
         return e.operand.type.kind === "f64" || e.operand.type.kind === "bool";
+      case "jsonStringify":
+        return ["bool", "f64", "nullT"].includes(e.value.type.kind) || child(e.value);
       case "strIntrinsic":
         if (e.method === "padStart" || e.method === "padEnd")
           return e.args.length === 2 && child(e.receiver) && child(e.args[1]!);

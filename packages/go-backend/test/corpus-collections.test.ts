@@ -792,3 +792,57 @@ try { rows(); throw 7; } catch { console.log("caught"); }
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   expect(runGo(output, input, "local-indexed-effect")).toBe("x-1.5\ny-2.5\ncaught\n");
 });
+
+test("bounded primitive JSON.stringify preserves lone surrogates, controls and numbers", () => {
+  const input = put(
+    "scalar-json.ts",
+    `
+function show(value: string): void { console.log(JSON.stringify(value.slice(0, 1024))); }
+show("");
+show("\\u0000\\b\\t\\n\\f\\r\\u001f\\"\\\\<> &");
+show("甲😀\\u2028\\u2029\\ud800Z\\udfff");
+console.log(JSON.stringify("\\uD800"));
+console.log(JSON.stringify(-0));
+console.log(JSON.stringify(0/0));
+console.log(JSON.stringify(1/0));
+console.log(JSON.stringify(true));
+console.log(JSON.stringify(null));
+console.log(JSON.stringify(0 / 0), "still null");
+`,
+  );
+  const output = join(dir, "scalar-json.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const stdout = runGo(output, input, "scalar-json");
+  expect(stdout.split("\n")).toHaveLength(11);
+  expect(stdout).toContain("\\u0000\\b\\t\\n\\f\\r\\u001f");
+  expect(stdout).toContain("<> &");
+  expect(stdout).toContain("\\ud800Z\\udfff");
+  expect(stdout).toContain('"\\ud800"\n');
+  expect(stdout.endsWith("0\nnull\nnull\ntrue\nnull\nnull still null\n")).toBe(true);
+});
+
+test.each([
+  [
+    "unbounded-json-input.ts",
+    'function show(s: string): string { return JSON.stringify(s); } console.log(show("hi"));',
+    /outside bounded primitive/,
+  ],
+  ["non-scalar-json.ts", "console.log(JSON.stringify({ a: 1 }));", /outside bounded primitive/],
+  [
+    "format-json.ts",
+    'console.log(JSON.stringify("%s"), "not literal");',
+    /potential format string/,
+  ],
+])(
+  "JSON.stringify outside the supported lane does not replace output: %s",
+  (name, code, detail) => {
+    const input = put(name, code);
+    const output = put(name + ".go", "unchanged\n");
+    const result = cli("build", input, "--emit=go", "-o", output);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/SC3002/);
+    expect(result.stderr).toMatch(detail);
+    expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+  },
+);

@@ -7,6 +7,7 @@ import {
 } from "../../ir/traverse.js";
 import { completesNormally, computeMayThrow } from "../may-throw.js";
 import { proveImmediateArrayStateReads } from "./array-state-reads.js";
+import { boundedJSONScalar } from "./bounded-json-scalar.js";
 import { paddingHelpers, provenPad } from "./bounded-string-padding.js";
 import { makeConsoleProof } from "./console-proof.js";
 import { proveDenseArrayReads } from "./dense-array-reads.js";
@@ -727,6 +728,18 @@ export function emitGoModule(mod: IrModule): string {
           );
         case "strCmp":
           return ordered([e.left, e.right], e.type, e.loc, ([a, b]) => `(${a} ${e.op} ${b})`);
+        case "jsonStringify":
+          if (!boundedJSONScalar(e))
+            return fail(
+              "JSON.stringify outside bounded primitive values without a replacer",
+              e.loc,
+            );
+          if (e.value.kind === "strLit" || e.value.kind === "numLit" || e.value.kind === "boolLit")
+            return literalText(JSON.stringify(e.value.value));
+          if (e.value.kind === "unitLit") return literalText("null");
+          if (e.value.type.kind === "f64") return core("JSONNumber", expr(e.value));
+          if (e.value.type.kind === "bool") return core("BooleanText", expr(e.value));
+          return core("JSONQuote", expr(e.value));
         case "toString":
           if (e.operand.type.kind === "f64") return core("NumberText", expr(e.operand));
           if (e.operand.type.kind === "bool") return core("BooleanText", expr(e.operand));

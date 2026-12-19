@@ -54,7 +54,11 @@ exponentiation uses ECMAScript special values and Go’s finite approximation;
 arbitrary finite powers need not be bit-identical to Node. Typed string
 padStart/padEnd accept statically bounded numeric literal widths and
 primitive text fills. They preserve UTF-16 truncation, optional space fill,
-and argument order; unknown or oversized widths are explicitly refused. Primitive
+and argument order; unknown or oversized widths are explicitly refused.
+Primitive JSON.stringify covers numbers, booleans, null, and text whose
+UTF-16 expansion can be statically bounded. It preserves well-formed JSON
+escaping of lone surrogate units without HTML escaping. Unbounded text,
+composite objects and replacers remain outside this lane. Primitive
 multi-argument console.log joins operands only when the first operand is
 not a format string or is proven percent-free; runtime substitution is
 still unsupported. Typed one-argument array indexOf/includes handle
