@@ -412,6 +412,25 @@ export function emitGoModule(mod: IrModule): string {
         }
         case "varRef":
           return slot(e.localId, e.loc);
+        case "assignExpr": {
+          const binding = fn.locals.find((l) => l.id === e.localId);
+          const global = (mod.globals ?? []).find((g) => g.id === e.localId);
+          const target = binding ?? global;
+          const kind = target?.type.kind;
+          if (
+            !target?.mutable ||
+            target.tdz ||
+            (global !== undefined && global.initFlag !== undefined) ||
+            (kind !== "f64" && kind !== "bool" && kind !== "string") ||
+            kind !== e.type.kind ||
+            kind !== e.value.type.kind
+          )
+            return fail("assignment expression outside an ordinary mutable scalar binding", e.loc);
+          // Save the right-hand result once and return exactly the stored value.
+          // The surrounding ordered() snapshots earlier operand reads.
+          const write = slot(e.localId, e.loc);
+          return `func() ${goType(e.type, e.loc)} { sgAssigned := ${expr(e.value)}; ${write} = sgAssigned; return sgAssigned }()`;
+        }
         case "call": {
           const name = functions.get(e.callee) ?? fail(`callee ${e.callee}`, e.loc);
           if (declarations.get(e.callee)?.captures?.length)
@@ -1084,6 +1103,7 @@ export function emitGoModule(mod: IrModule): string {
             } else if (
               e.kind === "call" ||
               e.kind === "callValue" ||
+              e.kind === "assignExpr" ||
               e.kind === "mapIntrinsic" ||
               e.kind === "setIntrinsic"
             ) {

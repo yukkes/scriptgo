@@ -206,6 +206,35 @@ test("console formatting directives are not silently printed as uninterpreted ar
   expect(readFileSync(source, "utf8")).toBe("unchanged\n");
 });
 
+test("assignment expressions snapshot earlier operands and mutate each relevant binding once", () => {
+  const entry = put(
+    "assignment-expression.ts",
+    `
+let globalValue = 1;
+function sample(flag: boolean): void {
+  let cell = 3;
+  let other = 10;
+  function read(): number { return cell; }
+  function stamp(n: number): number { console.log(n); return n; }
+  console.log(cell | (cell = 4294967297.75));
+  console.log(read());
+  console.log(cell = (other = stamp(17)), read(), other);
+  console.log(globalValue + (globalValue = 4), globalValue);
+  if (flag && (cell = 99) > 0) console.log(read());
+  console.log(read());
+}
+sample(false);
+sample(true);
+`,
+  );
+  const source = join(dir, "assignment-expression.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "assignment-expression")).toBe(
+    "3\n4294967297.75\n17\n17 17 17\n5 4\n17\n3\n4294967297.75\n17\n17 17 17\n8 4\n99\n99\n",
+  );
+});
+
 test("scalar loops and switches preserve updates, continue and lazy case evaluation", () => {
   const entry = put(
     "flow.ts",
