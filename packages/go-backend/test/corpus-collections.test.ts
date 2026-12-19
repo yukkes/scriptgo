@@ -846,3 +846,48 @@ test.each([
     expect(readFileSync(output, "utf8")).toBe("unchanged\n");
   },
 );
+
+test("unchanged upstream 2997 verifies integer and float32 Math semantics", () => {
+  const input = join(root, "tests", "corpus", "2997-math-integer-float.ts");
+  const output = join(dir, "2997-math-integer-float.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const stdout = runGo(output, input, "2997-math-integer-float");
+  expect(stdout.split("\n")).toHaveLength(11);
+  expect(stdout.endsWith("31 6 1.5 cabf\n")).toBe(true);
+});
+
+test("typed Math round, sign, floor, ceil and abs preserve midpoint direction and signed zeros", () => {
+  const input = put(
+    "math-midpoints.ts",
+    `
+function show(x: number): void {
+  console.log(Math.round(x), Math.floor(x), Math.ceil(x), Math.sign(x), Math.abs(x));
+}
+show(0.49999999999999994);
+show(-0.5);
+show(-0.5000000000000001);
+show(-0);
+show(Infinity);
+show(0 / 0);
+`,
+  );
+  const output = join(dir, "math-midpoints.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "math-midpoints")).toBe(
+    "0 0 1 1 0.49999999999999994\n-0 -1 -0 -1 0.5\n-1 -1 -0 -1 0.5000000000000001\n-0 -0 -0 -0 0\nInfinity Infinity Infinity 1 Infinity\nNaN NaN NaN NaN NaN\n",
+  );
+});
+
+test("a missing transcendental is not silently replaced by different rounding", () => {
+  const input = put(
+    "unsupported-log.ts",
+    "function log(x: number): number { return Math.log(x); } console.log(log(2));",
+  );
+  const output = put("unsupported-log.go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*math\.log/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

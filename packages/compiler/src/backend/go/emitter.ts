@@ -470,6 +470,14 @@ export function emitGoModule(mod: IrModule): string {
     ],
   ]);
   const numericLibraries = new Map([
+    ["math.abs", { helper: "Absolute", arity: 1, result: "f64" }],
+    ["math.floor", { helper: "Floor", arity: 1, result: "f64" }],
+    ["math.ceil", { helper: "Ceiling", arity: 1, result: "f64" }],
+    ["math.round", { helper: "Round", arity: 1, result: "f64" }],
+    ["math.sign", { helper: "Sign", arity: 1, result: "f64" }],
+    ["math.fround", { helper: "RoundFloat32", arity: 1, result: "f64" }],
+    ["math.clz32", { helper: "LeadingZeros32", arity: 1, result: "f64" }],
+    ["math.imul", { helper: "MultiplyInt32", arity: 2, result: "f64" }],
     ["num.isNaN", { helper: "NumberIsNaN", arity: 1, result: "bool" }],
     ["math.trunc", { helper: "Truncate", arity: 1, result: "f64" }],
     ["math.max", { helper: "Maximum", arity: 2, result: "f64" }],
