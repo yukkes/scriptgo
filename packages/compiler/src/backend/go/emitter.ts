@@ -636,6 +636,13 @@ export function emitGoModule(mod: IrModule): string {
     }
     return u;
   }
+  function optionalScalarMapTag(type: IrType): number | undefined {
+    if (type.kind !== "union") return;
+    const def = unions.get(type.unionId)?.def;
+    if (def?.arms.length !== 2 || def.discriminant) return;
+    const miss = def.arms.findIndex((arm) => arm.kind === "undefinedT");
+    if (miss >= 0 && unionField(def.arms[1 - miss]!) !== undefined) return miss;
+  }
   function unionField(arm: IrType): "Number" | "Boolean" | "Text" | undefined {
     if (arm.kind === "f64") return "Number";
     if (arm.kind === "bool") return "Boolean";
@@ -740,9 +747,10 @@ export function emitGoModule(mod: IrModule): string {
         const kind = collectionKeyKind(type.key, loc);
         if (
           !["f64", "bool", "string", "record"].includes(type.value.kind) &&
-          !nativeScalarArray(type.value)
+          !nativeScalarArray(type.value) &&
+          optionalScalarMapTag(type.value) === undefined
         )
-          return fail("a Map outside scalar, plain record or scalar array values", loc);
+          return fail("a Map outside scalar, plain record or scalar array values (optional support is limited to scalars)", loc);
         needsCore = true;
         return `*core.${kind}Map[${goType(type.value, loc)}]`;
       }
@@ -1916,7 +1924,9 @@ export function emitGoModule(mod: IrModule): string {
           if (!e.seed?.length) return create;
           const mapType = e.type;
           if (
-            (mapType.value.kind === "record" || nativeScalarArray(mapType.value)) &&
+            (mapType.value.kind === "record" ||
+              nativeScalarArray(mapType.value) ||
+              optionalScalarMapTag(mapType.value) !== undefined) &&
             e.seed.some(
               ({ key, value }) =>
                 !typeEquals(key.type, mapType.key) || !typeEquals(value.type, mapType.value),
@@ -1957,7 +1967,9 @@ export function emitGoModule(mod: IrModule): string {
             e.kind === "mapIntrinsic" &&
             e.method === "set" &&
             e.receiver.type.kind === "map" &&
-            (e.receiver.type.value.kind === "record" || nativeScalarArray(e.receiver.type.value)) &&
+            (e.receiver.type.value.kind === "record" ||
+              nativeScalarArray(e.receiver.type.value) ||
+              optionalScalarMapTag(e.receiver.type.value) !== undefined) &&
             (e.args.length !== 2 ||
               !typeEquals(e.args[0]!.type, e.receiver.type.key) ||
               !typeEquals(e.args[1]!.type, e.receiver.type.value))
@@ -1987,6 +1999,21 @@ export function emitGoModule(mod: IrModule): string {
           ) {
             const u = union(e.type.unionId, e.loc);
             const valueKind = e.receiver.type.value.kind;
+            const optional = optionalScalarMapTag(e.receiver.type.value);
+            if (optional !== undefined) {
+              if (!typeEquals(e.type, e.receiver.type.value) ||
+                  !typeEquals(e.args[0]!.type, e.receiver.type.key))
+                return fail("unexpected optional scalar Map.get result", e.loc);
+              // Map.get flattens the stored undefined tag with a missing
+              // key, while Has still observes whether a key was inserted.
+              return ordered(
+                [e.receiver, ...e.args],
+                e.type,
+                e.loc,
+                ([m, key]) =>
+                  `func() ${u.name} { if sgHit, sgPresent := ${m}.Get(${key}); sgPresent { return sgHit }; return ${u.name}{Tag: ${optional}} }()`,
+              );
+            }
             const hit = u.def.arms.findIndex((arm) => arm.kind === valueKind);
             const miss = u.def.arms.findIndex((arm) => arm.kind === "undefinedT");
             if (hit < 0 || miss < 0) return fail("unexpected Map.get result union", e.loc);

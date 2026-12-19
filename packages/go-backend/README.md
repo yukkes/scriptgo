@@ -76,6 +76,9 @@ assignment is proven in a once-entered initializer before the matching
 tag guard. Reassigned, captured and unguarded references do not gain
 this proof. A typed Map with string or number keys can hold plain records
 or arrays of primitive scalar values; get and iteration preserve aliases.
+A scalar Map value may include undefined. Get yields the same undefined
+for stored undefined and absence, while membership and deletion still
+use key presence and iteration receives the actual stored value.
 Optional record scalar fields and scalar-array lengths can be read with
 the receiver evaluated once. Typed array references keep sparse slots
 and canonical writes. General array growth, optional-element Map arrays
