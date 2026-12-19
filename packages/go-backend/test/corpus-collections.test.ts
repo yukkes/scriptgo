@@ -605,3 +605,55 @@ console.log(words.lastIndexOf("猫", -1), words.includes("犬", 0));
   });
   expect(() => emitGoModule(mod)).toThrow(/an array read without a state-1 or dense cursor proof/);
 });
+
+test("bounded fresh Array.join preserves holes, undefined, UTF-16 and element effects", () => {
+  const input = put(
+    "literal-join.ts",
+    `
+let x = 1;
+function bump(): number { x = 2; console.log("bump", x); return x; }
+console.log([x,,bump(),undefined,x].join("|"));
+console.log([1,,3].join());
+console.log([1.5, -0, 0.1, 1e21, 1e-7].join("|"));
+console.log([0 / 0, 1 / 0, -1 / 0].join(" "));
+console.log([true, false].join());
+console.log(["", "x", ""].join("-"));
+console.log(["p", "q"].join(undefined));
+console.log(["😀", "\\uD800"].join("💡").length);
+`,
+  );
+  const output = join(dir, "literal-join.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const source = readFileSync(output, "utf8");
+  expect(source).toContain("core.JoinText");
+  expect(source).not.toContain("core.NewArray");
+  expect(runGo(output, input, "literal-join")).toBe(
+    "bump 2\n1||2||2\n1,,3\n1.5|0|0.1|1e+21|1e-7\nNaN Infinity -Infinity\ntrue,false\n-x-\np,q\n5\n",
+  );
+});
+
+test.each([
+  [
+    "live-array-join.ts",
+    'function joinLive(a: number[]): string { return a.join(","); } console.log(joinLive([1, 2]));',
+  ],
+  [
+    "dynamic-array-join.ts",
+    'function sep(): string { console.log("separator"); return "|"; } console.log([1, 2].join(sep()));',
+  ],
+  [
+    "throwing-array-join.ts",
+    `
+function stop(): number { throw 7; }
+try { console.log([1, stop(), 3].join("|")); } catch { console.log("caught"); }
+`,
+  ],
+])("Array.join outside the proven nonthrowing lane does not replace output: %s", (name, code) => {
+  const input = put(name, code);
+  const output = put(name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

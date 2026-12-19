@@ -15,6 +15,7 @@ import {
   immediateRejectionReason,
 } from "./handled-rejection.js";
 import { linearAsyncSegments } from "./linear-async.js";
+import { boundedScalarJoin } from "./literal-array-join.js";
 import { isPromiseScalar, pureThenAdapter } from "./promise-then.js";
 
 export class UnsupportedGoIr extends Error {
@@ -117,6 +118,21 @@ export function emitGoModule(mod: IrModule): string {
   const linearAsync = new Map(mod.functions.map((f) => [f.name, linearAsyncSegments(f)]));
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
+    const join = boundedScalarJoin(e);
+    if (join !== undefined) {
+      // The bounded fresh array has no escaping reference or conversion
+      // hooks. Keep each initializer's own effects, not the generic join
+      // or compiler-generated hole resize's potential range failure.
+      return {
+        kind: "seqExpr",
+        stmts: join.parts.flatMap((p) =>
+          p === null ? [] : [{ kind: "exprStmt" as const, expr: effectExpr(p), loc: p.loc }],
+        ),
+        result: { kind: "strLit", value: "", type: e.type, loc: e.loc },
+        type: e.type,
+        loc: e.loc,
+      };
+    }
     const catcher = immediateCatchCallee(e);
     if (
       catcher !== undefined &&
@@ -1124,6 +1140,40 @@ export function emitGoModule(mod: IrModule): string {
           );
         }
         case "arrIntrinsic": {
+          if (e.method === "join") {
+            const join = boundedScalarJoin(e);
+            if (join === undefined)
+              return fail(
+                "Array.join without a bounded fresh scalar receiver and literal separator",
+                e.loc,
+              );
+            const constants = join.parts.map((p) =>
+              p === null
+                ? ""
+                : p.kind === "strLit" || p.kind === "numLit" || p.kind === "boolLit"
+                  ? String(p.value)
+                  : undefined,
+            );
+            if (constants.every((p) => p !== undefined)) {
+              return literalText(constants.join(join.separator.value));
+            }
+            return ordered(
+              join.parts.filter((p) => p !== null),
+              e.type,
+              e.loc,
+              (operands) => {
+                let next = 0;
+                const parts = join.parts.map((p) => {
+                  if (p === null) return literalText("");
+                  const operand = operands[next++]!;
+                  if (p.type.kind === "f64") return core("NumberText", operand);
+                  if (p.type.kind === "bool") return core("BooleanText", operand);
+                  return operand;
+                });
+                return core("JoinText", expr(join.separator), ...parts);
+              },
+            );
+          }
           if (e.method === "length" && e.args.length === 0) return `(${expr(e.receiver)}).Length()`;
           const needle = e.args[0];
           if (

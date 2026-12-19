@@ -59,7 +59,12 @@ distinguishes their treatment of NaN. The official scalar search loops
 also cover computed starting positions, lastIndexOf, and numeric arrays
 with an undefined needle, including empty slots. Numeric array presence
 queries accept computed keys and distinguish holes from present undefined;
-value loads still require a present-slot proof.
+value loads still require a present-slot proof. Fresh scalar array literals
+can use Array.join with a literal separator (including the comma default)
+when the compiler bounds the result size. This preserves evaluation and
+holes or undefined as empty fields without allocating the temporary JS
+array. Live receivers, dynamic separators, and reentrant coercions remain
+outside this lane.
 
 A small regression lane includes the unmodified upstream `101-arithmetic.ts`,
 `300-if-else.ts`, `301-while.ts`, `303-break-continue.ts`, `305-truthiness.ts`,
