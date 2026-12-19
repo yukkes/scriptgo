@@ -1197,6 +1197,12 @@ export function emitGoModule(mod: IrModule): string {
           }
           return fail(`expression intrinsic ${e.name}`, e.loc);
         case "libCall": {
+          if (e.fn === "num.parseFloat") {
+            const [text] = e.args;
+            if (e.type.kind !== "f64" || e.args.length !== 1 || text?.type.kind !== "string")
+              return fail("a non-string parseFloat argument", e.loc);
+            return core("ParseFloatPrefix", expr(text));
+          }
           if (e.fn === "string.fromCharCode" || e.fn === "string.fromCodePoint") {
             const codes = provenCharacterCodes(e);
             if (codes === undefined) {

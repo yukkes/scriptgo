@@ -445,3 +445,42 @@ test("a mask with a potentially invalid code point preserves existing output", (
   expect(result.stderr).toMatch(/SC3002.*proven valid code points/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("typed parseFloat keeps the longest ECMAScript decimal prefix", () => {
+  const input = put(
+    "parse-float-prefix.ts",
+    `
+function text(value: string): number { console.log("read", value); return parseFloat(value); }
+const n = text("  -7.5abc");
+console.log("value", n);
+console.log("grammar", Number.parseFloat("+.5E+1;"), Number.parseFloat("1.2e-"), Number.parseFloat(".e2"), Number.parseFloat("0x10"));
+console.log("zeros", 1 / Number.parseFloat("-0.0"), 1 / Number.parseFloat("-5e-999"));
+console.log("whitespace", Number.parseFloat("\\ufeff\\u2028\\u20023.5"), Number.parseFloat("\\u00853.5"), Number.parseFloat("2\\ud800999"));
+console.log("overflow", Number.parseFloat("+Infinity!"), Number.parseFloat("-Infinity!"), Number.parseFloat("9e999"), Number.parseFloat("Inf"), Number.parseFloat("infinity"));
+console.log("rounding", parseFloat("9007199254740993"), parseFloat("1.00000000000000011102230246251565404236316680908203125"), parseFloat("2.2250738585072012e-308"));
+`,
+  );
+  const output = join(dir, "parse-float-prefix.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain("core.ParseFloatPrefix");
+  expect(runGo(output, input, "parse-float-prefix")).toBe(
+    "read   -7.5abc\nvalue -7.5\ngrammar 5 1.2 NaN 0\nzeros -Infinity -Infinity\nwhitespace 3.5 NaN 2\noverflow Infinity -Infinity Infinity NaN NaN\nrounding 9007199254740992 1 2.2250738585072014e-308\n",
+  );
+});
+
+test.each([
+  ["int", 'console.log(Number.parseInt("101", 2));', /SC3002.*num.parseInt/],
+  [
+    "dynamic",
+    'function read(value: any): number { return Number.parseFloat(value); } console.log(read("2.0"));',
+    /SC3002.*dynamic-tier/,
+  ],
+])("other parser lanes preserve output: %s", (kind, source, diagnostic) => {
+  const input = put("parse-refused-" + kind + ".ts", source);
+  const output = put("parse-refused-" + kind + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(diagnostic);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

@@ -102,6 +102,9 @@ UTF-16 output length. Zero repeats still evaluate the receiver. Typed string
 padStart/padEnd accept statically bounded numeric literal widths and
 primitive text fills. They preserve UTF-16 truncation, optional space fill,
 and argument order; unknown or oversized widths are explicitly refused.
+Typed string parseFloat and Number.parseFloat scan the ECMAScript decimal
+prefix and preserve binary64 rounding and signed zero. General ToString
+coercion and parseInt are not provided by this lane.
 Primitive JSON.stringify covers numbers, booleans, null, and text whose
 UTF-16 expansion can be statically bounded. It preserves well-formed JSON
 escaping of lone surrogate units without HTML escaping. Unbounded text,
