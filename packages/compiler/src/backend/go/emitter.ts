@@ -215,6 +215,33 @@ export function emitGoModule(mod: IrModule): string {
         len.receiver.localId === arr.localId
       );
     }
+    let validatedArrayRead = 0;
+    function isStateGuardedRead(e: Extract<IrExpr, { kind: "ternary" }>): boolean {
+      const { cond, then, else_: otherwise } = e;
+      if (
+        cond.kind !== "bin" ||
+        cond.op !== "===" ||
+        cond.left.kind !== "arrayState" ||
+        cond.right.kind !== "numLit" ||
+        cond.right.value !== 1 ||
+        then.kind !== "unionWrap" ||
+        then.value.kind !== "arrayGet" ||
+        otherwise.kind !== "unionWrap" ||
+        otherwise.value.kind !== "unitLit" ||
+        otherwise.value.unit !== "undefined"
+      )
+        return false;
+      const state = cond.left;
+      const read = then.value;
+      return (
+        state.arr.kind === "varRef" &&
+        state.index.kind === "varRef" &&
+        read.arr.kind === "varRef" &&
+        read.index.kind === "varRef" &&
+        state.arr.localId === read.arr.localId &&
+        state.index.localId === read.index.localId
+      );
+    }
     function expr(e: IrExpr): string {
       goType(e.type, e.loc);
       switch (e.kind) {
@@ -264,8 +291,18 @@ export function emitGoModule(mod: IrModule): string {
             e.loc,
             ([c, ...args]) => `${c}(${args.join(", ")})`,
           );
-        case "ternary":
-          return `func() ${goType(e.type, e.loc)} { if ${expr(e.cond)} { return ${expr(e.then)} }; return ${expr(e.else_)} }()`;
+        case "ternary": {
+          // Ordinary reads and lowered for-of iterators both use this exact
+          // conditional. Validate the state-1 proof rather than relying on
+          // a synthetic function name.
+          const guarded = isStateGuardedRead(e);
+          if (guarded) validatedArrayRead++;
+          try {
+            return `func() ${goType(e.type, e.loc)} { if ${expr(e.cond)} { return ${expr(e.then)} }; return ${expr(e.else_)} }()`;
+          } finally {
+            if (guarded) validatedArrayRead--;
+          }
+        }
         case "seqExpr": {
           const type = goType(e.type, e.loc);
           if (!type) return fail("void sequence", e.loc);
@@ -299,14 +336,8 @@ export function emitGoModule(mod: IrModule): string {
           return ordered([e.arr, e.index], e.type, e.loc, ([a, i]) => `${a}.Has(${i})`);
         case "arrayState":
         case "arrayGet":
-          // The pinned frontend uses this helper for ordinary dynamic reads;
-          // the state-1 branch is the sole caller of its unchecked payload read.
-          if (
-            !fn.name.startsWith("%arr.idxOr.") ||
-            e.arr.kind !== "varRef" ||
-            e.index.kind !== "varRef"
-          )
-            return fail("an array read outside the compiler's ordinary-read helper", e.loc);
+          if (validatedArrayRead === 0)
+            return fail("an array read without the pinned IR's state-1 proof", e.loc);
           return ordered(
             [e.arr, e.index],
             e.type,

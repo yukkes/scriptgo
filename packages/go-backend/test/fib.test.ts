@@ -369,3 +369,26 @@ console.log(caughtFinally());
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   expect(runGo(source, entry, "exceptions")).toBe("99\n1\n99\n8\n4\n6\n9\n");
 });
+
+test("array iteration observes holes and reads length again after growth", () => {
+  const entry = put(
+    "array-loop.ts",
+    `
+const values: (number | undefined)[] = [1, , 3];
+let sum = 0;
+let count = 0;
+for (const v of values) {
+  count = count + 1;
+  if (v === undefined) continue;
+  sum = sum + v;
+  if (v === 1) values[3] = 4;
+}
+console.log(count);
+console.log(sum);
+`,
+  );
+  const source = join(dir, "array-loop.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "array-loop")).toBe("4\n8\n");
+});
