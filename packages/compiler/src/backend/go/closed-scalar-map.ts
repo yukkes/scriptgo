@@ -52,7 +52,19 @@ export function proveClosedScalarMaps(mod: IrModule) {
   const writes = new Set<IrStmt>();
   const skipResizes = new Set<IrStmt>();
   const maps = new Set<string>();
-  if (mod.prototypeOverrideArrayKinds?.length) return { reads, writes, skipResizes, maps };
+  const resultLimits = new Map<IrExpr, number>();
+  const growthPushes = new Set<IrExpr>();
+  const sharedScalarCursorCalls = new Set<IrExpr>();
+  if (mod.prototypeOverrideArrayKinds?.length)
+    return {
+      reads,
+      writes,
+      skipResizes,
+      maps,
+      resultLimits,
+      growthPushes,
+      sharedScalarCursorCalls,
+    };
   type Plan = {
     read: IrExpr;
     write: IrStmt;
@@ -62,6 +74,7 @@ export function proveClosedScalarMaps(mod: IrModule) {
     result: IrExpr["type"];
     calls: number;
     valid: boolean;
+    growth?: { id: string; push: IrExpr; owner: IrFunction } | undefined;
   };
   const plans = new Map<string, Plan>();
   const match = (f: IrFunction): Plan | undefined => {
@@ -229,7 +242,27 @@ export function proveClosedScalarMaps(mod: IrModule) {
       };
     }
     let last: string | undefined;
-    for (const phase of guard.then.slice(1, -1)) {
+    let growth: Plan["growth"];
+    const candidate = guard.then[1];
+    if (candidate?.kind === "exprStmt") {
+      const push = candidate.expr;
+      if (
+        !f.name.startsWith("%arr.loop.") ||
+        guard.then.length < 4 ||
+        p.type.elem.kind !== "f64" ||
+        push.kind !== "arrIntrinsic" ||
+        push.method !== "push" ||
+        push.type.kind !== "f64" ||
+        push.receiver.kind !== "varRef" ||
+        !typeEquals(push.receiver.type, p.type) ||
+        push.args.length !== 1 ||
+        push.args[0]?.type.kind !== "f64" ||
+        !expr(push.args[0])
+      )
+        return;
+      growth = { id: push.receiver.localId, push, owner: f };
+    }
+    for (const phase of guard.then.slice(growth === undefined ? 1 : 2, -1)) {
       if (
         phase.kind !== "varDecl" ||
         phase.init === null ||
@@ -257,6 +290,7 @@ export function proveClosedScalarMaps(mod: IrModule) {
       write,
       reserve,
       final: finish,
+      growth,
       formal: p.type,
       result: f.returnType,
       calls: 0,
@@ -268,19 +302,26 @@ export function proveClosedScalarMaps(mod: IrModule) {
     if (plan) plans.set(f.name, plan);
   }
 
-  if (plans.size === 0) return { reads, writes, skipResizes, maps };
+  const growthGroups = new Map<string, Plan | null>();
+  const growthOperations = new Map<IrExpr, IrFunction>();
+  for (const p of plans.values()) {
+    if (p.growth === undefined) continue;
+    growthOperations.set(p.growth.push, p.growth.owner);
+    growthGroups.set(p.growth.id, growthGroups.has(p.growth.id) ? null : p);
+  }
   // Another lowered array helper may observe the source without
   // escaping or mutating it. Inspect its parameter usage, not its name alone.
-  const readers = new Map<string, IrExpr["type"]>();
+  const readers = new Map<string, { type: IrExpr["type"]; arity: number; scalarCursor: boolean }>();
   for (const f of mod.functions) {
+    const separate = f.name.startsWith("%arr.forEach.");
     if (
-      (!f.name.startsWith("%arr.loop.") && !f.name.startsWith("%arr.fused.")) ||
+      (!separate && !f.name.startsWith("%arr.loop.") && !f.name.startsWith("%arr.fused.")) ||
       f.async ||
       f.generator ||
       f.tier === "dynamic" ||
       f.captures?.length ||
       f.classCaptures?.length ||
-      f.params.length !== 1
+      f.params.length !== (separate ? 2 : 1)
     )
       continue;
     const p = f.params[0]!;
@@ -317,19 +358,38 @@ export function proveClosedScalarMaps(mod: IrModule) {
       if (s.kind === "tryCatch" && s.catchLocalId === p.localId) return false;
       return everyStmtChild(s, expr, stmt);
     }
-    if (f.body.every(stmt) && used) readers.set(f.name, p.type);
+    if (f.body.every(stmt) && used)
+      readers.set(f.name, {
+        type: p.type,
+        arity: f.params.length,
+        scalarCursor:
+          f.returnType.kind === "void" ||
+          (f.name.startsWith("%arr.fused.") && f.returnType.kind === "f64"),
+      });
   }
+  if (!plans.size && !readers.size)
+    return {
+      reads,
+      writes,
+      skipResizes,
+      maps,
+      resultLimits,
+      growthPushes,
+      sharedScalarCursorCalls,
+    };
   type Fact = {
+    type: IrExpr["type"];
     write: number;
     initializer?: { owner: IrFunction; pos: number; value: IrExpr };
     uses: { owner: IrFunction; pos: number }[];
     escapes: boolean;
   };
   const facts = new Map<string, Fact>();
-  const calls: { plan: Plan; source: IrExpr }[] = [];
+  const calls: { plan: Plan; source: IrExpr; call: IrExpr; straight: boolean }[] = [];
+  const scalarCursorCalls: { id: string; call: IrExpr }[] = [];
   for (const g of mod.globals ?? [])
     if (!g.mutable && !g.tdz && g.initFlag === undefined && sourceArray(g.type))
-      facts.set(g.id, { write: 0, uses: [], escapes: false });
+      facts.set(g.id, { type: g.type, write: 0, uses: [], escapes: false });
   function walk(owner: IrFunction, pos: number, top: IrStmt) {
     const lose = (id: string) => {
       const fact = facts.get(id);
@@ -343,6 +403,9 @@ export function proveClosedScalarMaps(mod: IrModule) {
           if (p) p.valid = false;
         }
       }
+      // Only the receiver occurrence of this exact append is permitted.
+      // The same expression object used elsewhere does not exempt aliases.
+      if (e.kind === "arrIntrinsic" && growthOperations.get(e) === owner) return e.args.every(expr);
       if (e.kind === "call") {
         const plan = plans.get(e.callee);
         if (plan !== undefined) {
@@ -355,26 +418,30 @@ export function proveClosedScalarMaps(mod: IrModule) {
             return everyExprChild(e, expr, stmt);
           }
           const source = e.args[0]!;
-          calls.push({ plan, source });
+          calls.push({ plan, source, call: e, straight: straightInitializer(top)?.value === e });
           if (source.kind === "varRef") {
             const fact = facts.get(source.localId);
-            if (fact !== undefined) {
+            if (fact !== undefined && typeEquals(source.type, fact.type)) {
               fact.uses.push({ owner, pos });
               return true;
             }
           }
         }
       }
-      if (
-        e.kind === "call" &&
-        readers.has(e.callee) &&
-        e.args.length === 1 &&
-        e.args[0]?.kind === "varRef"
-      ) {
-        const fact = facts.get(e.args[0].localId);
-        if (fact && typeEquals(e.args[0].type, readers.get(e.callee)!)) {
+      if (e.kind === "call" && e.args[0]?.kind === "varRef") {
+        const def = readers.get(e.callee);
+        const id = e.args[0].localId;
+        const fact = facts.get(id);
+        if (
+          def &&
+          fact &&
+          e.args.length === def.arity &&
+          typeEquals(e.args[0].type, def.type) &&
+          typeEquals(e.args[0].type, fact.type)
+        ) {
           fact.uses.push({ owner, pos });
-          return true;
+          if (def.scalarCursor) scalarCursorCalls.push({ id, call: e });
+          return e.args.slice(1).every(expr);
         }
       }
       if (
@@ -406,44 +473,79 @@ export function proveClosedScalarMaps(mod: IrModule) {
     };
     stmt(top);
   }
-  for (const f of mod.functions) f.body.forEach((s, i) => walk(f, i, s));
-  const closed = new Set<string>();
+  for (const f of mod.functions) {
+    for (const c of [...(f.captures ?? []), ...(f.classCaptures ?? [])]) {
+      const fact = facts.get(c.localId);
+      if (fact) fact.escapes = true;
+    }
+    f.body.forEach((s, i) => walk(f, i, s));
+  }
+  const closed = new Map<string, number>();
   for (const [id, fact] of facts) {
     const init = fact.initializer;
     if (
       !fact.escapes &&
       fact.write === 1 &&
       init &&
+      init.value.kind === "arrayLit" &&
+      typeEquals(init.value.type, fact.type) &&
       immutableDense(init.value) &&
       fact.uses.every((use) => use.owner === init.owner && use.pos > init.pos)
     )
-      closed.add(id);
+      closed.set(id, init.value.elems.length);
   }
-  // Composing two exact proofs is safe only while the inner result is still fresh.
-  // Never infer density here for a variable holding an arbitrary call result.
-  function denseSource(e: IrExpr, depth = 0): boolean {
-    if (depth > 16) return false;
-    if (immutableDense(e) || (e.kind === "varRef" && closed.has(e.localId))) return true;
-    if (e.kind !== "call" || e.args.length !== 1) return false;
+  for (const { id, call } of scalarCursorCalls)
+    if (closed.has(id) && !growthGroups.has(id)) sharedScalarCursorCalls.add(call);
+  // Each filter appends at most once per original element; only direct
+  // call results are fresh, not a variable holding an arbitrary prior result.
+  function lengthLimit(e: IrExpr, requireValid: boolean, depth = 0): number | undefined {
+    if (depth > 16) return;
+    if (e.kind === "arrayLit" && immutableDense(e)) return e.elems.length;
+    if (e.kind === "varRef" && !growthGroups.has(e.localId)) return closed.get(e.localId);
+    if (e.kind !== "call" || e.args.length !== 1) return;
     const p = plans.get(e.callee);
-    return (
+    if (
       p !== undefined &&
+      (!requireValid || p.valid) &&
       typeEquals(e.type, p.result) &&
-      typeEquals(e.args[0]!.type, p.formal) &&
-      denseSource(e.args[0]!, depth + 1)
-    );
+      typeEquals(e.args[0]!.type, p.formal)
+    )
+      return lengthLimit(e.args[0]!, requireValid, depth + 1);
   }
-  for (const { plan, source } of calls) {
+  for (const { plan, source, straight } of calls) {
     plan.calls++;
-    if (!denseSource(source)) plan.valid = false;
+    if (plan.growth === undefined) {
+      if (lengthLimit(source, false) === undefined) plan.valid = false;
+      continue;
+    }
+    const id = plan.growth.id;
+    const n = closed.get(id);
+    // The one straight invocation starts at n. It can append at most n
+    // times, because it tests its cached length and never reruns a step.
+    if (
+      !straight ||
+      source.kind !== "varRef" ||
+      source.localId !== id ||
+      growthGroups.get(id) !== plan ||
+      n === undefined ||
+      n > 500_000
+    )
+      plan.valid = false;
+  }
+  for (const { plan, source, call } of calls) {
+    if (!plan.valid || (plan.growth !== undefined && plan.calls !== 1)) continue;
+    const limit =
+      plan.growth === undefined ? lengthLimit(source, true) : closed.get(plan.growth.id);
+    if (limit !== undefined) resultLimits.set(call, limit);
   }
   for (const [name, p] of plans)
-    if (p.valid && p.calls > 0) {
-      if (p.reserve !== undefined) maps.add(name);
+    if (p.valid && p.calls > 0 && (p.growth === undefined || p.calls === 1)) {
+      if (p.growth !== undefined) growthPushes.add(p.growth.push);
+      else if (p.reserve !== undefined) maps.add(name);
       reads.add(p.read);
       writes.add(p.write);
       if (p.reserve !== undefined) skipResizes.add(p.reserve);
       if (p.final !== undefined) skipResizes.add(p.final);
     }
-  return { reads, writes, skipResizes, maps };
+  return { reads, writes, skipResizes, maps, resultLimits, growthPushes, sharedScalarCursorCalls };
 }

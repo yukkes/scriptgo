@@ -1943,8 +1943,11 @@ export function emitGoModule(mod: IrModule): string {
               !(boundedPushes ??= proveBoundedArrayPush(
                 mod,
                 (setSeeds ??= proveDenseSetSeeds(mod)),
+                (candidate) =>
+                  (closedMaps ??= proveClosedScalarMaps(mod)).resultLimits.get(candidate),
               )).has(e) &&
-              !(monotoneGrowth ??= proveMonotoneArrayGrowth(mod)).pushes.has(e)
+              !(monotoneGrowth ??= proveMonotoneArrayGrowth(mod)).pushes.has(e) &&
+              !(closedMaps ??= proveClosedScalarMaps(mod)).growthPushes.has(e)
             )
               return fail("Array.push without a bounded fresh scalar receiver", e.loc);
             return ordered(
@@ -2004,7 +2007,9 @@ export function emitGoModule(mod: IrModule): string {
             !(closedMaps ??= proveClosedScalarMaps(mod)).reads.has(e) &&
             !(monotoneGrowth ??= proveMonotoneArrayGrowth(mod)).reads.has(e) &&
             !(stateReads ??= proveImmediateArrayStateReads(mod)).has(e) &&
-            !(forEachReads ??= proveDenseForEach(mod)).has(e)
+            !(forEachReads ??= proveDenseForEach(mod, (call) =>
+              (closedMaps ??= proveClosedScalarMaps(mod)).sharedScalarCursorCalls.has(call),
+            )).has(e)
           )
             return fail("an array read without a state-1 or dense cursor proof", e.loc);
           return ordered([e.arr, e.index], e.type, e.loc, ([a, i]) => `${a}.GetPresent(${i})`);

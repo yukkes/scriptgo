@@ -12,12 +12,22 @@ const number = (e: IrExpr | null, n: number) => e?.kind === "numLit" && e.value 
 
 function forEachShape(fn: IrFunction): Witness | undefined {
   const [arg, callback] = fn.params;
-  const fused = fn.name.startsWith("%arr.loop.");
+  const count = fn.name.startsWith("%arr.fused.") && fn.returnType.kind === "f64";
+  const fused = count || fn.name.startsWith("%arr.loop.");
   const separate = fn.name.startsWith("%arr.forEach.");
-  const [len, loop] = fn.body;
+  const [len] = fn.body;
+  const counter = count ? fn.body[1] : undefined;
+  const loop = fn.body[count ? 2 : 1];
+  const returned = count ? fn.body[3] : undefined;
   if (
     (!fused && !separate) ||
-    fn.returnType.kind !== "void" ||
+    (!count && fn.returnType.kind !== "void") ||
+    (count &&
+      (counter?.kind !== "varDecl" ||
+        !number(counter.init, 0) ||
+        returned?.kind !== "return" ||
+        returned.awaited ||
+        !ref(returned.value, counter.localId))) ||
     fn.async ||
     fn.generator ||
     fn.jsEntry ||
@@ -25,7 +35,7 @@ function forEachShape(fn: IrFunction): Witness | undefined {
     fn.captures?.length ||
     fn.classCaptures?.length ||
     fn.params.length !== (fused ? 1 : 2) ||
-    fn.body.length !== 2 ||
+    fn.body.length !== (count ? 4 : 2) ||
     arg?.type.kind !== "array" ||
     arg.type.optionalElements ||
     !scalar(arg.type.elem.kind) ||
@@ -56,9 +66,22 @@ function forEachShape(fn: IrFunction): Witness | undefined {
   )
     return undefined;
   const guard = loop.body[0];
+  const hole = guard?.kind === "if" ? guard.else_?.[0] : undefined;
+  const countHole =
+    count &&
+    guard?.kind === "if" &&
+    guard.else_?.length === 1 &&
+    hole?.kind === "assign" &&
+    counter?.kind === "varDecl" &&
+    hole.localId === counter.localId &&
+    !hole.initializes &&
+    hole.value.kind === "bin" &&
+    hole.value.op === "+" &&
+    ref(hole.value.left, counter.localId) &&
+    number(hole.value.right, 1);
   if (
     guard?.kind !== "if" ||
-    guard.else_ !== null ||
+    (guard.else_ !== null && !countHole) ||
     guard.cond.kind !== "arrayHas" ||
     !ref(guard.cond.arr, arg.localId) ||
     !ref(guard.cond.index, i)
@@ -135,7 +158,13 @@ function denseLiteral(e: IrExpr, element: Scalar): boolean {
   );
 }
 
-function provenOrigin(mod: IrModule, caller: IrFunction, call: Call, witness: Witness): boolean {
+function provenOrigin(
+  mod: IrModule,
+  caller: IrFunction,
+  call: Call,
+  witness: Witness,
+  shared: boolean,
+): boolean {
   const source = call.args[0];
   const { arity, element } = witness;
   const closure = call.args[1];
@@ -153,6 +182,7 @@ function provenOrigin(mod: IrModule, caller: IrFunction, call: Call, witness: Wi
     source.type.elem.kind !== element
   )
     return false;
+  if (shared) return true;
   const id = source.localId;
   const global = (mod.globals ?? []).some((g) => g.id === id);
   const pos = caller.body.findIndex((s) => {
@@ -197,9 +227,13 @@ function provenOrigin(mod: IrModule, caller: IrFunction, call: Call, witness: Wi
   return (global ? mod.functions : [caller]).every((f) => f.body.every(stmt)) && uses === 1;
 }
 
-/** Treat has() as a present scalar guard only for this closed dense-source
- * shape. On an arbitrary typed array a present undefined is not a hole. */
-export function proveDenseForEach(mod: IrModule): ReadonlySet<IrExpr> {
+/** Treat has() as a present scalar guard only for these closed foreach
+ * and fused count shapes. The emitted loop still performs each original
+ * visit. On an arbitrary typed array a present undefined is not a hole. */
+export function proveDenseForEach(
+  mod: IrModule,
+  shared: (call: Call) => boolean = () => false,
+): ReadonlySet<IrExpr> {
   const recognized = new Map<string, Witness>();
   for (const f of mod.functions) {
     const shape = forEachShape(f);
@@ -228,7 +262,7 @@ export function proveDenseForEach(mod: IrModule): ReadonlySet<IrExpr> {
     if (
       sites?.length &&
       !escapes.has(name) &&
-      sites.every(({ fn, call }) => provenOrigin(mod, fn, call, witness))
+      sites.every(({ fn, call }) => provenOrigin(mod, fn, call, witness, shared(call)))
     )
       proved.add(witness.read);
   }

@@ -29,7 +29,11 @@ function knownHarmless(e: IrExpr, bound: ArrayBound, seedProof: ReadonlySet<IrEx
 /** Admit literal-capacity push only on a known fresh scalar array.
  * Unproved reentry, escape, mutation or control flow forgets the bound.
  * This does not implement RangeError for potentially overflowing arrays. */
-export function proveBoundedArrayPush(mod: IrModule, seedProof: ReadonlySet<IrExpr>) {
+export function proveBoundedArrayPush(
+  mod: IrModule,
+  seedProof: ReadonlySet<IrExpr>,
+  freshLimit: (e: IrExpr) => number | undefined,
+) {
   const proven = new Set<IrExpr>();
   if (mod.prototypeOverrideArrayKinds?.length) return proven;
   for (const f of mod.functions) {
@@ -37,19 +41,23 @@ export function proveBoundedArrayPush(mod: IrModule, seedProof: ReadonlySet<IrEx
     for (const stmt of f.body) {
       const init = straightInitializer(stmt);
       if (
-        init?.value.kind === "arrayLit" &&
-        init.value.type.kind === "array" &&
+        init?.value.type.kind === "array" &&
         isScalar(init.value.type.elem.kind) &&
-        !init.value.type.optionalElements &&
-        !init.value.spreads?.length &&
-        init.value.elems.every((item) => isScalar(item.type.kind))
+        !init.value.type.optionalElements
       ) {
-        bound = {
-          id: init.localId,
-          length: init.value.elems.length,
-          element: init.value.type.elem.kind,
-        };
-        continue;
+        const e = init.value;
+        const length =
+          e.kind === "arrayLit" &&
+          !e.spreads?.length &&
+          e.elems.every((item) => isScalar(item.type.kind))
+            ? e.elems.length
+            : e.kind === "call"
+              ? freshLimit(e)
+              : undefined;
+        if (length !== undefined) {
+          bound = { id: init.localId, length, element: init.value.type.elem.kind };
+          continue;
+        }
       }
       if (bound === undefined) continue;
       const s = unwrapStraightStatement(stmt);

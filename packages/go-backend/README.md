@@ -41,9 +41,15 @@ A closed dense scalar map with a pure typed callback preserves the
 cached-length visit order and produces an ordinary fresh result array.
 Pure filters and chains of pure maps keep that order. Closed nested
 literals may be mapped when the callback only reads a row’s length.
-Borrowed, aliased and potentially undefined elements and effectful
-callbacks are outside this lane. A closed mapped text result can also use the plain console
-path when all callback outputs are proven percent-free. The pinned
+Closed scalar sources can also feed guarded forEach loops and fused
+length counts, without omitting callback effects. A single map call
+may append once per original index to its own unaliased numeric
+literal source (at most 500,000 initial entries); it still reads only
+the length captured at entry. Bounded immediate map/filter results
+remain mutable, including a following proven push. Other callback
+effects, aliasing, and unproved undefined elements are outside this
+lane. A closed mapped text result can also use the plain console path
+when all callback outputs are proven percent-free. The pinned
 optional number and Boolean formatters also use the plain path without
 changing `-0`, `NaN`, or `undefined` spellings. Sparse reversal
 visits stored slots, not the logical length. Arbitrary seed iterables
