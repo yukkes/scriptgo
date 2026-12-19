@@ -16,7 +16,10 @@ The unsupported surface includes the upstream dynamic tier, general
 ordinary async functions and most Node host APIs. Nonthrowing queueMicrotask
 callbacks and typed scalar Promise.resolve/then fulfillment share one FIFO
 after synchronous entry. Promise rejection/thenable assimilation, nextTick,
-timers and I/O ordering are not provided. The backend rejects unsupported IR
+timers and I/O ordering are not provided. The lexical POSIX node:path subset
+covers basename, dirname, extname, isAbsolute, normalize and join without
+filesystem access. Windows path operations and cwd-dependent resolve and
+relative are unsupported. The backend rejects unsupported IR
 rather than falling back to another runtime. This is not a replacement for
 the upstream compiler or a general TypeScript compatibility claim. Numeric
 exponentiation uses ECMAScript special values and Go’s finite approximation;

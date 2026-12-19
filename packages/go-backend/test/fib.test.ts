@@ -897,6 +897,80 @@ console.log(0);
   expect(runGo(source, entry, "microtasks")).toBe("0\n2\n4\n3\n5\n");
 });
 
+test("Node POSIX path lexical operations preserve root, suffix and UTF-16 edges", () => {
+  const entry = put(
+    "path-posix.ts",
+    `
+import { posix } from "node:path";
+console.log("base", posix.basename("/x/y.ts", ".ts"), posix.basename("/x/y", "y"), posix.basename("y", "y"));
+console.log("dirs", posix.dirname("//name"), posix.dirname("name"), posix.dirname("/a//b/"), posix.extname(".profile"), posix.extname("..."));
+console.log("norm", posix.normalize("/x//./y/../"), posix.normalize("x/../"), posix.join("", "/x/", "./y"), posix.join());
+console.log("roots", posix.isAbsolute("/a"), posix.isAbsolute("a"), posix.basename("/\\uD800.txt", ".txt") === "\\uD800");
+`,
+  );
+  const source = join(dir, "path-posix.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "path-posix")).toBe(
+    "base y y \ndirs // . /a/  .\nnorm /x/ ./ /x/y .\nroots true false true\n",
+  );
+});
+
+test("Node POSIX path scalar matrix matches the fixed Node path oracle", () => {
+  const paths = [
+    "",
+    "/",
+    "//",
+    "///",
+    ".",
+    "..",
+    "...",
+    "/.x",
+    "/a/../",
+    "a//b///",
+    "////a",
+    "/a//b/",
+    "a..",
+    ".a.b",
+    "a.b.",
+    "a/../../b",
+    "../a/../../",
+    "C:\\dir\\file.txt",
+    "a\x00b.txt",
+    "😀/file😀.txt",
+    "/\uD800.txt",
+  ];
+  const suffixes = ["", "b", ".txt", "file😀.txt", "/", "///", "."];
+  const code = ['import { posix } from "node:path";'];
+  for (const path of paths) {
+    const p = JSON.stringify(path);
+    code.push(
+      `console.log("lex", posix.dirname(${p}), posix.extname(${p}), posix.normalize(${p}), posix.join("/x", ${p}, "../z/"), posix.isAbsolute(${p}));`,
+    );
+    for (const suffix of suffixes)
+      code.push(`console.log("base", posix.basename(${p}, ${JSON.stringify(suffix)}));`);
+  }
+  const entry = put("path-posix-matrix.ts", code.join("\n"));
+  const source = join(dir, "path-posix-matrix.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "path-posix-matrix").split("\n")).toHaveLength(
+    paths.length * (1 + suffixes.length) + 1,
+  );
+});
+
+test("Win32 path operations are not silently replaced with POSIX operations", () => {
+  const entry = put(
+    "win32-path.ts",
+    'import { win32 } from "node:path"; console.log(win32.normalize("C:/x/y/../z"));',
+  );
+  const source = put("win32-path.go", "unchanged\n");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*path\.win32Normalize/);
+  expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});
+
 test("scalar Promise fulfillment interleaves chained continuations with queueMicrotask", () => {
   const entry = put(
     "promise-reactions.ts",

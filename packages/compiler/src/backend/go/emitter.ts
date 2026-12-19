@@ -129,16 +129,21 @@ export function emitGoModule(mod: IrModule): string {
       u.def.discriminant ||
       u.def.arms.some(
         (a) =>
-          a.kind !== "f64" && a.kind !== "bool" && a.kind !== "nullT" && a.kind !== "undefinedT",
+          a.kind !== "f64" &&
+          a.kind !== "bool" &&
+          a.kind !== "string" &&
+          a.kind !== "nullT" &&
+          a.kind !== "undefinedT",
       )
     )
       fail(`non-scalar union ${id}`, loc);
     usedUnions.add(id);
     return u;
   }
-  function unionField(arm: IrType): "Number" | "Boolean" | undefined {
+  function unionField(arm: IrType): "Number" | "Boolean" | "Text" | undefined {
     if (arm.kind === "f64") return "Number";
     if (arm.kind === "bool") return "Boolean";
+    if (arm.kind === "string") return "Text";
   }
   function record(shapeId: string, loc: SrcLoc) {
     const r = records.get(shapeId) ?? fail(`undeclared record ${shapeId}`, loc);
@@ -228,12 +233,20 @@ export function emitGoModule(mod: IrModule): string {
   let needsConsole = false;
   let needsCore = false;
   let needsMicrotasks = false;
+  let needsPosixPath = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
   const textSearchHelpers = new Map([
     ["indexOf", "IndexOf"],
     ["includes", "Includes"],
     ["startsWith", "StartsWith"],
     ["endsWith", "EndsWith"],
+  ]);
+  const posixPathLibraries = new Map([
+    ["path.basename", { helper: "Basename", arity: 2, result: "string" }],
+    ["path.dirname", { helper: "Dirname", arity: 1, result: "string" }],
+    ["path.extname", { helper: "Extname", arity: 1, result: "string" }],
+    ["path.isAbsolute", { helper: "IsAbsolute", arity: 1, result: "bool" }],
+    ["path.normalize", { helper: "Normalize", arity: 1, result: "string" }],
   ]);
   const numericLibraries = new Map([
     ["math.max", { helper: "Maximum", arity: 2, result: "f64" }],
@@ -542,6 +555,37 @@ export function emitGoModule(mod: IrModule): string {
           }
           return fail(`expression intrinsic ${e.name}`, e.loc);
         case "libCall": {
+          const path = posixPathLibraries.get(e.fn);
+          if (path !== undefined) {
+            if (
+              e.args.length !== path.arity ||
+              e.type.kind !== path.result ||
+              e.args.some((arg) => arg.type.kind !== "string")
+            )
+              return fail(`POSIX path signature for ${e.fn}`, e.loc);
+            needsPosixPath = true;
+            return ordered(
+              e.args,
+              e.type,
+              e.loc,
+              (args) => `pathposix.${path.helper}(${args.join(", ")})`,
+            );
+          }
+          if (e.fn === "path.join") {
+            const pack = e.args[0];
+            if (
+              e.args.length !== 1 ||
+              e.type.kind !== "string" ||
+              pack?.kind !== "arrayLit" ||
+              pack.spreads?.length ||
+              pack.elems.some((arg) => arg.type.kind !== "string")
+            )
+              return fail("POSIX path.join outside a typed argument pack", e.loc);
+            needsPosixPath = true;
+            return pack.elems.length === 0
+              ? "pathposix.Join()"
+              : ordered(pack.elems, e.type, e.loc, (args) => `pathposix.Join(${args.join(", ")})`);
+          }
           const math = numericLibraries.get(e.fn);
           if (math !== undefined) {
             if (
@@ -1299,6 +1343,9 @@ export function emitGoModule(mod: IrModule): string {
     const { name, def } = union(id, entryLoc);
     // Use value storage; the TS union wrapper's allocation is not observable.
     const fields = [
+      ...(def.arms.some((a) => a.kind === "string")
+        ? [`\tText ${goType({ kind: "string" }, entryLoc)}`]
+        : []),
       ...(def.arms.some((a) => a.kind === "f64") ? ["\tNumber float64"] : []),
       "\tTag uint8",
       ...(def.arms.some((a) => a.kind === "bool") ? ["\tBoolean bool"] : []),
@@ -1314,6 +1361,9 @@ export function emitGoModule(mod: IrModule): string {
     ...(needsConsole ? ['\t"os"'] : []),
     ...(needsCore ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/core"'] : []),
     ...(needsMicrotasks ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/eventloop"'] : []),
+    ...(needsPosixPath
+      ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/node/pathposix"']
+      : []),
   ];
   const imports =
     importPaths.length > 0 ? ["", "import (", ...importPaths, ")", ""].join("\n") : "";
