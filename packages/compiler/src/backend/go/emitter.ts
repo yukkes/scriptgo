@@ -28,6 +28,7 @@ import {
   immediateRejectionReason,
 } from "./handled-rejection.js";
 import { closedAwaitRejections } from "./direct-rejected-await.js";
+import { freshArraySpread } from "./fresh-array-spread.js";
 import { linearAsyncSegments } from "./linear-async.js";
 import { literalRegexTest } from "./literal-regex.js";
 import { boundedScalarJoin } from "./literal-array-join.js";
@@ -1740,7 +1741,19 @@ export function emitGoModule(mod: IrModule): string {
           return `func() ${type} { ${stmts(e.stmts, "").join("; ")}; return ${expr(e.result)} }()`;
         }
         case "arrayLit": {
-          if (e.type.kind !== "array" || e.spreads?.length) return fail("array spreads", e.loc);
+          if (e.type.kind !== "array") return fail("non-array literal", e.loc);
+          if (e.spreads?.length) {
+            const parts = freshArraySpread(e);
+            if (parts === undefined)
+              return fail("array spread outside a bounded fresh literal", e.loc);
+            const type = goType(e.type, e.loc);
+            const create = `core.NewArray[${goType(e.type.elem, e.loc)}]()`;
+            const emit = (part: (typeof parts)[number]): string =>
+              part.kind === "value"
+                ? `sgArray.Set(sgArray.Length(), ${expr(part.expression)})`
+                : `if ${expr(part.cond)} { ${part.yes.map(emit).join("; ")} } else { ${part.no.map(emit).join("; ")} }`;
+            return `func() ${type} { sgArray := ${create}; ${parts.map(emit).join("; ")}; return sgArray }()`;
+          }
           const type = goType(e.type, e.loc);
           const no = `core.NewArray[${goType(e.type.elem, e.loc)}]()`;
           if (!e.elems.length) return no;
@@ -2260,6 +2273,23 @@ export function emitGoModule(mod: IrModule): string {
           if (e.operand.type.kind === "bool") return expr(e.operand);
           if (e.operand.type.kind === "f64") return core("NumberTruth", expr(e.operand));
           if (e.operand.type.kind === "string") return `(${expr(e.operand)} != "")`;
+          if (e.operand.type.kind === "union" && e.type.kind === "bool") {
+            const u = union(e.operand.type.unionId, e.loc);
+            if (nullableNativeHandleTag(u.def.arms) !== undefined)
+              return fail("truthiness outside a scalar value union", e.loc);
+            const cases = u.def.arms.map((arm, tag) => {
+              const test =
+                arm.kind === "f64"
+                  ? core("NumberTruth", "sgTruth.Number")
+                  : arm.kind === "string"
+                    ? '(sgTruth.Text != "")'
+                    : arm.kind === "bool"
+                      ? "sgTruth.Boolean"
+                      : "false";
+              return `case ${tag}: return ${test}`;
+            });
+            return `func() bool { sgTruth := ${expr(e.operand)}; switch sgTruth.Tag { ${cases.join("; ")} }; panic("scriptgo: invalid truthiness tag") }()`;
+          }
           return fail(`truthiness on ${e.operand.type.kind}`, e.loc);
         default:
           return fail(`expression ${e.kind}`, e.loc);

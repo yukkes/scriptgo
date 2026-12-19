@@ -19,7 +19,12 @@ Set keys, live collection cursors, dense scalar Set seeds from an adjacent
 fresh literal or a known fresh literal return, and bounded statement
 Array.push without intervening mutation or reentry. Native scalar
 Array.reverse keeps the same array, mutating all aliases and mirroring
-holes without replacing them with present undefined. Sparse reversal
+holes without replacing them with present undefined. Bounded fresh array
+spreads may select between dense literals and append directly into one
+result without allocating a temporary array for either branch. The
+branch and element effects keep JavaScript evaluation order. Scalar
+tagged-union truthiness covers numbers (including NaN and -0), booleans,
+text, null and undefined. Live/sparse spread sources are not admitted. Sparse reversal
 visits stored slots, not the logical length. Arbitrary seed iterables
 and potentially overflowing Array.push are not admitted. The
 tested subset also includes closures over scalar

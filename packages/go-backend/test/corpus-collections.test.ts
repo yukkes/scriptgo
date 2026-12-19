@@ -817,3 +817,66 @@ test("reverse of an unsupported record array leaves the existing output alone", 
   expect(result.stderr).toMatch(/SC3002.*Array.reverse outside the native scalar array lane/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("bounded fresh conditional spreads keep truthy branch, append order and array lengths", () => {
+  const input = put(
+    "fresh-conditional-spread.ts",
+    `
+function mark(label: string): string { console.log(label); return label; }
+function stringBits(s: string | undefined): string[] {
+  return [mark("first"), ...(s ? [mark(s)] : []), mark("last")];
+}
+function numberBits(v: number | undefined): number[] {
+  return [...(v ? [] : [1,2]), 3];
+}
+function nested(flag: boolean): number[] {
+  return [0, ...(flag ? [1, ...[2,3]] : [4]), 5];
+}
+console.log("strings", stringBits("é").length, stringBits("").length, stringBits(undefined).length);
+console.log("counts", numberBits(-0).length, numberBits(0/0).length, numberBits(1).length,
+  nested(true).length, nested(false).length);
+`,
+  );
+  const go = join(dir, "fresh-conditional-spread.go");
+  const result = cli("build", input, "--emit=go", "-o", go);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(go, "utf8")).toContain(".Set(sgArray.Length(),");
+  expect(runGo(go, input, "fresh-conditional-spread")).toBe(
+    "first\n\u00e9\nlast\nfirst\nlast\nfirst\nlast\nstrings 3 2 2\ncounts 3 3 1 5 3\n",
+  );
+});
+
+test("a live spread receiver cannot impersonate a proven fresh dense literal", () => {
+  const input = put(
+    "unproved-live-spread.ts",
+    "function copy(arr: number[]): number[] { return [...arr]; } console.log(copy([1]).length);",
+  );
+  const go = put("unproved-live-spread.go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", go);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*bounded fresh literal/);
+  expect(readFileSync(go, "utf8")).toBe("unchanged\n");
+});
+
+test("native scalar union truthiness preserves numeric, text, boolean and nullish inputs", () => {
+  const input = put(
+    "scalar-union-truthiness.ts",
+    `
+let input: string | number | boolean | null | undefined;
+function pick(v: string | number | boolean | null | undefined): boolean {
+  if (v) return true;
+  return false;
+}
+console.log("text", pick(""), pick("0"));
+console.log("number", pick(-0), pick(0), pick(0/0), pick(1/0), pick(-1));
+console.log("bool", pick(false), pick(true));
+console.log("nullish", pick(null), pick(input));
+`,
+  );
+  const go = join(dir, "scalar-union-truthiness.go");
+  const result = cli("build", input, "--emit=go", "-o", go);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(go, input, "scalar-union-truthiness")).toBe(
+    "text false true\nnumber false false false true true\nbool false true\nnullish false false\n",
+  );
+});
