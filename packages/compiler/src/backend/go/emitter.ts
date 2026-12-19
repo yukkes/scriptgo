@@ -479,6 +479,10 @@ export function emitGoModule(mod: IrModule): string {
     ["path.win32Format", { family: "pathwin32", helper: "Format", arity: 5, result: "string" }],
     ["path.win32Extname", { family: "pathwin32", helper: "Extname", arity: 1, result: "string" }],
     [
+      "path.win32Normalize",
+      { family: "pathwin32", helper: "Normalize", arity: 1, result: "string" },
+    ],
+    [
       "path.win32IsAbsolute",
       { family: "pathwin32", helper: "IsAbsolute", arity: 1, result: "bool" },
     ],
@@ -1119,7 +1123,9 @@ export function emitGoModule(mod: IrModule): string {
               (args) => `${path.family}.${path.helper}(${args.join(", ")})`,
             );
           }
-          if (e.fn === "path.join") {
+          if (e.fn === "path.join" || e.fn === "path.win32Join") {
+            const win32 = e.fn === "path.win32Join";
+            const family = win32 ? "pathwin32" : "pathposix";
             const pack = e.args[0];
             if (
               e.args.length !== 1 ||
@@ -1128,11 +1134,17 @@ export function emitGoModule(mod: IrModule): string {
               pack.spreads?.length ||
               pack.elems.some((arg) => arg.type.kind !== "string")
             )
-              return fail("POSIX path.join outside a typed argument pack", e.loc);
-            needsPosixPath = true;
+              return fail(
+                win32
+                  ? "Win32 path.join outside a typed argument pack"
+                  : "POSIX path.join outside a typed argument pack",
+                e.loc,
+              );
+            if (win32) needsWin32Path = true;
+            else needsPosixPath = true;
             return pack.elems.length === 0
-              ? "pathposix.Join()"
-              : ordered(pack.elems, e.type, e.loc, (args) => `pathposix.Join(${args.join(", ")})`);
+              ? family + ".Join()"
+              : ordered(pack.elems, e.type, e.loc, (args) => `${family}.Join(${args.join(", ")})`);
           }
           if (e.fn === "math.maxArr" || e.fn === "math.minArr") {
             if (!(mathSpreads ??= proveBoundedMathSpreads(mod)).has(e))

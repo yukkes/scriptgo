@@ -148,12 +148,12 @@ test("explicit Win32 paths preserve drive, UNC, mixed separator and UTF-16 seman
 test("Win32 path operations are not silently replaced with POSIX operations", () => {
   const entry = put(
     "win32-path.ts",
-    'import { win32 } from "node:path"; console.log(win32.normalize("C:/x/y/../z"));',
+    'import { win32 } from "node:path"; console.log(win32.resolve("C:/x/y/../z"));',
   );
   const source = put("win32-path.go", "unchanged\n");
   const result = cli("build", entry, "--emit=go", "-o", source);
   expect(result.status).not.toBe(0);
-  expect(result.stderr).toMatch(/SC3002.*path\.win32Normalize/);
+  expect(result.stderr).toMatch(/SC3002.*path\.win32Resolve/);
   expect(readFileSync(source, "utf8")).toBe("unchanged\n");
 });
 
@@ -937,4 +937,37 @@ console.log(check(123));
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
+
+test("typed Win32 normalize and join preserve lexical roots and argument effects", () => {
+  const input = put(
+    "win32-lexical-normalize.ts",
+    String.raw`
+import { win32 } from "node:path";
+import { normalize, join } from "node:path/win32";
+function show(s: string): void { console.log("norm", normalize(s)); }
+for (const path of ["", ".", "..", "a/../", "a/../../b", "a/./b//", "c:", "D:foo/../bar",
+  "C:/a/../b", "/a/../b", "//server/share/a/..", "//server/share", "///server/share",
+  "//?/C:/alpha/../beta", "//./COM1", "C:/😀/é", "x/\uD800"])
+  show(path);
+console.log("join", join());
+console.log("join", join("//server", "share", "a", "..", "😀"));
+console.log("join", win32.join("C:/a", "b", "..", "c/"));
+console.log("join", win32.join("//", "server", "share"));
+console.log("UTF16", join("root", "\uD801").charCodeAt(5));
+let calls = 0;
+function get(s: string): string { calls += 1; console.log("arg", s); return s; }
+console.log("order", win32.join(get("one"), get("two"), get("three")), calls);
+`,
+  );
+  const output = join(dir, "win32-lexical-normalize.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const generated = readFileSync(output, "utf8");
+  expect(generated).toContain("pathwin32.Normalize");
+  expect(generated).toContain("pathwin32.Join");
+  expect(generated).not.toContain("node/pathposix");
+  const actual = runGo(output, input, "win32-lexical-normalize");
+  expect(actual.split("\n")).toHaveLength(27);
+  expect(actual.endsWith("order one\\two\\three 3\n")).toBe(true);
 });

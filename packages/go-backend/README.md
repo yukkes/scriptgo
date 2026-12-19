@@ -68,9 +68,10 @@ ESM/CommonJS queue order and normal tick-first timer checkpoints. The Go
 backend does not guess the bootstrap mode of an ordinary .ts entry. See the
 [pinned Node process documentation](https://nodejs.org/download/release/v24.22.1/docs/api/process.html#when-to-use-queuemicrotask-vs-processnexttick).
 The lexical [node:path subset](https://nodejs.org/download/release/v24.22.1/docs/api/path.html#pathwin32)
-covers basename, dirname, extname and isAbsolute for POSIX and Win32,
-and normalize and join for POSIX only. These calls do not consult the
-working directory or filesystem. Resolve and relative remain unsupported.
+covers basename, dirname, extname, isAbsolute, normalize, and typed direct
+variadic join for POSIX and Win32. These calls do not consult the working
+directory or filesystem. Resolve, relative, and general spread join remain
+unsupported.
 Typed string existsSync follows links and answers false on path errors.
 General Buffer and URL path dispatch is not included.
 UTF-8 readFileSync with a string path is supported
