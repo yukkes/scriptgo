@@ -14,6 +14,7 @@ import {
 } from "../../ir/traverse.js";
 import { completesNormally, computeMayThrow } from "../may-throw.js";
 import { numericConsoleProof } from "./numeric-console-proof.js";
+import { optionalRecordTag, proveOptionalRecordReads } from "./optional-record-proof.js";
 import { proveBoundedArrayFrom } from "./bounded-array-from.js";
 import { proveBoundedArrayPush } from "./array-bounded-push.js";
 import { proveMonotoneArrayGrowth } from "./monotone-array-growth.js";
@@ -541,7 +542,9 @@ export function emitGoModule(mod: IrModule): string {
     return tag >= 0 && arms[1 - tag]?.kind === "undefinedT" ? tag : undefined;
   }
   function nullableNativeHandleTag(arms: readonly IrType[]): number | undefined {
-    return optionalNativePromiseTag(arms) ?? optionalVoidCallbackTag(arms);
+    return (
+      optionalNativePromiseTag(arms) ?? optionalVoidCallbackTag(arms) ?? optionalRecordTag(arms)
+    );
   }
   function union(id: string, loc: SrcLoc) {
     const u = unions.get(id) ?? fail(`undeclared union ${id}`, loc);
@@ -559,6 +562,9 @@ export function emitGoModule(mod: IrModule): string {
     )
       fail(`non-scalar union ${id}`, loc);
     usedUnions.add(id);
+    const tag = optionalRecordTag(u.def.arms);
+    const payload = tag === undefined ? undefined : u.def.arms[tag];
+    if (payload?.kind === "record") record(payload.shapeId, loc);
     const callbackTag = optionalVoidCallbackTag(u.def.arms);
     if (callbackTag !== undefined) {
       const callback = u.def.arms[callbackTag];
@@ -704,6 +710,7 @@ export function emitGoModule(mod: IrModule): string {
   let needsFSBase64 = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
   let numericConsole: ReturnType<typeof numericConsoleProof> | undefined;
+  let guardedRecords: ReadonlySet<IrExpr> | undefined;
   let monotoneGrowth: ReturnType<typeof proveMonotoneArrayGrowth> | undefined;
   let forEachReads: ReadonlySet<IrExpr> | undefined;
   let stateReads: ReadonlySet<IrExpr> | undefined;
@@ -2101,6 +2108,11 @@ export function emitGoModule(mod: IrModule): string {
             e.value.type.unionId === e.unionId
           )
             return `func() ${goType(arm, e.loc)} { sgPromise := ${expr(e.value)}; if sgPromise == nil { panic("scriptgo: invalid optional promise narrowing") }; return sgPromise }()`;
+          if (optionalRecordTag(u.def.arms) === e.tag) {
+            if (!(guardedRecords ??= proveOptionalRecordReads(mod)).has(e))
+              return fail("optional record narrowing without a stable presence guard", e.loc);
+            return expr(e.value);
+          }
           if (nullableNativeHandleTag(u.def.arms) !== undefined)
             return fail("standalone optional native handle narrowing", e.loc);
           const slot = unionField(arm) ?? fail("standalone undefined or null", e.loc);
@@ -2116,6 +2128,13 @@ export function emitGoModule(mod: IrModule): string {
             e.right.type.unionId !== e.unionId
           )
             return fail("mismatched tagged union equality operands", e.loc);
+          if (optionalRecordTag(u.def.arms) !== undefined)
+            return ordered(
+              [e.left, e.right],
+              e.type,
+              e.loc,
+              ([a, b]) => `(${a} ${e.negated ? "!=" : "=="} ${b})`,
+            );
           if (nullableNativeHandleTag(u.def.arms) !== undefined)
             return fail("general optional native handle identity", e.loc);
           const helper = u.name + (e.sameValue ? "SameValue" : "Equals");
@@ -2388,6 +2407,7 @@ export function emitGoModule(mod: IrModule): string {
           if (e.operand.type.kind === "string") return `(${expr(e.operand)} != "")`;
           if (e.operand.type.kind === "union" && e.type.kind === "bool") {
             const u = union(e.operand.type.unionId, e.loc);
+            if (optionalRecordTag(u.def.arms) !== undefined) return `(${expr(e.operand)} != nil)`;
             if (nullableNativeHandleTag(u.def.arms) !== undefined)
               return fail("truthiness outside a scalar value union", e.loc);
             const cases = u.def.arms.map((arm, tag) => {
@@ -3163,6 +3183,8 @@ export function emitGoModule(mod: IrModule): string {
   });
   const unionDeclarations = [...usedUnions].map((id) => {
     const { name, def } = union(id, entryLoc);
+    const recordTag = optionalRecordTag(def.arms);
+    if (recordTag !== undefined) return `type ${name} = ${goType(def.arms[recordTag]!, entryLoc)}`;
     const callbackTag = optionalVoidCallbackTag(def.arms);
     if (callbackTag !== undefined)
       return `type ${name} = ${goType(def.arms[callbackTag]!, entryLoc)}`;

@@ -67,7 +67,12 @@ tested subset also includes closures over scalar
 cells, caught scalar exceptions, plain Errors with
 name, message and identity, UTF-16 text indexing, ranges, forward and
 reverse search, whitespace trimming, surrogate checks and repair, and plain
-classes with direct methods. Error stack, options and subclasses are outside this subset. The Go runtime does not depend on a JavaScript engine.
+classes with direct methods. Plain optional record parameters represent
+undefined with a nil pointer, keeping object identity and field writes.
+Field access is allowed only after a matching guard on an unboxed,
+unreassigned parameter that is not captured. Other record shapes and
+unguarded narrowing are outside this lane. Error stack, options and
+subclasses are outside this subset. The Go runtime does not depend on a JavaScript engine.
 Typed POSIX and Win32 path.parse produce a fresh five-field record with
 UTF-16 spelling, without filesystem access. Typed path.format consumes a
 record with all five plain string fields, including parsed records. Dynamic
