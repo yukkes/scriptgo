@@ -9,7 +9,7 @@ function index(e: IrExpr | undefined): number | undefined {
 
 /** Prove a small upper bound in UTF-16 units, not in UTF-8 bytes. A
  * truncated runtime text may be unbounded before the truncation. */
-function textBound(root: IrExpr): number | undefined {
+export function boundedTextUnits(root: IrExpr): number | undefined {
   let budget = 128;
   function bound(e: IrExpr): number | undefined {
     if (--budget < 0 || e.type.kind !== "string") return;
@@ -67,6 +67,6 @@ export function boundedJSONScalar(e: IrExpr): boolean {
   if (e.value.type.kind === "f64" || e.value.type.kind === "bool") return true;
   if (e.value.kind === "unitLit" && e.value.unit === "null") return true;
   if (e.value.type.kind !== "string") return false;
-  const length = textBound(e.value);
+  const length = boundedTextUnits(e.value);
   return length !== undefined && length <= maxUnits;
 }

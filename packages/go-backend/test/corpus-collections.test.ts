@@ -1332,3 +1332,55 @@ test("mixed scalar optional-chain receivers still preserve existing output", () 
   expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("bounded typed repetition preserves UTF-16 and zero-count receiver effects", () => {
+  const entry = put(
+    "bounded-text-repeat.ts",
+    String.raw`
+console.log("simple", "ab".repeat(3), "ab".repeat(0), "".repeat(7), "z".repeat(3.9));
+console.log("special", "ab".repeat(NaN).length, "x".repeat(-0).length);
+console.log("pair", "😀".repeat(3), "😀".repeat(3).length, "\uD800".repeat(2).charCodeAt(1));
+let hits = 0;
+function next(s: string): string { hits += 1; return s; }
+function zero(s: string): string { return next(s).repeat(0); }
+function once(s: string): string { return next(s).repeat(1); }
+function cut(s: string): string { return next(s).slice(0, 2).repeat(2); }
+console.log("zero", zero("ignored"), hits);
+console.log("once", once("kept"), hits);
+console.log("slices", cut("🍋abc"), cut("x"), hits);
+function round(n: number): string { return ("" + n).repeat(2); }
+console.log("numbers", round(10), round(-0), round(NaN), round(Infinity));
+try {
+  console.log("caught-lane", cut("abcd"));
+} catch {
+  console.log("unexpected catch");
+}
+`,
+  );
+  const output = join(dir, "bounded-text-repeat.go");
+  const result = cli("build", entry, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain(".Repeat(");
+  const actual = runGo(output, entry, "bounded-text-repeat");
+  expect(actual.split("\n")).toHaveLength(9);
+  expect(actual).toContain("zero  1\nonce kept 2\n");
+});
+
+test.each([
+  [
+    "dynamic-repeat-count.ts",
+    'function rep(n: number): string { return "ab".repeat(n); } console.log(rep(2));',
+  ],
+  [
+    "repeat-unbounded-source.ts",
+    'function rep(s: string): string { return s.repeat(2); } console.log(rep("ab"));',
+  ],
+  ["repeat-infinite-count.ts", 'console.log("ab".repeat(Infinity));'],
+])("unproved bounded repetition preserves output: %s", (name, text) => {
+  const input = put(name, text);
+  const output = put(name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*String.repeat without a bounded count/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

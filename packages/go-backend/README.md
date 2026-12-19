@@ -93,7 +93,9 @@ without changing signed shifts or effectful operand order. Unimplemented
 transcendentals still produce diagnostics. Typed numeric
 String.fromCharCode accepts bounded direct packs, and String.fromCodePoint
 accepts only statically valid literal code points. Dynamic spreads and
-runtime RangeError behavior remain outside that lane. Typed string
+runtime RangeError behavior remain outside that lane. Typed string repeat
+uses a statically bounded count and, for multiple copies, a proved
+UTF-16 output length. Zero repeats still evaluate the receiver. Typed string
 padStart/padEnd accept statically bounded numeric literal widths and
 primitive text fills. They preserve UTF-16 truncation, optional space fill,
 and argument order; unknown or oversized widths are explicitly refused.

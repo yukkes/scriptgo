@@ -9,7 +9,7 @@ import { completesNormally, computeMayThrow } from "../may-throw.js";
 import { proveBoundedArrayPush } from "./array-bounded-push.js";
 import { proveDenseForEach } from "./array-foreach-proof.js";
 import { proveImmediateArrayStateReads } from "./array-state-reads.js";
-import { boundedJSONScalar } from "./bounded-json-scalar.js";
+import { boundedJSONScalar, boundedTextUnits } from "./bounded-json-scalar.js";
 import { proveBoundedMathSpreads } from "./bounded-math-spread.js";
 import { paddingHelpers, provenPad } from "./bounded-string-padding.js";
 import { makeConsoleProof } from "./console-proof.js";
@@ -157,6 +157,25 @@ export function emitGoModule(mod: IrModule): string {
       constant: literal ? String.fromCharCode(...values.map((val) => val.value)) : undefined,
     };
   }
+  function boundedTextRepeat(e: IrExpr): { count: number; receiver: IrExpr } | undefined {
+    if (
+      e.kind !== "strIntrinsic" ||
+      e.method !== "repeat" ||
+      e.type.kind !== "string" ||
+      e.receiver.type.kind !== "string" ||
+      e.args.length !== 1 ||
+      e.args[0]?.kind !== "numLit"
+    )
+      return;
+    const count = Number.isNaN(e.args[0].value) ? 0 : Math.trunc(e.args[0].value);
+    const limit = 16 * 1024 * 1024;
+    if (!Number.isFinite(count) || count < 0 || count > limit) return;
+    const receiver = e.receiver;
+    if (count <= 1) return { count, receiver };
+    const units = boundedTextUnits(receiver);
+    if (units !== undefined && units <= Math.floor(limit / count))
+      return { count: units === 0 ? 0 : count, receiver };
+  }
   let denseIndexed: ReturnType<typeof proveDenseIndexedScalarReads> | undefined;
   function scalarIndexedRead(e: IrExpr) {
     if (
@@ -191,6 +210,18 @@ export function emitGoModule(mod: IrModule): string {
           expr: effectExpr(expr),
           loc: expr.loc,
         })),
+        result: { kind: "strLit", value: "", type: e.type, loc: e.loc },
+        type: e.type,
+        loc: e.loc,
+      };
+    }
+    const repeat = boundedTextRepeat(e);
+    if (repeat !== undefined) {
+      // RangeError is excluded by the statically bounded count and length,
+      // but the receiver's own evaluation can still have effects.
+      return {
+        kind: "seqExpr",
+        stmts: [{ kind: "exprStmt", expr: effectExpr(repeat.receiver), loc: repeat.receiver.loc }],
         result: { kind: "strLit", value: "", type: e.type, loc: e.loc },
         type: e.type,
         loc: e.loc,
@@ -933,6 +964,15 @@ export function emitGoModule(mod: IrModule): string {
           if (e.operand.type.kind === "bool") return core("BooleanText", expr(e.operand));
           return fail(`string conversion of ${e.operand.type.kind}`, e.loc);
         case "strIntrinsic": {
+          if (e.method === "repeat") {
+            const repeat = boundedTextRepeat(e);
+            if (repeat === undefined)
+              return fail("String.repeat without a bounded count and UTF-16 output", e.loc);
+            if (repeat.count === 1) return expr(repeat.receiver);
+            if (repeat.count === 0)
+              return `func() core.Text { _ = ${expr(repeat.receiver)}; return ${literalText("")} }()`;
+            return `(${expr(repeat.receiver)}).Repeat(${repeat.count})`;
+          }
           if (
             e.args.length === 0 &&
             e.receiver.type.kind === "string" &&
