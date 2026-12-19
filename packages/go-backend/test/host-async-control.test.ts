@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { expect, test } from "vitest";
 import { makeHarness } from "./harness.js";
 
-const { dir, cli, put, runGo } = makeHarness();
+const { root, dir, cli, put, runGo } = makeHarness();
 
 test("discarded typed awaits preserve eager operand effects and queue order", () => {
   const input = put(
@@ -344,3 +344,94 @@ test.each([
     expect(readFileSync(output, "utf8")).toBe("unchanged\n");
   },
 );
+
+test("unchanged upstream 518 optional callbacks match the complete Node job order", () => {
+  const input = join(root, "tests", "corpus", "518-promise-void-union-callbacks.ts");
+  const output = join(dir, "upstream-518.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "upstream-518").trimEnd().split("\n")).toHaveLength(33);
+});
+
+test("an optional callback distinguishes absent, explicit undefined, assignment and deletion", () => {
+  const input = put(
+    "optional-callback-presence.ts",
+    `
+interface Hook {
+  name: string;
+  after?: (value: number) => Promise<void> | void;
+}
+function print(hook: Hook): void {
+  console.log("own", hook.name, Object.hasOwn(hook, "after"), "after" in hook, hook.after === undefined);
+}
+async function once(hook: Hook): Promise<void> {
+  await hook.after?.(3);
+  console.log("after", hook.name);
+}
+const absent: Hook = { name: "absent" };
+const explicit: Hook = { name: "explicit", after: undefined };
+const set: Hook = { name: "set", after: (n) => { console.log("callback", n); } };
+print(absent);
+print(explicit);
+print(set);
+absent.after = undefined;
+print(absent);
+delete set.after;
+print(set);
+once(absent);
+once(explicit);
+once(set);
+queueMicrotask(() => console.log("queued"));
+console.log("end");
+`,
+  );
+  const output = join(dir, "optional-callback-presence.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "optional-callback-presence")).toBe(
+    "own absent false false true\nown explicit true true true\nown set true true false\nown absent true true true\nown set false false true\nend\nafter absent\nafter explicit\nafter set\nqueued\n",
+  );
+});
+
+test.each([
+  [
+    "receiver",
+    `
+interface Hook { name: string; after?: (this: Hook, n: number) => Promise<void> | void }
+const h: Hook = {name:"receiver", after(n) { console.log(this.name, n); }};
+async function run(): Promise<void> { await h.after?.(3); }
+run();
+`,
+  ],
+  [
+    "throwing",
+    `
+interface Hook { name: string; after?: (n: number) => Promise<void> | void }
+const h: Hook = {name:"throwing", after: (n) => { throw n; }};
+async function run(): Promise<void> { await h.after?.(3); }
+run();
+`,
+  ],
+  [
+    "mutable-cell",
+    `
+interface Hook { name: string; after?: (n: number) => Promise<void> | void }
+function make(): Hook {
+  let callback: (n: number) => Promise<void> | void = (n) => { console.log("first",n); };
+  const h: Hook = {name:"mutable", after: (n) => callback(n)};
+  callback = (n) => { console.log("second",n); };
+  return h;
+}
+const h = make();
+async function run(): Promise<void> { await h.after?.(3); }
+run();
+`,
+  ],
+])("an optional callback outside the native nonthrowing lane safely refuses: %s", (name, ts) => {
+  const input = put("optional-callback-" + name + ".ts", ts);
+  const output = put("optional-callback-" + name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});

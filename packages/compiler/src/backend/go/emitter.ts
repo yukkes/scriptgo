@@ -455,11 +455,38 @@ export function emitGoModule(mod: IrModule): string {
     const tag = arms.findIndex((arm) => arm.kind === "promise" && arm.inner.kind === "void");
     return tag >= 0 && arms[1 - tag]?.kind === "undefinedT" ? tag : undefined;
   }
+  function nativeVoidCallback(t: IrType): boolean {
+    if (
+      t.kind !== "func" ||
+      t.rest ||
+      t.restAbi ||
+      t.argumentsAll ||
+      t.argumentsPresence ||
+      t.params.length !== 1 ||
+      t.params[0]?.kind !== "f64" ||
+      t.ret.kind !== "union"
+    )
+      return false;
+    const result = unions.get(t.ret.unionId)?.def;
+    return (
+      result !== undefined &&
+      !result.discriminant &&
+      optionalVoidPromiseTag(result.arms) !== undefined
+    );
+  }
+  function optionalVoidCallbackTag(arms: readonly IrType[]): number | undefined {
+    if (arms.length !== 2) return;
+    const tag = arms.findIndex(nativeVoidCallback);
+    return tag >= 0 && arms[1 - tag]?.kind === "undefinedT" ? tag : undefined;
+  }
+  function nullableVoidHandleTag(arms: readonly IrType[]): number | undefined {
+    return optionalVoidPromiseTag(arms) ?? optionalVoidCallbackTag(arms);
+  }
   function union(id: string, loc: SrcLoc) {
     const u = unions.get(id) ?? fail(`undeclared union ${id}`, loc);
     if (
       u.def.discriminant ||
-      (optionalVoidPromiseTag(u.def.arms) === undefined &&
+      (nullableVoidHandleTag(u.def.arms) === undefined &&
         u.def.arms.some(
           (a) =>
             a.kind !== "f64" &&
@@ -471,6 +498,12 @@ export function emitGoModule(mod: IrModule): string {
     )
       fail(`non-scalar union ${id}`, loc);
     usedUnions.add(id);
+    const callbackTag = optionalVoidCallbackTag(u.def.arms);
+    if (callbackTag !== undefined) {
+      const callback = u.def.arms[callbackTag];
+      if (callback?.kind === "func" && callback.ret.kind === "union")
+        usedUnions.add(callback.ret.unionId);
+    }
     return u;
   }
   function unionField(arm: IrType): "Number" | "Boolean" | "Text" | undefined {
@@ -489,12 +522,23 @@ export function emitGoModule(mod: IrModule): string {
       shape.orderVariants ||
       !shape.fields.length ||
       shape.fields.some(
-        (field) => field.optional || !["f64", "bool", "string"].includes(field.type.kind),
+        (field) =>
+          field.optional ||
+          (!["f64", "bool", "string"].includes(field.type.kind) &&
+            callbackFieldUnion(field.type) === undefined),
       )
     )
       fail(`non-scalar record ${shapeId}`, loc);
     usedRecords.add(shapeId);
+    for (const field of shape.fields)
+      if (field.type.kind === "union") union(field.type.unionId, loc);
     return r;
+  }
+  function callbackFieldUnion(type: IrType): string | undefined {
+    return type.kind === "union" &&
+      optionalVoidCallbackTag(unions.get(type.unionId)?.def.arms ?? []) !== undefined
+      ? type.unionId
+      : undefined;
   }
   function field(shapeId: string, name: string, loc: SrcLoc): string {
     const index = record(shapeId, loc).shape.fields.findIndex((f) => f.name === name);
@@ -730,13 +774,16 @@ export function emitGoModule(mod: IrModule): string {
     const slot = (id: string, loc: SrcLoc) =>
       boxed.has(id) ? `(*${local(id, loc)})` : local(id, loc);
     function cellType(id: string, loc: SrcLoc) {
-      const type = fn.locals.find((l) => l.id === id)?.type ?? fail(`unknown cell ${id}`, loc);
+      const local = fn.locals.find((l) => l.id === id) ?? fail(`unknown cell ${id}`, loc);
+      const type = local.type;
+      const immutableVoidCallback = !local.mutable && nativeVoidCallback(type);
       if (
         type.kind !== "f64" &&
         type.kind !== "bool" &&
         type.kind !== "string" &&
         (type.kind !== "func" ||
-          !(resolverCells ??= resolverCaptureProof(mod)).get(fn.name)?.has(id))
+          (!immutableVoidCallback &&
+            !(resolverCells ??= resolverCaptureProof(mod)).get(fn.name)?.has(id)))
       )
         fail(`captured value of type ${type.kind}`, loc);
       return goType(type, loc);
@@ -1846,7 +1893,7 @@ export function emitGoModule(mod: IrModule): string {
         case "unionWrap": {
           const u = union(e.unionId, e.loc);
           const arm = u.def.arms[e.tag] ?? fail("unknown union tag", e.loc);
-          const promiseTag = optionalVoidPromiseTag(u.def.arms);
+          const promiseTag = nullableVoidHandleTag(u.def.arms);
           if (promiseTag !== undefined) {
             if (!typeEquals(e.value.type, arm))
               return fail("wrong optional void-promise payload", e.loc);
@@ -1864,7 +1911,7 @@ export function emitGoModule(mod: IrModule): string {
         case "unionNarrow": {
           const u = union(e.unionId, e.loc);
           const arm = u.def.arms[e.tag] ?? fail("unknown union tag", e.loc);
-          if (optionalVoidPromiseTag(u.def.arms) !== undefined)
+          if (nullableVoidHandleTag(u.def.arms) !== undefined)
             return fail("standalone optional void-promise narrowing", e.loc);
           const slot = unionField(arm) ?? fail("standalone undefined or null", e.loc);
           return `func() ${goType(e.type, e.loc)} { sgUnion := ${expr(e.value)}; if sgUnion.Tag != ${e.tag} { panic("scriptgo: invalid union narrowing") }; return sgUnion.${slot} }()`;
@@ -1879,7 +1926,7 @@ export function emitGoModule(mod: IrModule): string {
             e.right.type.unionId !== e.unionId
           )
             return fail("mismatched tagged union equality operands", e.loc);
-          if (optionalVoidPromiseTag(u.def.arms) !== undefined)
+          if (nullableVoidHandleTag(u.def.arms) !== undefined)
             return fail("general optional void-promise identity", e.loc);
           const helper = u.name + (e.sameValue ? "SameValue" : "Equals");
           if (!unionEquality.has(helper)) {
@@ -1910,7 +1957,7 @@ export function emitGoModule(mod: IrModule): string {
         case "unionIsTag": {
           const u = union(e.unionId, e.loc);
           if (!u.def.arms[e.tag]) return fail("unknown union tag", e.loc);
-          const promiseTag = optionalVoidPromiseTag(u.def.arms);
+          const promiseTag = nullableVoidHandleTag(u.def.arms);
           if (promiseTag !== undefined) {
             const nonNil = (e.tag === promiseTag) !== Boolean(e.negated);
             return `(${expr(e.value)} ${nonNil ? "!=" : "=="} nil)`;
@@ -1968,9 +2015,31 @@ export function emitGoModule(mod: IrModule): string {
           const r = record(shapeId, e.loc);
           const stores = e.fields.map((f) => {
             if (f.overflow) return fail("record overflow fields", e.loc);
-            return `sgValue.${field(shapeId, f.name, e.loc)} = ${expr(f.value)}`;
+            const goField = field(shapeId, f.name, e.loc);
+            const member = r.shape.fields.find((item) => item.name === f.name)!;
+            const callback = callbackFieldUnion(member.type);
+            if (f.value.kind === "fieldAbsent") {
+              if (callback === undefined || f.value.unionId !== callback)
+                return fail("absence on an unsupported record field", e.loc);
+              return `sgValue.${goField} = nil; sgValue.${goField}Present = false`;
+            }
+            const store = `sgValue.${goField} = ${expr(f.value)}`;
+            return callback === undefined ? store : `${store}; sgValue.${goField}Present = true`;
           });
           return `func() *${r.name} { sgValue := &${r.name}{}; ${stores.join("; ")}; return sgValue }()`;
+        }
+        case "recordHas": {
+          const r = record(e.shapeId, e.loc);
+          const member = r.shape.fields.find((item) => item.name === e.field);
+          if (
+            member === undefined ||
+            callbackFieldUnion(member.type) === undefined ||
+            e.obj.type.kind !== "record" ||
+            e.obj.type.shapeId !== e.shapeId ||
+            e.type.kind !== "bool"
+          )
+            return fail("a presence query outside a native optional callback field", e.loc);
+          return `(${expr(e.obj)}).${field(e.shapeId, e.field, e.loc)}Present`;
         }
         case "recordGet":
           return `(${expr(e.obj)}).${field(e.shapeId, e.field, e.loc)}`;
@@ -2035,9 +2104,34 @@ export function emitGoModule(mod: IrModule): string {
             return fail("optional chaining outside a scalar optional union", e.loc);
           const source = union(e.receiver.type.unionId, e.loc);
           const result = union(e.type.unionId, e.loc);
+          const callbackTag = optionalVoidCallbackTag(source.def.arms);
+          if (callbackTag !== undefined) {
+            const callback = source.def.arms[callbackTag];
+            if (
+              callback?.kind !== "func" ||
+              optionalVoidPromiseTag(result.def.arms) === undefined ||
+              e.body.kind !== "callValue" ||
+              e.body.receiver ||
+              e.body.untyped ||
+              e.body.callee.kind !== "chainRecv" ||
+              e.body.callee.id !== e.id ||
+              !typeEquals(e.body.callee.type, callback) ||
+              e.body.args.length !== 1 ||
+              e.body.args[0]?.type.kind !== "f64"
+            )
+              return fail("a non-exact optional native void callback", e.loc);
+            const variable = `sgChain${chainSequence++}`;
+            const receiver = expr(e.receiver);
+            scalarChains.set(e.id, { code: variable, kind: "func" });
+            try {
+              return `func() ${result.name} { ${variable} := ${receiver}; if ${variable} == nil { return nil }; return ${expr(e.body)} }()`;
+            } finally {
+              scalarChains.delete(e.id);
+            }
+          }
           if (
-            optionalVoidPromiseTag(source.def.arms) !== undefined ||
-            optionalVoidPromiseTag(result.def.arms) !== undefined
+            nullableVoidHandleTag(source.def.arms) !== undefined ||
+            nullableVoidHandleTag(result.def.arms) !== undefined
           )
             return fail("optional chaining over a void promise", e.loc);
           const absent: number[] = [];
@@ -2070,7 +2164,7 @@ export function emitGoModule(mod: IrModule): string {
           if (e.left.type.kind !== "union" || e.right.type.kind !== e.type.kind)
             return fail("nullish fallback outside a scalar optional union", e.loc);
           const u = union(e.left.type.unionId, e.loc);
-          if (optionalVoidPromiseTag(u.def.arms) !== undefined)
+          if (nullableVoidHandleTag(u.def.arms) !== undefined)
             return fail("nullish coalescing over a void promise", e.loc);
           const present = u.def.arms.flatMap((arm, tag) =>
             arm.kind === e.type.kind && unionField(arm) !== undefined ? [{ tag, arm }] : [],
@@ -2474,11 +2568,22 @@ export function emitGoModule(mod: IrModule): string {
               `{ sgReceiver := ${expr(s.obj)}; sgReceiver.${classField(s.className, s.field, s.loc)} = ${expr(s.value)} }`,
             );
             break;
-          case "recordSet":
-            add(
-              `{ sgReceiver := ${expr(s.obj)}; sgReceiver.${field(s.shapeId, s.field, s.loc)} = ${expr(s.value)} }`,
-            );
+          case "recordSet": {
+            const r = record(s.shapeId, s.loc);
+            const goField = field(s.shapeId, s.field, s.loc);
+            const member = r.shape.fields.find((item) => item.name === s.field)!;
+            const optional = callbackFieldUnion(member.type);
+            const prefix = `{ sgReceiver := ${expr(s.obj)}; sgReceiver.${goField} = `;
+            if (s.value.kind === "fieldAbsent") {
+              if (optional === undefined || optional !== s.value.unionId)
+                fail("clearing a field outside the optional callback lane", s.loc);
+              add(`${prefix}nil; sgReceiver.${goField}Present = false }`);
+            } else {
+              const detail = optional === undefined ? "" : `; sgReceiver.${goField}Present = true`;
+              add(`${prefix}${expr(s.value)}${detail} }`);
+            }
             break;
+          }
           case "exprStmt": {
             const e = s.expr;
             const heldConsole =
@@ -2727,6 +2832,9 @@ export function emitGoModule(mod: IrModule): string {
   });
   const unionDeclarations = [...usedUnions].map((id) => {
     const { name, def } = union(id, entryLoc);
+    const callbackTag = optionalVoidCallbackTag(def.arms);
+    if (callbackTag !== undefined)
+      return `type ${name} = ${goType(def.arms[callbackTag]!, entryLoc)}`;
     if (optionalVoidPromiseTag(def.arms) !== undefined) {
       needsMicrotasks = true;
       return `type ${name} = *eventloop.Promise[struct{}]`;
@@ -2744,7 +2852,10 @@ export function emitGoModule(mod: IrModule): string {
   });
   const recordDeclarations = [...usedRecords].map((id) => {
     const { name, shape } = record(id, entryLoc);
-    const members = shape.fields.map((f, index) => `\tField${index} ${goType(f.type, entryLoc)}`);
+    const members = shape.fields.flatMap((f, index) => [
+      `\tField${index} ${goType(f.type, entryLoc)}`,
+      ...(callbackFieldUnion(f.type) === undefined ? [] : [`\tField${index}Present bool`]),
+    ]);
     return [`type ${name} struct {`, ...members, "}"].join("\n");
   });
   const importPaths = [

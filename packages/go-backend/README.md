@@ -55,6 +55,12 @@ condition and update, and one mandatory native void Promise await per
 iteration. Before/after steps remain synchronous, and resumption queues
 the next iteration without accumulating stack frames. Captured counters,
 loop jumps, and branch-dependent suspension are not admitted.
+Plain typed records can carry the narrow optional (number) callback
+whose result is a native void promise or undefined. Optional invocation
+skips arguments when the callback is absent. A separate presence bit
+distinguishes omission and deletion from an explicitly undefined member.
+Receiver-dependent callbacks, throwing callbacks, and mutable boxed
+callback captures remain outside this lane.
 Primitive dynamic console inspection is available when caught exceptions
 cannot cross into the Go dynamic representation; arbitrary object and
 Error inspection are not included. For a direct primitive
