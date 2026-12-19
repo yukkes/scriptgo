@@ -1,0 +1,336 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, test } from "vitest";
+import { proveDenseArrayReads } from "../../compiler/src/backend/go/dense-array-reads.js";
+import { emitGoModule } from "../../compiler/src/backend/go/emitter.js";
+import type { IrModule, IrStmt } from "../../compiler/src/ir/ir.js";
+import { everyStmtChild } from "../../compiler/src/ir/traverse.js";
+import { makeHarness } from "./harness.js";
+
+const { root, dir, cli, put, runGo } = makeHarness();
+
+test.each([
+  [
+    "101-arithmetic",
+    "14\n20\n2.5\nInfinity\n-Infinity\nNaN\n1\n-1\n1.5\n1024\n1.4142135623730951\n0.25\n3\n",
+  ],
+  ["300-if-else", "big\nexactly ten\npositive\na or b\nboth\n"],
+  ["301-while", "4950\n[0][1][2][3]\n"],
+  ["2937-bitwise-hot-loop", ""],
+])("unmodified upstream corpus input %s agrees with Node", (name, expected) => {
+  const entry = join(root, "tests", "corpus", name + ".ts");
+  const source = join(dir, name + ".go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const output = runGo(source, entry, name);
+  if (expected) expect(output).toBe(expected);
+  else expect(output).toMatch(/^\d+\n$/);
+});
+
+test("unchanged upstream integer-bitwise arithmetic agrees with Node through both dense cursors", () => {
+  const entry = join(root, "tests", "corpus", "2973-integer-bitwise-arithmetic.ts");
+  const source = join(dir, "2973.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "2973").split("\n")).toHaveLength(192);
+});
+
+test.each([
+  ["303-break-continue", 11],
+  ["305-truthiness", 51],
+])("unchanged upstream %s preserves exact control and scalar values", (name, lines) => {
+  const entry = join(root, "tests", "corpus", name + ".ts");
+  const source = join(dir, name + ".go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, name).split("\n")).toHaveLength(lines + 1);
+});
+
+test("a typed missing-return fence is rejected if loop mutation makes it reachable", () => {
+  const input = join(root, "tests", "corpus", "303-break-continue.ts");
+  const ir = join(dir, "303.ir.json");
+  const result = cli("build", input, "--emit=ir", "-o", ir);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const mod = JSON.parse(readFileSync(ir, "utf8")) as IrModule;
+  const fn = mod.functions.find((f) => f.sourceName === "firstMultiple");
+  const loop = fn?.body.find((s) => s.kind === "while");
+  expect(loop?.cond).toMatchObject({ kind: "boolLit", value: true });
+  if (loop?.cond.kind !== "boolLit") throw new Error("expected original literal loop");
+  loop.cond.value = false;
+  expect(() => emitGoModule(mod)).toThrow(/runtime fence SC9002/);
+});
+
+test("unchanged upstream closed arithmetic loops preserve rounding and signed zero", () => {
+  const entry = join(root, "tests", "corpus", "5321-integer-closed-arithmetic-loops.ts");
+  const source = join(dir, "5321.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "5321").split("\n")).toHaveLength(23);
+});
+
+test("dense cursor proof refuses the unchanged loop shape when the array becomes mutable", () => {
+  const entry = join(root, "tests", "corpus", "2973-integer-bitwise-arithmetic.ts");
+  const ir = join(dir, "2973.ir.json");
+  const result = cli("build", entry, "--emit=ir", "-o", ir);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const mod = JSON.parse(readFileSync(ir, "utf8")) as IrModule;
+  const valid = proveDenseArrayReads(mod);
+  expect(valid.size).toBe(2);
+  let changed = false;
+  const replaceOne = (stmt: IrStmt): boolean => {
+    const first = stmt.kind === "for" ? stmt.body[0] : undefined;
+    const read = first?.kind === "varDecl" ? first.init : null;
+    if (!changed && stmt.kind === "for" && read?.kind === "arrayGet" && valid.has(read)) {
+      // Add an otherwise well-typed delete with the same array/cursor as
+      // the original read. Future iterations can no longer assume density.
+      stmt.body.push({
+        kind: "arrayDelete",
+        arr: { ...read.arr },
+        index: { ...read.index },
+        loc: stmt.loc,
+      });
+      changed = true;
+    }
+    return everyStmtChild(stmt, () => true, replaceOne);
+  };
+  for (const fn of mod.functions) fn.body.every(replaceOne);
+  expect(changed).toBe(true);
+  expect(proveDenseArrayReads(mod).size).toBe(1);
+  expect(() => emitGoModule(mod)).toThrow(/an array read without a state-1 or dense cursor proof/);
+});
+
+test("plain classes preserve direct methods, constructor effects and instance identity", () => {
+  const entry = put(
+    "plain-class.ts",
+    `
+class Counter {
+  value: number;
+  constructor(n: number) { this.value = n; }
+  add(n: number): number {
+    this.value = this.value + n;
+    return this.value;
+  }
+}
+function arg(n: number): number { console.log(n); return n; }
+const first = new Counter(arg(1));
+const alias = first;
+const other = new Counter(arg(10));
+console.log(alias.add(2));
+console.log(first.value);
+console.log(other.add(2));
+if (first === alias) console.log(100);
+if (first !== other) console.log(200);
+if (first instanceof Counter) console.log(300);
+class Empty {}
+const empty1 = new Empty();
+const empty2 = new Empty();
+if (empty1 !== empty2) console.log(400);
+`,
+  );
+  const source = join(dir, "plain-class.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "plain-class")).toBe("1\n10\n3\n3\n12\n100\n200\n300\n400\n");
+});
+
+test("class inheritance is refused rather than laid out as an unrelated object", () => {
+  const entry = put(
+    "class-inheritance.ts",
+    `
+class Base { value = 1; }
+class Derived extends Base {}
+const x = new Derived();
+console.log(x.value);
+`,
+  );
+  const source = put("class-inheritance.go", "keep\n");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(source, "utf8")).toBe("keep\n");
+});
+
+test("numeric Map and Set operations normalize NaN and the signed zeros", () => {
+  const entry = put(
+    "numeric-map-set.ts",
+    `
+const m = new Map<number, number>();
+m.set(NaN, 7);
+m.set(-0, 9);
+m.set(0, 10);
+const ref = m;
+console.log(ref.size);
+const n = ref.get(NaN);
+if (n !== undefined) console.log(n + 0);
+if (ref.has(-0)) console.log(100);
+if (m.delete(0)) console.log(200);
+if (!ref.has(-0)) console.log(300);
+if (ref.get(0) === undefined) console.log(350);
+const s = new Set<number>();
+s.add(NaN);
+s.add(-0);
+s.add(0);
+console.log(s.size);
+if (s.has(0 / 0)) console.log(400);
+if (s.delete(0)) console.log(500);
+s.clear();
+console.log(s.size);
+function probe(n: number): number { console.log(n); return n; }
+const seeded = new Map<number, number>([[probe(1), probe(2)], [probe(1), probe(3)]]);
+const value = seeded.get(1);
+if (value !== undefined) console.log(value + 0);
+seeded.clear();
+console.log(seeded.size);
+`,
+  );
+  const source = join(dir, "numeric-map-set.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "numeric-map-set")).toBe(
+    "2\n7\n100\n200\n300\n350\n2\n400\n500\n0\n1\n2\n1\n3\n3\n0\n",
+  );
+});
+
+test("Map/Set live cursors preserve forward order across deletion, reinsertion and clear", () => {
+  const entry = put(
+    "numeric-map-iter.ts",
+    `
+const m = new Map<number, number>([[1, 10], [2, 20], [3, 30]]);
+for (const key of m.keys()) {
+  console.log(key);
+  if (key === 1) { m.delete(2); m.set(4, 40); m.set(2, 22); }
+}
+for (const value of m.values()) {
+  console.log(value);
+  if (value === 30) break;
+}
+const s = new Set<number>();
+s.add(-0); s.add(2);
+for (const key of s.values()) {
+  console.log(key);
+  if (key === 0) { s.clear(); s.add(3); }
+}
+`,
+  );
+  const source = join(dir, "numeric-map-iter.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "numeric-map-iter")).toBe("1\n3\n4\n2\n10\n30\n0\n3\n");
+});
+
+test("typed UTF-16 Map, Set and arrays preserve keys, aliases and live order", () => {
+  const entry = put(
+    "text-collections.ts",
+    `
+function check(): void {
+  const map = new Map<string, string>([["é", "a"], ["\\uD800", "high"]]);
+  const alias = map;
+  alias.set("\\uDC00", "low");
+  alias.set("\\uD800", "updated");
+  const hit = map.get("\\uD800");
+  if (hit !== undefined) console.log("hit", hit);
+  console.log("missing", map.get("absent") === undefined);
+  for (const k of map.keys()) {
+    if (k === "é") { map.delete("\\uDC00"); map.set("\\uDC00", "tail"); }
+    console.log("key", k === "\\uD800", k === "\\uDC00");
+  }
+  function seed(label: string, value: string): string { console.log("seed", label); return value; }
+  const set = new Set<string>([seed("first", "a"), seed("duplicate", "a"), seed("last", "\\uD800")]);
+  set.add("\\uDC00");
+  for (const k of set) console.log("set", k === "\\uD800", k === "\\uDC00");
+  const words = ["A", "😀", "Z"];
+  for (const word of words) console.log("word", word);
+}
+check();
+`,
+  );
+  const source = join(dir, "text-collections.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "text-collections")).toBe(
+    "hit updated\nmissing true\nkey false false\nkey true false\nkey false true\nseed first\nseed duplicate\nseed last\nset false false\nset true false\nset false true\nword A\nword 😀\nword Z\n",
+  );
+});
+
+test("finally runs across loop jumps and may replace either break or continue", () => {
+  const entry = put(
+    "finally-loop.ts",
+    `
+let i = 0;
+let sum = 0;
+while (i < 6) {
+  i = i + 1;
+  try {
+    try {
+      if (i === 1) continue;
+      if (i === 2) break;
+      if (i === 4) continue;
+    } finally {
+      sum = sum + 10;
+    }
+  } finally {
+    sum = sum + 1;
+    if (i === 2) continue;
+    if (i === 4) break;
+  }
+  sum = sum + 100;
+}
+console.log(i);
+console.log(sum);
+let j = 0;
+while (j < 3) {
+  j = j + 1;
+  switch (j) {
+    case 1:
+      try { break; } finally { console.log(21); }
+    case 2:
+      try { continue; } finally { console.log(22); }
+  }
+  console.log(j);
+}
+`,
+  );
+  const source = join(dir, "finally-loop.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "finally-loop")).toBe("4\n144\n21\n1\n22\n3\n");
+});
+
+test("source labels target the correct loop, switch and block across finally", () => {
+  const entry = put(
+    "labels.ts",
+    `
+let total = 0;
+outer: for (let i = 0; i < 3; i++) {
+  inner: for (let j = 0; j < 3; j++) {
+    try { if (j === 1) continue outer; }
+    finally { total = total + 1; }
+    total = total + 100;
+  }
+}
+console.log(total);
+blockName: {
+  try { break blockName; } finally { total = total + 2; }
+  total = total + 999;
+}
+console.log(total);
+while (total < 315) {
+  innerBlock: { total = total + 3; break; }
+  total = total + 99;
+}
+console.log(total);
+let n = 0;
+stop: switch (1) {
+  case 1:
+    try { break stop; } finally { n = n + 1; }
+    n = n + 99;
+  default: n = n + 5;
+}
+console.log(n);
+`,
+  );
+  const source = join(dir, "labels.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "labels")).toBe("306\n308\n311\n1\n");
+});

@@ -1,0 +1,232 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, test } from "vitest";
+import { makeHarness } from "./harness.js";
+
+const { dir, cli, put, runGo } = makeHarness();
+
+test("queueMicrotask drains after synchronous work and appended jobs stay FIFO", () => {
+  const entry = put(
+    "microtasks.ts",
+    `
+function schedule(): void {
+  let captured = 1;
+  queueMicrotask(() => {
+    console.log(captured);
+    queueMicrotask(() => console.log(3));
+  });
+  captured = 2;
+}
+schedule();
+queueMicrotask(() => {
+  console.log(4);
+  queueMicrotask(() => console.log(5));
+});
+console.log(0);
+`,
+  );
+  const source = join(dir, "microtasks.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "microtasks")).toBe("0\n2\n4\n3\n5\n");
+});
+
+test("Node POSIX path lexical operations preserve root, suffix and UTF-16 edges", () => {
+  const entry = put(
+    "path-posix.ts",
+    `
+import { posix } from "node:path";
+console.log("base", posix.basename("/x/y.ts", ".ts"), posix.basename("/x/y", "y"), posix.basename("y", "y"));
+console.log("dirs", posix.dirname("//name"), posix.dirname("name"), posix.dirname("/a//b/"), posix.extname(".profile"), posix.extname("..."));
+console.log("norm", posix.normalize("/x//./y/../"), posix.normalize("x/../"), posix.join("", "/x/", "./y"), posix.join());
+console.log("roots", posix.isAbsolute("/a"), posix.isAbsolute("a"), posix.basename("/\\uD800.txt", ".txt") === "\\uD800");
+`,
+  );
+  const source = join(dir, "path-posix.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "path-posix")).toBe(
+    "base y y \ndirs // . /a/  .\nnorm /x/ ./ /x/y .\nroots true false true\n",
+  );
+});
+
+test("Node POSIX path scalar matrix matches the fixed Node path oracle", () => {
+  const paths = [
+    "",
+    "/",
+    "//",
+    "///",
+    ".",
+    "..",
+    "...",
+    "/.x",
+    "/a/../",
+    "a//b///",
+    "////a",
+    "/a//b/",
+    "a..",
+    ".a.b",
+    "a.b.",
+    "a/../../b",
+    "../a/../../",
+    "C:\\dir\\file.txt",
+    "a\x00b.txt",
+    "😀/file😀.txt",
+    "/\uD800.txt",
+  ];
+  const suffixes = ["", "b", ".txt", "file😀.txt", "/", "///", "."];
+  const code = ['import { posix } from "node:path";'];
+  for (const path of paths) {
+    const p = JSON.stringify(path);
+    code.push(
+      `console.log("lex", posix.dirname(${p}), posix.extname(${p}), posix.normalize(${p}), posix.join("/x", ${p}, "../z/"), posix.isAbsolute(${p}));`,
+    );
+    for (const suffix of suffixes)
+      code.push(`console.log("base", posix.basename(${p}, ${JSON.stringify(suffix)}));`);
+  }
+  const entry = put("path-posix-matrix.ts", code.join("\n"));
+  const source = join(dir, "path-posix-matrix.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "path-posix-matrix").split("\n")).toHaveLength(
+    paths.length * (1 + suffixes.length) + 1,
+  );
+});
+
+test("Win32 path operations are not silently replaced with POSIX operations", () => {
+  const entry = put(
+    "win32-path.ts",
+    'import { win32 } from "node:path"; console.log(win32.normalize("C:/x/y/../z"));',
+  );
+  const source = put("win32-path.go", "unchanged\n");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*path\.win32Normalize/);
+  expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});
+
+test("Node UTF-8 file reads match bytes and use a local bindingless catch for failed reads", () => {
+  put("filesystem-input.txt", "漢字😀");
+  writeFileSync(
+    join(dir, "filesystem-invalid.txt"),
+    Buffer.from([0xe2, 0x82, 0x21, 0xed, 0xa0, 0x80, 0xf0, 0x9f, 0xa6]),
+  );
+  const entry = put(
+    "file-read.ts",
+    `
+import { readFileSync } from "node:fs";
+try {
+  console.log(readFileSync("./filesystem-input.txt", "utf8"));
+  const invalid = readFileSync("./filesystem-invalid.txt", "utf8");
+  console.log(invalid);
+  readFileSync("./filesystem-always-missing.txt", "utf8");
+  console.log("not reached");
+} catch {
+  console.log("caught");
+} finally {
+  console.log("finally");
+}
+`,
+  );
+  const source = join(dir, "file-read.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "file-read")).toBe("漢字😀\n�!����\ncaught\nfinally\n");
+});
+
+test("Node file errors cannot be exposed as placeholder values through a bound catch", () => {
+  const entry = put(
+    "bound-file-error.ts",
+    `import { readFileSync } from "node:fs";
+try { console.log(readFileSync("missing", "utf8")); }
+catch (err) { if (err instanceof Error) console.log(err.message); }`,
+  );
+  const source = put("bound-file-error.go", "unchanged\n");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*readFileSync without a local catch/);
+  expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});
+
+test("an unhandled file read is not lowered to an invented Node system error", () => {
+  const entry = put(
+    "unhandled-file-error.ts",
+    'import { readFileSync } from "node:fs"; console.log(readFileSync("missing", "utf8"));',
+  );
+  const source = put("unhandled-file-error.go", "unchanged\n");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*readFileSync without a local catch/);
+  expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});
+
+test("scalar Promise fulfillment interleaves chained continuations with queueMicrotask", () => {
+  const entry = put(
+    "promise-reactions.ts",
+    `
+const p = Promise.resolve(4);
+p.then((n) => console.log(n));
+queueMicrotask(() => console.log(5));
+p.then((n) => { console.log(n + 10); return n + 2; }).then((n) => console.log(n));
+queueMicrotask(() => console.log(7));
+Promise.resolve("text").then((s) => console.log(s));
+console.log(0);
+`,
+  );
+  const source = join(dir, "promise-reactions.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "promise-reactions")).toBe("0\n4\n5\n14\n7\ntext\n6\n");
+});
+
+test("linear scalar async runs its prefix immediately and resumes each await through the FIFO", () => {
+  const entry = put(
+    "linear-async.ts",
+    `
+async function run(input: Promise<number>): Promise<number> {
+  console.log("start");
+  const a = await input;
+  console.log(a);
+  queueMicrotask(() => console.log("captured", a));
+  const b = await Promise.resolve(a + 1);
+  console.log(b);
+  return b + 1;
+}
+const output = run(Promise.resolve(3));
+queueMicrotask(() => console.log("other"));
+output.then((value) => console.log(value));
+console.log("end");
+`,
+  );
+  const source = join(dir, "linear-async.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "linear-async")).toBe("start\nend\n3\nother\ncaptured 3\n4\n5\n");
+});
+
+test.each([
+  ["promise-rejection.ts", "const p = Promise.reject(7);"],
+  ["promise-adoption.ts", "Promise.resolve(7).then((n) => Promise.resolve(n + 1));"],
+  ["promise-throw.ts", "Promise.resolve(7).then(() => { throw 9; });"],
+  ["ordinary-async.ts", "async function run(): Promise<number> { return 9; } run();"],
+  [
+    "branching-async.ts",
+    "async function run(flag: boolean): Promise<number> { if (flag) return await Promise.resolve(9); return 0; } run(true);",
+  ],
+])("unsupported Promise or async behavior fails without replacing output: %s", (name, input) => {
+  const entry = put(name, input);
+  const source = put(name + ".go", "unchanged\n");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});
+
+test("queueMicrotask rejects throwing callbacks rather than dropping their exceptions", () => {
+  const entry = put("throwing-microtask.ts", "queueMicrotask(() => { throw 3; });");
+  const source = put("throwing-microtask.go", "unchanged\n");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});

@@ -46,4 +46,4 @@ jobs:
           pnpm --filter @scriptc/compiler build
       - name: Exercise real Go output, Node comparison and CLI options
         run: |
-          pnpm vitest run packages/go-backend/test/fib.test.ts packages/cli/test/output-options.test.ts packages/cli/test/paths.test.ts
+          pnpm vitest run packages/go-backend/test packages/cli/test/output-options.test.ts packages/cli/test/paths.test.ts

@@ -43,7 +43,7 @@ repository root with Go on PATH:
 ```sh
 pnpm install --frozen-lockfile
 pnpm --filter @scriptc/compiler build
-pnpm vitest run packages/go-backend/test/fib.test.ts
+pnpm vitest run packages/go-backend/test
 (cd packages/go-runtime && go test ./...)
 ```
 
@@ -51,3 +51,16 @@ To link the example locally, put the generated source in a Go module and add
 the local runtime with a `replace` directive, as the integration test does.
 The test builds the executable with no CGO or dependency downloads and runs
 the same TypeScript input with Node.js to compare the observable result.
+
+## Release gates
+
+Passing the develop workflow is a regression signal, not a completion claim.
+Keep the upstream revision, IR version, toolchains, and feature coverage
+explicit for every comparable result.
+
+| Area                  | Release evidence still required                                                                                                                                                          |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Typed language        | An enumerated applicable upstream Dual-Run set; every entry matches Node output, errors and exit status. Refusals are tracked separately from passes.                                    |
+| Node compatibility    | A declared API matrix, including rejection, timer/I/O order, and error shapes where supported. Do not infer host parity from language fixtures.                                          |
+| Binary size and speed | Compare LLVM+C, Go and Node on the same behavior and target. Report uncompressed binary sizes, CPU and memory independently. Optional backend packages must stay out of unused binaries. |
+| Platforms             | Cross-builds verify linking, not execution. Test native runtime behavior on each platform for which parity is claimed.                                                                   |
