@@ -9,6 +9,11 @@ import { completesNormally, computeMayThrow } from "../may-throw.js";
 import { proveImmediateArrayStateReads } from "./array-state-reads.js";
 import { makeConsoleProof } from "./console-proof.js";
 import { proveDenseArrayReads } from "./dense-array-reads.js";
+import {
+  immediateCatchCallee,
+  immediatelyHandledRejections,
+  immediateRejectionReason,
+} from "./handled-rejection.js";
 import { linearAsyncSegments } from "./linear-async.js";
 import { isPromiseScalar, pureThenAdapter } from "./promise-then.js";
 
@@ -107,10 +112,30 @@ export function emitGoModule(mod: IrModule): string {
       return e.args[0];
     return undefined;
   }
+  const rejectionHandlers = immediatelyHandledRejections(mod);
   const fulfillmentAdapters = new Map(mod.functions.map((f) => [f.name, pureThenAdapter(f)]));
   const linearAsync = new Map(mod.functions.map((f) => [f.name, linearAsyncSegments(f)]));
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
+    const catcher = immediateCatchCallee(e);
+    if (
+      catcher !== undefined &&
+      rejectionHandlers.has(catcher) &&
+      (e.kind === "call" || e.kind === "callValue")
+    ) {
+      const reason = immediateRejectionReason(e.args[0]);
+      if (reason !== undefined) {
+        // The proven async adapter only enqueues the reaction when called;
+        // its reason still executes eagerly with its real effects.
+        return {
+          kind: "call",
+          callee: catcher,
+          args: [effectExpr(reason)],
+          type: e.type,
+          loc: e.loc,
+        };
+      }
+    }
     const inspected = primitiveInspectorValue(e);
     if (inspected !== undefined) {
       // The generic runtime inspector can reenter JS. The Go primitive
@@ -163,7 +188,7 @@ export function emitGoModule(mod: IrModule): string {
           body:
             fulfillmentAdapters.get(f.name) !== undefined || linearAsync.get(f.name) !== undefined
               ? []
-              : f.body.map(effectStmt),
+              : (rejectionHandlers.get(f.name) ?? f.body).map(effectStmt),
         })),
       }
     : undefined;
@@ -427,8 +452,15 @@ export function emitGoModule(mod: IrModule): string {
       output.push(`func ${functions.get(fn.name)}(${args}) ${ret} { return ${reaction} }`);
       continue;
     }
+    const rejectionHandler = rejectionHandlers.get(fn.name);
     const segments = linearAsync.get(fn.name);
-    if (fn.classCaptures?.length || (fn.async && segments === undefined) || fn.generator)
+    if (rejectionHandler !== undefined && mayThrow.has(fn.name))
+      fail("a rejection callback that may throw", fn.loc);
+    if (
+      fn.classCaptures?.length ||
+      (fn.async && segments === undefined && rejectionHandler === undefined) ||
+      fn.generator
+    )
       fail(`non-scalar function ${fn.name}`, fn.loc);
     const locals = new Map(fn.locals.map((local, i) => [local.id, `sgLocal${i}`]));
     const local = (id: string, loc: SrcLoc) =>
@@ -672,6 +704,12 @@ export function emitGoModule(mod: IrModule): string {
           if (declarations.get(e.callee)?.captures?.length)
             return fail("direct calls without a closure environment", e.loc);
           if (mayThrow.has(e.callee)) return fail("a throwing call nested in an expression", e.loc);
+          if (rejectionHandlers.has(e.callee)) {
+            const reason =
+              immediateRejectionReason(e.args[0]) ??
+              fail("a rejection without its exact immediate catcher", e.loc);
+            return `${name}(${expr(reason)})`;
+          }
           if (e.args.length < 2) return `${name}(${e.args.map(expr).join(", ")})`;
           return ordered(e.args, e.type, e.loc, (args) => `${name}(${args.join(", ")})`);
         }
@@ -876,7 +914,14 @@ export function emitGoModule(mod: IrModule): string {
           const call = `${result ? "return " : ""}${name}(${[...cellNames, ...paramNames].join(", ")})`;
           return `func(${cellParams.join(", ")}) ${goType(e.type, e.loc)} { return func(${wrapperParams.join(", ")})${result} { ${call} } }(${e.captures.map((id) => local(id, e.loc)).join(", ")})`;
         }
-        case "callValue":
+        case "callValue": {
+          const callee = immediateCatchCallee(e);
+          if (callee !== undefined && rejectionHandlers.has(callee)) {
+            const reason =
+              immediateRejectionReason(e.args[0]) ??
+              fail("a rejection without its exact immediate catcher", e.loc);
+            return `${functions.get(callee)}(${expr(reason)})`;
+          }
           if (e.receiver || e.untyped)
             return fail("calls with a receiver or untyped arguments", e.loc);
           if (!e.args.length) return `(${expr(e.callee)})()`;
@@ -886,6 +931,7 @@ export function emitGoModule(mod: IrModule): string {
             e.loc,
             ([c, ...args]) => `${c}(${args.join(", ")})`,
           );
+        }
         case "ternary": {
           // Ordinary reads and lowered for-of iterators both use this exact
           // conditional. Validate the state-1 proof rather than relying on
@@ -1728,7 +1774,7 @@ export function emitGoModule(mod: IrModule): string {
     }
 
     const signature =
-      segments !== undefined
+      segments !== undefined || rejectionHandler !== undefined
         ? ` ${goType({ kind: "promise", inner: fn.returnType }, fn.loc)}`
         : throws
           ? result
@@ -1737,9 +1783,11 @@ export function emitGoModule(mod: IrModule): string {
           : result
             ? ` ${result}`
             : "";
-    output.push(
-      `func ${functions.get(fn.name)}(${[...captures, ...params].join(", ")})${signature} {`,
-    );
+    const parameters =
+      rejectionHandler === undefined
+        ? [...captures, ...params].join(", ")
+        : `_ ${goType({ kind: "dyn" }, fn.loc)}`;
+    output.push(`func ${functions.get(fn.name)}(${parameters})${signature} {`);
     for (const l of fn.locals) {
       if (l.tdz) fail(`TDZ binding ${l.name}`, fn.loc);
       if (captureIds.has(l.id)) {
@@ -1755,7 +1803,13 @@ export function emitGoModule(mod: IrModule): string {
         output.push(`\t_ = ${name}`);
       }
     }
-    if (segments === undefined) output.push(...stmts(fn.body, "\t"));
+    if (rejectionHandler !== undefined) {
+      output.push(
+        "\treturn eventloop.RecoverHandledVoid(&sgMicrotasks, func() {",
+        ...stmts(rejectionHandler, "\t\t"),
+        "\t})",
+      );
+    } else if (segments === undefined) output.push(...stmts(fn.body, "\t"));
     else {
       const checkedExpr = (e: IrExpr): boolean => {
         if (e.kind === "call" && mayThrow.has(e.callee))

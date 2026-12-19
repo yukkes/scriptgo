@@ -23,8 +23,13 @@ values and the observable undefined payload), and straight-line async
 awaits of scalar promises share one FIFO after synchronous entry.
 Primitive dynamic console inspection is available when caught exceptions
 cannot cross into the Go dynamic representation; arbitrary object and
-Error inspection are not included. Promise rejection,
-thenable assimilation and awaited returns are not provided. The initial
+Error inspection are not included. For a direct primitive
+`Promise.reject(reason).catch(() => { ... })` with no captured state, a
+nonthrowing void handler schedules one recovery reaction; the reason's
+evaluation stays synchronous. The original rejected Promise cannot escape
+in this form, and the returned Promise fulfills with undefined after the
+handler. Reused or unhandled rejection, a bound rejection reason, thenable
+assimilation and awaited returns are not provided. The initial
 timer lane accepts global one-shot setTimeout with a discarded handle,
 literal 0/1 ms delay, and a known nonthrowing zero-argument callback. It
 drains microtasks between callbacks; general timer and I/O ordering,

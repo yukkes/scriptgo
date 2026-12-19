@@ -412,3 +412,52 @@ try { stop(); } catch (value) {
   expect(result.stderr).toMatch(/SC3002.*dynamic inspection that is not proven scalar-only/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
+
+test("a proven immediate catch queues before its fulfilled child and preserves the eager reason", () => {
+  const input = put(
+    "handled-void-reject.ts",
+    `
+console.log("sync");
+function reason(): number { console.log("reason"); return 7; }
+Promise.reject(reason()).catch(() => {
+  console.log("recover");
+}).then(() => console.log("child"));
+queueMicrotask(() => console.log("micro"));
+console.log("end");
+`,
+  );
+  const output = join(dir, "handled-void-reject.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "handled-void-reject")).toBe(
+    "sync\nreason\nend\nrecover\nmicro\nchild\n",
+  );
+});
+
+test.each([
+  [
+    "escaped-void-reject.ts",
+    "const pending = Promise.reject(7); pending.catch(() => console.log(1));",
+  ],
+  ["throwing-catcher.ts", "Promise.reject(7).catch(() => { throw 3; });"],
+  [
+    "throwing-reason.ts",
+    `
+function reason(): number { throw 3; }
+try {
+  Promise.reject(reason()).catch(() => console.log("never"));
+} catch { console.log("caught"); }
+`,
+  ],
+  [
+    "bound-rejection-reason.ts",
+    'Promise.reject(7).catch((reason: unknown) => console.log("reason", reason));',
+  ],
+])("rejection outside the proven immediate catch lane preserves output: %s", (name, code) => {
+  const input = put(name, code);
+  const output = put(name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
