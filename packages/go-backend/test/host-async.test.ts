@@ -93,6 +93,58 @@ test("Node POSIX path scalar matrix matches the fixed Node path oracle", () => {
   );
 });
 
+test("explicit Win32 paths preserve drive, UNC, mixed separator and UTF-16 semantics", () => {
+  const paths = [
+    "",
+    "/",
+    "\\",
+    "\\\\",
+    "C:",
+    "c:file.ts",
+    "C:/abc.ts",
+    "C:\\short\\foo.\\",
+    "Z:/one\\two/",
+    "/root/relative\\",
+    "\\\\server\\share",
+    "\\\\server\\share\\",
+    "\\\\server\\share\\file.ts",
+    "\\\\server\\/share\\folder/",
+    "//server//share//",
+    "//server",
+    "//?/",
+    "\\\\?\\C:\\dir\\file.ts",
+    "\\\\?\\UNC\\host\\share\\file",
+    "é:\\file",
+    "0:/file",
+    "a\\..\\...\\",
+    ".profile",
+    "..foo",
+    "x/..",
+    "😀\\\uD800.ts",
+  ];
+  const suffixes = ["", ".ts", "foo.", "xfoo.", "file", "\\", ".TS"];
+  const code = ['import { win32 } from "node:path";'];
+  for (const path of paths) {
+    const p = JSON.stringify(path);
+    code.push(
+      `console.log("parts", win32.isAbsolute(${p}), win32.dirname(${p}), win32.extname(${p}));`,
+    );
+    for (const suffix of suffixes)
+      code.push(`console.log("base", win32.basename(${p}, ${JSON.stringify(suffix)}));`);
+  }
+  code.push('console.log(win32.basename("C:/x/\\uD800.ts", ".ts") === "\\uD800");');
+  const entry = put("path-win32-matrix.ts", code.join("\n"));
+  const source = join(dir, "path-win32-matrix.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const generated = readFileSync(source, "utf8");
+  expect(generated).toContain("node/pathwin32");
+  expect(generated).not.toContain("node/pathposix");
+  const lines = runGo(source, entry, "path-win32-matrix").split("\n");
+  expect(lines).toHaveLength(paths.length * (1 + suffixes.length) + 2);
+  expect(lines.at(-2)).toBe("true");
+});
+
 test("Win32 path operations are not silently replaced with POSIX operations", () => {
   const entry = put(
     "win32-path.ts",

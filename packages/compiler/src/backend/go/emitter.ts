@@ -390,6 +390,7 @@ export function emitGoModule(mod: IrModule): string {
       ? "AfterTurn"
       : undefined;
   let needsPosixPath = false;
+  let needsWin32Path = false;
   let needsFSRead = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
   let stateReads: ReadonlySet<IrExpr> | undefined;
@@ -399,12 +400,19 @@ export function emitGoModule(mod: IrModule): string {
     ["startsWith", "StartsWith"],
     ["endsWith", "EndsWith"],
   ]);
-  const posixPathLibraries = new Map([
-    ["path.basename", { helper: "Basename", arity: 2, result: "string" }],
-    ["path.dirname", { helper: "Dirname", arity: 1, result: "string" }],
-    ["path.extname", { helper: "Extname", arity: 1, result: "string" }],
-    ["path.isAbsolute", { helper: "IsAbsolute", arity: 1, result: "bool" }],
-    ["path.normalize", { helper: "Normalize", arity: 1, result: "string" }],
+  const pathLibraries = new Map([
+    ["path.basename", { family: "pathposix", helper: "Basename", arity: 2, result: "string" }],
+    ["path.dirname", { family: "pathposix", helper: "Dirname", arity: 1, result: "string" }],
+    ["path.extname", { family: "pathposix", helper: "Extname", arity: 1, result: "string" }],
+    ["path.isAbsolute", { family: "pathposix", helper: "IsAbsolute", arity: 1, result: "bool" }],
+    ["path.normalize", { family: "pathposix", helper: "Normalize", arity: 1, result: "string" }],
+    ["path.win32Basename", { family: "pathwin32", helper: "Basename", arity: 2, result: "string" }],
+    ["path.win32Dirname", { family: "pathwin32", helper: "Dirname", arity: 1, result: "string" }],
+    ["path.win32Extname", { family: "pathwin32", helper: "Extname", arity: 1, result: "string" }],
+    [
+      "path.win32IsAbsolute",
+      { family: "pathwin32", helper: "IsAbsolute", arity: 1, result: "bool" },
+    ],
   ]);
   const numericLibraries = new Map([
     ["num.isNaN", { helper: "NumberIsNaN", arity: 1, result: "bool" }],
@@ -764,20 +772,21 @@ export function emitGoModule(mod: IrModule): string {
               return fail("dynamic inspection that is not proven scalar-only", e.loc);
             return core("InspectScalar", expr(value));
           }
-          const path = posixPathLibraries.get(e.fn);
+          const path = pathLibraries.get(e.fn);
           if (path !== undefined) {
             if (
               e.args.length !== path.arity ||
               e.type.kind !== path.result ||
               e.args.some((arg) => arg.type.kind !== "string")
             )
-              return fail(`POSIX path signature for ${e.fn}`, e.loc);
-            needsPosixPath = true;
+              return fail(`typed signature for ${e.fn}`, e.loc);
+            if (path.family === "pathwin32") needsWin32Path = true;
+            else needsPosixPath = true;
             return ordered(
               e.args,
               e.type,
               e.loc,
-              (args) => `pathposix.${path.helper}(${args.join(", ")})`,
+              (args) => `${path.family}.${path.helper}(${args.join(", ")})`,
             );
           }
           if (e.fn === "path.join") {
@@ -1898,6 +1907,9 @@ export function emitGoModule(mod: IrModule): string {
     ...(needsTicks ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/node/tickqueue"'] : []),
     ...(needsPosixPath
       ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/node/pathposix"']
+      : []),
+    ...(needsWin32Path
+      ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/node/pathwin32"']
       : []),
     ...(needsFSRead ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/node/fsread"'] : []),
   ];

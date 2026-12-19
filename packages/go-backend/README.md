@@ -40,10 +40,11 @@ for explicit .mts and .cts entry files, including Node's different initial
 ESM/CommonJS queue order and normal tick-first timer checkpoints. The Go
 backend does not guess the bootstrap mode of an ordinary .ts entry. See the
 [pinned Node process documentation](https://nodejs.org/download/release/v24.22.1/docs/api/process.html#when-to-use-queuemicrotask-vs-processnexttick).
-The lexical POSIX node:path subset
-covers basename, dirname, extname, isAbsolute, normalize and join without
-filesystem access. Windows path operations and cwd-dependent resolve and
-relative are unsupported. UTF-8 readFileSync with a string path is supported
+The lexical [node:path subset](https://nodejs.org/download/release/v24.22.1/docs/api/path.html#pathwin32)
+covers basename, dirname, extname and isAbsolute for POSIX and Win32,
+and normalize and join for POSIX only. These calls do not consult the
+working directory or filesystem. Resolve and relative remain unsupported.
+UTF-8 readFileSync with a string path is supported
 in a local bindingless catch; observable file-error objects and other file
 operations remain unsupported. The backend rejects unsupported IR
 rather than falling back to another runtime. This is not a replacement for
