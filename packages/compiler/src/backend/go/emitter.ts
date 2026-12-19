@@ -7,6 +7,7 @@ import {
 } from "../../ir/traverse.js";
 import { completesNormally, computeMayThrow } from "../may-throw.js";
 import { proveBoundedArrayPush } from "./array-bounded-push.js";
+import { proveDenseForEach } from "./array-foreach-proof.js";
 import { proveImmediateArrayStateReads } from "./array-state-reads.js";
 import { boundedJSONScalar } from "./bounded-json-scalar.js";
 import { paddingHelpers, provenPad } from "./bounded-string-padding.js";
@@ -456,6 +457,7 @@ export function emitGoModule(mod: IrModule): string {
   let needsWin32Path = false;
   let needsFSRead = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
+  let forEachReads: ReadonlySet<IrExpr> | undefined;
   let stateReads: ReadonlySet<IrExpr> | undefined;
   const textSearchHelpers = new Map([
     ["indexOf", "IndexOf"],
@@ -1523,7 +1525,8 @@ export function emitGoModule(mod: IrModule): string {
           if (
             validatedArrayRead === 0 &&
             !(denseReads ??= proveDenseArrayReads(mod)).has(e) &&
-            !(stateReads ??= proveImmediateArrayStateReads(mod)).has(e)
+            !(stateReads ??= proveImmediateArrayStateReads(mod)).has(e) &&
+            !(forEachReads ??= proveDenseForEach(mod)).has(e)
           )
             return fail("an array read without a state-1 or dense cursor proof", e.loc);
           return ordered([e.arr, e.index], e.type, e.loc, ([a, i]) => `${a}.GetPresent(${i})`);

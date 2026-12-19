@@ -10,6 +10,7 @@ The currently tested subset includes scalar arithmetic, scalar control flow,
 plain typed records with scalar fields, scalar tagged unions, canonical sparse
 scalar array indices,
 validated dense nested-array cursors over unaliased rows and plain record slots,
+non-escaping dense scalar forEach with a proven fresh source,
 number/string Map and
 Set keys, live collection cursors, dense scalar Set seeds from an adjacent
 fresh literal or a known fresh literal return, and bounded statement

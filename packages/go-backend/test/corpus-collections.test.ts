@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "vitest";
+import { proveDenseForEach } from "../../compiler/src/backend/go/array-foreach-proof.js";
 import { proveDenseArrayReads } from "../../compiler/src/backend/go/dense-array-reads.js";
 import { emitGoModule } from "../../compiler/src/backend/go/emitter.js";
 import type { IrModule, IrStmt } from "../../compiler/src/ir/ir.js";
@@ -1041,4 +1042,85 @@ a.push(2);
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(diagnostic);
   expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});
+
+test("closed dense forEach keeps the source order, index and scalar callback effects", () => {
+  const input = put(
+    "dense-foreach.ts",
+    `
+const values = [1, 2, 3];
+let sum = 0;
+values.forEach((value, index) => { sum += value + index; });
+console.log(sum);
+["one", "two"].forEach((value, index) => console.log("direct", index, value));
+`,
+  );
+  const output = join(dir, "dense-foreach.go");
+  const built = cli("build", input, "--emit=go", "-o", output);
+  expect([built.error, built.status, built.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "dense-foreach")).toBe("9\ndirect 0 one\ndirect 1 two\n");
+});
+
+test.each([
+  [
+    "aliased-foreach.ts",
+    "const values = [1, 2]; const alias = values; alias.length = 3; values.forEach((x) => console.log(x));",
+  ],
+  [
+    "reassigned-foreach.ts",
+    "let values = [1, 2]; values.forEach((x) => console.log(x)); values = [3, 4];",
+  ],
+  [
+    "argument-foreach.ts",
+    "function f(a: number[]): void { a.forEach((x) => console.log(x)); } f([1, 2]);",
+  ],
+])("unproved dense forEach does not replace output: %s", (name, code) => {
+  const input = put(name, code);
+  const output = put(name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002:.*array read without a state-1 or dense cursor proof/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
+
+test("a forEach read loses its proof when the immediate presence guard is removed", () => {
+  const input = put(
+    "dense-foreach-control.ts",
+    "const values = [1, 2]; values.forEach((x) => console.log(x));",
+  );
+  const ir = join(dir, "dense-foreach-control.json");
+  const result = cli("build", input, "--emit=ir", "-o", ir);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  const mod = JSON.parse(readFileSync(ir, "utf8")) as IrModule;
+  expect(emitGoModule(mod)).toContain(".GetPresent(");
+  const rebound = structuredClone(mod);
+  const entry = rebound.functions.find((f) => f.name.startsWith("%init."));
+  const use = entry?.body.find(
+    (s) =>
+      s.kind === "exprStmt" && s.expr.kind === "call" && s.expr.callee.startsWith("%arr.forEach."),
+  );
+  const binding =
+    use?.kind === "exprStmt" && use.expr.kind === "call" ? use.expr.args[0] : undefined;
+  if (entry === undefined || binding?.kind !== "varRef")
+    throw new Error("expected pinned seed use");
+  entry.body.push({
+    kind: "exprStmt",
+    expr: {
+      kind: "assignExpr",
+      localId: binding.localId,
+      value: { kind: "arrayLit", elems: [], type: binding.type, loc: binding.loc },
+      type: binding.type,
+      loc: binding.loc,
+    },
+    loc: binding.loc,
+  });
+  expect(proveDenseForEach(mod).size).toBe(1);
+  expect(proveDenseForEach(rebound).size).toBe(0);
+  const helper = mod.functions.find((f) => f.name.startsWith("%arr.forEach."));
+  const loop = helper?.body[1];
+  const check = loop?.kind === "for" ? loop.body[0] : undefined;
+  if (check?.kind !== "if" || check.cond.kind !== "arrayHas")
+    throw new Error("expected pinned forEach presence guard");
+  check.cond = { kind: "boolLit", value: true, type: { kind: "bool" }, loc: check.loc };
+  expect(() => emitGoModule(mod)).toThrow(/array read without a state-1 or dense cursor proof/);
 });
