@@ -158,8 +158,7 @@ export function linearAsyncSegments(fn: IrFunction): LinearSegment[] | undefined
     } else if (ordinary(stmt)) prefix.push(stmt);
     else return;
   }
-  if (out.length === 0 || (fn.returnType.kind !== "void" && prefix.at(-1)?.kind !== "return"))
-    return;
+  if (fn.returnType.kind !== "void" && prefix.at(-1)?.kind !== "return") return;
   out.push({ prefix });
   return out;
 }

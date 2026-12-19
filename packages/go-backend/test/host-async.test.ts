@@ -79,7 +79,6 @@ test.each([
   ["promise-rejection.ts", "const p = Promise.reject(7);"],
   ["promise-adoption.ts", "Promise.resolve(7).then((n) => Promise.resolve(n + 1));"],
   ["promise-throw.ts", "Promise.resolve(7).then(() => { throw 9; });"],
-  ["ordinary-async.ts", "async function run(): Promise<number> { return 9; } run();"],
   [
     "branching-async.ts",
     "async function run(flag: boolean): Promise<number> { if (flag) return await Promise.resolve(9); return 0; } run(true);",
@@ -91,6 +90,17 @@ test.each([
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(/SC3002/);
   expect(readFileSync(source, "utf8")).toBe("unchanged\n");
+});
+
+test("a previously refused ordinary async scalar return compiles without adding output", () => {
+  const input = put(
+    "ordinary-async.ts",
+    "async function run(): Promise<number> { return 9; } run();",
+  );
+  const output = join(dir, "ordinary-async.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "ordinary-async")).toBe("");
 });
 
 test("queueMicrotask rejects throwing callbacks rather than dropping their exceptions", () => {
@@ -498,6 +508,53 @@ test.each([
 ])("linear async rejects %s rather than approximating suspension", (name, ts) => {
   const input = put("linear-unsupported-" + name + ".ts", ts);
   const output = put("linear-unsupported-" + name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
+
+test("an eager async function without suspension resolves before the next queued job", () => {
+  const input = put(
+    "eager-async.ts",
+    `
+async function nullHop(): Promise<void> {}
+async function plain(flag: boolean): Promise<number> {
+  if (flag) console.log("eager branch");
+  return flag ? 7 : 8;
+}
+async function pause(): Promise<void> {
+  console.log("eager pause");
+  await nullHop();
+  console.log("pause resumed");
+}
+plain(true).then((x) => console.log("plain result", x));
+nullHop().then(() => console.log("void fulfilled"));
+pause().then(() => console.log("pause fulfilled"));
+queueMicrotask(() => console.log("queued"));
+console.log("end");
+`,
+  );
+  const output = join(dir, "eager-async.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain(
+    "return eventloop.Resolve(&sgMicrotasks, struct{}{})",
+  );
+  expect(runGo(output, input, "eager-async")).toBe(
+    "eager branch\neager pause\nend\nplain result 7\nvoid fulfilled\npause resumed\nqueued\npause fulfilled\n",
+  );
+});
+
+test.each([
+  ["throw", "async function act(): Promise<void> { throw 1; } act();"],
+  [
+    "compiled-throw",
+    "function fail(): number { throw 1; } async function act(): Promise<number> { return fail(); } act();",
+  ],
+])("an eager async function does not approximate rejection: %s", (name, ts) => {
+  const input = put("eager-async-" + name + ".ts", ts);
+  const output = put("eager-async-" + name + ".go", "unchanged\n");
   const result = cli("build", input, "--emit=go", "-o", output);
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(/SC3002/);

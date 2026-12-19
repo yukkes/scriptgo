@@ -2613,10 +2613,21 @@ export function emitGoModule(mod: IrModule): string {
         } else if (!returned) lines.push(indent + "sgFulfill(struct{}{})");
         return lines;
       };
-      output.push(
-        `\tsgAsyncResult, sgFulfill := eventloop.Pending[${result || "struct{}"}](&sgMicrotasks)`,
-      );
-      output.push(...emitSegments(0, "\t"), "\treturn sgAsyncResult");
+      if (segments.length === 1 && segments[0]!.suspend === undefined) {
+        let value = "struct{}{}";
+        for (const s of segments[0]!.prefix) {
+          checkedStmt(s);
+          if (s.kind === "return") {
+            if (s.value !== null) value = expr(s.value);
+          } else output.push(...stmts([s], "\t"));
+        }
+        output.push(`\treturn eventloop.Resolve(&sgMicrotasks, ${value})`);
+      } else {
+        output.push(
+          `\tsgAsyncResult, sgFulfill := eventloop.Pending[${result || "struct{}"}](&sgMicrotasks)`,
+        );
+        output.push(...emitSegments(0, "\t"), "\treturn sgAsyncResult");
+      }
     }
     if (segments === undefined && throws && !result && completesNormally(fn.body))
       output.push("\treturn nil");

@@ -41,9 +41,10 @@ discard a typed native promise result (including void) or a supported
 non-Promise scalar. The scalar path evaluates the operand before yielding
 once, without allocating an unused promise. Synchronous if/else branches
 may run between suspensions. A terminal explicit return await can complete
-with the result of a typed native scalar or void promise. Suspension in
-branches, implicit promise adoption, and potentially rejecting operands
-are outside this lane.
+with the result of a typed native scalar or void promise. An async
+function with no suspension returns an already-fulfilled native Promise
+after its nonthrowing synchronous body. Suspension in branches, implicit
+promise adoption, and potentially rejecting operands are outside this lane.
 Primitive dynamic console inspection is available when caught exceptions
 cannot cross into the Go dynamic representation; arbitrary object and
 Error inspection are not included. For a direct primitive
