@@ -79,3 +79,6 @@ func ShiftRight(a, b float64) float64 {
 func ShiftRightUnsigned(a, b float64) float64 {
 	return float64(uint32FromNumber(a) >> (uint32FromNumber(b) & 31))
 }
+
+func NumberIsNaN(n float64) bool { return math.IsNaN(n) }
+func Truncate(n float64) float64 { return math.Trunc(n) }

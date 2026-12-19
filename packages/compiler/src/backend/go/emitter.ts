@@ -6,6 +6,7 @@ import {
   mapStmtChildren,
 } from "../../ir/traverse.js";
 import { completesNormally, computeMayThrow } from "../may-throw.js";
+import { proveImmediateArrayStateReads } from "./array-state-reads.js";
 import { makeConsoleProof } from "./console-proof.js";
 import { proveDenseArrayReads } from "./dense-array-reads.js";
 import { linearAsyncSegments } from "./linear-async.js";
@@ -196,6 +197,7 @@ export function emitGoModule(mod: IrModule): string {
     (mod.unions ?? []).map((def, index) => [def.id, { def, name: `sgUnion${index}` }]),
   );
   const usedUnions = new Set<string>();
+  const unionEquality = new Map<string, string>();
   function union(id: string, loc: SrcLoc) {
     const u = unions.get(id) ?? fail(`undeclared union ${id}`, loc);
     if (
@@ -317,6 +319,7 @@ export function emitGoModule(mod: IrModule): string {
   let needsPosixPath = false;
   let needsFSRead = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
+  let stateReads: ReadonlySet<IrExpr> | undefined;
   const textSearchHelpers = new Map([
     ["indexOf", "IndexOf"],
     ["includes", "Includes"],
@@ -331,6 +334,8 @@ export function emitGoModule(mod: IrModule): string {
     ["path.normalize", { helper: "Normalize", arity: 1, result: "string" }],
   ]);
   const numericLibraries = new Map([
+    ["num.isNaN", { helper: "NumberIsNaN", arity: 1, result: "bool" }],
+    ["math.trunc", { helper: "Truncate", arity: 1, result: "f64" }],
     ["math.max", { helper: "Maximum", arity: 2, result: "f64" }],
     ["math.min", { helper: "Minimum", arity: 2, result: "f64" }],
     ["num.sameValue", { helper: "NumberSameValue", arity: 2, result: "bool" }],
@@ -917,6 +922,20 @@ export function emitGoModule(mod: IrModule): string {
           if (e.method === "length" && e.args.length === 0) return `(${expr(e.receiver)}).Length()`;
           const needle = e.args[0];
           if (
+            e.method === "nextPresent" &&
+            e.args.length === 1 &&
+            e.receiver.type.kind === "array" &&
+            needle?.type.kind === "f64" &&
+            e.type.kind === "f64"
+          ) {
+            return ordered(
+              [e.receiver, needle],
+              e.type,
+              e.loc,
+              ([array, start]) => `${array}.NextPresent(${start})`,
+            );
+          }
+          if (
             (e.method === "indexOf" || e.method === "includes") &&
             e.args.length === 1 &&
             needle !== undefined &&
@@ -944,7 +963,11 @@ export function emitGoModule(mod: IrModule): string {
           return ordered([e.arr, e.index], e.type, e.loc, ([a, i]) => `${a}.${method}(${i})`);
         }
         case "arrayGet":
-          if (validatedArrayRead === 0 && !(denseReads ??= proveDenseArrayReads(mod)).has(e))
+          if (
+            validatedArrayRead === 0 &&
+            !(denseReads ??= proveDenseArrayReads(mod)).has(e) &&
+            !(stateReads ??= proveImmediateArrayStateReads(mod)).has(e)
+          )
             return fail("an array read without a state-1 or dense cursor proof", e.loc);
           return ordered([e.arr, e.index], e.type, e.loc, ([a, i]) => `${a}.GetPresent(${i})`);
         case "unionWrap": {
@@ -962,6 +985,42 @@ export function emitGoModule(mod: IrModule): string {
           const arm = u.def.arms[e.tag] ?? fail("unknown union tag", e.loc);
           const slot = unionField(arm) ?? fail("standalone undefined or null", e.loc);
           return `func() ${goType(e.type, e.loc)} { sgUnion := ${expr(e.value)}; if sgUnion.Tag != ${e.tag} { panic("scriptgo: invalid union narrowing") }; return sgUnion.${slot} }()`;
+        }
+        case "unionEq": {
+          const u = union(e.unionId, e.loc);
+          if (
+            e.type.kind !== "bool" ||
+            e.left.type.kind !== "union" ||
+            e.right.type.kind !== "union" ||
+            e.left.type.unionId !== e.unionId ||
+            e.right.type.unionId !== e.unionId
+          )
+            return fail("mismatched tagged union equality operands", e.loc);
+          const helper = u.name + (e.sameValue ? "SameValue" : "Equals");
+          if (!unionEquality.has(helper)) {
+            // Share each shape/mode's compare rather than growing emitted
+            // code with each source occurrence.
+            const checks = u.def.arms.map((arm, tag) => {
+              const f = unionField(arm);
+              const same =
+                f === undefined
+                  ? "true"
+                  : f === "Number" && e.sameValue
+                    ? core("NumberSameValue", "a.Number", "b.Number")
+                    : `a.${f} == b.${f}`;
+              return `case ${tag}: return ${same}`;
+            });
+            unionEquality.set(
+              helper,
+              `func ${helper}(a, b ${u.name}) bool { if a.Tag != b.Tag { return false }; switch a.Tag { ${checks.join("; ")} }; panic("scriptgo: invalid union tag") }`,
+            );
+          }
+          return ordered(
+            [e.left, e.right],
+            e.type,
+            e.loc,
+            ([a, b]) => `${e.negated ? "!" : ""}${helper}(${a}, ${b})`,
+          );
         }
         case "unionIsTag": {
           const u = union(e.unionId, e.loc);
@@ -1642,6 +1701,7 @@ export function emitGoModule(mod: IrModule): string {
     ...(needsNumber ? ["func sgNumber(n float64) float64 { return n }"] : []),
     ...classDeclarations,
     ...unionDeclarations,
+    ...unionEquality.values(),
     ...recordDeclarations,
     ...(needsMicrotasks ? ["var sgMicrotasks eventloop.Microtasks"] : []),
     ...output,

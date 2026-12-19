@@ -26,3 +26,19 @@ func TestSparseArrayStates(t *testing.T) {
 		t.Fatal("resize retained a deleted element or lost retained prefix")
 	}
 }
+
+func TestNextPresentSkipsOnlyHoles(t *testing.T) {
+	a := NewArray[float64]()
+	a.Set(4294967294, 3)
+	a.SetUndefined(5)
+	for _, item := range []struct{ start, want float64 }{
+		{math.Inf(-1), 5}, {0, 5}, {4.2, 5}, {5, 5},
+		{5.01, 4294967294}, {4294967294, 4294967294},
+		{4294967294.5, 4294967295}, {math.Inf(1), 4294967295},
+		{math.NaN(), 4294967295},
+	} {
+		if got := a.NextPresent(item.start); got != item.want {
+			t.Fatalf("NextPresent(%v) = %v, want %v", item.start, got, item.want)
+		}
+	}
+}

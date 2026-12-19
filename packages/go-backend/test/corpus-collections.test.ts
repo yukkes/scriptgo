@@ -550,3 +550,58 @@ console.log(left() in right());
     "true\nfalse\ntrue\ntrue\nfalse\nfalse\nfalse\nfalse\nfalse\n1\n2\ntrue\n",
   );
 });
+
+test("typed array search respects start positions, reverse search, holes and present undefined", () => {
+  const entry = put(
+    "array-search-start.ts",
+    `
+const a: number[] = [1, 2, 1, 3];
+function search(a: number[], i: number): void {
+  console.log(a.indexOf(1, i), a.includes(1, i), a.lastIndexOf(1, i));
+}
+search(a, 2.9);
+search(a, -2.9);
+search(a, 0 / 0);
+search(a, 1 / 0);
+search(a, -1 / 0);
+search(a, -0);
+console.log(a.lastIndexOf(1));
+const b: (number | undefined)[] = [1, , undefined, NaN, -0];
+console.log(b.indexOf(undefined, 0), b.lastIndexOf(undefined), b.includes(undefined, 1), b.includes(undefined, 3));
+console.log(b.indexOf(NaN, 0), b.includes(NaN, 2), b.includes(0, 4));
+const holes: (number | undefined)[] = [1, , 3];
+console.log(holes.indexOf(undefined, 0), holes.lastIndexOf(undefined), holes.includes(undefined, 1));
+const words = ["猫", "dog", "猫"];
+console.log(words.lastIndexOf("猫", -1), words.includes("犬", 0));
+`,
+  );
+  const output = join(dir, "array-search-start.go");
+  const result = cli("build", entry, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, entry, "array-search-start")).toBe(
+    "2 true 2\n2 true 2\n0 true 0\n-1 false 2\n0 true -1\n0 true 0\n2\n2 2 true false\n-1 true true\n-1 -1 true\n2 false\n",
+  );
+
+  const ir = join(dir, "array-search-start.ir.json");
+  const lowered = cli("build", entry, "--emit=ir", "-o", ir);
+  expect([lowered.error, lowered.status, lowered.stderr]).toEqual([undefined, 0, ""]);
+  const mod = JSON.parse(readFileSync(ir, "utf8")) as IrModule;
+  const loop = mod.functions
+    .find((f) => f.name.startsWith("%arr.indexOf."))
+    ?.body.find((stmt) => stmt.kind === "while");
+  const state = loop?.body[0];
+  if (
+    loop === undefined ||
+    state?.kind !== "varDecl" ||
+    state.init?.kind !== "arrayState" ||
+    state.init.index.kind !== "varRef"
+  )
+    throw new Error("expected upstream indexOf shape");
+  loop.body.splice(1, 0, {
+    kind: "assign",
+    localId: state.init.index.localId,
+    value: { kind: "numLit", value: 999, type: { kind: "f64" }, loc: state.loc },
+    loc: state.loc,
+  });
+  expect(() => emitGoModule(mod)).toThrow(/an array read without a state-1 or dense cursor proof/);
+});

@@ -1,0 +1,97 @@
+import type { IrExpr, IrModule, IrStmt } from "../../ir/ir.js";
+import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+
+type State = { local: string; array: string; index: string };
+
+function stateTest(e: IrExpr, local: string, expected?: 0 | 1 | 2): boolean {
+  return (
+    e.kind === "bin" &&
+    e.op === "===" &&
+    e.left.kind === "varRef" &&
+    e.left.localId === local &&
+    e.right.kind === "numLit" &&
+    (expected === undefined ? [0, 1, 2].includes(e.right.value) : e.right.value === expected)
+  );
+}
+
+/** The front end can save a slot state and immediately branch on it. No
+ * fact survives a statement between that test and the first value load,
+ * a call, or a change of either captured operand. */
+export function proveImmediateArrayStateReads(mod: IrModule): ReadonlySet<IrExpr> {
+  const counts = new Map<IrExpr, number>();
+  const visitExpr = (e: IrExpr): boolean => {
+    if (e.kind === "arrayGet") counts.set(e, (counts.get(e) ?? 0) + 1);
+    return everyExprChild(e, visitExpr, visitStmt);
+  };
+  const visitStmt = (s: IrStmt): boolean => everyStmtChild(s, visitExpr, visitStmt);
+  for (const f of mod.functions) f.body.every(visitStmt);
+
+  const reads = new Set<IrExpr>();
+  let unboxed: ReadonlySet<string> = new Set();
+  function examineFirst(stmt: IrStmt | undefined, state: State) {
+    if (stmt?.kind === "if" && stateTest(stmt.cond, state.local)) {
+      examineFirst(stmt.then[0], state);
+      examineFirst(stmt.else_?.[0], state);
+    } else if (stmt?.kind === "varDecl" && stmt.init?.kind === "ternary") {
+      const init = stmt.init;
+      if (!stateTest(init.cond, state.local, 1)) return;
+      const get = init.then.kind === "unionWrap" ? init.then.value : init.then;
+      if (
+        get.kind === "arrayGet" &&
+        get.arr.kind === "varRef" &&
+        get.arr.localId === state.array &&
+        get.index.kind === "varRef" &&
+        get.index.localId === state.index &&
+        counts.get(get) === 1
+      )
+        reads.add(get);
+    }
+  }
+  const exploreStatement = (s: IrStmt): boolean => {
+    switch (s.kind) {
+      case "block":
+      case "for":
+      case "forOf":
+      case "while":
+      case "doWhile":
+        exploreBody(s.body);
+        break;
+      case "if":
+        exploreBody(s.then);
+        if (s.else_ !== null) exploreBody(s.else_);
+        break;
+      case "tryCatch":
+        exploreBody(s.tryBody);
+        if (s.catchBody !== null) exploreBody(s.catchBody);
+        if (s.finallyBody !== null) exploreBody(s.finallyBody);
+        break;
+      case "switch":
+        for (const arm of s.cases) exploreBody(arm.body);
+    }
+    return true;
+  };
+  function exploreBody(body: readonly IrStmt[]) {
+    for (const [i, stmt] of body.entries()) {
+      if (
+        stmt.kind === "varDecl" &&
+        stmt.init?.kind === "arrayState" &&
+        stmt.init.arr.kind === "varRef" &&
+        stmt.init.index.kind === "varRef" &&
+        stmt.localId !== stmt.init.index.localId &&
+        stmt.localId !== stmt.init.arr.localId &&
+        unboxed.has(stmt.localId)
+      )
+        examineFirst(body[i + 1], {
+          local: stmt.localId,
+          array: stmt.init.arr.localId,
+          index: stmt.init.index.localId,
+        });
+      exploreStatement(stmt);
+    }
+  }
+  for (const f of mod.functions) {
+    unboxed = new Set(f.locals.filter((local) => !local.boxed).map((local) => local.id));
+    exploreBody(f.body);
+  }
+  return reads;
+}

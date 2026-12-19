@@ -35,8 +35,9 @@ multi-argument console.log joins operands only when the first operand is
 not a format string or is proven percent-free; runtime substitution is
 still unsupported. Typed one-argument array indexOf/includes handle
 number, boolean, text, and supported reference needles; their equality
-distinguishes the two methods' treatment of NaN. The undefined-needle and
-explicit-start overloads are not in this lane. Numeric array presence
+distinguishes their treatment of NaN. The official scalar search loops
+also cover computed starting positions, lastIndexOf, and numeric arrays
+with an undefined needle, including empty slots. Numeric array presence
 queries accept computed keys and distinguish holes from present undefined;
 value loads still require a present-slot proof.
 

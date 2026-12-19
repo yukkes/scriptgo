@@ -96,3 +96,25 @@ func (a *Array[T]) GetPresent(index float64) T {
 	}
 	return slot.value
 }
+
+// NextPresent returns an index at or after start, including present
+// undefined. A missing result is the current array length. The IR uses
+// this to skip a sparse range without losing the distinction from holes.
+func (a *Array[T]) NextPresent(start float64) float64 {
+	length := float64(a.length)
+	if !(start < length) {
+		return length
+	}
+	if start > 0 {
+		start = math.Ceil(start)
+	} else {
+		start = 0
+	}
+	first := a.length
+	for index := range a.slots {
+		if index < first && float64(index) >= start {
+			first = index
+		}
+	}
+	return float64(first)
+}
