@@ -84,6 +84,7 @@ test.each([
   ["type-error.ts", 'const n: number = "wrong"; console.log(n);', /TS2322|SC\d+/],
   ["unsupported.ts", 'console.log("unsupported");', /SC3002/],
   ["labeled.ts", "outer: while (true) { break outer; }", /SC3002/],
+  ["uncaught.ts", "throw 1;", /SC3002.*escape the program entry/],
 ])("refusal preserves an existing output: %s", (name, source, error) => {
   const input = put(name, source);
   const to = put(name + ".go", "keep this file exactly\n");
@@ -327,4 +328,44 @@ run();
   const result = cli("build", entry, "--emit=go", "-o", source);
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   expect(runGo(source, entry, "closures")).toBe("11\n12\n21\n13\n7\n0\n1\n");
+});
+
+test("direct throwing calls unwind to catch and finally without Go panic control flow", () => {
+  const entry = put(
+    "exceptions.ts",
+    `
+function work(n: number): number {
+  if (n < 0) throw 25;
+  return n + 1;
+}
+function choose(n: number): number {
+  try { return work(n); }
+  catch { return 8; }
+  finally { console.log(99); }
+}
+function replaceReturn(): number {
+  try { return 1; }
+  finally { return 4; }
+}
+function replaceThrow(): number {
+  try { return work(-1); }
+  finally { return 6; }
+}
+function caughtFinally(): number {
+  try {
+    try { return work(0); }
+    finally { throw 37; }
+  } catch { return 9; }
+}
+console.log(choose(0));
+console.log(choose(-1));
+console.log(replaceReturn());
+console.log(replaceThrow());
+console.log(caughtFinally());
+`,
+  );
+  const source = join(dir, "exceptions.go");
+  const result = cli("build", entry, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, entry, "exceptions")).toBe("99\n1\n99\n8\n4\n6\n9\n");
 });

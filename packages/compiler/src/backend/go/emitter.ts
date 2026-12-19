@@ -1,4 +1,6 @@
 import type { IrExpr, IrModule, IrStmt, IrType, SrcLoc } from "../../ir/ir.js";
+import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+import { completesNormally, computeMayThrow } from "../may-throw.js";
 
 export class UnsupportedGoIr extends Error {
   constructor(
@@ -19,6 +21,19 @@ export function emitGoModule(mod: IrModule): string {
   if (mod.irVersion !== 17) fail(`IR version ${String(mod.irVersion)}`);
   if (mod.nodeIsland !== undefined) fail("Node island modules");
   if (mod.workers || mod.workerThreads) fail("worker modules");
+  function noExceptionExpression(e: IrExpr): boolean {
+    return everyExprChild(e, noExceptionExpression, noExceptionStatement);
+  }
+  function noExceptionStatement(s: IrStmt): boolean {
+    return (
+      s.kind !== "throw" &&
+      s.kind !== "tryCatch" &&
+      everyStmtChild(s, noExceptionExpression, noExceptionStatement)
+    );
+  }
+  const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
+  const mayThrow = explicit ? computeMayThrow(mod).fns : new Set<string>();
+  if (mayThrow.has(mod.entry)) fail("an exception that can escape the program entry");
   // The frontend emits built-in shape tables even for scalar programs. Reject
   // unsupported values at their use, not the mere presence of metadata.
 
@@ -147,6 +162,25 @@ export function emitGoModule(mod: IrModule): string {
       return `${boxed.has(p.localId) ? `${name}Input` : name} ${goType(p.type, fn.loc)}`;
     });
     const paramIds = new Set(fn.params.map((p) => p.localId));
+    const result = goType(fn.returnType, fn.loc);
+    const throws = mayThrow.has(fn.name);
+    if (throws) needsCore = true;
+    let regionDepth = 0;
+    const completionType = () => {
+      needsCore = true;
+      return `core.Flow[${result || "struct{}"}]`;
+    };
+    function returning(value?: string) {
+      if (regionDepth > 0)
+        return `return ${completionType()}{Returned: true${value === undefined ? "" : `, Value: ${value}`}}`;
+      if (throws) return value === undefined ? "return nil" : `return ${value}, nil`;
+      return value === undefined ? "return" : `return ${value}`;
+    }
+    function throwing(payload: string) {
+      if (regionDepth > 0) return `return ${completionType()}{Thrown: ${payload}}`;
+      if (!throws) return 'panic("scriptgo: exception escaped a nonthrowing function")';
+      return result ? `return *new(${result}), ${payload}` : `return ${payload}`;
+    }
 
     // Go specifies the order of CALLS in an expression, not of all reads
     // relative to calls. Save each argument/operand before evaluating the
@@ -199,12 +233,14 @@ export function emitGoModule(mod: IrModule): string {
           const name = functions.get(e.callee) ?? fail(`callee ${e.callee}`, e.loc);
           if (declarations.get(e.callee)?.captures?.length)
             return fail("direct calls without a closure environment", e.loc);
+          if (mayThrow.has(e.callee)) return fail("a throwing call nested in an expression", e.loc);
           if (e.args.length < 2) return `${name}(${e.args.map(expr).join(", ")})`;
           return ordered(e.args, e.type, e.loc, (args) => `${name}(${args.join(", ")})`);
         }
         case "closure": {
           if (e.type.kind !== "func" || e.adapts) return fail("function identity adapters", e.loc);
           const name = functions.get(e.fnName) ?? fail(`closure target ${e.fnName}`, e.loc);
+          if (mayThrow.has(e.fnName)) return fail("closure of a throwing function", e.loc);
           if (!e.captures.length) return name;
           const cellNames = e.captures.map((id, i) => {
             if (!boxed.has(id)) fail(`unboxed capture ${id}`, e.loc);
@@ -370,6 +406,40 @@ export function emitGoModule(mod: IrModule): string {
       }
     }
 
+    function evaluate(e: IrExpr, add: (line: string) => void, discard = false): string {
+      if (e.kind !== "call" || !mayThrow.has(e.callee)) return expr(e);
+      const name = functions.get(e.callee) ?? fail(`callee ${e.callee}`, e.loc);
+      if (declarations.get(e.callee)?.captures?.length)
+        return fail("a throwing direct call missing its closure environment", e.loc);
+      const args = e.args.map(expr).map((arg) => {
+        const name = `sgCallArg${sequence++}`;
+        add(`${name} := ${arg}`);
+        return name;
+      });
+      const call = `${name}(${args.join(", ")})`;
+      const err = `sgErr${sequence++}`;
+      const value = discard ? "_" : `sgResult${sequence++}`;
+      add(e.type.kind === "void" ? `${err} := ${call}` : `${value}, ${err} := ${call}`);
+      add(`if ${err} != nil { ${throwing(err)} }`);
+      return discard || e.type.kind === "void" ? "" : value;
+    }
+    function valueAt(e: IrExpr, add: (line: string) => void): string {
+      return evaluate(e, add) || fail("void throwing call in value position", e.loc);
+    }
+    function completion(body: readonly IrStmt[], indent: string): string {
+      const type = completionType();
+      regionDepth++;
+      try {
+        const lines = stmts(body, indent + "\t");
+        if (completesNormally(body)) lines.push(indent + `\treturn ${type}{}`);
+        else if (!["return", "throw", "runtimeFence"].includes(body.at(-1)?.kind ?? ""))
+          lines.push(indent + '\tpanic("scriptgo: abrupt completion invariant")');
+        return [`func() ${type} {`, ...lines, indent + "}()"].join("\n");
+      } finally {
+        regionDepth--;
+      }
+    }
+
     function stmts(body: readonly IrStmt[], indent: string): string[] {
       const lines: string[] = [];
       for (const s of body) {
@@ -437,12 +507,55 @@ export function emitGoModule(mod: IrModule): string {
             break;
           case "break":
           case "continue":
-            if (s.label !== undefined) fail(`labeled ${s.kind}`, s.loc);
+            if (s.label !== undefined || regionDepth > 0)
+              fail(`${s.kind} crossing a label or an exception region`, s.loc);
             add(s.kind);
             break;
           case "return":
             if (s.awaited) fail("awaited return", s.loc);
-            add(s.value === null ? "return" : `return ${expr(s.value)}`);
+            add(returning(s.value === null ? undefined : valueAt(s.value, add)));
+            break;
+          case "throw":
+            if (s.value.type.kind !== "f64" && s.value.type.kind !== "bool")
+              fail(`throw payload of type ${s.value.type.kind}`, s.loc);
+            add(
+              throwing(
+                core(
+                  s.value.type.kind === "f64" ? "ThrowNumber" : "ThrowBoolean",
+                  valueAt(s.value, add),
+                ),
+              ),
+            );
+            break;
+          case "tryCatch": {
+            if (s.catchLocalId !== null || s.dropFinallyErrors || s.suppressFinallyErrors)
+              fail("a catch binding or iterator/resource cleanup", s.loc);
+            const pending = `sgPending${sequence++}`;
+            add(`${pending} := ${completion(s.tryBody, indent)}`);
+            if (s.catchBody !== null) {
+              add(`if ${pending}.Thrown != nil {`);
+              lines.push(indent + `\t${pending} = ${completion(s.catchBody, indent + "\t")}`);
+              add("}");
+            }
+            if (s.finallyBody !== null) {
+              const done = `sgFinally${sequence++}`;
+              add(`${done} := ${completion(s.finallyBody, indent)}`);
+              add(`if ${done}.Thrown != nil || ${done}.Returned { ${pending} = ${done} }`);
+            }
+            add(`if ${pending}.Thrown != nil { ${throwing(`${pending}.Thrown`)} }`);
+            add(`if ${pending}.Returned { ${returning(result ? `${pending}.Value` : undefined)} }`);
+            break;
+          }
+          case "runtimeFence":
+            // The upstream checker inserts this after typed functions
+            // whose compound statements return on every source path.
+            if (
+              !explicit ||
+              s.code !== "SC9002" ||
+              !s.message.startsWith("unreachable: a non-void function completed without returning")
+            )
+              fail(`runtime fence ${s.code}`, s.loc);
+            add('panic("scriptgo: nonvoid return invariant")');
             break;
           case "varDecl":
             if (boxed.has(s.localId)) {
@@ -450,11 +563,11 @@ export function emitGoModule(mod: IrModule): string {
               // when the same IR declaration executes on another iteration.
               add(`${local(s.localId, s.loc)} = new(${cellType(s.localId, s.loc)})`);
             }
-            if (s.init !== null) add(`${slot(s.localId, s.loc)} = ${expr(s.init)}`);
+            if (s.init !== null) add(`${slot(s.localId, s.loc)} = ${valueAt(s.init, add)}`);
             break;
           case "assign":
             if (s.initializes) fail("TDZ initialization", s.loc);
-            add(`${slot(s.localId, s.loc)} = ${expr(s.value)}`);
+            add(`${slot(s.localId, s.loc)} = ${valueAt(s.value, add)}`);
             break;
           case "arraySet":
           case "arraySetUndefined":
@@ -505,10 +618,12 @@ export function emitGoModule(mod: IrModule): string {
               e.args[0]?.type.kind === "f64"
             ) {
               needsConsole = true;
-              const call = core("ConsoleNumber", "os.Stdout", expr(e.args[0]));
+              const call = core("ConsoleNumber", "os.Stdout", valueAt(e.args[0], add));
               add(`if err := ${call}; err != nil { os.Exit(1) }`);
-            } else if (e.kind === "call" || e.kind === "callValue") add(expr(e));
-            else fail(`statement expression ${e.kind}`, e.loc);
+            } else if (e.kind === "call" || e.kind === "callValue") {
+              const evaluated = evaluate(e, add, true);
+              if (evaluated) add(evaluated);
+            } else fail(`statement expression ${e.kind}`, e.loc);
             break;
           }
           default:
@@ -518,9 +633,15 @@ export function emitGoModule(mod: IrModule): string {
       return lines;
     }
 
-    const result = goType(fn.returnType, fn.loc);
+    const signature = throws
+      ? result
+        ? ` (${result}, *core.Thrown)`
+        : " *core.Thrown"
+      : result
+        ? ` ${result}`
+        : "";
     output.push(
-      `func ${functions.get(fn.name)}(${[...captures, ...params].join(", ")})${result ? ` ${result}` : ""} {`,
+      `func ${functions.get(fn.name)}(${[...captures, ...params].join(", ")})${signature} {`,
     );
     for (const l of fn.locals) {
       if (l.tdz) fail(`TDZ binding ${l.name}`, fn.loc);
@@ -537,7 +658,9 @@ export function emitGoModule(mod: IrModule): string {
         output.push(`\t_ = ${name}`);
       }
     }
-    output.push(...stmts(fn.body, "\t"), "}");
+    output.push(...stmts(fn.body, "\t"));
+    if (throws && !result && completesNormally(fn.body)) output.push("\treturn nil");
+    output.push("}");
   }
 
   const unionDeclarations = [...usedUnions].map((id) => {
