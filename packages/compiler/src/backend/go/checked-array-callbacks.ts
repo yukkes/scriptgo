@@ -37,20 +37,20 @@ function typedCallback(t: IrType): t is Callback {
   );
 }
 
-function inspectHelper(helper: IrFunction, programEntry: string) {
+function inspectHelper(helper: IrFunction, programEntry: string, filter: boolean) {
   const reduce = /^%arr\.reduce(?:Right)?\.[a-f0-9]+$/.test(helper.name);
   const find = /^%arr\.find(?:Index|Last(?:Index)?)?\.[a-f0-9]+$/.test(helper.name);
   // Check only the closed callback transport. The stock lowered loop
   // remains authoritative: find visits absent slots while reduce skips
   // them and has a separate accumulator/seed protocol.
   if (
-    (!reduce && !find) ||
+    (!reduce && !find && !filter) ||
     helper.name === programEntry ||
     !eligible(helper) ||
     helper.ownsPrototype ||
     helper.captures?.length ||
     helper.params[0]?.type.kind !== "array" ||
-    (reduce ? ![5, 8].includes(helper.body.length) : helper.body.length !== 3) ||
+    (reduce ? ![5, 8].includes(helper.body.length) : helper.body.length !== (filter ? 4 : 3)) ||
     helper.body[0]?.kind !== "varDecl" ||
     helper.body[helper.body.length - 2]?.kind !== "for" ||
     helper.body.at(-1)?.kind !== "return"
@@ -62,7 +62,7 @@ function inspectHelper(helper: IrFunction, programEntry: string) {
     const declaration = helper.locals.find((x) => x.id === p.localId);
     if (
       !typedCallback(p.type) ||
-      (find && (p.type.ret.kind !== "bool" || p.type.params.length > 3)) ||
+      ((find || filter) && (p.type.ret.kind !== "bool" || p.type.params.length > 3)) ||
       !declaration ||
       declaration.boxed ||
       declaration.tdz ||
@@ -118,6 +118,7 @@ function inspectHelper(helper: IrFunction, programEntry: string) {
  * Checked activation and renderer must consume the same plan. */
 export function proveClosedArrayCallbacks(
   mod: IrModule,
+  filtersWithFreshResult: ReadonlySet<string> = new Set(),
 ): ReadonlyMap<string, CheckedArrayCallbackPlan> {
   const plans = new Map<string, NonNullable<ReturnType<typeof inspectHelper>>>();
   if (
@@ -130,7 +131,7 @@ export function proveClosedArrayCallbacks(
   const functions = new Map(mod.functions.map((f) => [f.name, f]));
   if (functions.size !== mod.functions.length) return plans;
   for (const fn of mod.functions) {
-    const plan = inspectHelper(fn, mod.entry);
+    const plan = inspectHelper(fn, mod.entry, filtersWithFreshResult.has(fn.name));
     if (plan) plans.set(fn.name, plan);
   }
   if (plans.size === 0) return plans;

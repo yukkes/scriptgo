@@ -32,6 +32,7 @@ import { proveMonotoneArrayGrowth } from "./monotone-array-growth.js";
 import { proveDenseForEach } from "./array-foreach-proof.js";
 import { proveImmediateArrayStateReads } from "./array-state-reads.js";
 import { proveClosedArrayCallbacks } from "./checked-array-callbacks.js";
+import { proveFreshFilterAppends } from "./fresh-filter-append.js";
 import { boundedJSONScalar, boundedTextUnits } from "./bounded-json-scalar.js";
 import { proveBoundedNumberSpreads } from "./bounded-math-spread.js";
 import { paddingHelpers, provenPad } from "./bounded-string-padding.js";
@@ -580,7 +581,9 @@ export function emitGoModule(mod: IrModule): string {
     return checkedResizes.get(s)!;
   }
 
-  const closedArrayCallbacks = proveClosedArrayCallbacks(mod);
+  const filterAppends = proveFreshFilterAppends(mod, noOwnUndefined);
+  for (const read of filterAppends.reads) straightSlots.directReads.add(read);
+  const closedArrayCallbacks = proveClosedArrayCallbacks(mod, filterAppends.helpers);
   const closedArrayCallbackTargets = new Map<IrExpr, readonly string[]>();
   for (const plan of closedArrayCallbacks.values()) {
     const exact = plan.slots.map((_, i) => [
@@ -4203,6 +4206,7 @@ export function emitGoModule(mod: IrModule): string {
             if (
               !straightSlots.stores.has(s) &&
               !cachedHof().writes.has(s) &&
+              !filterAppends.writes.has(s) &&
               !ordinaryIndex(s.index) &&
               !builderLength(s.arr, s.index) &&
               !(closedMaps ??= proveClosedScalarMaps(
