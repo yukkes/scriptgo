@@ -76,6 +76,8 @@ export function strictValueOperands(e: IrExpr): readonly IrExpr[] | undefined {
       return [e.obj];
     case "toString":
       return [e.operand];
+    case "upcast":
+      return [e.value];
     case "call":
       return e.args;
     case "arrIntrinsic":

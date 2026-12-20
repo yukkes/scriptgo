@@ -6,7 +6,7 @@ import {
   typeEquals,
 } from "../../ir/ir.js";
 
-type NativeSort = { elem: IrType; arity: number; copy: boolean };
+export type NativeSort = { elem: IrType; arity: number; copy: boolean };
 type Shape = Record<string, unknown>;
 
 const ref = (localId: string) => ({ kind: "varRef", localId });
@@ -87,7 +87,7 @@ function body(hint: [number] | [number, "key"] | [], copy: boolean) {
   ];
 }
 
-function canonical(body: readonly unknown[], params: readonly string[]): string {
+export function canonicalArrayHelper(body: readonly unknown[], params: readonly string[]): string {
   const bindings = new Map(params.map((id, i) => [id, i]));
   function rename(v: string) {
     let id = bindings.get(v);
@@ -167,10 +167,10 @@ function matchHelper(fn: IrFunction): NativeSort | undefined {
   if ((hint && order === undefined) || (key && order === undefined)) return;
   const shape = body(order === undefined ? [] : key ? [order, "key"] : [order], copy);
   if (
-    canonical(
+    canonicalArrayHelper(
       fn.body,
       fn.params.map((p) => p.localId),
-    ) !== canonical(shape, expected)
+    ) !== canonicalArrayHelper(shape, expected)
   )
     return;
   return { elem, arity: type.params.length, copy };

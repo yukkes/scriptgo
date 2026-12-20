@@ -78,6 +78,7 @@ const mapped = grow.map((x) => {
 console.log("before", mapped.length, mapped[0], mapped[2]);
 console.log("after", grow.length);
 `,
+    "before 3 2 6\nafter 6\n",
   ],
   [
     "two-growth-sites",
@@ -93,7 +94,20 @@ const second = grow.map((x) => {
 });
 console.log("counts", first.length, second.length, grow.length);
 `,
+    "counts 3 6 12\n",
   ],
+])(
+  "a live array map keeps cached length even when callbacks append via aliases: %s",
+  (name, ts, stdout) => {
+    const input = put(name + ".ts", ts);
+    const output = join(dir, name + ".go");
+    const result = cli("build", input, "--emit=go", "-o", output);
+    expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+    expect(runGo(output, input, name)).toBe(stdout);
+  },
+);
+
+test.each([
   [
     "mutated-empty",
     `
@@ -105,7 +119,7 @@ console.log("count", empty.map((n) => n * 4).length);
 empty.forEach((n) => console.log("member", n));
 `,
   ],
-])("invalidated array identity or capacity is refused without replacing output: %s", (name, ts) => {
+])("unproved empty-array mutation preserves the previous output: %s", (name, ts) => {
   const input = put("unproved-" + name + ".ts", ts);
   const output = put("unproved-" + name + ".go", "unchanged\n");
   const result = cli("build", input, "--emit=go", "-o", output);

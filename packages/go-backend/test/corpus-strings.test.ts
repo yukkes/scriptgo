@@ -97,25 +97,34 @@ console.log(JSON.stringify(0 / 0), "still null");
   expect(stdout.endsWith("0\nnull\nnull\ntrue\nnull\nnull still null\n")).toBe(true);
 });
 
-test.each([
-  [
+test("checked primitive JSON.stringify handles runtime text without a static size bound", () => {
+  const input = put(
     "unbounded-json-input.ts",
-    'function show(s: string): string { return JSON.stringify(s); } console.log(show("hi"));',
-    /outside bounded primitive/,
-  ],
-  ["non-scalar-json.ts", "console.log(JSON.stringify({ a: 1 }));", /outside bounded primitive/],
-])(
-  "JSON.stringify outside the supported lane does not replace output: %s",
-  (name, code, detail) => {
-    const input = put(name, code);
-    const output = put(name + ".go", "unchanged\n");
-    const result = cli("build", input, "--emit=go", "-o", output);
-    expect(result.status).not.toBe(0);
-    expect(result.stderr).toMatch(/SC3002/);
-    expect(result.stderr).toMatch(detail);
-    expect(readFileSync(output, "utf8")).toBe("unchanged\n");
-  },
-);
+    `
+function quote(value: string): string { return JSON.stringify(value); }
+console.log(quote("hi"));
+console.log(quote('\\ud800 \\u0000"甲😀'));
+const longerQuoted = quote("x".repeat(96));
+console.log(longerQuoted.length);
+`,
+  );
+  const output = join(dir, "unbounded-json-input.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain("JSONQuoteChecked");
+  expect(runGo(output, input, "unbounded-json-input")).toBe(
+    '"hi"\n"\\ud800 \\u0000\\\"甲😀"\n98\n',
+  );
+});
+
+test("non-scalar JSON.stringify stays refused without replacing output", () => {
+  const input = put("non-scalar-json.ts", "console.log(JSON.stringify({ a: 1 }));");
+  const output = put("non-scalar-json.ts.go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002.*outside bounded primitive/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
 
 test.each([
   ["format-padding", 'console.log("".padStart(2, "%s"), "not literal");', "not literal\n"],

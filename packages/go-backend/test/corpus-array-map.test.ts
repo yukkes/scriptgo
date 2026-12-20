@@ -76,6 +76,7 @@ let seen = 0;
 const result = source.map((n) => { seen += n; return n; });
 console.log("result", result.length, seen);
 `,
+    "result 2 3\n",
   ],
   [
     "borrowed-row",
@@ -85,6 +86,7 @@ const source = [row, [3]];
 const lengths = source.map((r) => r.length);
 console.log("lengths", lengths[0], lengths[1]);
 `,
+    "lengths 2 1\n",
   ],
   [
     "borrowed-map",
@@ -92,6 +94,7 @@ console.log("lengths", lengths[0], lengths[1]);
 function transform(source: number[]): number[] { return source.map((n) => n * 2); }
 console.log("n", transform([1]).length);
 `,
+    "n 1\n",
   ],
   [
     "aliased-map",
@@ -102,7 +105,17 @@ alias[0] = 5;
 const result = values.map((n) => n * 2);
 console.log("n", result[0]);
 `,
+    "n 10\n",
   ],
+])("typed map with callbacks, aliases, or borrowed inputs matches Node: %s", (name, ts, stdout) => {
+  const input = put(name + ".ts", ts);
+  const output = join(dir, name + ".go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, name)).toBe(stdout);
+});
+
+test.each([
   [
     "optional-map",
     `
@@ -111,13 +124,13 @@ const result = values.map((n) => n === undefined ? 0 : n * 2);
 console.log("n", result.length);
 `,
   ],
-])("a non-closed map preserves the previous output: %s", (name, ts) => {
+])("optional-map outside the supported slot ABI preserves the previous output: %s", (name, ts) => {
   const input = put("unproved-" + name + ".ts", ts);
   const output = put("unproved-" + name + ".go", "unchanged\n");
   const result = cli("build", input, "--emit=go", "-o", output);
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(
-    /SC3002.*(?:validated length|potential format string|array length assignment \(RangeError\))/,
+    /SC3002.*(?:validated length|potential format string|array length assignment \(RangeError\)|noncanonical or unchecked index)/,
   );
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
