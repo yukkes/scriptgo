@@ -48,3 +48,32 @@ func TestMapArrayPresentPropagatesTheSameThrowAndStops(t *testing.T) {
 		t.Fatalf("result=%v thrown=%v calls=%d", got, thrown, calls)
 	}
 }
+
+func TestMapArrayTypedProjectionObservesHolesAndPreservesTheExactFailure(t *testing.T) {
+	a := NewArray[int]()
+	a.Set(0, 3)
+	a.Set(2, 8)
+	a.ResizeValid(4)
+	var seen []int
+	missing := asciiText("exact optional projection")
+	apply := func(v int) int {
+		seen = append(seen, v)
+		return v + 1
+	}
+	out, err := MapArrayTypedProjection(a, apply, missing)
+	if err != nil || out.Length() != 4 || out.Has(1) || out.Has(3) ||
+		out.GetPresent(0) != 4 || out.GetPresent(2) != 9 || !slices.Equal(seen, []int{3, 8}) {
+		t.Fatalf("unexpected sparse projection: result=%v err=%v visits=%v", out, err, seen)
+	}
+
+	seen = seen[:0]
+	a.SetUndefined(1)
+	out, err = MapArrayTypedProjection(a, apply, missing)
+	if out != nil || err == nil || !slices.Equal(seen, []int{3}) {
+		t.Fatalf("expected immediate projection failure; result=%v err=%v visits=%v", out, err, seen)
+	}
+	observed := err.Value.NarrowError()
+	if observed == nil || observed.Name() != asciiText("TypeError") || observed.Message() != missing {
+		t.Fatalf("wrong exact optional projection error: %v", observed)
+	}
+}

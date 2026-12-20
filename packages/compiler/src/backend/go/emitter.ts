@@ -32,6 +32,7 @@ import { proveMonotoneArrayGrowth } from "./monotone-array-growth.js";
 import { proveDenseForEach } from "./array-foreach-proof.js";
 import { proveImmediateArrayStateReads } from "./array-state-reads.js";
 import { proveClosedArrayCallbacks } from "./checked-array-callbacks.js";
+import { proveMapFunctionAdapters } from "./map-function-adapter.js";
 import { proveFreshArrayMaps } from "./fresh-array-map.js";
 import { proveFreshFilterAppends } from "./fresh-filter-append.js";
 import { boundedJSONScalar, boundedTextUnits } from "./bounded-json-scalar.js";
@@ -151,6 +152,7 @@ export function emitGoModule(mod: IrModule): string {
   );
   const nativeMaps = nativeArrayMaps(mod, noOwnUndefined);
   const freshMaps = proveFreshArrayMaps(mod, noOwnUndefined);
+  const mapAdapters = proveMapFunctionAdapters(mod, freshMaps.helpers);
   let cachedHofs: ReturnType<typeof cachedArrayHofProofs> | undefined;
   const cachedHof = () => (cachedHofs ??= cachedArrayHofProofs(mod, noOwnUndefined));
   const sortKeepsDensity = densityPreservingSorts(mod, nativeSorts);
@@ -607,6 +609,7 @@ export function emitGoModule(mod: IrModule): string {
   }
   const explicit =
     closedArrayCallbackTargets.size !== 0 ||
+    mapAdapters.sites.size !== 0 ||
     nativeSorts.size !== 0 ||
     nativeMaps.size !== 0 ||
     mod.functions.some((f) => !f.body.every(noExceptionStatement));
@@ -616,6 +619,24 @@ export function emitGoModule(mod: IrModule): string {
       guardedReferences.selected.get(e) ??
       straightSlots.projected.get(e);
     if (retag !== undefined) return effectExpr(retag);
+    const adapter = mapAdapters.sites.get(e);
+    if (adapter !== undefined) {
+      const projection = withCheckedEffect(
+        [adapter.array, adapter.callback],
+        e,
+        1,
+        adapter.adapter.missing,
+      );
+      for (const target of adapter.targets) {
+        projection.stmts.push({
+          kind: "exprStmt",
+          expr: { kind: "call", callee: target, args: [], type: { kind: "f64" }, loc: e.loc },
+          loc: e.loc,
+        });
+      }
+      return projection;
+    }
+
     if (e.kind === "callValue") {
       const targets = closedArrayCallbackTargets.get(e);
       if (targets !== undefined) {
@@ -990,6 +1011,7 @@ export function emitGoModule(mod: IrModule): string {
                   linearAsync.get(f.name) !== undefined ||
                   fusedAwaitRejections.has(f.name) ||
                   guardedRetags.skipped.has(f.name) ||
+                  mapAdapters.skipped.has(f.name) ||
                   straightSlots.skip.has(f.name) ||
                   typedPadding.has(f.name)
                 ? []
@@ -1529,6 +1551,7 @@ export function emitGoModule(mod: IrModule): string {
     if (
       fusedAwaitRejections.has(fn.name) ||
       guardedRetags.skipped.has(fn.name) ||
+      mapAdapters.skipped.has(fn.name) ||
       straightSlots.skip.has(fn.name)
     )
       continue;
@@ -2039,6 +2062,8 @@ export function emitGoModule(mod: IrModule): string {
           return `func() ${goType(e.type, e.loc)} { sgAssigned := ${expr(e.value)}; ${write} = sgAssigned; return sgAssigned }()`;
         }
         case "call": {
+          if (mapAdapters.sites.has(e))
+            return fail("a typed map function adapter without a completion region", e.loc);
           if (nativeMaps.has(e.callee))
             return fail("native Array.map without a completion region", e.loc);
           const name = functions.get(e.callee) ?? fail(`callee ${e.callee}`, e.loc);
@@ -3608,6 +3633,7 @@ export function emitGoModule(mod: IrModule): string {
                 )) ||
               mixedMapDrainSpread(e) ||
               ordinarySpreads.has(e) ||
+              mapAdapters.sites.has(e) ||
               staticNodeThrow(e) !== undefined ||
               checkedCaughtError(e) !== undefined ||
               (e.kind === "libCall" && e.fn === "fs.readFileEncoded") ||
@@ -3810,6 +3836,24 @@ export function emitGoModule(mod: IrModule): string {
         add(`${value}, ${ok} := ${format.family}.${format.helper}(${expr(path)})`);
         add(`if !${ok} { ${throwing(core("ThrowValue", core("Undefined")))} }`);
         return discard ? "" : value;
+      }
+      const adapter = mapAdapters.sites.get(e);
+      if (adapter !== undefined) {
+        if (
+          (!throws && regions.length === 0) ||
+          adapter.targets.some((target) => mayThrow.has(target))
+        )
+          return fail(
+            "a typed map function adapter without a non-throwing original callback and exact completion target",
+            e.loc,
+          );
+        const array = checkedOperand(adapter.array, add);
+        const original = checkedOperand(adapter.callback, add);
+        return checkedValue(
+          core("MapArrayTypedProjection", array, original, literalText(adapter.adapter.missing)),
+          add,
+          discard,
+        );
       }
       if (e.kind === "call") {
         const map = nativeMaps.get(e.callee);
