@@ -31,6 +31,7 @@ import { proveBoundedArrayPush } from "./array-bounded-push.js";
 import { proveMonotoneArrayGrowth } from "./monotone-array-growth.js";
 import { proveDenseForEach } from "./array-foreach-proof.js";
 import { proveImmediateArrayStateReads } from "./array-state-reads.js";
+import { proveClosedReduceCallbacks } from "./checked-reduce-callbacks.js";
 import { boundedJSONScalar, boundedTextUnits } from "./bounded-json-scalar.js";
 import { proveBoundedNumberSpreads } from "./bounded-math-spread.js";
 import { paddingHelpers, provenPad } from "./bounded-string-padding.js";
@@ -571,7 +572,17 @@ export function emitGoModule(mod: IrModule): string {
     return checkedResizes.get(s)!;
   }
 
+  const closedReduce = proveClosedReduceCallbacks(mod);
+  const closedReduceTargets = new Map<IrExpr, readonly string[]>();
+  for (const plan of closedReduce.values()) {
+    const exact = plan.slots.map((_, i) => [
+      ...new Set([...plan.callers.values()].map((callbacks) => callbacks[i]!.fnName)),
+    ]);
+    for (const [use, slot] of plan.uses)
+      closedReduceTargets.set(use, exact[plan.slots.indexOf(slot)]!);
+  }
   const explicit =
+    closedReduceTargets.size !== 0 ||
     nativeSorts.size !== 0 ||
     nativeMaps.size !== 0 ||
     mod.functions.some((f) => !f.body.every(noExceptionStatement));
@@ -581,6 +592,31 @@ export function emitGoModule(mod: IrModule): string {
       guardedReferences.selected.get(e) ??
       straightSlots.projected.get(e);
     if (retag !== undefined) return effectExpr(retag);
+    if (e.kind === "callValue") {
+      const targets = closedReduceTargets.get(e);
+      if (targets !== undefined) {
+        // Effect-only direct edges; the renderer retains the original
+        // callback identity, argument order and checked invocation.
+        return {
+          kind: "seqExpr",
+          stmts: [
+            ...e.args.map((arg): IrStmt => ({
+              kind: "exprStmt",
+              expr: effectExpr(arg),
+              loc: arg.loc,
+            })),
+            ...targets.map((callee): IrStmt => ({
+              kind: "exprStmt",
+              expr: { kind: "call", callee, args: [], type: { kind: "f64" }, loc: e.loc },
+              loc: e.loc,
+            })),
+          ],
+          type: { kind: "f64" },
+          result: { kind: "numLit", value: 0, type: { kind: "f64" }, loc: e.loc },
+          loc: e.loc,
+        };
+      }
+    }
     if (
       e.kind === "call" &&
       (nativeSorts.has(e.callee) || nativeMaps.has(e.callee)) &&
@@ -937,6 +973,13 @@ export function emitGoModule(mod: IrModule): string {
     : undefined;
   const mayThrow =
     effectModule === undefined ? new Set<string>() : computeMayThrow(effectModule).fns;
+  const checkedReduce = new Map(
+    [...closedReduce].filter(([, plan]) =>
+      [...plan.callers.values()].some((callbacks) =>
+        callbacks.some((callback) => mayThrow.has(callback.fnName)),
+      ),
+    ),
+  );
   // Remove only the checked native array operations from a second proof
   // graph, not from executable IR. Other effects still require full
   // backend support; an apparent entry throw is not a success by itself.
@@ -1556,9 +1599,18 @@ export function emitGoModule(mod: IrModule): string {
     const captures = (fn.captures ?? []).map(
       (c) => `${local(c.localId, fn.loc)} *${cellType(c.localId, fn.loc)}`,
     );
+    const reduce = checkedReduce.get(fn.name);
+    function checkedFunctionSignature(type: Extract<IrType, { kind: "func" }>, loc: SrcLoc) {
+      needsCore = true;
+      const result = goType(type.ret, loc);
+      if (!result) return fail("a void checked reducer callback", loc);
+      return `func(${type.params.map((p) => goType(p, loc)).join(", ")}) (${result}, *core.Thrown)`;
+    }
     const params = fn.params.map((p) => {
       const name = local(p.localId, fn.loc);
-      return `${boxed.has(p.localId) ? `${name}Input` : name} ${goType(p.type, fn.loc)}`;
+      const slot = reduce?.slots.find((s) => s.id === p.localId);
+      const type = slot ? checkedFunctionSignature(slot.signature, fn.loc) : goType(p.type, fn.loc);
+      return `${boxed.has(p.localId) ? `${name}Input` : name} ${type}`;
     });
     const paramIds = new Set(fn.params.map((p) => p.localId));
     const result = goType(fn.returnType, fn.loc);
@@ -2394,6 +2446,11 @@ export function emitGoModule(mod: IrModule): string {
           return `func(${cellParams.join(", ")}) ${goType(e.type, e.loc)} { return func(${wrapperParams.join(", ")})${result} { ${call} } }(${e.captures.map((id) => local(id, e.loc)).join(", ")})`;
         }
         case "callValue": {
+          if (reduce?.uses.has(e))
+            return fail(
+              "a checked reducer callback without an explicit completion expression",
+              e.loc,
+            );
           const callee = immediateCatchCallee(e);
           if (callee !== undefined && rejectionHandlers.has(callee)) {
             const reason =
@@ -3523,6 +3580,7 @@ export function emitGoModule(mod: IrModule): string {
               checkedCaughtError(e) !== undefined ||
               (e.kind === "libCall" && e.fn === "fs.readFileEncoded") ||
               (e.kind === "call" && mayThrow.has(e.callee)) ||
+              (e.kind === "callValue" && reduce?.uses.has(e) === true) ||
               checkedJoin(e) !== undefined ||
               checkedPush(e) ||
               checkedSlice(e) ||
@@ -3771,6 +3829,13 @@ export function emitGoModule(mod: IrModule): string {
           );
         }
       }
+      if (e.kind === "callValue" && reduce?.uses.has(e)) {
+        if (!throws && regions.length === 0)
+          return fail("a checked reducer callback without an exception target", e.loc);
+        const callee = checkedOperand(e.callee, add);
+        const args = e.args.map((arg) => checkedOperand(arg, add));
+        return checkedValue(`${callee}(${args.join(", ")})`, add, discard);
+      }
       if (e.kind !== "call" || !mayThrow.has(e.callee)) {
         const operands =
           (e.kind === "call" && rejectionHandlers.has(e.callee)) ||
@@ -3796,7 +3861,36 @@ export function emitGoModule(mod: IrModule): string {
       const name = functions.get(e.callee) ?? fail(`callee ${e.callee}`, e.loc);
       if (declarations.get(e.callee)?.captures?.length)
         return fail("a throwing direct call missing its closure environment", e.loc);
-      const args = e.args.map((arg) => checkedOperand(arg, add));
+      const checkedPlan = checkedReduce.get(e.callee);
+      const checkedClosures = checkedPlan?.callers.get(e);
+      if (checkedPlan !== undefined && checkedClosures === undefined)
+        return fail("a checked reducer helper without its exact direct closure arguments", e.loc);
+      const args = e.args.map((arg, index) => {
+        const pos = checkedPlan?.slots.findIndex((slot) => slot.index === index) ?? -1;
+        if (pos === -1) return checkedOperand(arg, add);
+        const slot = checkedPlan!.slots[pos]!;
+        const closure = checkedClosures![pos]!;
+        const target =
+          functions.get(closure.fnName) ?? fail("checked reducer callback target", closure.loc);
+        const captured = closure.captures.map((id) => {
+          if (!boxed.has(id)) return fail("an unboxed reducer callback capture", closure.loc);
+          const captured = `sgReduceCapture${sequence++}`;
+          add(`${captured} := ${local(id, closure.loc)}`);
+          return captured;
+        });
+        const names = slot.signature.params.map((_, i) => `x${i}`);
+        const formals = slot.signature.params.map(
+          (t, i) => `${names[i]} ${goType(t, closure.loc)}`,
+        );
+        const out = goType(slot.signature.ret, closure.loc);
+        const passes = [...captured, ...names].join(", ");
+        const tail = mayThrow.has(closure.fnName) ? "" : ", nil";
+        const callback = `sgReduceCallback${sequence++}`;
+        add(
+          `${callback} := func(${formals.join(", ")}) (${out}, *core.Thrown) { return ${target}(${passes})${tail} }`,
+        );
+        return callback;
+      });
       const call = `${name}(${args.join(", ")})`;
       const err = `sgErr${sequence++}`;
       const value = discard ? "_" : `sgResult${sequence++}`;
