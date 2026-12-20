@@ -131,6 +131,7 @@ export function proveDenseArrayReads(
   mod: IrModule,
   denseResults: ReadonlyMap<IrExpr, number> = new Map(),
   eagerDenseSource: (value: IrExpr) => boolean = () => false,
+  densityPreservingSort: (value: IrExpr) => boolean = () => false,
 ): ReadonlySet<IrExpr> {
   const immediateDensity = (e: IrExpr | null): number =>
     e !== null && eagerDenseSource(e) ? 1 : denseLiteral(e);
@@ -166,6 +167,8 @@ export function proveDenseArrayReads(
         e.receiver.kind === "varRef"
       )
         touch(e.receiver.localId, "reads");
+      if (e.kind === "call" && e.args[0]?.kind === "varRef" && densityPreservingSort(e))
+        touch(e.args[0].localId, "reads");
       if (e.kind === "varRef") touch(e.localId, "refs");
       if (e.kind === "assignExpr" || e.kind === "incDec") touch(e.localId, "writes");
       if (e.kind === "incDec") touch(e.localId, "refs");
@@ -246,7 +249,7 @@ export function proveDenseArrayReads(
         return use?.iterators === 1 ? rank : Math.min(rank, 1);
       }
       if (src.kind === "call") {
-        if (denseResults.has(src)) return 1;
+        if (denseResults.has(src) || eagerDenseSource(src)) return 1;
         const fn = functions.get(src.callee);
         const rank = returnedLiterals.get(src.callee) ?? 0;
         return fn !== undefined && sameElementType(src.type, fn.returnType) ? rank : 0;

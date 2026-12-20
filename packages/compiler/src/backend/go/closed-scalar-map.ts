@@ -58,7 +58,17 @@ function immutableDense(e: IrExpr, depth = 0): boolean {
  * Their source is dense and unaliased at every callsite, and the pure
  * callback cannot mutate it. A map writes each result index exactly once;
  * a filter appends at most one value per original index. */
-export function proveClosedScalarMaps(mod: IrModule, owned?: ReadonlyMap<IrExpr, number>) {
+export type DenseArrayLengthView = {
+  source: IrExpr;
+  resultLength: (size: number) => number;
+  fresh: boolean;
+};
+
+export function proveClosedScalarMaps(
+  mod: IrModule,
+  owned?: ReadonlyMap<IrExpr, number>,
+  viewOf: (e: IrExpr) => DenseArrayLengthView | undefined = () => undefined,
+) {
   const unions = new Map(
     (mod.unions ?? []).filter((u) => !u.discriminant).map((u) => [u.id, u.arms]),
   );
@@ -509,6 +519,18 @@ export function proveClosedScalarMaps(mod: IrModule, owned?: ReadonlyMap<IrExpr,
           if (p) p.valid = false;
         }
       }
+      const view = viewOf(e);
+      if (view?.source.kind === "varRef") {
+        const fact = facts.get(view.source.localId);
+        if (fact && typeEquals(fact.type, view.source.type)) {
+          // A checked slice or an exact noninterfering sort changes no
+          // slot-presence or length fact of its source. Extra operands
+          // are still walked and cannot secretly escape that binding.
+          fact.uses.push({ owner, pos });
+          if (e.kind === "call") return e.args.slice(1).every(expr);
+          if (e.kind === "arrIntrinsic") return e.args.every(expr);
+        }
+      }
       // Only the receiver occurrence of this exact append is permitted.
       // The same expression object used elsewhere does not exempt aliases.
       if (e.kind === "arrIntrinsic" && growthOperations.get(e) === owner) return e.args.every(expr);
@@ -631,6 +653,26 @@ export function proveClosedScalarMaps(mod: IrModule, owned?: ReadonlyMap<IrExpr,
     )
       closed.set(id, init.value.elems.length);
   }
+  // A closed alias-free slice or toSorted copy can inherit a measured
+  // extent from an existing closed value. Never use this for sort's
+  // returned receiver, which aliases the original array.
+  let grew = true;
+  for (let pass = 0; grew && pass < 16; pass++) {
+    grew = false;
+    for (const [id, fact] of facts) {
+      const init = fact.initializer;
+      if (closed.has(id) || fact.escapes || fact.write !== 1 || !init ||
+          !typeEquals(init.value.type, fact.type) ||
+          !fact.uses.every((use) => use.owner === init.owner && use.pos > init.pos)) continue;
+      const view = viewOf(init.value);
+      if (!view?.fresh) continue;
+      const size = lengthLimit(view.source, true, 0, true);
+      if (size !== undefined) {
+        closed.set(id, view.resultLength(size));
+        grew = true;
+      }
+    }
+  }
   for (const { id, call } of scalarCursorCalls)
     if (closed.has(id) && !growthGroups.has(id)) sharedScalarCursorCalls.add(call);
   // Each filter appends at most once per original element; only direct
@@ -644,6 +686,11 @@ export function proveClosedScalarMaps(mod: IrModule, owned?: ReadonlyMap<IrExpr,
     if (depth > 16) return;
     if (e.kind === "arrayLit" && immutableDense(e)) return e.elems.length;
     if (e.kind === "varRef" && !growthGroups.has(e.localId)) return closed.get(e.localId);
+    const view = viewOf(e);
+    if (view !== undefined) {
+      const size = lengthLimit(view.source, requireValid, depth + 1, exact);
+      return size === undefined ? undefined : view.resultLength(size);
+    }
     if (e.kind !== "call" || e.args.length !== 1) return;
     const p = plans.get(e.callee);
     if (

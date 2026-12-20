@@ -13,6 +13,17 @@ export function standardErrorType(className: string): ErrorName | undefined {
   }
 }
 
+/** The pinned typed cast can use the Go Error family only when both the
+ * caught snapshot and target class match the IR contract exactly. */
+export function checkedCaughtError(e: IrExpr): ErrorName | undefined {
+  return e.kind === "caughtCheck" &&
+    e.value.type.kind === "caught" &&
+    e.type.kind === "object" &&
+    e.type.className === e.className
+    ? standardErrorType(e.className)
+    : undefined;
+}
+
 /** The fixed, compiler-synthesized JS failure. Do not assume coded Node
  * errors have this simple shape or strip any dynamic argument evaluation. */
 export function staticNodeThrow(e: IrExpr): { name: ErrorName; message: string } | undefined {
