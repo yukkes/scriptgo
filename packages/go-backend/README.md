@@ -81,6 +81,10 @@ or arrays of primitive scalar values; get and iteration preserve aliases.
 A scalar Map value may include undefined. Get yields the same undefined
 for stored undefined and absence, while membership and deletion still
 use key presence and iteration receives the actual stored value.
+Typed Map iteration also accepts a closed two-arm plain-record union
+with distinct string-literal tags, no discriminator writes and proven
+tag guards for reads. Its payload references are preserved; Get with
+an additional undefined arm and unchecked casts remain unsupported.
 Optional record scalar fields and scalar-array lengths can be read with
 the receiver evaluated once. Typed array references keep sparse slots
 and canonical writes. A closed Map of fresh dense numeric literals can
