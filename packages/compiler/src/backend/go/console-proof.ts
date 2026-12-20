@@ -15,7 +15,11 @@ function ref(e: IrExpr | undefined, localId: string) {
 
 /** Inspect only a bounded static language of strings that cannot produce
  * a percent code unit. No runtime guard can lose formatting semantics. */
-export function makeConsoleProof(mod: IrModule, isClosedMap: (callee: string) => boolean) {
+export function makeConsoleProof(
+  mod: IrModule,
+  isClosedMap: (callee: string) => boolean,
+  isClosedLabel: (e: IrExpr) => boolean = () => false,
+) {
   const definitions = new Map(mod.functions.map((f) => [f.name, f]));
   const globals = new Map((mod.globals ?? []).map((g) => [g.id, g]));
   const globalUse: Usage = new Map();
@@ -296,6 +300,8 @@ export function makeConsoleProof(mod: IrModule, isClosedMap: (callee: string) =>
     switch (e.kind) {
       case "strLit":
         return !e.value.includes("%");
+      case "fieldGet":
+        return isClosedLabel(e);
       case "strConcat":
       case "logical":
         return child(e.left) && child(e.right);

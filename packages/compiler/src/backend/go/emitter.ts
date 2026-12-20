@@ -30,6 +30,7 @@ import { boundedJSONScalar, boundedTextUnits } from "./bounded-json-scalar.js";
 import { proveBoundedNumberSpreads } from "./bounded-math-spread.js";
 import { paddingHelpers, provenPad } from "./bounded-string-padding.js";
 import { proveClosedScalarMaps } from "./closed-scalar-map.js";
+import { closedClassLabels } from "./closed-class-label.js";
 import { makeConsoleProof } from "./console-proof.js";
 import { proveDenseArrayReads } from "./dense-array-reads.js";
 import { proveDenseIndexedScalarReads, requiredDenseRead } from "./dense-indexed-scalar-reads.js";
@@ -45,6 +46,7 @@ import { freshArraySpread } from "./fresh-array-spread.js";
 import { linearAsyncSegments } from "./linear-async.js";
 import { literalRegexTest } from "./literal-regex.js";
 import { boundedFreshJoin, boundedLiveTextJoin } from "./bounded-live-text-join.js";
+import { immutableMapCaptures } from "./map-capture-proof.js";
 import { proveTaggedRecordUnions, taggedRecordPayload } from "./tagged-record-union.js";
 import { proveBoundedMapNumberArrays } from "./bounded-map-number-array.js";
 import { boundedScalarJoin } from "./literal-array-join.js";
@@ -272,6 +274,7 @@ export function emitGoModule(mod: IrModule): string {
   const guardedRetags = guardedUnionRetags(mod);
   const guardedReferences = proveOptionalPlainReferenceReads(mod);
   const mapArrays = proveBoundedMapNumberArrays(mod, guardedReferences);
+  const capturedMaps = immutableMapCaptures(mod);
   const taggedRecords = proveTaggedRecordUnions(mod);
   const provedModuleFunctions = initializedModuleClosures(mod);
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
@@ -888,6 +891,7 @@ export function emitGoModule(mod: IrModule): string {
   }
   let needsNumber = false;
   let consoleProof: ReturnType<typeof makeConsoleProof> | undefined;
+  let noPercentLabels: ReadonlySet<IrExpr> | undefined;
   let resolverCells: ReturnType<typeof resolverCaptureProof> | undefined;
   let setSeeds: ReturnType<typeof proveDenseSetSeeds> | undefined;
   let boundedPushes: ReturnType<typeof proveBoundedArrayPush> | undefined;
@@ -961,6 +965,7 @@ export function emitGoModule(mod: IrModule): string {
         type.kind !== "f64" &&
         type.kind !== "bool" &&
         type.kind !== "string" &&
+        !(type.kind === "map" && capturedMaps.get(fn.name)?.has(id)) &&
         (type.kind !== "func" ||
           (!immutableVoidCallback &&
             !(resolverCells ??= resolverCaptureProof(mod)).get(fn.name)?.has(id)))
@@ -3116,6 +3121,7 @@ export function emitGoModule(mod: IrModule): string {
               e.kind === "seqExpr"
                 ? (consoleProof ??= makeConsoleProof(mod, (callee) =>
                     (closedMaps ??= proveClosedScalarMaps(mod)).maps.has(callee),
+                    (expr) => (noPercentLabels ??= closedClassLabels(mod)).has(expr),
                   ))(e, fn)
                 : undefined;
             if (heldConsole !== undefined && !heldConsole.percentFree)

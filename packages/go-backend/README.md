@@ -95,8 +95,15 @@ and unguarded narrowing remain outside this lane. Plain classes can store a
 typed string- or number-keyed Map with scalar or plain-record values if
 the constructor first initializes each such field with a fresh empty
 Map. Methods and later replacement preserve alias identity. Borrowed or
-late initialization and class inheritance are not included. Required
-plain-record fields can hold native string or number Sets. Field assignment preserves
+late initialization and class inheritance are not included. Immutable
+scalar Map bindings may be captured after a proven fresh local
+initializer; closure creation before initialization and rebinding remain
+outside this lane. A concrete, once-initialized class instance can expose
+a percent-free constructor label to plain console logging when no later
+write can change it. Real format strings stay outside that proof.
+The complete pinned upstream Map reference corpus case is exercised by
+the source CLI regression suite. Required plain-record fields can hold
+native string or number Sets. Field assignment preserves
 aliasing, and Set equality compares object identity independently of
 SameValueZero membership. Error stack, options and subclasses are outside
 this subset. The Go runtime does not depend on a JavaScript engine.
