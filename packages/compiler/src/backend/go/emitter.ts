@@ -39,6 +39,7 @@ import {
   immediateRejectionReason,
 } from "./handled-rejection.js";
 import { closedAwaitRejections } from "./direct-rejected-await.js";
+import { initializedModuleClosures } from "./module-closure-tdz.js";
 import { guardedUnionRetags } from "./guarded-union-retag.js";
 import { freshArraySpread } from "./fresh-array-spread.js";
 import { linearAsyncSegments } from "./linear-async.js";
@@ -270,6 +271,7 @@ export function emitGoModule(mod: IrModule): string {
   const guardedRetags = guardedUnionRetags(mod);
   const guardedReferences = proveOptionalPlainReferenceReads(mod);
   const mapArrays = proveBoundedMapNumberArrays(mod, guardedReferences);
+  const provedModuleFunctions = initializedModuleClosures(mod);
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
     const retag = guardedRetags.proven.get(e) ?? guardedReferences.selected.get(e);
@@ -426,6 +428,13 @@ export function emitGoModule(mod: IrModule): string {
   const effectModule = explicit
     ? {
         ...mod,
+        ...(mod.globals === undefined ? {} : {
+          globals: mod.globals.map((g) => {
+            if (!provedModuleFunctions.has(g.id)) return g;
+            const { tdz: _tdz, ...proved } = g;
+            return proved;
+          }),
+        }),
         functions: mod.functions.map((f) => ({
           ...f,
           // The recognized adapter only registers a synchronous queue
@@ -872,7 +881,7 @@ export function emitGoModule(mod: IrModule): string {
   let setSeeds: ReturnType<typeof proveDenseSetSeeds> | undefined;
   let boundedPushes: ReturnType<typeof proveBoundedArrayPush> | undefined;
   for (const g of mod.globals ?? []) {
-    if (g.tdz || g.initFlag !== undefined) fail(`TDZ global ${g.name}`, g.source?.loc);
+    if ((g.tdz && !provedModuleFunctions.has(g.id)) || g.initFlag !== undefined) fail(`TDZ global ${g.name}`, g.source?.loc);
     output.push(`var ${globals.get(g.id)} ${goType(g.type, entryLoc)}`);
   }
   for (const fn of mod.functions) {
@@ -2980,7 +2989,7 @@ export function emitGoModule(mod: IrModule): string {
             if (s.init !== null) add(`${slot(s.localId, s.loc)} = ${valueAt(s.init, add)}`);
             break;
           case "assign":
-            if (s.initializes) fail("TDZ initialization", s.loc);
+            if (s.initializes && !provedModuleFunctions.has(s.localId)) fail("TDZ initialization", s.loc);
             add(`${slot(s.localId, s.loc)} = ${valueAt(s.value, add)}`);
             break;
           case "arraySet":

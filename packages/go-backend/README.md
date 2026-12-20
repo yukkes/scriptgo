@@ -73,8 +73,10 @@ Narrowing such a value requires a matching guard over an unreassigned
 parameter or a directly initialized local constant, neither boxed nor
 captured. An immutable module binding is also supported when its sole
 assignment is proven in a once-entered initializer before the matching
-tag guard. Reassigned, captured and unguarded references do not gain
-this proof. A typed Map with string or number keys can hold plain records
+tag guard. A module const closure is usable when its exact initialization
+dominates every read; a potentially early read remains refused rather
+than silently changing JavaScript's temporal dead zone.
+Reassigned, captured and unguarded references do not gain these proofs. A typed Map with string or number keys can hold plain records
 or arrays of primitive scalar values; get and iteration preserve aliases.
 A scalar Map value may include undefined. Get yields the same undefined
 for stored undefined and absence, while membership and deletion still
