@@ -26,7 +26,9 @@ type Extent = {
   writes: number;
   invalid: boolean;
   candidates: [IrExpr, Get][];
-  readerCalls: [Call, number][];
+  growth: number;
+  approvedAppends: IrExpr[];
+  readerCalls: [Call, number, number][];
 };
 
 const num = (e: IrExpr | undefined, v: number) => e?.kind === "numLit" && e.value === v;
@@ -182,7 +184,8 @@ export function arrayCardinality(
   const proven = new Map<IrExpr, Get>();
   const cursorReads = new Set<IrExpr>();
   const denseCalls = new Map<Call, Map<number, number>>();
-  const result = { proven, cursorReads, denseCalls };
+  const boundedAppends = new Set<IrExpr>();
+  const result = { proven, cursorReads, denseCalls, boundedAppends };
   if (mod.prototypeOverrideArrayKinds?.length) return result;
   const rootInit = onceEnteredInitializer(mod);
   const observes = arrayObservers(mod);
@@ -242,9 +245,21 @@ export function arrayCardinality(
           writes: 0,
           invalid: false,
           candidates: [],
+          growth: 0,
+          approvedAppends: [],
           readerCalls: [],
         });
     }
+  }
+  const tupleShapes = new Set((mod.records ?? []).filter((r) => r.tuple).map((r) => r.id));
+  function pureAppend(e: IrExpr, depth = 0): boolean {
+    if (depth > 8) return false;
+    if (["numLit", "strLit", "boolLit", "varRef"].includes(e.kind)) return true;
+    if (e.kind === "recordLit" && e.type.kind === "record")
+      return !e.nullProto && e.fields.every((f) => pureAppend(f.value, depth + 1));
+    if (e.kind === "arrayLit")
+      return !e.spreads?.length && e.elems.every((x) => pureAppend(x, depth + 1));
+    return false;
   }
   const counts = new Map<IrExpr, number>();
   for (const f of mod.functions) {
@@ -340,6 +355,30 @@ export function arrayCardinality(
         }
         if (
           e.kind === "arrIntrinsic" &&
+          e.method === "push" &&
+          e.type.kind === "f64" &&
+          binding(e.receiver)
+        ) {
+          const f = observe(e.receiver);
+          const direct = unwrapStraightStatement(top);
+          if (
+            f &&
+            direct.kind === "exprStmt" &&
+            direct.expr === e &&
+            f.type.elem.kind === "record" &&
+            tupleShapes.has(f.type.elem.shapeId) &&
+            e.args.length >= 1 &&
+            f.length + f.growth + e.args.length <= 0xffffffff &&
+            e.args.every((x) => typeEquals(x.type, f.type.elem) && pureAppend(x))
+          ) {
+            f.growth += e.args.length;
+            f.approvedAppends.push(e);
+            return e.args.every(expr);
+          }
+          if (f) f.invalid = true;
+        }
+        if (
+          e.kind === "arrIntrinsic" &&
           binding(e.receiver) &&
           ((e.method === "length" && !e.args.length) ||
             (e.method === "join" &&
@@ -358,7 +397,7 @@ export function arrayCardinality(
               (known?.has(i) || (i === 0 && (helpers.has(e.callee) || observerCalls.has(e))))
             ) {
               const fact = observe(arg);
-              if (fact && known?.has(i)) fact.readerCalls.push([e, i]);
+              if (fact && known?.has(i)) fact.readerCalls.push([e, i, fact.length + fact.growth]);
               return true;
             }
             return expr(arg);
@@ -389,14 +428,15 @@ export function arrayCardinality(
   for (const fact of all) {
     if (fact.invalid || fact.writes !== 1) continue;
     for (const [site, read] of fact.candidates) if (counts.get(site) === 1) proven.set(site, read);
-    for (const [call, slot] of fact.readerCalls) {
+    for (const a of fact.approvedAppends) if (counts.get(a) === 1) boundedAppends.add(a);
+    for (const [call, slot, length] of fact.readerCalls) {
       if (counts.get(call) !== 1) continue;
       const known = denseUses.get(call);
       if (known) known.add(slot);
       else denseUses.set(call, new Set([slot]));
       const lengths = denseCalls.get(call);
-      if (lengths) lengths.set(slot, fact.length);
-      else denseCalls.set(call, new Map([[slot, fact.length]]));
+      if (lengths) lengths.set(slot, length);
+      else denseCalls.set(call, new Map([[slot, length]]));
     }
   }
   function fresh(arg: IrExpr): boolean {
@@ -427,27 +467,41 @@ export function arrayCardinality(
   for (const f of mod.functions) {
     const sites = callers.get(f.name);
     if (
-      !f.name.startsWith("%arr.") ||
+      (!f.name.startsWith("%arr.") && !f.name.startsWith("%map.seed.")) ||
       f.name === mod.entry ||
       !sites?.length ||
       escaped.has(f.name)
     )
       continue;
-    const [len, loop] = f.body;
+    const [initial, loop] = f.body;
     if (
-      len?.kind !== "varDecl" ||
-      len.init?.kind !== "arrIntrinsic" ||
-      len.init.method !== "length" ||
-      len.init.args.length ||
-      len.init.receiver.kind !== "varRef" ||
+      !initial ||
       loop?.kind !== "for" ||
       loop.init?.kind !== "varDecl" ||
-      !num(loop.init.init ?? undefined, 0)
+      !num(loop.init.init ?? undefined, 0) ||
+      loop.cond?.kind !== "bin" ||
+      loop.cond.op !== "<"
     )
       continue;
-    const a = len.init.receiver.localId,
-      i = loop.init.localId,
-      n = len.localId;
+    const i = loop.init.localId;
+    const right = loop.cond.right;
+    const saved =
+      initial.kind === "varDecl" &&
+      initial.init?.kind === "arrIntrinsic" &&
+      initial.init.method === "length" &&
+      ref(right, initial.localId)
+        ? initial
+        : undefined;
+    const len = saved?.init ?? right;
+    if (
+      len.kind !== "arrIntrinsic" ||
+      len.method !== "length" ||
+      len.args.length ||
+      len.receiver.kind !== "varRef"
+    )
+      continue;
+    const a = len.receiver.localId,
+      n = saved?.localId;
     const p = f.params.findIndex((x) => x.localId === a),
       param = f.params[p];
     if (
@@ -469,7 +523,6 @@ export function arrayCardinality(
       loop.cond?.kind !== "bin" ||
       loop.cond.op !== "<" ||
       !ref(loop.cond.left, i) ||
-      !ref(loop.cond.right, n) ||
       loop.update?.kind !== "assign" ||
       loop.update.localId !== i ||
       loop.update.initializes ||
@@ -525,7 +578,7 @@ export function arrayCardinality(
       if (
         "localId" in s &&
         (s.localId === i || s.localId === n) &&
-        s !== len &&
+        s !== saved &&
         s !== cursorInit &&
         s !== cursorUpdate
       )

@@ -11,6 +11,8 @@ test.each([
   ["520-map-basics", 17, 148],
   ["529-map-seeded", 12, 66],
   ["531-record-array-hofs", 8, 78],
+  ["536-map-seed-array", 9, 60],
+  ["538-map-set-for-of", 31, 233],
 ])(
   "the unchanged upstream collection program matches actual Node output: %s",
   (name, lines, bytes) => {
@@ -68,6 +70,26 @@ console.log(rows.map((r) => r.id).join(","));
 `,
   );
   const output = put("unbounded-record-text.go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
+
+test("a hole introduced through an alias prevents a dense Map seed read", () => {
+  const input = put(
+    "sparse-tuple-seed.ts",
+    `const pairs: [string, number][] = [["x",1]];
+const alias=pairs;
+alias.length=2;
+const seeded=new Map(pairs);
+console.log(seeded.size);
+`,
+  );
+  const output = put("sparse-tuple-seed.go", "unchanged\n");
+  expect(cli("build", input, "--emit=ir", "-o", join(dir, "sparse-tuple-seed.json"))).toMatchObject(
+    { status: 0, stderr: "" },
+  );
   const result = cli("build", input, "--emit=go", "-o", output);
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(/SC3002/);

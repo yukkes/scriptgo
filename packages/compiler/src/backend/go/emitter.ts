@@ -715,11 +715,15 @@ export function emitGoModule(mod: IrModule): string {
   function nativeScalarSet(type: IrType): boolean {
     return type.kind === "set" && (type.elem.kind === "string" || type.elem.kind === "f64");
   }
+  const tuple = (t: IrType): boolean =>
+    t.kind === "record" &&
+    records.get(t.shapeId)?.shape.tuple === true &&
+    records.get(t.shapeId)!.shape.fields.every((f, i) => f.name === String(i) && !f.optional);
   function record(shapeId: string, loc: SrcLoc) {
     const r = records.get(shapeId) ?? fail(`undeclared record ${shapeId}`, loc);
     const { shape } = r;
     if (
-      shape.tuple ||
+      (shape.tuple && shape.fields.some((member, index) => member.name !== String(index))) ||
       shape.indexValue ||
       shape.freezable ||
       shape.accessorOrder ||
@@ -730,6 +734,7 @@ export function emitGoModule(mod: IrModule): string {
           field.optional ||
           (!["f64", "bool", "string"].includes(field.type.kind) &&
             !nativeScalarSet(field.type) &&
+            !(shape.tuple && nativeScalarArray(field.type)) &&
             callbackFieldUnion(field.type) === undefined),
       )
     )
@@ -2230,6 +2235,7 @@ export function emitGoModule(mod: IrModule): string {
               !(monotoneGrowth ??= proveMonotoneArrayGrowth(mod)).pushes.has(e) &&
               !(closedMaps ??= proveClosedScalarMaps(mod)).growthPushes.has(e) &&
               !sinks().pushes.has(e) &&
+              !slots().boundedAppends.has(e) &&
               !(fromBounds ??= proveBoundedArrayFrom(mod)).pushes.has(e) &&
               !mapArrays.pushes.has(e)
             )

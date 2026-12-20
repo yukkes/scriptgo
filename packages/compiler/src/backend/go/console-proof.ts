@@ -122,7 +122,13 @@ export function makeConsoleProof(
     )
       return false;
     const inner = e.args[0]!;
-    const tags = optionalText(inner);
+    if (inner.type.kind !== "union") return false;
+    const u = unions.get(inner.type.unionId);
+    if (u?.discriminant || u?.arms.length !== 2) return false;
+    const present = u.arms.findIndex((x) => ["string", "f64", "bool"].includes(x.kind));
+    const kind = u.arms[present]?.kind;
+    if (!kind || u.arms[1 - present]?.kind !== "undefinedT") return false;
+    const tags = { u, text: present };
     const f = definitions.get(e.callee);
     const param = f?.params[0];
     if (
@@ -158,12 +164,20 @@ export function makeConsoleProof(
     };
     const hit = branch(yes, tags.text),
       miss = branch(no, 1 - tags.text);
+    const projected =
+      kind === "string"
+        ? hit
+        : hit?.kind === "libCall" &&
+            hit.fn === (kind === "f64" ? "insp.f64" : "insp.bool") &&
+            hit.args.length === 1
+          ? hit.args[0]
+          : undefined;
     return (
-      hit?.kind === "unionNarrow" &&
-      hit.unionId === tags.u.id &&
-      hit.tag === tags.text &&
-      hit.type.kind === "string" &&
-      ref(hit.value, param.localId) &&
+      projected?.kind === "unionNarrow" &&
+      projected.unionId === tags.u.id &&
+      projected.tag === tags.text &&
+      projected.type.kind === kind &&
+      ref(projected.value, param.localId) &&
       miss?.kind === "strLit" &&
       miss.value === "undefined" &&
       def?.kind === "return" &&
@@ -474,7 +488,7 @@ export function makeConsoleProof(
       plain.expr.args.length !== initializers.length ||
       !plain.expr.args.every((arg, i) =>
         branch.cond.kind === "libCall" && branch.cond.fn === "insp.formatSpecifies"
-          ? ref(arg, initializers[i]!.localId)
+          ? ref(arg, initializers[i]!.localId) || plainFormatter(arg, initializers[i]!.localId)
           : (["f64", "bool", "string"].includes(initializers[i]!.init!.type.kind) &&
               ref(arg, initializers[i]!.localId)) ||
             plainFormatter(arg, initializers[i]!.localId),
@@ -503,6 +517,20 @@ export function makeConsoleProof(
           loc: s.init!.loc,
         })),
         snapshots: initializers,
+      };
+    }
+    if (!plain.expr.args.every((v, i) => ref(v, initializers[i]!.localId))) {
+      if (!exactPacket) return;
+      return {
+        args: plain.expr.args,
+        percentFree: false,
+        snapshots: initializers,
+        typedSnapshots: initializers.map((s) => ({
+          kind: "varRef",
+          localId: s.localId,
+          type: s.init!.type,
+          loc: s.init!.loc,
+        })),
       };
     }
     const args = initializers.map((s) => s.init!);
