@@ -90,16 +90,19 @@ point.x = 11;
 registry.label = "%d"; console.log(registry.label, registry.items.size, registry.sum());
 `,
   ],
-])("unproved class-percent-free-label leaves the previous output untouched: %s", (name, ts) => {
-  const input = put("class-percent-free-label-unproved-" + name + ".ts", ts);
-  const output = put("class-percent-free-label-unproved-" + name + ".go", "unchanged\n");
-  const result = cli("build", input, "--emit=go", "-o", output);
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toMatch(
-    /SC3002.*a multi-argument console\.log with a potential format string/,
-  );
-  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
-});
+])(
+  "a real class label format uses the primitive formatter rather than the percent-free path: %s",
+  (name, ts) => {
+    const input = put("class-format-" + name + ".ts", ts);
+    const output = join(dir, "class-format-" + name + ".go");
+    const result = cli("build", input, "--emit=go", "-o", output);
+    expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+    expect(readFileSync(output, "utf8")).toContain("core.ConsoleFormat(");
+    expect(runGo(output, input, "class-format-" + name)).toBe(
+      name === "label-format" ? "menu 1 11\n" : "1 11\n",
+    );
+  },
+);
 
 test("the complete unchanged upstream 523 fixture matches the Node contract", () => {
   const input = join(root, "tests", "corpus", "523-map-ref-values.ts");
@@ -169,5 +172,5 @@ console.log(registry.label, registry.items.size, registry.sum());
       f === init ? { ...f, body: [...f.body.slice(0, i + 1), call, ...f.body.slice(i + 1)] } : f,
     ),
   };
-  expect(() => emitGoModule(bad)).toThrow(/with a potential format string/);
+  expect(emitGoModule(bad)).toContain("core.ConsoleFormat(");
 });

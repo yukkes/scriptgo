@@ -58,11 +58,6 @@ test.each([
     /bounded literal target/,
   ],
   ["oversized-padding.ts", 'console.log("x".padEnd(1e9, "z"));', /bounded literal target/],
-  [
-    "format-padding.ts",
-    'console.log("".padStart(2, "%s"), "not literal");',
-    /potential format string/,
-  ],
 ])("padding outside the supported lane does not replace output: %s", (name, code, detail) => {
   const input = put(name, code);
   const output = put(name + ".go", "unchanged\n");
@@ -109,11 +104,6 @@ test.each([
     /outside bounded primitive/,
   ],
   ["non-scalar-json.ts", "console.log(JSON.stringify({ a: 1 }));", /outside bounded primitive/],
-  [
-    "format-json.ts",
-    'console.log(JSON.stringify("%s"), "not literal");',
-    /potential format string/,
-  ],
 ])(
   "JSON.stringify outside the supported lane does not replace output: %s",
   (name, code, detail) => {
@@ -124,6 +114,19 @@ test.each([
     expect(result.stderr).toMatch(/SC3002/);
     expect(result.stderr).toMatch(detail);
     expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+  },
+);
+
+test.each([
+  ["format-padding", 'console.log("".padStart(2, "%s"), "not literal");', "not literal\n"],
+  ["format-json", 'console.log(JSON.stringify("%s"), "not literal");', '"not literal"\n'],
+])(
+  "primitive formatting uses the evaluated string without treating it as inert: %s",
+  (name, source, want) => {
+    const input = put(name + ".ts", source);
+    const output = join(dir, name + ".go");
+    expect(cli("build", input, "--emit=go", "-o", output)).toMatchObject({ status: 0, stderr: "" });
+    expect(runGo(output, input, name)).toBe(want);
   },
 );
 

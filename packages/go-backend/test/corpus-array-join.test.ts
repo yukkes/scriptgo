@@ -34,15 +34,16 @@ console.log(edge.map(n => n / 0).join("·"));
   expect(runGo(output, input, "number-edges")).toBe("0|1.5|0|1e+21|1e-7\nNaN·Infinity·-Infinity\n");
 });
 
-test.each([
-  [
-    "percent",
-    `
-console.log(["%d"].join(""), 91);
-`,
-  ],
-  [
-    "alias",
+test("a bounded join produces a real primitive format string", () => {
+  const input = put("join-percent.ts", 'console.log(["%d"].join(""), 91);');
+  const output = join(dir, "join-percent.go");
+  expect(cli("build", input, "--emit=go", "-o", output)).toMatchObject({ status: 0, stderr: "" });
+  expect(runGo(output, input, "join-percent")).toBe("91\n");
+});
+
+test("an escaped array alias refuses an unproved join without changing the output", () => {
+  const input = put(
+    "join-alias.ts",
     `
 const seeds = [1, 2];
 const mapped = seeds.map(n => n * n);
@@ -50,13 +51,11 @@ const alias = mapped;
 alias[1] = 99;
 console.log(alias.join(","));
 `,
-  ],
-])("format directives and escaped joins are refused without changing output: %s", (name, ts) => {
-  const input = put("join-" + name + ".ts", ts);
-  const output = put("join-" + name + ".go", "unchanged\n");
+  );
+  const output = put("join-alias.go", "unchanged\n");
   const result = cli("build", input, "--emit=go", "-o", output);
   expect(result.status).not.toBe(0);
-  expect(result.stderr).toMatch(/SC3002.*(?:potential format string|bounded scalar receiver)/);
+  expect(result.stderr).toMatch(/SC3002.*bounded scalar receiver/);
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
 

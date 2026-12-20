@@ -313,13 +313,16 @@ export function makeConsoleProof(
         return ["bool", "f64", "nullT"].includes(e.value.type.kind) || child(e.value);
       case "arrIntrinsic":
         return (
-          !mod.prototypeOverrideArrayKinds?.length &&
-          e.method === "join" &&
-          e.args.length === 1 &&
-          child(e.args[0]!) &&
-          e.receiver.kind === "arrayLit" &&
-          !e.receiver.spreads?.length &&
-          e.receiver.elems.every((v) => v.type.kind === "f64" || v.type.kind === "bool" || child(v))
+          isClosedLabel(e) ||
+          (!mod.prototypeOverrideArrayKinds?.length &&
+            e.method === "join" &&
+            e.args.length === 1 &&
+            child(e.args[0]!) &&
+            e.receiver.kind === "arrayLit" &&
+            !e.receiver.spreads?.length &&
+            e.receiver.elems.every(
+              (v) => v.type.kind === "f64" || v.type.kind === "bool" || child(v),
+            ))
         );
       case "strIntrinsic":
         if (e.method === "padStart" || e.method === "padEnd")
@@ -411,7 +414,9 @@ export function makeConsoleProof(
   return (
     e: IrExpr,
     fn: IrFunction,
-  ): { args: IrExpr[]; percentFree: boolean; snapshots?: IrStmt[] } | undefined => {
+  ):
+    | { args: IrExpr[]; percentFree: boolean; rawFormat?: boolean; snapshots?: IrStmt[] }
+    | undefined => {
     if (
       e.kind !== "seqExpr" ||
       e.type.kind !== "void" ||
@@ -468,18 +473,17 @@ export function makeConsoleProof(
       )
     )
       return;
+    const packet = formatted.expr.args[0].args;
+    const exactPacket =
+      packet.length === 1 &&
+      packet[0]?.kind === "arrayLit" &&
+      !packet[0].spreads?.length &&
+      packet[0].elems.length === initializers.length &&
+      packet[0].elems.every(
+        (v, i) => v.kind === "dynFrom" && ref(v.value, initializers[i]!.localId),
+      );
     if (branch.cond.fn === "insp.formatSpecifiesDyn") {
-      const packet = formatted.expr.args[0].args;
-      if (
-        packet.length !== 1 ||
-        packet[0]?.kind !== "arrayLit" ||
-        packet[0].spreads?.length ||
-        packet[0].elems.length !== initializers.length ||
-        !packet[0].elems.every(
-          (v, i) => v.kind === "dynFrom" && ref(v.value, initializers[i]!.localId),
-        )
-      )
-        return;
+      if (!exactPacket) return;
       remaining = 512;
       return {
         args: plain.expr.args,
@@ -491,6 +495,6 @@ export function makeConsoleProof(
     // Conservatively refuse if an unusually large expression exhausts the
     // proof budget; this can change only what is accepted, not stdout.
     remaining = 512;
-    return { args, percentFree: noPercent(args[0]!, fn, new Set()) };
+    return { args, percentFree: noPercent(args[0]!, fn, new Set()), rawFormat: exactPacket };
   };
 }

@@ -1,4 +1,4 @@
-import type { IrExpr, IrModule, IrStmt } from "../../ir/ir.js";
+import { type IrExpr, type IrModule, type IrStmt, typeEquals } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 
 type State = { local: string; array: string; index: string };
@@ -19,14 +19,38 @@ function stateTest(e: IrExpr, local: string, expected?: 0 | 1 | 2): boolean {
  * a call, or a change of either captured operand. */
 export function proveImmediateArrayStateReads(mod: IrModule): ReadonlySet<IrExpr> {
   const counts = new Map<IrExpr, number>();
+  const inline = new Set<IrExpr>();
+  const sameOperand = (a: IrExpr, b: IrExpr) =>
+    typeEquals(a.type, b.type) &&
+    ((a.kind === "varRef" && b.kind === "varRef" && a.localId === b.localId) ||
+      (a.kind === "numLit" && b.kind === "numLit" && Object.is(a.value, b.value)));
   const visitExpr = (e: IrExpr): boolean => {
     if (e.kind === "arrayGet") counts.set(e, (counts.get(e) ?? 0) + 1);
+    if (
+      e.kind === "ternary" &&
+      e.cond.kind === "bin" &&
+      e.cond.op === "===" &&
+      e.cond.left.kind === "arrayState" &&
+      e.cond.right.kind === "numLit" &&
+      e.cond.right.value === 1
+    ) {
+      const guard = e.cond.left;
+      const v = e.then.kind === "unionWrap" ? e.then.value : e.then;
+      if (
+        v.kind === "arrayGet" &&
+        v.arr.type.kind === "array" &&
+        sameOperand(guard.arr, v.arr) &&
+        sameOperand(guard.index, v.index) &&
+        typeEquals(v.type, v.arr.type.elem)
+      )
+        inline.add(v);
+    }
     return everyExprChild(e, visitExpr, visitStmt);
   };
   const visitStmt = (s: IrStmt): boolean => everyStmtChild(s, visitExpr, visitStmt);
   for (const f of mod.functions) f.body.every(visitStmt);
 
-  const reads = new Set<IrExpr>();
+  const reads = new Set<IrExpr>([...inline].filter((expr) => counts.get(expr) === 1));
   let unboxed: ReadonlySet<string> = new Set();
   function examineFirst(stmt: IrStmt | undefined, state: State) {
     if (stmt?.kind === "if" && stateTest(stmt.cond, state.local)) {

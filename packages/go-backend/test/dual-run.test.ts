@@ -45,15 +45,15 @@ test.each([
   else expect(result.native.stdout).toContain("left right\n");
 });
 
-test("substitution strings from an unknown parameter stay explicitly unsupported", async () => {
+test("typed primitive substitution strings can come from a parameter", async () => {
   const input = put(
     "dual-run-format-param.ts",
     'function show(s: string): void { console.log(s, "tail"); } show("%s");',
   );
-  await expect(dualRun(input, { cwd: dir, env })).rejects.toMatchObject({
-    name: "DualRunBuildError",
-    stderr: expect.stringMatching(/SC3002.*potential format string/),
-  });
+  const result = await dualRun(input, { cwd: dir, env });
+  expect(result.equal, result.diff).toBe(true);
+  expect(result.native).toEqual({ ...result.node, stdout: "tail\n" });
+  expect(result.native.exitCode).toBe(0);
 });
 
 test.each([
@@ -69,10 +69,10 @@ test.each([
   "a conditional write does not prove the incoming format string percent-free: %s",
   async (name, source) => {
     const input = put("format-conditional-" + name + ".ts", source);
-    await expect(dualRun(input, { cwd: dir, env })).rejects.toMatchObject({
-      name: "DualRunBuildError",
-      stderr: expect.stringMatching(/SC3002.*potential format string/),
-    });
+    const result = await dualRun(input, { cwd: dir, env });
+    expect(result.equal, result.diff).toBe(true);
+    expect(result.native).toEqual({ ...result.node, stdout: "tail\n" });
+    expect(result.native.exitCode).toBe(0);
   },
 );
 
@@ -108,10 +108,10 @@ function show(suffix: string): void {
 show("%s");
 `,
   );
-  await expect(dualRun(input, { cwd: dir, env })).rejects.toMatchObject({
-    name: "DualRunBuildError",
-    stderr: expect.stringMatching(/SC3002.*potential format string/),
-  });
+  const result = await dualRun(input, { cwd: dir, env });
+  expect(result.equal, result.diff).toBe(true);
+  expect(result.native).toEqual({ ...result.node, stdout: "rowtail\n" });
+  expect(result.native.exitCode).toBe(0);
 });
 
 test("closed percent-free array strings log optional indices in original argument order", () => {

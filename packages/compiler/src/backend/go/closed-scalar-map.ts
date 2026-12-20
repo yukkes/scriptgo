@@ -13,7 +13,9 @@ const ref = (e: IrExpr | null | undefined, id: string) => e?.kind === "varRef" &
 const number = (e: IrExpr | null | undefined, n: number) => e?.kind === "numLit" && e.value === n;
 function scalarArray(t: IrExpr["type"]) {
   return (
-    t.kind === "array" && !t.optionalElements && ["f64", "string", "bool"].includes(t.elem.kind)
+    t.kind === "array" &&
+    !t.optionalElements &&
+    ["f64", "string", "bool", "record"].includes(t.elem.kind)
   );
 }
 function sourceArray(t: IrExpr["type"], depth = 0): boolean {
@@ -21,7 +23,19 @@ function sourceArray(t: IrExpr["type"], depth = 0): boolean {
     depth <= 4 &&
     t.kind === "array" &&
     !t.optionalElements &&
-    (["f64", "string", "bool"].includes(t.elem.kind) || sourceArray(t.elem, depth + 1))
+    (["f64", "string", "bool", "record"].includes(t.elem.kind) || sourceArray(t.elem, depth + 1))
+  );
+}
+function immutableValue(v: IrExpr, depth: number): boolean {
+  if (depth > 4) return false;
+  return (
+    v.kind === "numLit" ||
+    v.kind === "boolLit" ||
+    v.kind === "strLit" ||
+    (v.kind === "recordLit" &&
+      !v.nullProto &&
+      v.fields.every((f) => immutableValue(f.value, depth + 1))) ||
+    immutableDense(v, depth + 1)
   );
 }
 function immutableDense(e: IrExpr, depth = 0): boolean {
@@ -34,14 +48,7 @@ function immutableDense(e: IrExpr, depth = 0): boolean {
   )
     return false;
   const elem = e.type.elem;
-  return e.elems.every(
-    (v) =>
-      typeEquals(v.type, elem) &&
-      (v.kind === "numLit" ||
-        v.kind === "boolLit" ||
-        v.kind === "strLit" ||
-        immutableDense(v, depth + 1)),
-  );
+  return e.elems.every((v) => typeEquals(v.type, elem) && immutableValue(v, depth));
 }
 
 /** Prove the exact cached-length dense map/filter loops produced by the frontend.
@@ -92,7 +99,7 @@ export function proveClosedScalarMaps(mod: IrModule) {
       f.params.length !== 1 ||
       (f.body.length !== 6 && f.body.length !== 4) ||
       f.returnType.kind !== "array" ||
-      !scalarArray(f.returnType)
+      !sourceArray(f.returnType)
     )
       return;
     const p = f.params[0]!;
@@ -204,6 +211,11 @@ export function proveClosedScalarMaps(mod: IrModule) {
           expr(v.left) &&
           expr(v.right)
         );
+      if (v.kind === "recordLit")
+        return !v.nullProto && v.fields.every((member) => expr(member.value));
+      if (v.kind === "recordGet")
+        return v.obj.type.kind === "record" && v.obj.type.shapeId === v.shapeId && expr(v.obj);
+      if (v.kind === "arrayLit") return !v.spreads?.length && v.elems.every(expr);
       if (v.kind === "strConcat") return expr(v.left) && expr(v.right);
       if (v.kind === "toString" || v.kind === "toBool") return expr(v.operand);
       if (v.kind === "arrIntrinsic" && v.method === "length" && !v.args.length)
@@ -257,7 +269,7 @@ export function proveClosedScalarMaps(mod: IrModule) {
         phase.kind !== "varDecl" ||
         phase.init === null ||
         ready.has(phase.localId) ||
-        !["f64", "bool", "string"].includes(phase.init.type.kind) ||
+        !["f64", "bool", "string", "record", "array"].includes(phase.init.type.kind) ||
         !expr(phase.init)
       )
         return;

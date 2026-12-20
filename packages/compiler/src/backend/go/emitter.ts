@@ -1,3 +1,5 @@
+import { goArrayFlow } from "./go-array-flow.js";
+import { goTagFlow } from "./go-tag-flow.js";
 import {
   type IrExpr,
   type IrModule,
@@ -19,7 +21,6 @@ import {
   optionalArrayTag,
   optionalPlainReferenceTag,
   optionalRecordTag,
-  proveOptionalPlainReferenceReads,
 } from "./optional-record-proof.js";
 import { proveBoundedArrayFrom } from "./bounded-array-from.js";
 import { proveBoundedArrayPush } from "./array-bounded-push.js";
@@ -262,6 +263,20 @@ export function emitGoModule(mod: IrModule): string {
   const boundedLiveJoins = boundedLiveTextJoin(mod);
   let closedMaps: ReturnType<typeof proveClosedScalarMaps> | undefined;
   let fromBounds: ReturnType<typeof proveBoundedArrayFrom> | undefined;
+  let stagedArrayFacts: ReturnType<typeof goArrayFlow> | undefined;
+  const retainedArrayJoin = (e: IrExpr) =>
+    (stagedArrayFacts ??= goArrayFlow(mod, (source) => {
+      if (source.type.kind !== "array" || source.type.optionalElements) return;
+      const kind = source.type.elem.kind;
+      if (kind !== "f64" && kind !== "string") return;
+      const hof = (closedMaps ??= proveClosedScalarMaps(mod));
+      const builtin = (fromBounds ??= proveBoundedArrayFrom(mod));
+      const count = hof.resultLimits.get(source) ?? builtin.counts.get(source);
+      const units =
+        kind === "f64" ? 400 : (hof.resultTextLimits.get(source) ?? builtin.text.get(source));
+      if (count !== undefined && units !== undefined)
+        return { kind, count, units, percentFree: kind === "f64" };
+    })).get(e);
   function freshJoin(e: IrExpr) {
     if (e.kind !== "arrIntrinsic" || e.method !== "join" || e.receiver.kind !== "call") return;
     const bounds = (closedMaps ??= proveClosedScalarMaps(mod));
@@ -272,10 +287,10 @@ export function emitGoModule(mod: IrModule): string {
     );
   }
   const guardedRetags = guardedUnionRetags(mod);
-  const guardedReferences = proveOptionalPlainReferenceReads(mod);
+  const taggedRecords = proveTaggedRecordUnions(mod);
+  const guardedReferences = goTagFlow(mod, taggedRecords.unions);
   const mapArrays = proveBoundedMapNumberArrays(mod, guardedReferences);
   const capturedMaps = immutableMapCaptures(mod);
-  const taggedRecords = proveTaggedRecordUnions(mod);
   const provedModuleFunctions = initializedModuleClosures(mod);
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
@@ -335,7 +350,11 @@ export function emitGoModule(mod: IrModule): string {
         loc: e.loc,
       };
     }
-    const liveJoin = boundedLiveJoins.get(e) ?? mapArrays.joins.get(e) ?? freshJoin(e);
+    const liveJoin =
+      boundedLiveJoins.get(e) ??
+      mapArrays.joins.get(e) ??
+      (e.kind === "arrIntrinsic" && e.method === "join" ? retainedArrayJoin(e) : undefined) ??
+      freshJoin(e);
     if (liveJoin !== undefined)
       return {
         kind: "seqExpr",
@@ -433,13 +452,15 @@ export function emitGoModule(mod: IrModule): string {
   const effectModule = explicit
     ? {
         ...mod,
-        ...(mod.globals === undefined ? {} : {
-          globals: mod.globals.map((g) => {
-            if (!provedModuleFunctions.has(g.id)) return g;
-            const { tdz: _tdz, ...proved } = g;
-            return proved;
-          }),
-        }),
+        ...(mod.globals === undefined
+          ? {}
+          : {
+              globals: mod.globals.map((g) => {
+                if (!provedModuleFunctions.has(g.id)) return g;
+                const { tdz: _tdz, ...proved } = g;
+                return proved;
+              }),
+            }),
         functions: mod.functions.map((f) => ({
           ...f,
           // The recognized adapter only registers a synchronous queue
@@ -775,7 +796,10 @@ export function emitGoModule(mod: IrModule): string {
           optionalScalarMapTag(type.value) === undefined &&
           !taggedMapType(type.value)
         )
-          return fail("a Map outside scalar, plain record or scalar array values (optional support is limited to scalars)", loc);
+          return fail(
+            "a Map outside scalar, plain record or scalar array values (optional support is limited to scalars)",
+            loc,
+          );
         needsCore = true;
         return `*core.${kind}Map[${goType(type.value, loc)}]`;
       }
@@ -896,7 +920,8 @@ export function emitGoModule(mod: IrModule): string {
   let setSeeds: ReturnType<typeof proveDenseSetSeeds> | undefined;
   let boundedPushes: ReturnType<typeof proveBoundedArrayPush> | undefined;
   for (const g of mod.globals ?? []) {
-    if ((g.tdz && !provedModuleFunctions.has(g.id)) || g.initFlag !== undefined) fail(`TDZ global ${g.name}`, g.source?.loc);
+    if ((g.tdz && !provedModuleFunctions.has(g.id)) || g.initFlag !== undefined)
+      fail(`TDZ global ${g.name}`, g.source?.loc);
     output.push(`var ${globals.get(g.id)} ${goType(g.type, entryLoc)}`);
   }
   for (const fn of mod.functions) {
@@ -1267,6 +1292,27 @@ export function emitGoModule(mod: IrModule): string {
         case "toString":
           if (e.operand.type.kind === "f64") return core("NumberText", expr(e.operand));
           if (e.operand.type.kind === "bool") return core("BooleanText", expr(e.operand));
+          if (e.operand.type.kind === "union" && e.type.kind === "string") {
+            const u = union(e.operand.type.unionId, e.loc);
+            if (
+              u.def.arms.every((arm) =>
+                ["f64", "bool", "string", "undefinedT", "nullT"].includes(arm.kind),
+              )
+            ) {
+              const arms = u.def.arms.map((arm, tag) => {
+                const rendered =
+                  arm.kind === "f64"
+                    ? core("NumberText", "sgStr.Number")
+                    : arm.kind === "bool"
+                      ? core("BooleanText", "sgStr.Boolean")
+                      : arm.kind === "string"
+                        ? "sgStr.Text"
+                        : literalText(arm.kind === "nullT" ? "null" : "undefined");
+                return `case ${tag}: return ${rendered}`;
+              });
+              return `func() ${goType(e.type, e.loc)} { sgStr := ${expr(e.operand)}; switch sgStr.Tag { ${arms.join("; ")} }; panic("scriptgo: invalid string conversion tag") }()`;
+            }
+          }
           return fail(`string conversion of ${e.operand.type.kind}`, e.loc);
         case "strIntrinsic": {
           if (e.method === "repeat") {
@@ -2030,8 +2076,10 @@ export function emitGoModule(mod: IrModule): string {
             const valueKind = e.receiver.type.value.kind;
             const optional = optionalScalarMapTag(e.receiver.type.value);
             if (optional !== undefined) {
-              if (!typeEquals(e.type, e.receiver.type.value) ||
-                  !typeEquals(e.args[0]!.type, e.receiver.type.key))
+              if (
+                !typeEquals(e.type, e.receiver.type.value) ||
+                !typeEquals(e.args[0]!.type, e.receiver.type.key)
+              )
                 return fail("unexpected optional scalar Map.get result", e.loc);
               // Map.get flattens the stored undefined tag with a missing
               // key, while Has still observes whether a key was inserted.
@@ -2094,9 +2142,16 @@ export function emitGoModule(mod: IrModule): string {
             return `(${expr(e.receiver)}).Reverse()`;
           }
           if (e.method === "join") {
+            const retained = retainedArrayJoin(e);
+            if (retained)
+              return core(retained.helper, expr(retained.receiver), expr(retained.separator));
             const mapJoin = mapArrays.joins.get(e);
             if (mapJoin !== undefined)
-              return core("JoinBoundedNumberArray", expr(mapJoin.receiver), expr(mapJoin.separator));
+              return core(
+                "JoinBoundedNumberArray",
+                expr(mapJoin.receiver),
+                expr(mapJoin.separator),
+              );
             const liveJoin = boundedLiveJoins.get(e);
             if (liveJoin !== undefined)
               return core(
@@ -2212,7 +2267,10 @@ export function emitGoModule(mod: IrModule): string {
         case "arrayGet":
           if (
             validatedArrayRead === 0 &&
-            !(denseReads ??= proveDenseArrayReads(mod)).has(e) &&
+            !(denseReads ??= proveDenseArrayReads(
+              mod,
+              (closedMaps ??= proveClosedScalarMaps(mod)).resultLimits,
+            )).has(e) &&
             !(closedMaps ??= proveClosedScalarMaps(mod)).reads.has(e) &&
             !(monotoneGrowth ??= proveMonotoneArrayGrowth(mod)).reads.has(e) &&
             !(stateReads ??= proveImmediateArrayStateReads(mod)).has(e) &&
@@ -2233,7 +2291,8 @@ export function emitGoModule(mod: IrModule): string {
           const from = union(e.fromId, e.loc);
           const dest = union(e.unionId, e.loc);
           if (
-            taggedRecords.unions.has(from.def.id) || taggedRecords.unions.has(dest.def.id) ||
+            taggedRecords.unions.has(from.def.id) ||
+            taggedRecords.unions.has(dest.def.id) ||
             nullableNativeHandleTag(from.def.arms) !== undefined ||
             nullableNativeHandleTag(dest.def.arms) !== undefined ||
             e.tags.length !== from.def.arms.length ||
@@ -2279,7 +2338,8 @@ export function emitGoModule(mod: IrModule): string {
           const u = union(e.unionId, e.loc);
           const arm = u.def.arms[e.tag] ?? fail("unknown union tag", e.loc);
           if (taggedRecords.unions.has(e.unionId)) {
-            if (!taggedRecords.reads.has(e)) return fail("a tagged record read without a stable discriminator guard", e.loc);
+            if (!guardedReferences.reads.has(e))
+              return fail("a tagged record read without a stable discriminator guard", e.loc);
             return `(${expr(e.value)}).Arm${e.tag}`;
           }
           const promiseTag = optionalNativePromiseTag(u.def.arms);
@@ -2306,10 +2366,16 @@ export function emitGoModule(mod: IrModule): string {
         case "unionDisc": {
           const u = union(e.unionId, e.loc);
           const tagged = taggedRecords.unions.get(e.unionId);
-          if (!tagged || e.field !== tagged.field || e.type.kind !== "string" ||
-              e.value.type.kind !== "union" || e.value.type.unionId !== e.unionId)
+          if (
+            !tagged ||
+            e.field !== tagged.field ||
+            e.type.kind !== "string" ||
+            e.value.type.kind !== "union" ||
+            e.value.type.unionId !== e.unionId
+          )
             return fail("a discriminator read outside a closed tagged record union", e.loc);
-          const zero = literalText(tagged.tags[0]), one = literalText(tagged.tags[1]);
+          const zero = literalText(tagged.tags[0]),
+            one = literalText(tagged.tags[1]);
           return `func() ${goType(e.type, e.loc)} { sgDisc := ${expr(e.value)}; if sgDisc.Tag == 0 { return ${zero} }; return ${one} }()`;
         }
         case "unionEq": {
@@ -2490,6 +2556,13 @@ export function emitGoModule(mod: IrModule): string {
           )
             return binary(([a, b]) => `(${a} ${op} ${b})`);
           if (equality && nativeScalarSet(e.left.type) && typeEquals(e.left.type, e.right.type))
+            return binary(([a, b]) => `(${a} ${op} ${b})`);
+          if (
+            equality &&
+            e.type.kind === "bool" &&
+            e.left.type.kind === "map" &&
+            typeEquals(e.left.type, e.right.type)
+          )
             return binary(([a, b]) => `(${a} ${op} ${b})`);
           if (e.left.type.kind !== "f64" || e.right.type.kind !== "f64")
             return fail("non-number binary operands", e.loc);
@@ -2683,7 +2756,8 @@ export function emitGoModule(mod: IrModule): string {
           if (e.operand.type.kind === "string") return `(${expr(e.operand)} != "")`;
           if (e.operand.type.kind === "union" && e.type.kind === "bool") {
             const u = union(e.operand.type.unionId, e.loc);
-            if (taggedRecords.unions.has(u.def.id)) return fail("truthiness of tagged record values", e.loc);
+            if (taggedRecords.unions.has(u.def.id))
+              return fail("truthiness of tagged record values", e.loc);
             if (optionalPlainReferenceTag(u.def.arms) !== undefined)
               return `(${expr(e.operand)} != nil)`;
             if (nullableNativeHandleTag(u.def.arms) !== undefined)
@@ -3030,7 +3104,8 @@ export function emitGoModule(mod: IrModule): string {
             if (s.init !== null) add(`${slot(s.localId, s.loc)} = ${valueAt(s.init, add)}`);
             break;
           case "assign":
-            if (s.initializes && !provedModuleFunctions.has(s.localId)) fail("TDZ initialization", s.loc);
+            if (s.initializes && !provedModuleFunctions.has(s.localId))
+              fail("TDZ initialization", s.loc);
             add(`${slot(s.localId, s.loc)} = ${valueAt(s.value, add)}`);
             break;
           case "arraySet":
@@ -3119,31 +3194,58 @@ export function emitGoModule(mod: IrModule): string {
             const e = s.expr;
             const heldConsole =
               e.kind === "seqExpr"
-                ? (consoleProof ??= makeConsoleProof(mod, (callee) =>
-                    (closedMaps ??= proveClosedScalarMaps(mod)).maps.has(callee),
-                    (expr) => (noPercentLabels ??= closedClassLabels(mod)).has(expr),
+                ? (consoleProof ??= makeConsoleProof(
+                    mod,
+                    (callee) => (closedMaps ??= proveClosedScalarMaps(mod)).maps.has(callee),
+                    (expr) =>
+                      expr.kind === "arrIntrinsic" && expr.method === "join"
+                        ? retainedArrayJoin(expr)?.percentFree === true
+                        : (noPercentLabels ??= closedClassLabels(mod)).has(expr),
                   ))(e, fn)
                 : undefined;
-            if (heldConsole !== undefined && !heldConsole.percentFree)
-              fail("a multi-argument console.log with a potential format string", e.loc);
+
             const consoleArgs =
               e.kind === "intrinsic" && e.name === "console.log" ? e.args : heldConsole?.args;
             if (consoleArgs !== undefined) {
               if (heldConsole?.snapshots !== undefined)
                 lines.push(...stmts(heldConsole.snapshots, indent));
               const first = consoleArgs[0];
-              if (
-                (first?.kind === "libCall" && first.fn.startsWith("insp.")) ||
-                (heldConsole === undefined &&
-                  consoleArgs.length > 1 &&
-                  first?.type.kind === "string" &&
-                  (first.kind !== "strLit" || first.value.includes("%")) &&
-                  !(numericConsole ??= numericConsoleProof(mod))(first))
-              )
+              const needsFormat =
+                heldConsole !== undefined
+                  ? !heldConsole.percentFree
+                  : consoleArgs.length > 1 &&
+                    first?.type.kind === "string" &&
+                    (first.kind !== "strLit" || first.value.includes("%")) &&
+                    !(numericConsole ??= numericConsoleProof(mod))(first);
+              if (first?.kind === "libCall" && first.fn.startsWith("insp."))
                 fail("a multi-argument console.log with a potential format string", first.loc);
               needsConsole = true;
               let call: string;
-              if (consoleArgs.length === 1 && first?.type.kind === "f64") {
+              if (needsFormat) {
+                if (
+                  first?.type.kind !== "string" ||
+                  !heldConsole?.rawFormat ||
+                  !consoleArgs.every((arg) => ["f64", "bool", "string"].includes(arg.type.kind))
+                )
+                  return fail(
+                    "a multi-argument console.log with a potential format string",
+                    first?.loc,
+                  );
+                const savedHead = `sgLogArg${sequence++}`;
+                add(`${savedHead} := ${valueAt(first, add)}`);
+                const args = consoleArgs.slice(1).map((arg) => {
+                  const name = `sgLogArg${sequence++}`;
+                  add(`${name} := ${valueAt(arg, add)}`);
+                  const wrap =
+                    arg.type.kind === "f64"
+                      ? "Number"
+                      : arg.type.kind === "bool"
+                        ? "Boolean"
+                        : "TextValue";
+                  return core(wrap, name);
+                });
+                call = core("ConsoleFormat", "os.Stdout", savedHead, ...args);
+              } else if (consoleArgs.length === 1 && first?.type.kind === "f64") {
                 call = core("ConsoleNumber", "os.Stdout", valueAt(first, add));
               } else if (consoleArgs.length === 1 && first?.type.kind === "string") {
                 call = core("ConsoleText", "os.Stdout", valueAt(first, add));

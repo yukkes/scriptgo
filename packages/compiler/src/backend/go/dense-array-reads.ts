@@ -127,7 +127,10 @@ function validatedCursorRead(
 
 /** Verify the lowered for-of cursor before using the present-slot accessor.
  * The runtime still checks its invariant; length alone is not a density proof. */
-export function proveDenseArrayReads(mod: IrModule): ReadonlySet<IrExpr> {
+export function proveDenseArrayReads(
+  mod: IrModule,
+  denseResults: ReadonlyMap<IrExpr, number> = new Map(),
+): ReadonlySet<IrExpr> {
   const proven = new Set<IrExpr>();
   const globals = new Map((mod.globals ?? []).map((g) => [g.id, g]));
   const globalUse: Usage = new Map();
@@ -240,6 +243,7 @@ export function proveDenseArrayReads(mod: IrModule): ReadonlySet<IrExpr> {
         return use?.iterators === 1 ? rank : Math.min(rank, 1);
       }
       if (src.kind === "call") {
+        if (denseResults.has(src)) return 1;
         const fn = functions.get(src.callee);
         const rank = returnedLiterals.get(src.callee) ?? 0;
         return fn !== undefined && sameElementType(src.type, fn.returnType) ? rank : 0;
@@ -262,7 +266,8 @@ export function proveDenseArrayReads(mod: IrModule): ReadonlySet<IrExpr> {
             ? stmt.body[0] // Exact unconditional module-initializer wrapper.
             : stmt;
         if (store.kind === "varDecl" || store.kind === "assign") {
-          const rank = denseLiteral(store.kind === "varDecl" ? store.init : store.value);
+          const value = store.kind === "varDecl" ? store.init : store.value;
+          const rank = value?.kind === "call" && denseResults.has(value) ? 1 : denseLiteral(value);
           if (rank !== 0 && safeBinding(store.localId)) initialized.set(store.localId, rank);
         }
         // A validated outer cursor gives each unaliased inner row the same

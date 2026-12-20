@@ -1,13 +1,11 @@
+import { type goTagFlow } from "./go-tag-flow.js";
 import { type IrExpr, type IrModule, type IrStmt, type IrType, typeEquals } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 import { maxNumberTextUnits } from "./bounded-live-text-join.js";
-import {
-  onceEnteredInitializer,
-  type proveOptionalPlainReferenceReads,
-} from "./optional-record-proof.js";
+import { onceEnteredInitializer } from "./optional-record-proof.js";
 import { straightInitializer, unwrapStraightStatement } from "./set-array-seed.js";
 
-type Proof = ReturnType<typeof proveOptionalPlainReferenceReads>;
+type Proof = ReturnType<typeof goTagFlow>;
 type NumericMap = Extract<IrType, { kind: "map" }>;
 type Intrinsic = Extract<IrExpr, { kind: "arrIntrinsic" }>;
 type Join = { receiver: IrExpr; separator: Extract<IrExpr, { kind: "strLit" }> };

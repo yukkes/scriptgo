@@ -1,0 +1,9 @@
+# Go lowering: typed collection facts and primitive formatting
+
+This is a change to the experimental Go backend, not the upstream Typed IR v17 schema or the default LLVM backend. Re-emit Go source with the matching backend/runtime checkout; Go symbols are an internal ABI, not a contract for external Go callers. The change adds no allocator, retain/release or global registration.
+
+* Share reachability facts for scalar/tagged-record guards, including the reference obtained by projecting a tagged record. Facts are tied to proven binding writes and source occurrences; alias escapes and unproved tag transitions are not silently narrowed.
+* Share a retained-array extent between call results, immutable local/module aliases, and bounded joins. An extent is invalidated whenever ownership is unproved or an operation might mutate/escape the same allocation. Dense plain-record HOF results can supply their existing proven iteration count to their consumers; length alone never establishes presence.
+* The format path is only enabled after recognizing the frontend's exact ordered primitive snapshot packet. It handles Node's default primitive formatting, including negative zero, undefined-aware JSON formatting in the runtime, UTF-16 escapes and per-field conversion. The emitter currently admits a raw string/number/Boolean packet; object inspection, user hooks, nondefault options and reusing already-inspected optional/dynamic packets remain unsupported. A proved percent-free call retains the existing simpler output.
+
+No fallback pretends an unsupported operation succeeded. Dynamic array lengths capable of throwing, arbitrary thrown-expression/source-stack reporting, and general escaping/callback-modified array ownership remain separate work. Bounds-based specialization here is an optimization and an acceptance criterion, not a promise that all TypeScript collection code is accepted.
