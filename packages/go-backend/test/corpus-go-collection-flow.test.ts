@@ -6,6 +6,7 @@ import { makeHarness } from "./harness.js";
 const { root, dir, cli, put, runGo } = makeHarness();
 
 test.each([
+  ["500-array-basics", 16, 114],
   ["514-array-find-some-every", 23, 191],
   ["517-array-hof-index-args", 11, 75],
   ["520-map-basics", 17, 148],
@@ -93,5 +94,45 @@ console.log(seeded.size);
   const result = cli("build", input, "--emit=go", "-o", output);
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(/SC3002/);
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
+
+test("nested array writes preserve row aliases and leave holes unoccupied", () => {
+  const input = put(
+    "owned-row-alias.ts",
+    `const rows: number[][] = [[1], [2]];
+const alias = rows;
+const row = alias[0]!;
+row[row.length] = 3;
+alias[0][0] = 7;
+row.length = 4;
+console.log(rows[0][0], rows[0][1], rows[0].length, 2 in row, rows[0][2]);
+`,
+  );
+  const output = join(dir, "owned-row-alias.go");
+  expect(cli("build", input, "--emit=go", "-o", output)).toMatchObject({ status: 0, stderr: "" });
+  expect(runGo(output, input, "owned-row-alias")).toBe("7 3 4 false undefined\n");
+});
+
+test.each([
+  ["hole", "alias.length = 0; alias.length = 1;"],
+  ["invalid-length", "alias.length = 4294967296;"],
+  ["opaque-effect", "function shrink() { alias.length = 0; } shrink();"],
+])("an absent nested row after %s cannot retain a presence proof", (name, mutate) => {
+  const input = put(
+    "invalidated-row-" + name + ".ts",
+    `const rows: number[][] = [[1]];
+const alias = rows;
+${mutate}
+console.log(rows[0].length);`,
+  );
+  const output = put("invalidated-row-" + name + ".go", "unchanged\n");
+  expect(
+    cli("build", input, "--emit=ir", "-o", join(dir, "invalidated-" + name + ".json")),
+  ).toMatchObject({ status: 0, stderr: "" });
+  expect(cli("build", input, "--emit=go", "-o", output)).toMatchObject({
+    status: 1,
+    stderr: expect.stringContaining("SC3002"),
+  });
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });

@@ -15,7 +15,7 @@ type Get = Extract<IrExpr, { kind: "arrayGet" }>;
 type Call = Extract<IrExpr, { kind: "call" }>;
 type Arr = Extract<IrType, { kind: "array" }>;
 type Slot = { array: IrExpr; index: IrExpr };
-type Helper = { source: Arr; union: string; present: number; missing: number };
+export type IndexedArrayHelper = { source: Arr; union: string; present: number; missing: number };
 type Extent = {
   owner: IrFunction;
   root: IrExpr;
@@ -63,10 +63,10 @@ function stateOne(e: IrExpr): Slot | undefined {
 /** The typed frontend can project an ordinary optional index through a small
  * helper. Require its whole effect-free body and exact tag mapping before
  * replacing a call, not its name alone. */
-function indexedHelper(
+export function indexedArrayHelper(
   f: IrFunction,
   unions: ReadonlyMap<string, readonly IrType[]>,
-): Helper | undefined {
+): IndexedArrayHelper | undefined {
   if (
     f.async ||
     f.generator ||
@@ -120,7 +120,7 @@ function indexedHelper(
 
 function guardedMember(
   e: IrExpr,
-  indexed: ReadonlyMap<string, Helper>,
+  indexed: ReadonlyMap<string, IndexedArrayHelper>,
 ): { synthetic: Get; original: Call } | undefined {
   if (
     e.kind !== "seqExpr" ||
@@ -199,9 +199,9 @@ export function arrayCardinality(
   const shapeTags = new Map(
     (mod.unions ?? []).filter((u) => !u.discriminant).map((u) => [u.id, u.arms]),
   );
-  const helpers = new Map<string, Helper>();
+  const helpers = new Map<string, IndexedArrayHelper>();
   for (const f of mod.functions) {
-    const h = indexedHelper(f, shapeTags);
+    const h = indexedArrayHelper(f, shapeTags);
     if (h) helpers.set(f.name, h);
   }
   for (const f of mod.functions) {
