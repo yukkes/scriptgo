@@ -7,6 +7,7 @@ const (
 	BooleanTag
 	TextTag
 	ErrorTag
+	jsonViewTag
 )
 
 // Val is a tagged value slice for scalar any/unknown and supported exceptions.
@@ -71,7 +72,7 @@ func (v Val) Truthy() bool {
 		return v.Num != 0
 	case TextTag:
 		return v.NarrowText() != ""
-	case ErrorTag:
+	case ErrorTag, jsonViewTag:
 		return true
 	default:
 		panic("scriptgo: invalid scalar value tag")

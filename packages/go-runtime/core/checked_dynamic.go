@@ -16,13 +16,18 @@ func (v Val) dynamicKindName() string {
 		return "string"
 	case ErrorTag:
 		return "object"
+	case jsonViewTag:
+		if v.jsonView().length != nil {
+			return "array"
+		}
+		return "object"
 	default:
 		panic("scriptgo: invalid scalar value tag")
 	}
 }
 
 func DynamicTypeOf(v Val) Text {
-	if v.Tag == NullTag {
+	if v.Tag == NullTag || v.Tag == jsonViewTag {
 		return asciiText("object")
 	}
 	return asciiText(v.dynamicKindName())

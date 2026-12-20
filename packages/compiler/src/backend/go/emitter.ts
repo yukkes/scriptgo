@@ -10,6 +10,7 @@ import {
   type IrStmt,
   type IrType,
   type SrcLoc,
+  shapeKeyOrders,
   typeEquals,
 } from "../../ir/ir.js";
 import {
@@ -76,6 +77,7 @@ import { ordinaryArraySpreads } from "./ordinary-array-spread.js";
 import { denseFlatMapFlow } from "./dense-flatmap-flow.js";
 import { cachedArrayHofProofs, freshArrayReservations } from "./cached-array-hof.js";
 import { checkedDynamicConversion } from "./checked-dynamic.js";
+import { jsonKeyOrder, typedJSONPlans } from "./typed-json.js";
 import {
   catchHasBoundRethrow,
   checkedCaughtError,
@@ -181,6 +183,7 @@ export function emitGoModule(mod: IrModule): string {
   }
   const dynamicUnions = new Map((mod.unions ?? []).map((u) => [u.id, u]));
   const checkedDynamic = (e: IrExpr) => checkedDynamicConversion(e, dynamicUnions);
+  const jsonSites = typedJSONPlans(mod);
   function noExceptionExpression(e: IrExpr): boolean {
     return (
       checkedJoin(e) === undefined &&
@@ -189,6 +192,7 @@ export function emitGoModule(mod: IrModule): string {
       !ordinarySpreads.has(e) &&
       !checkedSlice(e) &&
       !checkedJSONQuote(e) &&
+      !jsonSites.has(e) &&
       // Only the newly supported checked dynamic cast activates this lane;
       // an unrelated synthesized exception does not create new support for
       // otherwise unproved code paths.
@@ -635,6 +639,24 @@ export function emitGoModule(mod: IrModule): string {
     nativeMaps.size !== 0 ||
     mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
+    const json = jsonSites.get(e);
+    if (json !== undefined) {
+      const projection = withCheckedEffect([json.input], e, 2, "Invalid string length");
+      if (json.callback !== undefined) {
+        projection.stmts.push({
+          kind: "exprStmt",
+          expr: {
+            kind: "call",
+            callee: json.callback.name,
+            args: [],
+            type: { kind: "dyn" },
+            loc: e.loc,
+          },
+          loc: e.loc,
+        });
+      }
+      return projection;
+    }
     const retag =
       guardedRetags.proven.get(e) ??
       guardedReferences.selected.get(e) ??
@@ -1261,6 +1283,7 @@ export function emitGoModule(mod: IrModule): string {
   const usedUnions = new Set<string>();
   const unionEquality = new Map<string, string>();
   const dynamicUnionChecks = new Map<string, string>();
+  const jsonRecordBoxers = new Map<string, string>();
   // Native scalar or void Promise|undefined uses its typed promise pointer;
   // nil denotes exactly the undefined arm and is not a fulfilled promise.
   function optionalVoidPromiseTag(arms: readonly IrType[]): number | undefined {
@@ -1860,6 +1883,61 @@ export function emitGoModule(mod: IrModule): string {
       }
       return `core.Text("${bytes}")`;
     }
+    function jsonBox(type: IrType, value: string, loc: SrcLoc): string {
+      switch (type.kind) {
+        case "nullT":
+          return core("Null");
+        case "undefinedT":
+          return core("Undefined");
+        case "f64":
+          return core("Number", value);
+        case "bool":
+          return core("Boolean", value);
+        case "string":
+          return core("TextValue", value);
+        case "array": {
+          const scalar = jsonBox(type.elem, "element", loc);
+          const param = goType(type.elem, loc);
+          return core(
+            "JSONTypedArray",
+            value,
+            `func(element ${param}) core.Val { return ${scalar} }`,
+          );
+        }
+        case "union": {
+          const u = union(type.unionId, loc);
+          const arms = u.def.arms.map((arm, tag) => {
+            const field = unionField(arm);
+            return `case ${tag}: return ${jsonBox(arm, field === undefined ? "" : `v.${field}`, loc)}`;
+          });
+          return `func(v ${u.name}) core.Val { switch v.Tag { ${arms.join("; ")} }; panic("scriptgo: invalid JSON scalar union tag") }(${value})`;
+        }
+        case "record": {
+          const r = record(type.shapeId, loc);
+          const helper = `sgJSON${r.name}`;
+          if (!jsonRecordBoxers.has(helper)) {
+            const keys = jsonKeyOrder(shapeKeyOrders(r.shape)[0]!);
+            const fields = keys.map((name) => {
+              const member = r.shape.fields.find((f) => f.name === name)!;
+              const read = jsonBox(member.type, `v.${field(type.shapeId, name, loc)}`, loc);
+              return `{Key:${literalText(name)}, Read:func() core.Val { return ${read} }}`;
+            });
+            const construct = core(
+              "JSONTypedRecord",
+              `func() []core.JSONField { return []core.JSONField{${fields.join(", ")}} }`,
+            );
+            jsonRecordBoxers.set(
+              helper,
+              `func ${helper}(v *${r.name}) core.Val { return ${construct} }`,
+            );
+          }
+          return `${helper}(${value})`;
+        }
+        default:
+          return fail(`typed JSON payload of type ${type.kind}`, loc);
+      }
+    }
+
     function scalarTest(value: string, kind: string, loc: SrcLoc): string {
       const tag = new Map([
         ["number", "NumberTag"],
@@ -3723,6 +3801,7 @@ export function emitGoModule(mod: IrModule): string {
               staticNodeThrow(e) !== undefined ||
               checkedCaughtError(e) !== undefined ||
               checkedDynamic(e) !== undefined ||
+              jsonSites.has(e) ||
               (e.kind === "libCall" && e.fn === "fs.readFileEncoded") ||
               (e.kind === "call" && mayThrow.has(e.callee)) ||
               (e.kind === "callValue" && checkedCallbacks?.uses.has(e) === true) ||
@@ -3747,6 +3826,40 @@ export function emitGoModule(mod: IrModule): string {
       if (projected !== undefined && needsValueCompletion(projected))
         return evaluate(projected, add, discard);
       if (scalarIndexedRead(e) !== undefined) return expr(e);
+      const json = jsonSites.get(e);
+      if (json !== undefined) {
+        if (!throws && regions.length === 0)
+          return fail("a checked typed JSON traversal without an exception target", e.loc);
+        const source = json.input;
+        const reference = source.kind === "unitLit" ? "" : checkedOperand(source, add);
+        const input = jsonBox(source.type, reference, source.loc);
+        const keys =
+          json.propertyList === undefined
+            ? "nil"
+            : `[]core.Text{${json.propertyList.map(literalText).join(", ")}}`;
+        const gap = literalText(json.gap);
+        let callback = "nil";
+        if (json.callback !== undefined) {
+          const target =
+            functions.get(json.callback.name) ?? fail("missing typed JSON callback", e.loc);
+          callback = mayThrow.has(json.callback.name)
+            ? target
+            : `func(k core.Text, v core.Val) (core.Val, *core.Thrown) { return ${target}(k, v), nil }`;
+        }
+        const output = checkedValue(
+          core("JSONStringifyTyped", input, keys, gap, callback),
+          add,
+          discard,
+        );
+        if (discard || json.raw) return output;
+        if (json.optional !== undefined) {
+          const u = union(json.optional.id, e.loc);
+          const text = u.def.arms.findIndex((t) => t.kind === "string");
+          const undef = u.def.arms.findIndex((t) => t.kind === "undefinedT");
+          return `func() ${u.name} { if ${output}.Tag == core.UndefinedTag { return ${u.name}{Tag:${undef}} }; return ${u.name}{Tag:${text},Text:${output}.NarrowText()} }()`;
+        }
+        return fail("a typed JSON traversal without its exact result ABI", e.loc);
+      }
       if (e.kind === "jsonStringify" && checkedJSONQuote(e)) {
         if (!throws && regions.length === 0)
           return fail("a checked JSON string quote without an exception target", e.loc);
@@ -5034,6 +5147,7 @@ export function emitGoModule(mod: IrModule): string {
     ...unionDeclarations,
     ...unionEquality.values(),
     ...dynamicUnionChecks.values(),
+    ...jsonRecordBoxers.values(),
     ...recordDeclarations,
     ...(needsMicrotasks ? ["var sgMicrotasks eventloop.Microtasks"] : []),
     ...(needsTimers ? ["var sgTimers timerqueue.Minimum"] : []),
