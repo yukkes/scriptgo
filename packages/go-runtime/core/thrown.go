@@ -31,6 +31,16 @@ type Flow[T any] struct {
 // WriteUncaught writes an uncaught value on the entry error path. Stack
 // frames and the Node launcher decoration are outside this formatter.
 func WriteUncaught(out io.Writer, thrown *Thrown) error {
+	return writeUncaughtLine(out, thrown, "")
+}
+
+// WriteProgramException adds the pinned ScriptC launcher prefix without
+// importing Go's panic/stack machinery into the generated entry path.
+func WriteProgramException(out io.Writer, thrown *Thrown) error {
+	return writeUncaughtLine(out, thrown, "Uncaught ")
+}
+
+func writeUncaughtLine(out io.Writer, thrown *Thrown, prefix string) error {
 	text := ""
 	if thrown.Value.Tag == ErrorTag {
 		value := thrown.Value.NarrowError()
@@ -38,9 +48,13 @@ func WriteUncaught(out io.Writer, thrown *Thrown) error {
 		if value.Message() != "" {
 			text += ": " + value.Message().UTF8()
 		}
+	} else if prefix != "" && thrown.Value.Tag == NumberTag {
+		// ScriptC's executable epilogue uses Number's string conversion:
+		// e.g. both signs of zero print "0", not inspected "-0".
+		text = FormatNumber(thrown.Value.Num)
 	} else {
 		text = InspectScalar(thrown.Value).UTF8()
 	}
-	_, err := io.WriteString(out, text+"\n")
+	_, err := io.WriteString(out, prefix+text+"\n")
 	return err
 }

@@ -75,8 +75,11 @@ import { nativeArrayMaps, noOwnUndefinedArrays } from "./native-array-map.js";
 import { ordinaryArraySpreads } from "./ordinary-array-spread.js";
 import { denseFlatMapFlow } from "./dense-flatmap-flow.js";
 import { cachedArrayHofProofs, freshArrayReservations } from "./cached-array-hof.js";
+import { checkedDynamicConversion } from "./checked-dynamic.js";
 import {
+  catchHasBoundRethrow,
   checkedCaughtError,
+  proveBoundRethrows,
   standardErrorType,
   staticNodeThrow,
   strictValueOperands,
@@ -176,6 +179,8 @@ export function emitGoModule(mod: IrModule): string {
   function mixedMapDrainSpread(e: IrExpr): boolean {
     return e.kind === "arrayLit" && (mapDrains.spreads.get(e)?.length ?? 0) > 1;
   }
+  const dynamicUnions = new Map((mod.unions ?? []).map((u) => [u.id, u]));
+  const checkedDynamic = (e: IrExpr) => checkedDynamicConversion(e, dynamicUnions);
   function noExceptionExpression(e: IrExpr): boolean {
     return (
       checkedJoin(e) === undefined &&
@@ -184,6 +189,10 @@ export function emitGoModule(mod: IrModule): string {
       !ordinarySpreads.has(e) &&
       !checkedSlice(e) &&
       !checkedJSONQuote(e) &&
+      // Only the newly supported checked dynamic cast activates this lane;
+      // an unrelated synthesized exception does not create new support for
+      // otherwise unproved code paths.
+      checkedDynamic(e) === undefined &&
       everyExprChild(e, noExceptionExpression, noExceptionStatement)
     );
   }
@@ -200,7 +209,13 @@ export function emitGoModule(mod: IrModule): string {
   // Do not use the small scalar inspector if such a crossing is possible.
   function plainDynamicExpression(e: IrExpr): boolean {
     return (
-      e.kind !== "caughtToDyn" && everyExprChild(e, plainDynamicExpression, plainDynamicStatement)
+      e.kind !== "caughtToDyn" &&
+      !(
+        e.kind === "dynFrom" &&
+        e.value.type.kind === "object" &&
+        standardErrorType(e.value.type.className)
+      ) &&
+      everyExprChild(e, plainDynamicExpression, plainDynamicStatement)
     );
   }
   function plainDynamicStatement(s: IrStmt): boolean {
@@ -1046,6 +1061,8 @@ export function emitGoModule(mod: IrModule): string {
     if (staticNodeThrow(e) !== undefined) return effectOnly([], e.loc);
     if (e.kind === "caughtCheck" && checkedCaughtError(e) !== undefined)
       return effectOnly([e.value], e.loc);
+    const checked = checkedDynamic(e);
+    if (checked !== undefined) return effectOnly([checked.value], e.loc);
     if (e.kind === "arrIntrinsic" && (checkedJoinShape(e) !== undefined || typedPushMarker)) {
       return effectOnly([e.receiver, ...e.args], e.loc, e.type.kind === "string");
     }
@@ -1077,7 +1094,27 @@ export function emitGoModule(mod: IrModule): string {
         return standardErrorType(t.className) ? "ThrowError" : undefined;
     }
   }
+  const boundRethrows = proveBoundRethrows(mod);
   function nonArrayEffectStmt(s: IrStmt): IrStmt {
+    if (s.kind === "rethrow" && boundRethrows.has(s)) {
+      // The exceptional value has already been modeled by its producer.
+      return { kind: "block", body: [], loc: s.loc };
+    }
+    if (
+      s.kind === "tryCatch" &&
+      s.catchBody !== null &&
+      s.catchLocalId !== null &&
+      catchHasBoundRethrow(s.catchBody, s.catchLocalId, boundRethrows)
+    ) {
+      // This catch can pass its input back out. Keep any unsupported
+      // residual producer visible; replacing rethrow must not mask the
+      // earlier unsafe operation merely because it is inside a handler.
+      return {
+        kind: "block",
+        body: [...s.tryBody, ...s.catchBody, ...(s.finallyBody ?? [])].map(nonArrayEffectStmt),
+        loc: s.loc,
+      };
+    }
     if (s.kind === "throw" && typedThrowHelper(s.value.type) !== undefined) {
       // Go can propagate the wrapped value unchanged. Keep effects from
       // evaluating its operand, including any unsupported conversion.
@@ -1223,6 +1260,7 @@ export function emitGoModule(mod: IrModule): string {
   );
   const usedUnions = new Set<string>();
   const unionEquality = new Map<string, string>();
+  const dynamicUnionChecks = new Map<string, string>();
   // Native scalar or void Promise|undefined uses its typed promise pointer;
   // nil denotes exactly the undefined arm and is not a fulfilled promise.
   function optionalVoidPromiseTag(arms: readonly IrType[]): number | undefined {
@@ -2219,6 +2257,13 @@ export function emitGoModule(mod: IrModule): string {
         }
         case "libCall": {
           if (
+            e.fn === "dyn.typeof" &&
+            e.args.length === 1 &&
+            e.args[0]?.type.kind === "dyn" &&
+            e.type.kind === "string"
+          )
+            return core("DynamicTypeOf", expr(e.args[0]));
+          if (
             e.fn === "str.localeCompare" &&
             e.args.length === 2 &&
             e.type.kind === "f64" &&
@@ -3209,6 +3254,33 @@ export function emitGoModule(mod: IrModule): string {
           if (e.value.type.kind === "f64") return core("Number", expr(e.value));
           if (e.value.type.kind === "bool") return core("Boolean", expr(e.value));
           if (e.value.type.kind === "string") return core("TextValue", expr(e.value));
+          if (e.value.type.kind === "object" && standardErrorType(e.value.type.className))
+            return core("ErrorValue", expr(e.value));
+          if (e.value.type.kind === "union") {
+            const u = union(e.value.type.unionId, e.loc);
+            if (
+              u.def.discriminant ||
+              !u.def.arms.every((arm) =>
+                ["f64", "bool", "string", "nullT", "undefinedT"].includes(arm.kind),
+              )
+            )
+              return fail("dynamic boxing of a non-scalar union", e.loc);
+            const arms = u.def.arms.map((arm, tag) => {
+              const field = unionField(arm);
+              const box =
+                arm.kind === "f64"
+                  ? "Number"
+                  : arm.kind === "bool"
+                    ? "Boolean"
+                    : arm.kind === "string"
+                      ? "TextValue"
+                      : arm.kind === "nullT"
+                        ? "Null"
+                        : "Undefined";
+              return `case ${tag}: return ${core(box, ...(field === undefined ? [] : [`v.${field}`]))}`;
+            });
+            return `func() core.Val { v := ${expr(e.value)}; switch v.Tag { ${arms.join("; ")} }; panic("scriptgo: invalid scalar union tag") }()`;
+          }
           return fail(`dynamic value from ${e.value.type.kind}`, e.loc);
         case "dynTest": {
           const tested = scalarTest(expr(e.value), e.test, e.loc);
@@ -3650,6 +3722,7 @@ export function emitGoModule(mod: IrModule): string {
               mapAdapters.sites.has(e) ||
               staticNodeThrow(e) !== undefined ||
               checkedCaughtError(e) !== undefined ||
+              checkedDynamic(e) !== undefined ||
               (e.kind === "libCall" && e.fn === "fs.readFileEncoded") ||
               (e.kind === "call" && mayThrow.has(e.callee)) ||
               (e.kind === "callValue" && checkedCallbacks?.uses.has(e) === true) ||
@@ -3691,6 +3764,36 @@ export function emitGoModule(mod: IrModule): string {
             discard,
           );
         }
+      }
+      const dynamic = checkedDynamic(e);
+      if (dynamic !== undefined) {
+        if (!throws && regions.length === 0)
+          return fail("a checked dynamic cast without an exception target", e.loc);
+        const value = checkedOperand(dynamic.value, add);
+        const path = literalText(dynamic.path);
+        if (dynamic.kind === "primitive")
+          return checkedValue(core(dynamic.helper, value, path), add, discard);
+        if (dynamic.kind === "error")
+          return checkedValue(
+            core("CheckedDynamicError", value, `core.ErrorClass${dynamic.errorClass}`, path),
+            add,
+            discard,
+          );
+        const u = union(dynamic.def.id, e.loc);
+        const helper = `sgChecked${u.name}`;
+        if (!dynamicUnionChecks.has(helper)) {
+          const arms = dynamic.arms.map((arm, tag) => {
+            const field = unionField(u.def.arms[tag]!);
+            const payload = field === undefined ? "" : `, ${field}: v.${arm.read}()`;
+            return `case core.${arm.tag}: return ${u.name}{Tag:${tag}${payload}}, nil`;
+          });
+          const want = literalText(dynamic.arms.map((arm) => arm.description).join(" | "));
+          dynamicUnionChecks.set(
+            helper,
+            `func ${helper}(v core.Val, path core.Text) (${u.name}, *core.Thrown) { switch v.Tag { ${arms.join("; ")} }; return ${u.name}{}, core.DynamicCheckFailure(v, ${want}, path) }`,
+          );
+        }
+        return checkedValue(`${helper}(${value}, ${path})`, add, discard);
       }
       const abrupt = staticNodeThrow(e);
       if (abrupt !== undefined) {
@@ -3959,11 +4062,16 @@ export function emitGoModule(mod: IrModule): string {
         return checkedValue(`${callee}(${args.join(", ")})`, add, discard, e.type.kind === "void");
       }
       if (e.kind !== "call" || !mayThrow.has(e.callee)) {
+        const padding = provenPad(e, typedPadding);
         const operands =
-          (e.kind === "call" && rejectionHandlers.has(e.callee)) ||
-          (e.kind === "toString" && scalarIndexedRead(e) !== undefined)
-            ? undefined
-            : strictValueOperands(e);
+          padding !== undefined
+            ? // The proven numeric width is a literal baked into the renderer;
+              // declaring an unused snapshot for it invalidates generated Go.
+              [padding.receiver, padding.fill]
+            : (e.kind === "call" && rejectionHandlers.has(e.callee)) ||
+                (e.kind === "toString" && scalarIndexedRead(e) !== undefined)
+              ? undefined
+              : strictValueOperands(e);
         if (!operands?.some(needsValueCompletion)) return expr(e);
         const saved = new Map<IrExpr, string>();
         for (const operand of operands) {
@@ -4234,6 +4342,7 @@ export function emitGoModule(mod: IrModule): string {
             break;
           }
           case "rethrow":
+            if (!boundRethrows.has(s)) fail("a rethrow outside its typed catch slot", s.loc);
             add(throwing(slot(s.localId, s.loc)));
             break;
           case "tryCatch": {
@@ -4260,6 +4369,10 @@ export function emitGoModule(mod: IrModule): string {
             add(`if ${pending}.Thrown != nil { ${throwing(`${pending}.Thrown`)} }`);
             add(`if ${pending}.Returned { ${returning(result ? `${pending}.Value` : undefined)} }`);
             processJump(pending, add);
+            // Conditional Go exits do not look terminal to its parser.
+            // The typed flow proof rules out reaching this bridge when
+            // the entire source region is abruptly completing.
+            if (!completesNormally([s])) add('panic("scriptgo: impossible try completion")');
             break;
           }
           case "runtimeFence":
@@ -4920,13 +5033,14 @@ export function emitGoModule(mod: IrModule): string {
     ...classDeclarations,
     ...unionDeclarations,
     ...unionEquality.values(),
+    ...dynamicUnionChecks.values(),
     ...recordDeclarations,
     ...(needsMicrotasks ? ["var sgMicrotasks eventloop.Microtasks"] : []),
     ...(needsTimers ? ["var sgTimers timerqueue.Minimum"] : []),
     ...(needsTicks ? ["var sgTicks tickqueue.Queue"] : []),
     ...output,
     entryMayThrow
-      ? `func main() { ${declarations.get(mod.entry)?.returnType.kind === "void" ? "" : "_, "}sgThrown := ${entry}(); if sgThrown != nil { _ = core.WriteUncaught(os.Stderr, sgThrown); os.Exit(1) }${initialQueues} }`
+      ? `func main() { ${declarations.get(mod.entry)?.returnType.kind === "void" ? "" : "_, "}sgThrown := ${entry}(); if sgThrown != nil { _ = core.WriteProgramException(os.Stderr, sgThrown); os.Exit(1) }${initialQueues} }`
       : `func main() { ${entry}()${initialQueues} }`,
     "",
   ].join("\n");

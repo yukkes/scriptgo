@@ -10,28 +10,41 @@ const (
 	ErrorClassTypeError  ErrorClass = ErrorClass(typeError)
 )
 
-func IsCaughtError(e *Thrown, kind ErrorClass) bool {
-	if e == nil || e.Value.Tag != ErrorTag {
-		return false
+func matchingStandardError(v Val, kind ErrorClass) *JSError {
+	if v.Tag != ErrorTag {
+		return nil
 	}
-	obj := e.Value.NarrowError()
-	return obj != nil && (kind == ErrorClassError || obj.kind == uint8(kind))
+	obj := v.NarrowError()
+	if obj != nil && (kind == ErrorClassError || obj.kind == uint8(kind)) {
+		return obj
+	}
+	return nil
+}
+
+func IsCaughtError(e *Thrown, kind ErrorClass) bool {
+	return e != nil && matchingStandardError(e.Value, kind) != nil
+}
+
+func errorClassName(kind ErrorClass) string {
+	switch kind {
+	case ErrorClassTypeError:
+		return "TypeError"
+	case ErrorClassRangeError:
+		return "RangeError"
+	default:
+		return "Error"
+	}
 }
 
 // CheckedCaughtError follows the upstream typed catch-boundary cast, which
 // validates instead of silently erasing an unsupported TypeScript assertion.
 // The match returns the original JS error identity, not a reconstructed copy.
 func CheckedCaughtError(e *Thrown, kind ErrorClass) (*JSError, *Thrown) {
-	if IsCaughtError(e, kind) {
-		return e.Value.NarrowError(), nil
+	if e != nil {
+		if obj := matchingStandardError(e.Value, kind); obj != nil {
+			return obj, nil
+		}
 	}
-	name := "Error"
-	switch kind {
-	case ErrorClassTypeError:
-		name = "TypeError"
-	case ErrorClassRangeError:
-		name = "RangeError"
-	}
-	msg := asciiText("caught value is not an instance of " + name + " (checked cast)")
+	msg := asciiText("caught value is not an instance of " + errorClassName(kind) + " (checked cast)")
 	return nil, ThrowError(NewTypeErrorMessage(msg))
 }
