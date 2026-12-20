@@ -47,7 +47,30 @@ export function proveImmediateArrayStateReads(mod: IrModule): ReadonlySet<IrExpr
     }
     return everyExprChild(e, visitExpr, visitStmt);
   };
-  const visitStmt = (s: IrStmt): boolean => everyStmtChild(s, visitExpr, visitStmt);
+  const visitStmt = (s: IrStmt): boolean => {
+    if (
+      s.kind === "if" &&
+      s.cond.kind === "bin" &&
+      s.cond.op === "===" &&
+      s.cond.left.kind === "arrayState" &&
+      s.cond.right.kind === "numLit" &&
+      s.cond.right.value === 1 &&
+      s.then[0]?.kind === "varDecl"
+    ) {
+      const guard = s.cond.left;
+      const get = s.then[0].init;
+      // This is the first operation after checking state, and the
+      // receiver/index are the exact same pure local or literal operands.
+      if (
+        get?.kind === "arrayGet" &&
+        get.arr.type.kind === "array" &&
+        sameOperand(guard.arr, get.arr) &&
+        sameOperand(guard.index, get.index) &&
+        typeEquals(get.type, get.arr.type.elem)
+      ) inline.add(get);
+    }
+    return everyStmtChild(s, visitExpr, visitStmt);
+  };
   for (const f of mod.functions) f.body.every(visitStmt);
 
   const reads = new Set<IrExpr>([...inline].filter((expr) => counts.get(expr) === 1));

@@ -130,7 +130,10 @@ function validatedCursorRead(
 export function proveDenseArrayReads(
   mod: IrModule,
   denseResults: ReadonlyMap<IrExpr, number> = new Map(),
+  eagerDenseSource: (value: IrExpr) => boolean = () => false,
 ): ReadonlySet<IrExpr> {
+  const immediateDensity = (e: IrExpr | null): number =>
+    e !== null && eagerDenseSource(e) ? 1 : denseLiteral(e);
   const proven = new Set<IrExpr>();
   const globals = new Map((mod.globals ?? []).map((g) => [g.id, g]));
   const globalUse: Usage = new Map();
@@ -177,7 +180,7 @@ export function proveDenseArrayReads(
       if (s.kind === "rethrow") touch(s.localId, "refs");
       if (s.kind === "return") {
         returned = true;
-        returns = Math.min(returns, denseLiteral(s.value));
+        returns = Math.min(returns, immediateDensity(s.value));
       }
       return everyStmtChild(s, visitExpr, visitStmt);
     };
@@ -248,7 +251,7 @@ export function proveDenseArrayReads(
         const rank = returnedLiterals.get(src.callee) ?? 0;
         return fn !== undefined && sameElementType(src.type, fn.returnType) ? rank : 0;
       }
-      return denseLiteral(src);
+      return immediateDensity(src);
     };
     const inspect = (body: readonly IrStmt[], inherited: ReadonlyMap<string, number>) => {
       const initialized = new Map(inherited);
@@ -267,7 +270,7 @@ export function proveDenseArrayReads(
             : stmt;
         if (store.kind === "varDecl" || store.kind === "assign") {
           const value = store.kind === "varDecl" ? store.init : store.value;
-          const rank = value?.kind === "call" && denseResults.has(value) ? 1 : denseLiteral(value);
+          const rank = value?.kind === "call" && denseResults.has(value) ? 1 : immediateDensity(value);
           if (rank !== 0 && safeBinding(store.localId)) initialized.set(store.localId, rank);
         }
         // A validated outer cursor gives each unaliased inner row the same

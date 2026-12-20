@@ -180,6 +180,7 @@ export function arrayCardinality(
   mod: IrModule,
   exactResults: ReadonlyMap<IrExpr, number>,
   observerCalls: ReadonlySet<IrExpr>,
+  eagerDenseSource: (value: IrExpr) => boolean = () => false,
 ) {
   const proven = new Map<IrExpr, Get>();
   const cursorReads = new Set<IrExpr>();
@@ -446,7 +447,8 @@ export function arrayCardinality(
       (arg.kind === "arrayLit" &&
         !arg.spreads?.length &&
         arg.elems.every((x) => x.kind !== "unitLit" && typeEquals(x.type, elem))) ||
-      exactResults.has(arg)
+      exactResults.has(arg) ||
+      eagerDenseSource(arg)
     );
   }
   const callers = new Map<string, Call[]>(),

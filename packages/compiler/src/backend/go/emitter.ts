@@ -60,6 +60,7 @@ import { isValidLiteralCodePoint, proveNonliteralCodePoints } from "./proven-cod
 import { nativeExecutor, resolverCaptureProof } from "./promise-executor.js";
 import { isPromiseArrayPayload, isPromiseScalar, pureThenAdapter } from "./promise-then.js";
 import { proveDenseSetSeeds } from "./set-array-seed.js";
+import { mapDrainProofs } from "./map-drain-proof.js";
 import { standardErrorType, staticNodeThrow, strictValueOperands } from "./value-completion.js";
 
 export class UnsupportedGoIr extends Error {
@@ -121,10 +122,18 @@ export function emitGoModule(mod: IrModule): string {
   if (mod.irVersion !== 17) fail(`IR version ${String(mod.irVersion)}`);
   if (mod.nodeIsland !== undefined) fail("Node island modules");
   if (mod.workers || mod.workerThreads) fail("worker modules");
+  const mapDrains = mapDrainProofs(mod);
+  const isEagerMapArray = (e: IrExpr): boolean =>
+    (e.kind === "arrayLit" && mapDrains.spreads.has(e)) ||
+    (e.kind === "call" && mapDrains.calls.has(e));
+  function mixedMapDrainSpread(e: IrExpr): boolean {
+    return e.kind === "arrayLit" && (mapDrains.spreads.get(e)?.length ?? 0) > 1;
+  }
   function noExceptionExpression(e: IrExpr): boolean {
     return (
       checkedJoin(e) === undefined &&
       !checkedPush(e) &&
+      !mixedMapDrainSpread(e) &&
       everyExprChild(e, noExceptionExpression, noExceptionStatement)
     );
   }
@@ -252,6 +261,7 @@ export function emitGoModule(mod: IrModule): string {
       mod,
       hof.exactResults,
       new Set(hof.resultLimits.keys()),
+      isEagerMapArray,
     ));
   };
   let appendSinks: ReturnType<typeof boundedArraySinks> | undefined;
@@ -463,6 +473,33 @@ export function emitGoModule(mod: IrModule): string {
       guardedReferences.selected.get(e) ??
       straightSlots.projected.get(e);
     if (retag !== undefined) return effectExpr(retag);
+    if (e.kind === "arrayLit" && mixedMapDrainSpread(e)) {
+      // Augment the Go effect graph; this synthetic RangeError is never
+      // emitted directly. Runtime only returns it if the fresh builder's
+      // combined length exceeds the uint32 Array length.
+      const loc = e.loc;
+      return {
+        kind: "seqExpr",
+        stmts: e.elems.map((item) => ({
+          kind: "exprStmt",
+          expr: effectExpr(item),
+          loc: item.loc,
+        })),
+        result: {
+          kind: "libCall",
+          fn: "error.nodeThrow",
+          args: [
+            { kind: "numLit", value: 2, type: { kind: "f64" }, loc },
+            { kind: "strLit", value: "", type: { kind: "string" }, loc },
+            { kind: "strLit", value: "Invalid array length", type: { kind: "string" }, loc },
+          ],
+          type: e.type,
+          loc,
+        },
+        type: e.type,
+        loc,
+      };
+    }
     if (primitiveRejectionInspections.has(e)) {
       // The exact, primitive-only reason inspection cannot call JavaScript.
       return { kind: "strLit", value: "", type: e.type, loc: e.loc };
@@ -2268,6 +2305,9 @@ export function emitGoModule(mod: IrModule): string {
         case "arrayLit": {
           if (e.type.kind !== "array") return fail("non-array literal", e.loc);
           if (e.spreads?.length) {
+            const direct = mapDrains.spreads.get(e);
+            const only = direct?.length === 1 ? direct[0] : undefined;
+            if (only && "drain" in only) return expr(only.drain);
             const parts = freshArraySpread(e, fn);
             if (parts === undefined)
               return fail("array spread outside a bounded fresh literal", e.loc);
@@ -2588,6 +2628,7 @@ export function emitGoModule(mod: IrModule): string {
             !(denseReads ??= proveDenseArrayReads(
               mod,
               (closedMaps ??= proveClosedScalarMaps(mod, straightSlots.hofSources)).resultLimits,
+              isEagerMapArray,
             )).has(e) &&
             !(closedMaps ??= proveClosedScalarMaps(mod, straightSlots.hofSources)).reads.has(e) &&
             !(monotoneGrowth ??= proveMonotoneArrayGrowth(mod)).reads.has(e) &&
@@ -3159,7 +3200,8 @@ export function emitGoModule(mod: IrModule): string {
         // arm, so that unreachable error must not get lowered again.
         needed = provenRead !== undefined
           ? needsValueCompletion(provenRead.arr) || needsValueCompletion(provenRead.index)
-          : staticNodeThrow(e) !== undefined ||
+          : mixedMapDrainSpread(e) ||
+            staticNodeThrow(e) !== undefined ||
             (e.kind === "libCall" && e.fn === "fs.readFileEncoded") ||
             (e.kind === "call" && mayThrow.has(e.callee)) ||
             checkedJoin(e) !== undefined ||
@@ -3186,6 +3228,41 @@ export function emitGoModule(mod: IrModule): string {
         // The IR assigns this diverging expression its surrounding value
         // type. No executable path can observe the placeholder.
         return discard || !type ? "" : `*new(${type})`;
+      }
+      if (
+        e.kind === "seqExpr" && !e.diverges && !e.generatorDelegate &&
+        e.stmts.length === 1 && e.stmts[0]?.kind === "varDecl" &&
+        e.stmts[0].init !== null && e.result.kind === "ternary" &&
+        needsValueCompletion(e)
+      ) {
+        // The frontend introduced one function-local snapshot. Preserve
+        // its evaluation, then lower the conditional into this same
+        // completion region rather than an IIFE which cannot unwind it.
+        stmts(e.stmts, "").forEach(add);
+        return evaluate(e.result, add, discard);
+      }
+      if (e.kind === "arrayLit") {
+        const direct = mapDrains.spreads.get(e);
+        if (direct !== undefined && e.type.kind === "array") {
+          const only = direct.length === 1 ? direct[0] : undefined;
+          if (only && "drain" in only) return evaluate(only.drain, add, discard);
+          if (!throws && regions.length === 0)
+            return fail("a checked collection spread without an exception target", e.loc);
+          const array = `sgSpread${sequence++}`;
+          goType(e.type, e.loc);
+          add(`${array} := core.NewArray[${goType(e.type.elem, e.loc)}]()`);
+          for (const part of direct) {
+            const err = `sgErr${sequence++}`;
+            if ("drain" in part) {
+              const source = checkedOperand(part.drain, add);
+              add(`if ${err} := ${array}.AppendDenseSpread(${source}); ${err} != nil { ${throwing(err)} }`);
+            } else {
+              const value = checkedOperand(part.scalar, add);
+              add(`if _, ${err} := ${array}.PushChecked(${value}); ${err} != nil { ${throwing(err)} }`);
+            }
+          }
+          return discard ? "" : array;
+        }
       }
       if (e.kind === "ternary" && needsValueCompletion(e)) {
         const type = goType(e.type, e.loc);
