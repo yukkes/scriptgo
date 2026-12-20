@@ -60,6 +60,7 @@ import { isValidLiteralCodePoint, proveNonliteralCodePoints } from "./proven-cod
 import { nativeExecutor, resolverCaptureProof } from "./promise-executor.js";
 import { isPromiseArrayPayload, isPromiseScalar, pureThenAdapter } from "./promise-then.js";
 import { proveDenseSetSeeds } from "./set-array-seed.js";
+import { standardErrorType, staticNodeThrow, strictValueOperands } from "./value-completion.js";
 
 export class UnsupportedGoIr extends Error {
   constructor(
@@ -693,6 +694,7 @@ export function emitGoModule(mod: IrModule): string {
       e.method === "join" &&
       e.receiver.type.kind === "array" &&
       e.type.kind === "f64";
+    if (staticNodeThrow(e) !== undefined) return effectOnly([], e.loc);
     if (e.kind === "arrIntrinsic" && (checkedJoinShape(e) !== undefined || typedPushMarker)) {
       return effectOnly([e.receiver, ...e.args], e.loc, e.type.kind === "string");
     }
@@ -721,7 +723,7 @@ export function emitGoModule(mod: IrModule): string {
       case "dyn":
         return "ThrowValue";
       case "object":
-        return t.className === "%Error" ? "ThrowError" : undefined;
+        return standardErrorType(t.className) ? "ThrowError" : undefined;
     }
   }
   function nonArrayEffectStmt(s: IrStmt): IrStmt {
@@ -1034,7 +1036,7 @@ export function emitGoModule(mod: IrModule): string {
       case "record":
         return `*${record(type.shapeId, loc).name}`;
       case "object":
-        if (type.className === "%Error") {
+        if (standardErrorType(type.className)) {
           needsCore = true;
           return "*core.JSError";
         }
@@ -1478,7 +1480,10 @@ export function emitGoModule(mod: IrModule): string {
 
     let chainSequence = 0;
     const scalarChains = new Map<string, { code: string; kind: IrType["kind"] }>();
+    let materializedOperands: ReadonlyMap<IrExpr, string> | undefined;
     function expr(e: IrExpr): string {
+      const saved = materializedOperands?.get(e);
+      if (saved !== undefined) return saved;
       const retag =
         guardedRetags.proven.get(e) ??
         guardedReferences.selected.get(e) ??
@@ -1526,14 +1531,9 @@ export function emitGoModule(mod: IrModule): string {
         case "strLit":
           return literalText(e.value);
         case "strConcat": {
-          const pending: IrExpr[] = [e.right, e.left];
-          const operands: IrExpr[] = [];
-          while (pending.length !== 0) {
-            const part = pending.pop()!;
+          const operands = strictValueOperands(e)!;
+          for (const part of operands)
             if (part.type.kind !== "string") fail("non-string concatenation operand", part.loc);
-            if (part.kind === "strConcat") pending.push(part.right, part.left);
-            else operands.push(part);
-          }
           // Coercions are explicit IR leaves. Snapshot each leaf in JS order,
           // then copy the immutable UTF-16 operands once instead of building
           // a heap string for every intermediate binary concatenation.
@@ -2029,16 +2029,18 @@ export function emitGoModule(mod: IrModule): string {
             needsMicrotasks = true;
             return `sgMicrotasks.Enqueue(${expr(callback)})`;
           }
-          if (e.fn === "error.new" && e.type.kind === "object" && e.type.className === "%Error") {
-            if (e.args.length === 0) return core("NewError");
+          if (e.fn === "error.new" && e.type.kind === "object") {
+            const error = standardErrorType(e.type.className);
+            if (!error) return fail("a nonstandard error constructor", e.loc);
+            if (e.args.length === 0) return core(`New${error}`);
             if (e.args.length === 1 && e.args[0]?.type.kind === "string")
-              return core("NewErrorMessage", expr(e.args[0]));
+              return core(`New${error}Message`, expr(e.args[0]));
             return fail("Error construction with a non-string message or options", e.loc);
           }
           return fail(`expression library call ${e.fn}`, e.loc);
         }
         case "fieldGet": {
-          if (e.className === "%Error") {
+          if (standardErrorType(e.className)) {
             const name = new Map([
               ["name", "Name"],
               ["%namePresent", "HasName"],
@@ -2895,7 +2897,7 @@ export function emitGoModule(mod: IrModule): string {
             return binary(([a, b]) => `(${a} ${op} ${b})`);
           if (e.left.type.kind !== "f64" || e.right.type.kind !== "f64")
             return fail("non-number binary operands", e.loc);
-          if (e.type.kind === "f64" && bitOperations.has(op)) {
+          if (!materializedOperands && e.type.kind === "f64" && bitOperations.has(op)) {
             const fused = pureBitTree(e);
             if (fused !== undefined) return fused;
           }
@@ -3139,7 +3141,71 @@ export function emitGoModule(mod: IrModule): string {
       add(`${name} := ${valueAt(e, add)}`);
       return name;
     }
+    const completionCache = new WeakMap<IrExpr, boolean>();
+    function needsValueCompletion(e: IrExpr): boolean {
+      const prior = completionCache.get(e);
+      if (prior !== undefined) return prior;
+      const projected =
+        guardedRetags.proven.get(e) ??
+        guardedReferences.selected.get(e) ??
+        straightSlots.projected.get(e);
+      let needed: boolean;
+      if (projected !== undefined) {
+        needed = needsValueCompletion(projected);
+      } else {
+        const provenRead = scalarIndexedRead(e);
+        // Inspect the same executable operands as effectExpr/expr. A
+        // statically present array slot omits the diverging synthetic
+        // arm, so that unreachable error must not get lowered again.
+        needed = provenRead !== undefined
+          ? needsValueCompletion(provenRead.arr) || needsValueCompletion(provenRead.index)
+          : staticNodeThrow(e) !== undefined ||
+            (e.kind === "libCall" && e.fn === "fs.readFileEncoded") ||
+            (e.kind === "call" && mayThrow.has(e.callee)) ||
+            checkedJoin(e) !== undefined ||
+            checkedPush(e) ||
+            !everyExprChild(e, (child) => !needsValueCompletion(child), () => true);
+      }
+      completionCache.set(e, needed);
+      return needed;
+    }
     function evaluate(e: IrExpr, add: (line: string) => void, discard = false): string {
+      const projected =
+        guardedRetags.proven.get(e) ??
+        guardedReferences.selected.get(e) ??
+        straightSlots.projected.get(e);
+      if (projected !== undefined && needsValueCompletion(projected))
+        return evaluate(projected, add, discard);
+      if (scalarIndexedRead(e) !== undefined) return expr(e);
+      const abrupt = staticNodeThrow(e);
+      if (abrupt !== undefined) {
+        if (!throws && regions.length === 0)
+          return fail("a synthesized TypeScript error without an exception target", e.loc);
+        const type = goType(e.type, e.loc);
+        add(throwing(core("ThrowError", core(`New${abrupt.name}Message`, literalText(abrupt.message)))));
+        // The IR assigns this diverging expression its surrounding value
+        // type. No executable path can observe the placeholder.
+        return discard || !type ? "" : `*new(${type})`;
+      }
+      if (e.kind === "ternary" && needsValueCompletion(e)) {
+        const type = goType(e.type, e.loc);
+        if (!type) return fail("a checked void conditional expression", e.loc);
+        const result = discard ? "_" : `sgConditional${sequence++}`;
+        if (!discard) add(`var ${result} ${type}`);
+        add(`if ${valueAt(e.cond, add)} {`);
+        const guarded = isStateGuardedRead(e);
+        const branch = (line: string) => add(`	${line}`);
+        if (guarded) validatedArrayRead++;
+        try {
+          branch(`${result} = ${valueAt(e.then, branch)}`);
+        } finally {
+          if (guarded) validatedArrayRead--;
+        }
+        add("} else {");
+        branch(`${result} = ${valueAt(e.else_, branch)}`);
+        add("}");
+        return discard ? "" : result;
+      }
       if (e.kind === "arrIntrinsic") {
         const join = checkedJoin(e);
         if (join !== undefined) {
@@ -3151,6 +3217,11 @@ export function emitGoModule(mod: IrModule): string {
           return checkedValue(core(join, receiver, separator), add, discard);
         }
         if (checkedPush(e)) {
+          // The pinned Array.from helper assumes a bounded, pre-validated
+          // length; checked push cannot substitute for checking that
+          // length before invoking the mapper (for example on Infinity).
+          if (fn.name.startsWith("%arr.fromLen."))
+            return fail("Array.from without a bounded finite length and typed scalar mapper", e.loc);
           if (!throws && regions.length === 0)
             return fail("a checked array push without an exception target", e.loc);
           const receiver = checkedOperand(e.receiver, add);
@@ -3199,7 +3270,28 @@ export function emitGoModule(mod: IrModule): string {
         add(`if !${ok} { ${throwing(core("ThrowValue", core("Undefined")))} }`);
         return discard ? "" : value;
       }
-      if (e.kind !== "call" || !mayThrow.has(e.callee)) return expr(e);
+      if (e.kind !== "call" || !mayThrow.has(e.callee)) {
+        const operands =
+          (e.kind === "call" && rejectionHandlers.has(e.callee)) ||
+          (e.kind === "toString" && scalarIndexedRead(e) !== undefined)
+            ? undefined
+            : strictValueOperands(e);
+        if (!operands?.some(needsValueCompletion)) return expr(e);
+        const saved = new Map<IrExpr, string>();
+        for (const operand of operands) {
+          // A reused IR object would make an identity-keyed replacement
+          // ambiguous. Never silently use the result of a later evaluation.
+          if (saved.has(operand)) return fail("reused checked expression operands", operand.loc);
+          saved.set(operand, checkedOperand(operand, add));
+        }
+        const previous = materializedOperands;
+        materializedOperands = saved;
+        try {
+          return expr(e);
+        } finally {
+          materializedOperands = previous;
+        }
+      }
       const name = functions.get(e.callee) ?? fail(`callee ${e.callee}`, e.loc);
       if (declarations.get(e.callee)?.captures?.length)
         return fail("a throwing direct call missing its closure environment", e.loc);
@@ -3283,7 +3375,7 @@ export function emitGoModule(mod: IrModule): string {
                 break;
               }
             }
-            add(`if ${expr(s.cond)} {`);
+            add(`if ${valueAt(s.cond, add)} {`);
             lines.push(...stmts(s.then, indent + "\t"));
             if (s.else_ !== null) {
               add("} else {");

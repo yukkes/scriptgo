@@ -16,10 +16,10 @@ const Node24MaxStringUnits uint64 = 536870888
 // indexed descriptors or proxy hooks.
 func (a *Array[T]) ResizeChecked(length float64) *Thrown {
 	if a == nil {
-		return ThrowError(newTypeErrorMessage(asciiText("Cannot set properties of undefined (setting 'length')")))
+		return ThrowError(NewTypeErrorMessage(asciiText("Cannot set properties of undefined (setting 'length')")))
 	}
 	if !(length >= 0 && length <= 4294967295) || math.Trunc(length) != length {
-		return ThrowError(newRangeErrorMessage(asciiText("Invalid array length")))
+		return ThrowError(NewRangeErrorMessage(asciiText("Invalid array length")))
 	}
 	a.ResizeValid(length)
 	return nil
@@ -30,7 +30,7 @@ func (a *Array[T]) ResizeChecked(length float64) *Thrown {
 // remain own properties even though the final length write throws.
 func (a *Array[T]) PushChecked(values ...T) (float64, *Thrown) {
 	if a == nil {
-		return 0, ThrowError(newTypeErrorMessage(asciiText("Cannot read properties of undefined (reading 'push')")))
+		return 0, ThrowError(NewTypeErrorMessage(asciiText("Cannot read properties of undefined (reading 'push')")))
 	}
 	first := uint64(a.length)
 	if first+uint64(len(values)) <= 4294967295 {
@@ -47,7 +47,7 @@ func (a *Array[T]) PushChecked(values ...T) (float64, *Thrown) {
 			a.overflow[index] = value
 		}
 	}
-	return 0, ThrowError(newRangeErrorMessage(asciiText("Invalid array length")))
+	return 0, ThrowError(NewRangeErrorMessage(asciiText("Invalid array length")))
 }
 
 func JoinNumberArrayChecked(a *Array[float64], sep Text) (Text, *Thrown) {
@@ -70,7 +70,7 @@ func JoinTextArrayChecked(a *Array[Text], sep Text) (Text, *Thrown) {
 // order, including when an empty separator joins a very long sparse array.
 func joinArrayChecked[T any](a *Array[T], sep Text, limit uint64, format func(T) Text) (Text, *Thrown) {
 	if a == nil {
-		return "", ThrowError(newTypeErrorMessage(asciiText("Cannot read properties of undefined (reading 'join')")))
+		return "", ThrowError(NewTypeErrorMessage(asciiText("Cannot read properties of undefined (reading 'join')")))
 	}
 	if a.length == 0 {
 		return "", nil
@@ -78,7 +78,7 @@ func joinArrayChecked[T any](a *Array[T], sep Text, limit uint64, format func(T)
 	separators := uint64(a.length - 1)
 	separatorUnits := uint64(len(sep) / 2)
 	overflow := func() (Text, *Thrown) {
-		return "", ThrowError(newRangeErrorMessage(asciiText("Invalid string length")))
+		return "", ThrowError(NewRangeErrorMessage(asciiText("Invalid string length")))
 	}
 	if separators != 0 && separatorUnits > limit/separators {
 		return overflow()

@@ -85,7 +85,9 @@ console.log(unsafe());
   const result = cli("build", input, "--emit=go", "-o", output);
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(
-    /SC3002.*(?:captured value|error\.nodeThrow|stable presence guard)/,
+    name === "unguarded"
+      ? /SC3002.*synthesized TypeScript error without an exception target/
+      : /SC3002.*(?:captured value|error\.nodeThrow|stable presence guard)/,
   );
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });

@@ -78,7 +78,9 @@ test.each([
   const result = cli("build", input, "--emit=go", "-o", output);
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(
-    /SC3002.*(?:without a stable presence guard|error\.nodeThrow|exception that can escape)/,
+    name === "unguarded"
+      ? /SC3002.*synthesized TypeScript error without an exception target/
+      : /SC3002.*(?:without a stable presence guard|error\.nodeThrow|exception that can escape)/,
   );
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
@@ -107,6 +109,6 @@ test("global optional reference: another write or an unguarded occurrence remove
     /exception that can escape|without a stable presence guard|error\.nodeThrow/,
   );
   expect(() => emitGoModule(extra(guard.then[0]!))).toThrow(
-    /exception that can escape|without a stable presence guard|error\.nodeThrow/,
+    /synthesized TypeScript error without an exception target/,
   );
 });

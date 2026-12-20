@@ -18,11 +18,14 @@ const (
 func NewError() *JSError                    { return &JSError{} }
 func NewErrorMessage(message Text) *JSError { return &JSError{message: message, hasMessage: true} }
 
-func newRangeErrorMessage(message Text) *JSError {
+func NewRangeError() *JSError { return &JSError{kind: rangeError} }
+func NewTypeError() *JSError  { return &JSError{kind: typeError} }
+
+func NewRangeErrorMessage(message Text) *JSError {
 	return &JSError{message: message, hasMessage: true, kind: rangeError}
 }
 
-func newTypeErrorMessage(message Text) *JSError {
+func NewTypeErrorMessage(message Text) *JSError {
 	return &JSError{message: message, hasMessage: true, kind: typeError}
 }
 

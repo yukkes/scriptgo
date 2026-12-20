@@ -63,8 +63,20 @@ table.set("yes", [1, undefined]);
 console.log(table.size);
 `,
   ],
-  [
-    "unproved-presence",
+])("unproved scalar-array Map operations preserve previous output: %s", (name, ts) => {
+  const input = put("map-array-unproved-" + name + ".ts", ts);
+  const output = put("map-array-unproved-" + name + ".go", "unchanged\n");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toMatch(
+    /SC3002.*(?:Map outside scalar, plain record or scalar array values|Array\.push without a bounded|exception that can escape)/,
+  );
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
+
+test("checked Map array reads distinguish a missing key, a sparse hole and a present value", () => {
+  const input = put(
+    "map-sparse.ts",
     `
 function show(row?: number[]): void {
   if (row === undefined) { console.log("missing"); return; }
@@ -77,16 +89,11 @@ table.set(-0, row);
 show(table.get(0));
 show(table.get(1));
 `,
-  ],
-])("unproved scalar-array Map operations preserve previous output: %s", (name, ts) => {
-  const input = put("map-array-unproved-" + name + ".ts", ts);
-  const output = put("map-array-unproved-" + name + ".go", "unchanged\n");
-  const result = cli("build", input, "--emit=go", "-o", output);
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toMatch(
-    /SC3002.*(?:Map outside scalar, plain record or scalar array values|Array\.push without a bounded|exception that can escape)/,
   );
-  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+  const output = join(dir, "map-sparse.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, input, "map-sparse")).toBe("slots 4 false true undefined 18\nmissing\n");
 });
 
 test("a checked append retains the optional typed Map array's identity", () => {

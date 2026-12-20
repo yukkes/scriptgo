@@ -71,7 +71,9 @@ results.forEach((v) => {
   const result = cli("build", input, "--emit=go", "-o", output);
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(
-    /SC3002.*(?:Map outside|stable discriminator guard|exception that can escape)/,
+    name === "unchecked"
+      ? /SC3002.*closure of a throwing function/
+      : /SC3002.*(?:Map outside|stable discriminator guard|exception that can escape)/,
   );
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
