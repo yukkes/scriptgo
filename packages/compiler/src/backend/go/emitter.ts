@@ -1,3 +1,4 @@
+import { normalizeTotalScalarRetags } from "./total-scalar-retag.js";
 import { boundedArraySinks } from "./bounded-array-sink.js";
 import { arrayCardinality } from "./array-cardinality.js";
 import { straightArrayFlow } from "./straight-array-flow.js";
@@ -111,6 +112,7 @@ function numericRecordCompound(expr: IrExpr): expr is Extract<IrExpr, { kind: "s
 /** The first Go lane only accepts the static scalar subset of the pinned IR.
  * Validate and render entirely in memory before the driver writes any output. */
 export function emitGoModule(mod: IrModule): string {
+  mod = normalizeTotalScalarRetags(mod);
   const entryLoc = { file: mod.sourceFile, start: 0, end: 0 };
   const fail = (feature: string, loc: SrcLoc = entryLoc): never => {
     throw new UnsupportedGoIr(feature, loc);
@@ -760,6 +762,7 @@ export function emitGoModule(mod: IrModule): string {
   function record(shapeId: string, loc: SrcLoc) {
     const r = records.get(shapeId) ?? fail(`undeclared record ${shapeId}`, loc);
     const { shape } = r;
+    if (usedRecords.has(shapeId)) return r;
     if (
       (shape.tuple && shape.fields.some((member, index) => member.name !== String(index))) ||
       shape.indexValue ||
@@ -770,7 +773,7 @@ export function emitGoModule(mod: IrModule): string {
       shape.fields.some(
         (field) =>
           field.optional ||
-          (!["f64", "bool", "string"].includes(field.type.kind) &&
+          (!["f64", "bool", "string", "record"].includes(field.type.kind) &&
             !nativeScalarSet(field.type) &&
             !(shape.tuple && nativeScalarArray(field.type)) &&
             callbackFieldUnion(field.type) === undefined),
@@ -778,8 +781,10 @@ export function emitGoModule(mod: IrModule): string {
     )
       fail(`non-scalar record ${shapeId}`, loc);
     usedRecords.add(shapeId);
-    for (const field of shape.fields)
+    for (const field of shape.fields) {
       if (field.type.kind === "union") union(field.type.unionId, loc);
+      if (field.type.kind === "record") record(field.type.shapeId, loc);
+    }
     return r;
   }
   function callbackFieldUnion(type: IrType): string | undefined {
@@ -2324,6 +2329,31 @@ export function emitGoModule(mod: IrModule): string {
               ([array, ...args]) => `${array}.PushBounded(${args.join(", ")})`,
             );
           }
+          if (
+            e.method === "pop" &&
+            e.args.length === 0 &&
+            e.receiver.type.kind === "array" &&
+            e.type.kind === "union"
+          ) {
+            if (mod.prototypeOverrideArrayKinds?.length)
+              return fail("Array.pop with possible indexed prototype overrides", e.loc);
+            const u = union(e.type.unionId, e.loc);
+            const element = e.receiver.type.elem;
+            const live = u.def.arms.findIndex((arm) => typeEquals(arm, element));
+            if (
+              u.def.discriminant ||
+              u.def.arms.length !== 2 ||
+              live < 0 ||
+              u.def.arms[1 - live]?.kind !== "undefinedT"
+            )
+              return fail("Array.pop outside a supported optional slot", e.loc);
+            if (optionalPlainReferenceTag(u.def.arms) === live)
+              return `func() ${u.name} { value, _ := (${expr(e.receiver)}).PopTyped(); return ${u.name}(value) }()`;
+            const value = unionField(element);
+            if (value === undefined)
+              return fail("Array.pop outside a scalar or typed reference slot", e.loc);
+            return `func() ${u.name} { value, ok := (${expr(e.receiver)}).PopTyped(); if !ok { return ${u.name}{Tag: ${1 - live}} }; return ${u.name}{Tag: ${live}, ${value}: value} }()`;
+          }
           if (e.method === "length" && e.args.length === 0) return `(${expr(e.receiver)}).Length()`;
           const needle = e.args[0];
           if (
@@ -2596,6 +2626,13 @@ export function emitGoModule(mod: IrModule): string {
             )
           )
             return fail("a missing required native Set field", e.loc);
+          if (
+            r.shape.fields.some(
+              (member) =>
+                member.type.kind === "record" && !e.fields.some((f) => f.name === member.name),
+            )
+          )
+            return fail("a missing required native record field", e.loc);
           const stores = e.fields.map((f) => {
             if (f.overflow) return fail("record overflow fields", e.loc);
             const goField = field(shapeId, f.name, e.loc);
@@ -2603,6 +2640,8 @@ export function emitGoModule(mod: IrModule): string {
             const callback = callbackFieldUnion(member.type);
             if (nativeScalarSet(member.type) && !typeEquals(f.value.type, member.type))
               return fail("a native Set field initializer with a different type", f.value.loc);
+            if (member.type.kind === "record" && !typeEquals(f.value.type, member.type))
+              return fail("a native record field initializer with a different type", f.value.loc);
             if (f.value.kind === "fieldAbsent") {
               if (callback === undefined || f.value.unionId !== callback)
                 return fail("absence on an unsupported record field", e.loc);

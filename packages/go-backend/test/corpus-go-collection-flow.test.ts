@@ -7,6 +7,7 @@ const { root, dir, cli, put, runGo } = makeHarness();
 
 test.each([
   ["500-array-basics", 16, 114],
+  ["501-array-push-pop", 14, 87],
   ["514-array-find-some-every", 23, 191],
   ["517-array-hof-index-args", 11, 75],
   ["520-map-basics", 17, 148],
@@ -14,6 +15,7 @@ test.each([
   ["531-record-array-hofs", 8, 78],
   ["536-map-seed-array", 9, 60],
   ["538-map-set-for-of", 31, 233],
+  ["540-tuples-basics", 22, 230],
 ])(
   "the unchanged upstream collection program matches actual Node output: %s",
   (name, lines, bytes) => {
@@ -130,6 +132,55 @@ console.log(rows[0].length);`,
   expect(
     cli("build", input, "--emit=ir", "-o", join(dir, "invalidated-" + name + ".json")),
   ).toMatchObject({ status: 0, stderr: "" });
+  expect(cli("build", input, "--emit=go", "-o", output)).toMatchObject({
+    status: 1,
+    stderr: expect.stringContaining("SC3002"),
+  });
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
+
+test("pop observes the current length through aliases and distinguishes holes and present undefined", () => {
+  const input = put(
+    "pop-sparse-slots.ts",
+    `const items: (number | undefined)[] = [9, 0, undefined];
+const alias = items;
+items.length = 4;
+console.log(2 in alias, 3 in alias, alias.length);
+console.log(items.pop(), alias.length, 2 in alias, 3 in alias);
+console.log(items.pop(), alias.length, 2 in alias);
+console.log(items.pop(), alias.length);
+console.log(items.pop(), items.pop(), alias.length);`,
+  );
+  const output = join(dir, "pop-sparse-slots.go");
+  expect(cli("build", input, "--emit=go", "-o", output)).toMatchObject({ status: 0, stderr: "" });
+  expect(runGo(output, input, "pop-sparse-slots")).toBe(
+    "true false 4\nundefined 3 true false\nundefined 2 false\n0 1\n9 undefined 0\n",
+  );
+});
+
+test.each([
+  ["empty-call", "console.log(bounds([])[0]);"],
+  ["indirect-target", "const access = bounds; console.log(access([6])[0]);"],
+])("closed borrow facts cannot ignore another %s", (id, other) => {
+  const input = put(
+    "unsafe-borrow-" + id + ".ts",
+    `function bounds(xs: number[]): [number, number] {
+  let low = xs[0];
+  let high = xs[0];
+  for (const x of xs) {
+    if (x < low) low = x;
+    if (x > high) high = x;
+  }
+  return [low, high];
+}
+console.log(bounds([3, 1, 4])[0]);
+${other}`,
+  );
+  const output = put("unsafe-borrow-" + id + ".go", "unchanged\n");
+  expect(cli("build", input, "--emit=ir", "-o", join(dir, id + ".json"))).toMatchObject({
+    status: 0,
+    stderr: "",
+  });
   expect(cli("build", input, "--emit=go", "-o", output)).toMatchObject({
     status: 1,
     stderr: expect.stringContaining("SC3002"),

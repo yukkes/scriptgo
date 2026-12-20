@@ -124,65 +124,78 @@ export function makeConsoleProof(
     const inner = e.args[0]!;
     if (inner.type.kind !== "union") return false;
     const u = unions.get(inner.type.unionId);
-    if (u?.discriminant || u?.arms.length !== 2) return false;
-    const present = u.arms.findIndex((x) => ["string", "f64", "bool"].includes(x.kind));
-    const kind = u.arms[present]?.kind;
-    if (!kind || u.arms[1 - present]?.kind !== "undefinedT") return false;
-    const tags = { u, text: present };
+    if (
+      !u ||
+      u.discriminant ||
+      !u.arms.every((x) => ["f64", "string", "bool", "nullT", "undefinedT"].includes(x.kind))
+    )
+      return false;
     const f = definitions.get(e.callee);
     const param = f?.params[0];
     if (
-      !tags ||
       !f ||
       !param ||
-      f.body.length !== 3 ||
+      param.type.kind !== "union" ||
+      param.type.unionId !== u.id ||
+      f.body.length !== u.arms.length + 1 ||
       f.params.length !== 1 ||
       f.async ||
       f.generator ||
+      f.tier ||
       f.captures?.length ||
       f.classCaptures?.length ||
       f.returnType.kind !== "string"
     )
       return false;
-    const yes = f.body[0],
-      no = f.body[1],
-      def = f.body[2];
-    const branch = (s: IrStmt | undefined, tag: number) => {
+    const seen = new Set<number>();
+    for (const s of f.body.slice(0, -1)) {
       if (
-        s?.kind !== "if" ||
+        s.kind !== "if" ||
         s.cond.kind !== "unionIsTag" ||
-        s.cond.unionId !== tags.u.id ||
-        s.cond.tag !== tag ||
+        s.cond.unionId !== u.id ||
         s.cond.negated ||
         !ref(s.cond.value, param.localId) ||
         s.then.length !== 1 ||
         s.else_ !== null ||
-        s.then[0]?.kind !== "return"
+        seen.has(s.cond.tag)
       )
-        return;
-      return s.then[0].value ?? undefined;
-    };
-    const hit = branch(yes, tags.text),
-      miss = branch(no, 1 - tags.text);
-    const projected =
-      kind === "string"
-        ? hit
-        : hit?.kind === "libCall" &&
-            hit.fn === (kind === "f64" ? "insp.f64" : "insp.bool") &&
-            hit.args.length === 1
-          ? hit.args[0]
-          : undefined;
+        return false;
+      const result = s.then[0],
+        arm = u.arms[s.cond.tag];
+      if (!arm || result?.kind !== "return" || result.awaited || !result.value) return false;
+      const v = result.value;
+      if (arm.kind === "nullT" || arm.kind === "undefinedT") {
+        if (v.kind !== "strLit" || v.value !== (arm.kind === "nullT" ? "null" : "undefined"))
+          return false;
+      } else {
+        const payload =
+          arm.kind === "string"
+            ? v
+            : v.kind === "libCall" &&
+                v.fn === (arm.kind === "f64" ? "insp.f64" : "insp.bool") &&
+                v.args.length === 1
+              ? v.args[0]
+              : v.kind === "toString" && arm.kind === "bool"
+                ? v.operand
+                : undefined;
+        if (
+          payload?.kind !== "unionNarrow" ||
+          payload.unionId !== u.id ||
+          payload.tag !== s.cond.tag ||
+          !ref(payload.value, param.localId) ||
+          payload.type.kind !== arm.kind
+        )
+          return false;
+      }
+      seen.add(s.cond.tag);
+    }
+    const fallback = f.body.at(-1);
     return (
-      projected?.kind === "unionNarrow" &&
-      projected.unionId === tags.u.id &&
-      projected.tag === tags.text &&
-      projected.type.kind === kind &&
-      ref(projected.value, param.localId) &&
-      miss?.kind === "strLit" &&
-      miss.value === "undefined" &&
-      def?.kind === "return" &&
-      def.value?.kind === "strLit" &&
-      def.value.value === ""
+      seen.size === u.arms.length &&
+      fallback?.kind === "return" &&
+      !fallback.awaited &&
+      fallback.value?.kind === "strLit" &&
+      fallback.value.value === ""
     );
   }
 
