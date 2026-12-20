@@ -16,7 +16,7 @@ const ref = (e: IrExpr | null | undefined, id: string, type: IrType): boolean =>
 const num = (e: IrExpr | null | undefined, value: number): boolean =>
   e?.kind === "numLit" && e.type.kind === "f64" && Object.is(e.value, value);
 
-function inlineWrites(fn: IrFunction): { writes: Store[]; finish: Resize } | undefined {
+function inlineWrites(fn: IrFunction): { writes: Store[]; finish?: Resize } | undefined {
   if (
     !/^%arr\.(?:loop|fused)\.[a-f0-9]+$/.test(fn.name) ||
     fn.async ||
@@ -28,13 +28,16 @@ function inlineWrites(fn: IrFunction): { writes: Store[]; finish: Resize } | und
     fn.captures?.length ||
     fn.classCaptures?.length ||
     fn.params.length !== 1 ||
-    fn.body.length !== 6
+    ![4, 6].includes(fn.body.length)
   )
     return;
   const input = fn.params[0]!;
   const source = input.type;
   const output = fn.returnType;
-  const [snapshot, fresh, reserve, loop, finish, returned] = fn.body;
+  const indexed = fn.body.length === 6;
+  const [snapshot, fresh] = fn.body;
+  const loop = fn.body[indexed ? 3 : 2];
+  const returned = fn.body.at(-1);
   if (
     source.kind !== "array" ||
     source.optionalElements ||
@@ -119,7 +122,20 @@ function inlineWrites(fn: IrFunction): { writes: Store[]; finish: Resize } | und
     Boolean(s.reserve) === hint &&
     ref(s.arr, out, output) &&
     span(s.length);
-  if (!resize(reserve, true) || !resize(finish, false)) return;
+  let finish: Resize | undefined;
+  if (indexed) {
+    const tail = fn.body[4];
+    if (!resize(fn.body[2], true) || !resize(tail, false)) return;
+    finish = tail;
+  }
+  const atWriteIndex = (e: IrExpr) =>
+    indexed
+      ? ref(e, i, F64)
+      : e.kind === "arrIntrinsic" &&
+        e.method === "length" &&
+        e.type.kind === "f64" &&
+        e.args.length === 0 &&
+        ref(e.receiver, out, output);
   const has = loop.body[0];
   if (
     has?.kind !== "if" ||
@@ -131,25 +147,27 @@ function inlineWrites(fn: IrFunction): { writes: Store[]; finish: Resize } | und
   )
     return;
 
-  // Only the terminal store of the selected branch may target the fresh
-  // result; a branch tree can split a state-1 vs own-undefined mapper or
-  // its optional result without appending or writing the other branch.
+  // Shared output proof for either an indexed map or a compacting
+  // pipeline. In the second case at most one store can occur per
+  // iteration, so its pre-append output length is strictly below the
+  // original UInt32 input length. The rejected path of a
+  // filter appends nothing. No nested loops get an output privilege.
   function terminal(body: readonly IrStmt[], depth: number): Store[] | undefined {
     if (depth > 3) return;
     const tail = body.at(-1);
     if (tail?.kind === "arraySet" || tail?.kind === "arraySetUndefined") {
       if (
         ref(tail.arr, out, output) &&
-        ref(tail.index, i, F64) &&
+        atWriteIndex(tail.index) &&
         (tail.kind === "arraySetUndefined" || typeEquals(tail.value.type, element))
       )
         return [tail];
       return;
     }
     if (tail?.kind === "block") return terminal(tail.body, depth + 1);
-    if (tail?.kind === "if" && tail.else_ !== null) {
-      const yes = terminal(tail.then, depth + 1),
-        no = terminal(tail.else_, depth + 1);
+    if (tail?.kind === "if" && tail.cond.type.kind === "bool") {
+      const yes = terminal(tail.then, depth + 1);
+      const no = tail.else_ === null ? (indexed ? undefined : []) : terminal(tail.else_, depth + 1);
       if (yes && no) return [...yes, ...no];
     }
   }
@@ -182,31 +200,32 @@ function inlineWrites(fn: IrFunction): { writes: Store[]; finish: Resize } | und
     return everyStmtChild(stmt, e, s);
   };
   if (!has.then.every(s) || used.size !== allowed.size) return;
-  return { writes, finish };
+  return finish ? { writes, finish } : { writes };
 }
 
-/** Bound fresh inline map output, not source reads. An earlier inline
- * callback may mutate live source slots; that neither changes the
+/** Bound fresh inline pipeline output, not source reads. Earlier
+ * inlined stages may mutate live source slots; that neither changes the
  * snapshot nor allows a payload read based only on HasProperty. */
 export function proveInlineArrayMapWrites(mod: IrModule) {
   const writes = new Set<IrStmt>();
   const finishes = new Set<IrStmt>();
+  const compacts = new Set<IrStmt>();
   if (
     mod.prototypeOverrideArrayKinds?.length ||
     mod.foreignElementKeys?.length ||
     mod.workers ||
     mod.workerThreads
   )
-    return { writes, finishes };
+    return { writes, finishes, compacts };
   const plans = mod.functions.flatMap((fn) => {
     const found = inlineWrites(fn);
     return found ? [found] : [];
   });
-  if (!plans.length) return { writes, finishes };
+  if (!plans.length) return { writes, finishes, compacts };
   const seen = new Map<IrStmt, number>();
   for (const p of plans) {
     for (const site of p.writes) seen.set(site, 0);
-    seen.set(p.finish, 0);
+    if (p.finish) seen.set(p.finish, 0);
   }
   const e = (expr: IrExpr): boolean => everyExprChild(expr, e, s);
   const s = (stmt: IrStmt): boolean => {
@@ -216,9 +235,16 @@ export function proveInlineArrayMapWrites(mod: IrModule) {
   };
   for (const fn of mod.functions) fn.body.every(s);
   for (const plan of plans) {
-    if (seen.get(plan.finish) !== 1 || plan.writes.some((ch) => seen.get(ch) !== 1)) continue;
-    for (const site of plan.writes) writes.add(site);
-    finishes.add(plan.finish);
+    if (
+      (plan.finish && seen.get(plan.finish) !== 1) ||
+      plan.writes.some((ch) => seen.get(ch) !== 1)
+    )
+      continue;
+    for (const site of plan.writes) {
+      writes.add(site);
+      if (!plan.finish) compacts.add(site);
+    }
+    if (plan.finish) finishes.add(plan.finish);
   }
-  return { writes, finishes };
+  return { writes, finishes, compacts };
 }
