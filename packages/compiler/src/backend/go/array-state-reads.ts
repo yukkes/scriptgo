@@ -96,25 +96,34 @@ export function proveImmediateArrayStateReads(mod: IrModule): ReadonlySet<IrExpr
       s.cond.op === "===" &&
       s.cond.left.kind === "arrayState" &&
       s.cond.right.kind === "numLit" &&
-      s.cond.right.value === 1 &&
-      s.then[0]?.kind === "varDecl"
+      s.cond.right.value === 1
     ) {
       const guard = s.cond.left;
-      const get = s.then[0].init;
-      // This is the first operation after checking state, and the
-      // receiver/index are the exact same pure local or literal operands.
+      const first = s.then[0];
+      const get =
+        first?.kind === "varDecl" && first.init?.kind === "arrayGet"
+          ? first.init
+          : first?.kind === "exprStmt" && first.expr.kind === "callValue"
+            ? guardedBranchRead(first.expr, pureLocals)
+            : undefined;
+      // A split callback can consume the value directly in the first
+      // statement. Its arguments still load before the callback body.
+      // Presence alone is not state 1: state 2 is own undefined.
       if (
-        get?.kind === "arrayGet" &&
+        get !== undefined &&
         get.arr.type.kind === "array" &&
         sameOperand(guard.arr, get.arr) &&
         sameOperand(guard.index, get.index) &&
         typeEquals(get.type, get.arr.type.elem)
-      ) inline.add(get);
+      )
+        inline.add(get);
     }
     return everyStmtChild(s, visitExpr, visitStmt);
   };
   for (const f of mod.functions) {
-    pureLocals = new Set(f.locals.filter((local) => !local.boxed && !local.tdz).map((local) => local.id));
+    pureLocals = new Set(
+      f.locals.filter((local) => !local.boxed && !local.tdz).map((local) => local.id),
+    );
     f.body.every(visitStmt);
   }
 

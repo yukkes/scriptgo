@@ -32,7 +32,6 @@ function typedCallback(t: IrType): t is Callback {
     !t.argumentsPresence &&
     t.params.length >= 1 &&
     t.params.length <= 4 &&
-    t.ret.kind !== "void" &&
     t.ret.kind !== "dyn"
   );
 }
@@ -40,20 +39,25 @@ function typedCallback(t: IrType): t is Callback {
 function inspectHelper(helper: IrFunction, programEntry: string, filter: boolean) {
   const reduce = /^%arr\.reduce(?:Right)?\.[a-f0-9]+$/.test(helper.name);
   const find = /^%arr\.find(?:Index|Last(?:Index)?)?\.[a-f0-9]+$/.test(helper.name);
+  const forEach = /^%arr\.forEach\.[a-f0-9]+$/.test(helper.name);
   // Check only the closed callback transport. The stock lowered loop
   // remains authoritative: find visits absent slots while reduce skips
   // them and has a separate accumulator/seed protocol.
   if (
-    (!reduce && !find && !filter) ||
+    (!reduce && !find && !filter && !forEach) ||
     helper.name === programEntry ||
     !eligible(helper) ||
     helper.ownsPrototype ||
     helper.captures?.length ||
     helper.params[0]?.type.kind !== "array" ||
-    (reduce ? ![5, 8].includes(helper.body.length) : helper.body.length !== (filter ? 4 : 3)) ||
     helper.body[0]?.kind !== "varDecl" ||
-    helper.body[helper.body.length - 2]?.kind !== "for" ||
-    helper.body.at(-1)?.kind !== "return"
+    (forEach
+      ? helper.returnType.kind !== "void" ||
+        helper.body.length !== 2 ||
+        helper.body[1]?.kind !== "for"
+      : (reduce ? ![5, 8].includes(helper.body.length) : helper.body.length !== (filter ? 4 : 3)) ||
+        helper.body[helper.body.length - 2]?.kind !== "for" ||
+        helper.body.at(-1)?.kind !== "return")
   )
     return;
   const slots: Slot[] = [];
@@ -62,6 +66,9 @@ function inspectHelper(helper: IrFunction, programEntry: string, filter: boolean
     const declaration = helper.locals.find((x) => x.id === p.localId);
     if (
       !typedCallback(p.type) ||
+      (forEach
+        ? p.type.ret.kind !== "void" || p.type.params.length > 3
+        : p.type.ret.kind === "void") ||
       ((find || filter) && (p.type.ret.kind !== "bool" || p.type.params.length > 3)) ||
       !declaration ||
       declaration.boxed ||
@@ -71,14 +78,22 @@ function inspectHelper(helper: IrFunction, programEntry: string, filter: boolean
       return;
     slots.push({ id: p.localId, index, signature: p.type });
   }
-  if (slots.length < 1 || slots.length > 2 || slots[0]?.index !== 1) return;
+  if (
+    slots.length < 1 ||
+    slots.length > 2 ||
+    slots[0]?.index !== 1 ||
+    (forEach && helper.params.length !== slots.length + 1)
+  )
+    return;
   const byId = new Map(slots.map((s) => [s.id, s]));
   const uses = new Map<Apply, Slot>();
+  const voidStatements = new Set<IrExpr>();
   const expr = (e: IrExpr): boolean => {
     if (e.kind === "callValue" && e.callee.kind === "varRef") {
       const slot = byId.get(e.callee.localId);
       if (slot) {
         if (
+          (forEach && !voidStatements.has(e)) ||
           e.receiver !== undefined ||
           e.untyped ||
           !typeEquals(e.callee.type, slot.signature) ||
@@ -102,6 +117,7 @@ function inspectHelper(helper: IrFunction, programEntry: string, filter: boolean
   };
   const stmt = (s: IrStmt): boolean => {
     if ((s.kind === "assign" || s.kind === "varDecl") && byId.has(s.localId)) return false;
+    if (forEach && s.kind === "exprStmt") voidStatements.add(s.expr);
     return everyStmtChild(s, expr, stmt);
   };
   if (

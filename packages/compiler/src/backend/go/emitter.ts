@@ -1616,8 +1616,8 @@ export function emitGoModule(mod: IrModule): string {
     function checkedFunctionSignature(type: Extract<IrType, { kind: "func" }>, loc: SrcLoc) {
       needsCore = true;
       const result = goType(type.ret, loc);
-      if (!result) return fail("a void checked array callback", loc);
-      return `func(${type.params.map((p) => goType(p, loc)).join(", ")}) (${result}, *core.Thrown)`;
+      const returns = result ? `(${result}, *core.Thrown)` : "*core.Thrown";
+      return `func(${type.params.map((p) => goType(p, loc)).join(", ")}) ${returns}`;
     }
     const params = fn.params.map((p) => {
       const name = local(p.localId, fn.loc);
@@ -3533,12 +3533,17 @@ export function emitGoModule(mod: IrModule): string {
       }
     }
 
-    function checkedValue(call: string, add: (line: string) => void, discard: boolean): string {
+    function checkedValue(
+      call: string,
+      add: (line: string) => void,
+      discard: boolean,
+      isVoid = false,
+    ): string {
       const err = `sgErr${sequence++}`;
       const value = discard ? "_" : `sgResult${sequence++}`;
-      add(`${value}, ${err} := ${call}`);
+      add(isVoid ? `${err} := ${call}` : `${value}, ${err} := ${call}`);
       add(`if ${err} != nil { ${throwing(err)} }`);
-      return discard ? "" : value;
+      return discard || isVoid ? "" : value;
     }
     function checkedOperand(e: IrExpr, add: (line: string) => void): string {
       const name = `sgOperand${sequence++}`;
@@ -3866,7 +3871,7 @@ export function emitGoModule(mod: IrModule): string {
           return fail("a checked array callback without an exception target", e.loc);
         const callee = checkedOperand(e.callee, add);
         const args = e.args.map((arg) => checkedOperand(arg, add));
-        return checkedValue(`${callee}(${args.join(", ")})`, add, discard);
+        return checkedValue(`${callee}(${args.join(", ")})`, add, discard, e.type.kind === "void");
       }
       if (e.kind !== "call" || !mayThrow.has(e.callee)) {
         const operands =
@@ -3908,7 +3913,7 @@ export function emitGoModule(mod: IrModule): string {
         const target =
           functions.get(closure.fnName) ?? fail("checked array callback target", closure.loc);
         const captured = closure.captures.map((id) => {
-          if (!boxed.has(id)) return fail("an unboxed reducer callback capture", closure.loc);
+          if (!boxed.has(id)) return fail("an unboxed checked array callback capture", closure.loc);
           const captured = `sgCallbackCapture${sequence++}`;
           add(`${captured} := ${local(id, closure.loc)}`);
           return captured;
@@ -3919,11 +3924,16 @@ export function emitGoModule(mod: IrModule): string {
         );
         const out = goType(slot.signature.ret, closure.loc);
         const passes = [...captured, ...names].join(", ");
-        const tail = mayThrow.has(closure.fnName) ? "" : ", nil";
+        const call = `${target}(${passes})`;
+        const canThrow = mayThrow.has(closure.fnName);
+        const returns = out ? `(${out}, *core.Thrown)` : "*core.Thrown";
+        const body = canThrow
+          ? `return ${call}`
+          : out
+            ? `return ${call}, nil`
+            : `${call}; return nil`;
         const callback = `sgCheckedCallback${sequence++}`;
-        add(
-          `${callback} := func(${formals.join(", ")}) (${out}, *core.Thrown) { return ${target}(${passes})${tail} }`,
-        );
+        add(`${callback} := func(${formals.join(", ")}) ${returns} { ${body} }`);
         return callback;
       });
       const call = `${name}(${args.join(", ")})`;
