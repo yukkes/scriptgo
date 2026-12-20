@@ -115,21 +115,26 @@ export function goTagFlow(mod: IrModule, discriminants: ReadonlyMap<string, Disc
           initialized.add(p.localId);
         }
       }
-      for (const top of owner.body) {
-        const s = unwrapStraightStatement(top);
-        if (s.kind !== "varDecl" || s.init?.type.kind !== "union") continue;
-        const l = declarations.get(s.localId);
-        if (
-          l &&
-          !l.boxed &&
-          !l.tdz &&
-          !initialized.has(l.id) &&
-          !stable.has(l.id) &&
-          layouts.has(s.init.type.unionId) &&
-          typeEquals(l.type, s.init.type)
-        )
-          stable.set(l.id, { union: s.init.type.unionId, initializer: s });
+      function findStmt(s: IrStmt): boolean {
+        if (s.kind === "varDecl" && s.init?.type.kind === "union") {
+          const l = declarations.get(s.localId);
+          if (
+            l &&
+            !l.boxed &&
+            !l.tdz &&
+            !initialized.has(l.id) &&
+            !stable.has(l.id) &&
+            layouts.has(s.init.type.unionId) &&
+            typeEquals(l.type, s.init.type)
+          )
+            stable.set(l.id, { union: s.init.type.unionId, initializer: s });
+        }
+        return everyStmtChild(s, findExpr, findStmt);
       }
+      function findExpr(e: IrExpr): boolean {
+        return everyExprChild(e, findExpr, findStmt);
+      }
+      owner.body.every(findStmt);
     }
     const visitedInitializers = new Set<string>();
     function invalidateExpr(e: IrExpr): boolean {
@@ -238,6 +243,19 @@ export function goTagFlow(mod: IrModule, discriminants: ReadonlyMap<string, Disc
         statements(s.body, facts);
         return true;
       }
+      if (s.kind === "for") {
+        const local = new Set(initialized);
+        if (s.init !== null) {
+          statement(s.init, facts);
+          if (s.init.kind === "varDecl" && stable.get(s.init.localId)?.initializer === s.init)
+            initialized.add(s.init.localId);
+        }
+        if (s.cond !== null) expression(s.cond, facts);
+        statements(s.body, facts);
+        if (s.update !== null) statement(s.update, facts);
+        for (const id of initialized) if (!local.has(id)) initialized.delete(id);
+        return true;
+      }
       if (s.kind === "if") {
         expression(s.cond, facts);
         const g = guard(s.cond);
@@ -257,10 +275,11 @@ export function goTagFlow(mod: IrModule, discriminants: ReadonlyMap<string, Disc
       outer = false,
     ) {
       const facts = new Map(prior);
+      const previous = new Set(initialized);
       for (const s of body) {
         statement(s, facts);
-        if (outer) {
-          const init = unwrapStraightStatement(s);
+        {
+          const init = outer ? unwrapStraightStatement(s) : s;
           if (
             (init.kind === "varDecl" || init.kind === "assign") &&
             stable.get(init.localId)?.initializer === init
@@ -273,6 +292,7 @@ export function goTagFlow(mod: IrModule, discriminants: ReadonlyMap<string, Disc
         if (ends(s.then)) facts.set(g.id, g.whenFalse);
         else if (ends(s.else_ ?? [])) facts.set(g.id, g.whenTrue);
       }
+      for (const id of initialized) if (!previous.has(id)) initialized.delete(id);
     }
     statements(owner.body, new Map(), true);
   }

@@ -16,6 +16,7 @@ test.each([
   ["536-map-seed-array", 9, 60],
   ["538-map-set-for-of", 31, 233],
   ["540-tuples-basics", 22, 230],
+  ["542-union-element-arrays", 7, 44],
 ])(
   "the unchanged upstream collection program matches actual Node output: %s",
   (name, lines, bytes) => {
@@ -178,6 +179,56 @@ ${other}`,
   );
   const output = put("unsafe-borrow-" + id + ".go", "unchanged\n");
   expect(cli("build", input, "--emit=ir", "-o", join(dir, id + ".json"))).toMatchObject({
+    status: 0,
+    stderr: "",
+  });
+  expect(cli("build", input, "--emit=go", "-o", output)).toMatchObject({
+    status: 1,
+    stderr: expect.stringContaining("SC3002"),
+  });
+  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
+
+test("optional record arrays distinguish a hole from present undefined through an alias", () => {
+  const input = put(
+    "optional-record-array-slots.ts",
+    `type Item = { v: number };
+const items: (Item | undefined)[] = [{ v: 2 }, undefined];
+const alias = items;
+alias.length = 3;
+let total = 0;
+for (const item of items) if (item !== undefined) total += item.v;
+console.log(total, 1 in alias, 2 in alias, items[2] === undefined);`,
+  );
+  const output = join(dir, "optional-record-array-slots.go");
+  expect(cli("build", input, "--emit=go", "-o", output)).toMatchObject({ status: 0, stderr: "" });
+  expect(runGo(output, input, "optional-record-array-slots")).toBe("2 true false true\n");
+});
+
+test.each([
+  [
+    "mutating-callback",
+    `const alias = items;
+const mapped = items.map((item, index) => {
+  if (index === 0) alias.length = 0;
+  return item === undefined ? -1 : item.v;
+});`,
+  ],
+  [
+    "sparse-source",
+    `items.length = 4;
+const mapped = items.map((item) => item === undefined ? -1 : item.v);`,
+  ],
+])("typed nullable map cannot reuse a dense result proof with %s", (name, operation) => {
+  const input = put(
+    name + ".ts",
+    `type Item = { v: number };
+const items: (Item | undefined)[] = [{ v: 2 }, undefined, { v: 5 }];
+${operation}
+console.log(mapped.join(","));`,
+  );
+  const output = put(name + ".go", "unchanged\n");
+  expect(cli("build", input, "--emit=ir", "-o", join(dir, name + ".json"))).toMatchObject({
     status: 0,
     stderr: "",
   });

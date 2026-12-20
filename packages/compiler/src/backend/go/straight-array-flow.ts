@@ -1,7 +1,7 @@
 import { type IrExpr, type IrModule, type IrStmt, type IrType, typeEquals } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 import { indexedArrayHelper, type IndexedArrayHelper } from "./array-cardinality.js";
-import { onceEnteredInitializer } from "./optional-record-proof.js";
+import { onceEnteredInitializer, optionalPlainReferenceTag } from "./optional-record-proof.js";
 
 type Arr = Extract<IrType, { kind: "array" }>;
 type Value = number | boolean | Owner | Arm | undefined;
@@ -30,12 +30,23 @@ export function straightArrayFlow(mod: IrModule) {
   const pushes = new Set<IrExpr>();
   const resizes = new Set<IrStmt>();
   const directReads = new Set<IrExpr>();
+  const hofSources = new Map<IrExpr, number>();
   const projected = new Map<IrExpr, IrExpr>();
   const branches = new Map<IrStmt, readonly IrStmt[]>();
   const usedNarrow = new Map<string, Set<IrExpr>>();
   const skip = new Set<string>();
   const narrowReads = new Set<IrExpr>();
-  const result = { stores, pushes, resizes, directReads, projected, branches, skip, narrowReads };
+  const result = {
+    stores,
+    pushes,
+    resizes,
+    directReads,
+    hofSources,
+    projected,
+    branches,
+    skip,
+    narrowReads,
+  };
   if (mod.prototypeOverrideArrayKinds?.length) return result;
   const initFn = onceEnteredInitializer(mod);
   const counts = new Map<IrExpr | IrStmt, number>();
@@ -73,6 +84,54 @@ export function straightArrayFlow(mod: IrModule) {
       if (x !== null && typeof x === "object") Object.values(x).forEach(visit);
     };
     visit(mod);
+  }
+  type PassRead = { array: Arr; union: string; missing: number };
+  const sameUnionReads = new Map<string, PassRead>();
+  for (const f of mod.functions) {
+    const [a, i] = f.params,
+      [s] = f.body;
+    if (
+      !a ||
+      !typeArray(a.type) ||
+      a.type.elem.kind !== "union" ||
+      i?.type.kind !== "f64" ||
+      f.params.length !== 2 ||
+      f.body.length !== 1 ||
+      f.async ||
+      f.generator ||
+      f.tier ||
+      f.captures?.length ||
+      f.classCaptures?.length ||
+      f.locals.some((l) => l.boxed || l.tdz) ||
+      s?.kind !== "return" ||
+      s.awaited ||
+      s.value?.kind !== "ternary" ||
+      !typeEquals(f.returnType, a.type.elem)
+    )
+      continue;
+    const u = tags.get(a.type.elem.unionId);
+    if (!u || optionalPlainReferenceTag(u) === undefined) continue;
+    const { cond, then, else_ } = s.value;
+    if (
+      cond.kind !== "bin" ||
+      cond.op !== "===" ||
+      cond.left.kind !== "arrayState" ||
+      !ref(cond.left.arr, a.localId) ||
+      !ref(cond.left.index, i.localId) ||
+      cond.right.kind !== "numLit" ||
+      cond.right.value !== 1 ||
+      then.kind !== "arrayGet" ||
+      !ref(then.arr, a.localId) ||
+      !ref(then.index, i.localId) ||
+      !typeEquals(then.type, a.type.elem) ||
+      else_.kind !== "unionWrap" ||
+      else_.unionId !== a.type.elem.unionId ||
+      u[else_.tag]?.kind !== "undefinedT" ||
+      else_.value.kind !== "unitLit" ||
+      else_.value.unit !== "undefined"
+    )
+      continue;
+    sameUnionReads.set(f.name, { array: a.type, union: a.type.elem.unionId, missing: else_.tag });
   }
   const narrowHelpers = new Map<
     string,
@@ -131,6 +190,11 @@ export function straightArrayFlow(mod: IrModule) {
       typeEquals(field.type, e.type)
     );
   };
+  const taggedReferences = new Set(
+    (mod.unions ?? [])
+      .filter((u) => u.discriminant && u.arms.every((t) => t.kind === "record"))
+      .map((u) => u.id),
+  );
   const stableGlobals = (mod.globals ?? []).filter((x) => !x.mutable && !x.tdz && !x.initFlag);
   const maybePrimitive = (t: IrType): boolean =>
     plain(t) || (t.kind === "union" && tags.get(t.unionId)?.every(plain) === true);
@@ -231,6 +295,79 @@ export function straightArrayFlow(mod: IrModule) {
       );
     }
     if (f.body.every(body)) searches.add(f.name);
+  }
+  const ownedHofs = new Map<string, Arr>();
+  for (const f of mod.functions) {
+    if (
+      !f.name.startsWith("%arr.loop.") ||
+      f.params.length !== 1 ||
+      f.async ||
+      f.generator ||
+      f.tier ||
+      f.captures?.length ||
+      f.classCaptures?.length ||
+      f.locals.some((x) => x.boxed || x.tdz)
+    )
+      continue;
+    const p = f.params[0]!,
+      out = f.body[1];
+    const input = p.type;
+    if (
+      !typeArray(input) ||
+      input.elem.kind !== "union" ||
+      optionalPlainReferenceTag(tags.get(input.elem.unionId) ?? []) === undefined ||
+      out?.kind !== "varDecl" ||
+      out.init?.kind !== "arrayLit" ||
+      out.init.elems.length ||
+      out.init.spreads?.length
+    )
+      continue;
+    const output = out.localId,
+      seed = out.init;
+    const locals = new Set(f.locals.map((l) => l.id));
+    function visit(x: IrExpr): boolean {
+      if (x.kind === "varRef") return locals.has(x.localId);
+      if (x.kind === "recordGet") return plainField(x) && visit(x.obj);
+      if (x.kind === "arrIntrinsic")
+        return (
+          x.method === "length" &&
+          x.args.length === 0 &&
+          (ref(x.receiver, p.localId) || ref(x.receiver, output))
+        );
+      if (x.kind === "arrayHas" || x.kind === "arrayState" || x.kind === "arrayGet")
+        return ref(x.arr, p.localId) && visit(x.index);
+      if (x.kind === "arrayLit") return x === seed;
+      return (
+        [
+          "numLit",
+          "boolLit",
+          "strLit",
+          "unitLit",
+          "bin",
+          "unionIsTag",
+          "unionNarrow",
+          "unionWrap",
+          "ternary",
+        ].includes(x.kind) && everyExprChild(x, visit, body)
+      );
+    }
+    function body(x: IrStmt): boolean {
+      if (x.kind === "arraySet" || x.kind === "arraySetLength")
+        return ref(x.arr, output) && everyStmtChild(x, visit, body);
+      if (x.kind === "varDecl" || x.kind === "assign") {
+        if (
+          !locals.has(x.localId) ||
+          x.localId === p.localId ||
+          (x.localId === output && x !== out)
+        )
+          return false;
+      }
+      return (
+        ["if", "for", "return", "assign", "varDecl"].includes(x.kind) &&
+        everyStmtChild(x, visit, body)
+      );
+    }
+    if (f.body.every(body)) ownedHofs.set(f.name, input);
   }
   function observesE(x: IrExpr): boolean {
     if (x.kind === "dynFrom") return maybePrimitive(x.value.type) && observesE(x.value);
@@ -412,6 +549,13 @@ export function straightArrayFlow(mod: IrModule) {
           const arr = expr(e.receiver),
             before = epoch;
           const values = e.args.map(expr);
+          if (
+            e.method === "join" &&
+            e.receiver.type.kind === "array" &&
+            ["f64", "bool", "string"].includes(e.receiver.type.elem.kind) &&
+            e.args.every((arg) => arg.type.kind === "string")
+          )
+            return undefined;
           if (!isOwner(arr) || before !== epoch || !typeEquals(e.receiver.type, arr.type))
             return forget();
           if (e.method === "length" && e.args.length === 0) return arr.length;
@@ -465,6 +609,37 @@ export function straightArrayFlow(mod: IrModule) {
               return arm.value;
             }
             return forget();
+          }
+          const hof = ownedHofs.get(e.callee);
+          if (hof && e.args.length === 1 && typeEquals(e.args[0]!.type, hof)) {
+            const a = expr(e.args[0]!);
+            if (
+              isOwner(a) &&
+              a.slots.size === a.length &&
+              counts.get(e) === 1 &&
+              typeEquals(a.type, hof)
+            )
+              hofSources.set(e, a.length);
+            // This body writes only its fresh result. Ownership survives,
+            // but the output's exact density still belongs to the matcher.
+            return undefined;
+          }
+          const identity = sameUnionReads.get(e.callee);
+          if (
+            identity &&
+            e.args.length === 2 &&
+            e.type.kind === "union" &&
+            e.type.unionId === identity.union &&
+            typeEquals(e.args[0]!.type, identity.array)
+          ) {
+            const a = expr(e.args[0]!),
+              before = epoch,
+              n = expr(e.args[1]!);
+            if (!isOwner(a) || before !== epoch || typeof n !== "number") return undefined;
+            const slot = canonical(n) ? a.slots.get(n) : undefined;
+            return slot && !slot.undefined
+              ? slot.value
+              : { kind: "arm", union: identity.union, tag: identity.missing, value: undefined };
           }
           const h = helpers.get(e.callee);
           if (!h && !pureFormatters.has(e.callee) && !searches.has(e.callee)) return forget();
@@ -565,17 +740,32 @@ export function straightArrayFlow(mod: IrModule) {
         source = cond.right.receiver.localId;
       const a = known(cond.right.receiver);
       const row = body[0];
+      const start = row?.kind === "varDecl" ? row.init : undefined;
+      const optional =
+        start?.kind === "ternary" &&
+        start.type.kind === "union" &&
+        start.cond.kind === "bin" &&
+        start.cond.op === "===" &&
+        start.cond.left.kind === "arrayState" &&
+        ref(start.cond.left.arr, source) &&
+        ref(start.cond.left.index, cursor) &&
+        start.cond.right.kind === "numLit" &&
+        start.cond.right.value === 1 &&
+        start.else_.kind === "unionWrap" &&
+        start.else_.unionId === start.type.unionId &&
+        tags.get(start.type.unionId)?.[start.else_.tag]?.kind === "undefinedT";
+      const load = optional && start?.kind === "ternary" ? start.then : start;
       if (
         !isOwner(a) ||
-        !["f64", "bool", "string", "record"].includes(a.type.elem.kind) ||
-        a.slots.size !== a.length ||
-        [...a.slots.values()].some((slot) => slot.undefined) ||
+        !["f64", "bool", "string", "record", "union"].includes(a.type.elem.kind) ||
+        (!optional &&
+          (a.slots.size !== a.length || [...a.slots.values()].some((slot) => slot.undefined))) ||
         row?.kind !== "varDecl" ||
-        row.init?.kind !== "arrayGet" ||
-        !ref(row.init.arr, cond.right.receiver.localId) ||
-        !ref(row.init.index, init.localId) ||
-        !typeEquals(row.init.type, a.type.elem) ||
-        counts.get(row.init) !== 1
+        load?.kind !== "arrayGet" ||
+        !ref(load.arr, source) ||
+        !ref(load.index, cursor) ||
+        !typeEquals(load.type, a.type.elem) ||
+        counts.get(load) !== 1
       )
         return false;
       const rowId = row.localId;
@@ -588,9 +778,17 @@ export function straightArrayFlow(mod: IrModule) {
           : []),
       ]);
       const write = new Map<string, (IrExpr | null)[]>();
+      function loopType(t: IrType) {
+        const arms = t.kind === "union" ? tags.get(t.unionId) : undefined;
+        return (
+          t.kind === "record" ||
+          maybePrimitive(t) ||
+          (arms && optionalPlainReferenceTag(arms) !== undefined) ||
+          (t.kind === "union" && taggedReferences.has(t.unionId))
+        );
+      }
       function scalarRead(e: IrExpr): boolean {
-        if (e.kind === "varRef")
-          return vars.has(e.localId) && (e.type.kind === "record" || maybePrimitive(e.type));
+        if (e.kind === "varRef") return vars.has(e.localId) && !!loopType(e.type);
         if (e.kind === "recordGet")
           return plainField(e) && scalarRead(e.obj) && maybePrimitive(e.type);
         return (
@@ -606,8 +804,10 @@ export function straightArrayFlow(mod: IrModule) {
             "ternary",
             "toBool",
             "strConcat",
+            "strEq",
+            "unionDisc",
           ].includes(e.kind) &&
-          maybePrimitive(e.type) &&
+          !!loopType(e.type) &&
           everyExprChild(e, scalarRead, scalarWrite)
         );
       }
@@ -647,7 +847,7 @@ export function straightArrayFlow(mod: IrModule) {
         return true;
       }
       if (!body.slice(1).every(scalarWrite)) return false;
-      directReads.add(row.init);
+      directReads.add(load);
       bindings.delete(row.localId);
       bindings.delete(init.localId);
       for (const [id, updates] of write) {

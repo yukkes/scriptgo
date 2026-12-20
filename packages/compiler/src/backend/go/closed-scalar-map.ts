@@ -1,3 +1,4 @@
+import { optionalPlainReferenceTag } from "./optional-record-proof.js";
 import { boundedTextUnits } from "./bounded-json-scalar.js";
 import { arrayObservers } from "./array-observation.js";
 import {
@@ -57,7 +58,17 @@ function immutableDense(e: IrExpr, depth = 0): boolean {
  * Their source is dense and unaliased at every callsite, and the pure
  * callback cannot mutate it. A map writes each result index exactly once;
  * a filter appends at most one value per original index. */
-export function proveClosedScalarMaps(mod: IrModule) {
+export function proveClosedScalarMaps(mod: IrModule, owned?: ReadonlyMap<IrExpr, number>) {
+  const unions = new Map(
+    (mod.unions ?? []).filter((u) => !u.discriminant).map((u) => [u.id, u.arms]),
+  );
+  const optionalArray = (t: IrExpr["type"]) =>
+    t.kind === "array" &&
+    !t.optionalElements &&
+    t.elem.kind === "union" &&
+    optionalPlainReferenceTag(unions.get(t.elem.unionId) ?? []) !== undefined;
+  const recordShapes = new Map((mod.records ?? []).map((r) => [r.id, r]));
+
   const reads = new Set<IrExpr>();
   const writes = new Set<IrStmt>();
   const skipResizes = new Set<IrStmt>();
@@ -107,11 +118,11 @@ export function proveClosedScalarMaps(mod: IrModule) {
       f.params.length !== 1 ||
       (f.body.length !== 6 && f.body.length !== 4) ||
       f.returnType.kind !== "array" ||
-      !sourceArray(f.returnType)
+      (!sourceArray(f.returnType) && !optionalArray(f.returnType))
     )
       return;
     const p = f.params[0]!;
-    if (p.type.kind !== "array" || !sourceArray(p.type)) return;
+    if (p.type.kind !== "array" || (!sourceArray(p.type) && !optionalArray(p.type))) return;
     const filtering = f.body.length === 4;
     const [length, out] = f.body;
     const reserve = filtering ? undefined : f.body[2];
@@ -197,12 +208,31 @@ export function proveClosedScalarMaps(mod: IrModule) {
       return;
     const [loaded] = guard.then;
     const write = guard.then.at(-1);
+    const slot = loaded?.kind === "varDecl" ? loaded.init : undefined;
+    let read = slot;
+    if (
+      optionalArray(p.type) &&
+      slot?.kind === "ternary" &&
+      slot.cond.kind === "bin" &&
+      slot.cond.op === "===" &&
+      slot.cond.left.kind === "arrayState" &&
+      ref(slot.cond.left.arr, p.localId) &&
+      ref(slot.cond.left.index, init.localId) &&
+      number(slot.cond.right, 1) &&
+      slot.type.kind === "union" &&
+      slot.else_.kind === "unionWrap" &&
+      slot.else_.unionId === slot.type.unionId &&
+      unions.get(slot.type.unionId)?.[slot.else_.tag]?.kind === "undefinedT" &&
+      slot.else_.value.kind === "unitLit" &&
+      slot.else_.value.unit === "undefined"
+    )
+      read = slot.then;
     if (
       loaded?.kind !== "varDecl" ||
-      loaded.init?.kind !== "arrayGet" ||
-      !typeEquals(loaded.init.type, p.type.elem) ||
-      !ref(loaded.init.arr, p.localId) ||
-      !ref(loaded.init.index, init.localId)
+      read?.kind !== "arrayGet" ||
+      !typeEquals(read.type, p.type.elem) ||
+      !ref(read.arr, p.localId) ||
+      !ref(read.index, init.localId)
     )
       return;
     const scalar = loaded.localId;
@@ -221,8 +251,19 @@ export function proveClosedScalarMaps(mod: IrModule) {
         );
       if (v.kind === "recordLit")
         return !v.nullProto && v.fields.every((member) => expr(member.value));
-      if (v.kind === "recordGet")
-        return v.obj.type.kind === "record" && v.obj.type.shapeId === v.shapeId && expr(v.obj);
+      if (v.kind === "recordGet") {
+        const shape = recordShapes.get(v.shapeId);
+        return (
+          v.obj.type.kind === "record" &&
+          v.obj.type.shapeId === v.shapeId &&
+          !shape?.accessorOrder?.length &&
+          expr(v.obj)
+        );
+      }
+      if (optionalArray(p.type)) {
+        if (v.kind === "unionIsTag" || v.kind === "unionNarrow") return expr(v.value);
+        if (v.kind === "ternary") return expr(v.cond) && expr(v.then) && expr(v.else_);
+      }
       if (v.kind === "arrayLit") return !v.spreads?.length && v.elems.every(expr);
       if (v.kind === "strConcat") return expr(v.left) && expr(v.right);
       if (v.kind === "toString" || v.kind === "toBool") return expr(v.operand);
@@ -299,7 +340,7 @@ export function proveClosedScalarMaps(mod: IrModule) {
     if (!guard.then.slice(growth === undefined ? 1 : 2, -1).every(acceptPhase)) return;
     if (filtering) {
       if (
-        !scalarArray(p.type) ||
+        (!scalarArray(p.type) && !optionalArray(p.type)) ||
         growth !== undefined ||
         write?.kind !== "if" ||
         write.cond.type.kind !== "bool" ||
@@ -324,7 +365,7 @@ export function proveClosedScalarMaps(mod: IrModule) {
       )
         return;
       return {
-        read: loaded.init,
+        read,
         write: append,
         formal: p.type,
         result: f.returnType,
@@ -347,7 +388,7 @@ export function proveClosedScalarMaps(mod: IrModule) {
     )
       return;
     return {
-      read: loaded.init,
+      read,
       write,
       reserve,
       final: finish,
@@ -614,10 +655,10 @@ export function proveClosedScalarMaps(mod: IrModule) {
     )
       return lengthLimit(e.args[0]!, requireValid, depth + 1, exact);
   }
-  for (const { plan, source, straight } of calls) {
+  for (const { plan, source, straight, call } of calls) {
     plan.calls++;
     if (plan.growth === undefined) {
-      if (lengthLimit(source, false) === undefined) plan.valid = false;
+      if ((owned?.get(call) ?? lengthLimit(source, false)) === undefined) plan.valid = false;
       continue;
     }
     const id = plan.growth.id;
@@ -695,11 +736,13 @@ export function proveClosedScalarMaps(mod: IrModule) {
   for (const { plan, source, call } of calls) {
     if (!plan.valid || (plan.growth !== undefined && plan.calls !== 1)) continue;
     const limit =
-      plan.growth === undefined ? lengthLimit(source, true) : closed.get(plan.growth.id);
+      plan.growth === undefined
+        ? (owned?.get(call) ?? lengthLimit(source, true))
+        : closed.get(plan.growth.id);
     if (limit !== undefined) {
       resultLimits.set(call, limit);
       if (plan.reserve !== undefined && plan.growth === undefined) {
-        const exact = lengthLimit(source, true, 0, true);
+        const exact = owned?.get(call) ?? lengthLimit(source, true, 0, true);
         if (exact !== undefined) exactResults.set(call, exact);
       }
       const width =

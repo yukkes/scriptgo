@@ -241,7 +241,7 @@ export function emitGoModule(mod: IrModule): string {
   let denseIndexed: ReturnType<typeof proveDenseIndexedScalarReads> | undefined;
   let definiteSlots: ReturnType<typeof arrayCardinality> | undefined;
   const slots = () => {
-    const hof = (closedMaps ??= proveClosedScalarMaps(mod));
+    const hof = (closedMaps ??= proveClosedScalarMaps(mod, straightSlots.hofSources));
     return (definiteSlots ??= arrayCardinality(
       mod,
       hof.exactResults,
@@ -289,7 +289,7 @@ export function emitGoModule(mod: IrModule): string {
       if (source.type.kind !== "array" || source.type.optionalElements) return;
       const kind = source.type.elem.kind;
       if (kind !== "f64" && kind !== "string") return;
-      const hof = (closedMaps ??= proveClosedScalarMaps(mod));
+      const hof = (closedMaps ??= proveClosedScalarMaps(mod, straightSlots.hofSources));
       const builtin = (fromBounds ??= proveBoundedArrayFrom(mod));
       const count = hof.resultLimits.get(source) ?? builtin.counts.get(source);
       const units =
@@ -299,7 +299,7 @@ export function emitGoModule(mod: IrModule): string {
     })).get(e);
   function freshJoin(e: IrExpr) {
     if (e.kind !== "arrIntrinsic" || e.method !== "join" || e.receiver.kind !== "call") return;
-    const bounds = (closedMaps ??= proveClosedScalarMaps(mod));
+    const bounds = (closedMaps ??= proveClosedScalarMaps(mod, straightSlots.hofSources));
     const builtin = (fromBounds ??= proveBoundedArrayFrom(mod));
     return (
       boundedFreshJoin(e, bounds.resultLimits, bounds.resultTextLimits) ??
@@ -474,7 +474,7 @@ export function emitGoModule(mod: IrModule): string {
     }
     if (
       s.kind === "arraySetLength" &&
-      (closedMaps ??= proveClosedScalarMaps(mod)).skipResizes.has(s)
+      (closedMaps ??= proveClosedScalarMaps(mod, straightSlots.hofSources)).skipResizes.has(s)
     ) {
       // Both operands in the matched cached-length resize are pure locals
       // or scalar arithmetic. Dense map emission omits this exact node.
@@ -848,7 +848,8 @@ export function emitGoModule(mod: IrModule): string {
       case "array":
         if (
           type.elem.kind === "union" &&
-          nullableNativeHandleTag(union(type.elem.unionId, loc).def.arms) !== undefined
+          nullableNativeHandleTag(union(type.elem.unionId, loc).def.arms) !== undefined &&
+          optionalPlainReferenceTag(union(type.elem.unionId, loc).def.arms) === undefined
         )
           return fail("an array of optional native handles", loc);
         if (!["f64", "bool", "string", "array", "record", "union"].includes(type.elem.kind))
@@ -2306,10 +2307,16 @@ export function emitGoModule(mod: IrModule): string {
                 mod,
                 (setSeeds ??= proveDenseSetSeeds(mod)),
                 (candidate) =>
-                  (closedMaps ??= proveClosedScalarMaps(mod)).resultLimits.get(candidate),
+                  (closedMaps ??= proveClosedScalarMaps(
+                    mod,
+                    straightSlots.hofSources,
+                  )).resultLimits.get(candidate),
               )).has(e) &&
               !(monotoneGrowth ??= proveMonotoneArrayGrowth(mod)).pushes.has(e) &&
-              !(closedMaps ??= proveClosedScalarMaps(mod)).growthPushes.has(e) &&
+              !(closedMaps ??= proveClosedScalarMaps(
+                mod,
+                straightSlots.hofSources,
+              )).growthPushes.has(e) &&
               !sinks().pushes.has(e) &&
               !slots().boundedAppends.has(e) &&
               !straightSlots.pushes.has(e) &&
@@ -2403,14 +2410,17 @@ export function emitGoModule(mod: IrModule): string {
             !straightSlots.directReads.has(e) &&
             !(denseReads ??= proveDenseArrayReads(
               mod,
-              (closedMaps ??= proveClosedScalarMaps(mod)).resultLimits,
+              (closedMaps ??= proveClosedScalarMaps(mod, straightSlots.hofSources)).resultLimits,
             )).has(e) &&
-            !(closedMaps ??= proveClosedScalarMaps(mod)).reads.has(e) &&
+            !(closedMaps ??= proveClosedScalarMaps(mod, straightSlots.hofSources)).reads.has(e) &&
             !(monotoneGrowth ??= proveMonotoneArrayGrowth(mod)).reads.has(e) &&
             !(stateReads ??= proveImmediateArrayStateReads(mod)).has(e) &&
             !slots().cursorReads.has(e) &&
             !(forEachReads ??= proveDenseForEach(mod, (call) =>
-              (closedMaps ??= proveClosedScalarMaps(mod)).sharedScalarCursorCalls.has(call),
+              (closedMaps ??= proveClosedScalarMaps(
+                mod,
+                straightSlots.hofSources,
+              )).sharedScalarCursorCalls.has(call),
             )).has(e)
           )
             return fail("an array read without a state-1 or dense cursor proof", e.loc);
@@ -3268,7 +3278,7 @@ export function emitGoModule(mod: IrModule): string {
               !straightSlots.stores.has(s) &&
               !ordinaryIndex(s.index) &&
               !builderLength(s.arr, s.index) &&
-              !(closedMaps ??= proveClosedScalarMaps(mod)).writes.has(s)
+              !(closedMaps ??= proveClosedScalarMaps(mod, straightSlots.hofSources)).writes.has(s)
             )
               fail("an array mutation at a noncanonical or unchecked index", s.loc);
             const method =
@@ -3284,7 +3294,12 @@ export function emitGoModule(mod: IrModule): string {
             break;
           }
           case "arraySetLength": {
-            if ((closedMaps ??= proveClosedScalarMaps(mod)).skipResizes.has(s)) break;
+            if (
+              (closedMaps ??= proveClosedScalarMaps(mod, straightSlots.hofSources)).skipResizes.has(
+                s,
+              )
+            )
+              break;
             const len = s.length;
             const validConstant =
               len.kind === "numLit" &&
@@ -3354,7 +3369,11 @@ export function emitGoModule(mod: IrModule): string {
               e.kind === "seqExpr"
                 ? (consoleProof ??= makeConsoleProof(
                     mod,
-                    (callee) => (closedMaps ??= proveClosedScalarMaps(mod)).maps.has(callee),
+                    (callee) =>
+                      (closedMaps ??= proveClosedScalarMaps(
+                        mod,
+                        straightSlots.hofSources,
+                      )).maps.has(callee),
                     (expr) =>
                       expr.kind === "arrIntrinsic" && expr.method === "join"
                         ? retainedArrayJoin(expr)?.percentFree === true
