@@ -415,7 +415,13 @@ export function makeConsoleProof(
     e: IrExpr,
     fn: IrFunction,
   ):
-    | { args: IrExpr[]; percentFree: boolean; rawFormat?: boolean; snapshots?: IrStmt[] }
+    | {
+        args: IrExpr[];
+        percentFree: boolean;
+        rawFormat?: boolean;
+        typedSnapshots?: IrExpr[];
+        snapshots?: IrStmt[];
+      }
     | undefined => {
     if (
       e.kind !== "seqExpr" ||
@@ -469,7 +475,9 @@ export function makeConsoleProof(
       !plain.expr.args.every((arg, i) =>
         branch.cond.kind === "libCall" && branch.cond.fn === "insp.formatSpecifies"
           ? ref(arg, initializers[i]!.localId)
-          : plainFormatter(arg, initializers[i]!.localId),
+          : (["f64", "bool", "string"].includes(initializers[i]!.init!.type.kind) &&
+              ref(arg, initializers[i]!.localId)) ||
+            plainFormatter(arg, initializers[i]!.localId),
       )
     )
       return;
@@ -488,6 +496,12 @@ export function makeConsoleProof(
       return {
         args: plain.expr.args,
         percentFree: safeOptionalText(first.init!, fn, e),
+        typedSnapshots: initializers.map((s) => ({
+          kind: "varRef",
+          localId: s.localId,
+          type: s.init!.type,
+          loc: s.init!.loc,
+        })),
         snapshots: initializers,
       };
     }

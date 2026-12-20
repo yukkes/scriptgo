@@ -1,3 +1,5 @@
+import { boundedArraySinks } from "./bounded-array-sink.js";
+import { arrayCardinality } from "./array-cardinality.js";
 import { goArrayFlow } from "./go-array-flow.js";
 import { goTagFlow } from "./go-tag-flow.js";
 import {
@@ -234,7 +236,22 @@ export function emitGoModule(mod: IrModule): string {
       return { count: units === 0 ? 0 : count, receiver };
   }
   let denseIndexed: ReturnType<typeof proveDenseIndexedScalarReads> | undefined;
+  let definiteSlots: ReturnType<typeof arrayCardinality> | undefined;
+  const slots = () => {
+    const hof = (closedMaps ??= proveClosedScalarMaps(mod));
+    return (definiteSlots ??= arrayCardinality(
+      mod,
+      hof.exactResults,
+      new Set(hof.resultLimits.keys()),
+    ));
+  };
+  let appendSinks: ReturnType<typeof boundedArraySinks> | undefined;
+  const sinks = () => (appendSinks ??= boundedArraySinks(mod, slots().denseCalls));
   function scalarIndexedRead(e: IrExpr) {
+    if (e.kind === "ternary" || e.kind === "seqExpr") {
+      const proof = slots().proven.get(e);
+      if (proof !== undefined) return proof;
+    }
     if (
       (e.kind !== "toString" || e.operand.kind !== "call") &&
       (e.kind !== "seqExpr" ||
@@ -353,7 +370,9 @@ export function emitGoModule(mod: IrModule): string {
     const liveJoin =
       boundedLiveJoins.get(e) ??
       mapArrays.joins.get(e) ??
-      (e.kind === "arrIntrinsic" && e.method === "join" ? retainedArrayJoin(e) : undefined) ??
+      (e.kind === "arrIntrinsic" && e.method === "join"
+        ? (retainedArrayJoin(e) ?? (sinks().joins.has(e) ? e : undefined))
+        : undefined) ??
       freshJoin(e);
     if (liveJoin !== undefined)
       return {
@@ -2142,6 +2161,11 @@ export function emitGoModule(mod: IrModule): string {
             return `(${expr(e.receiver)}).Reverse()`;
           }
           if (e.method === "join") {
+            if (sinks().joins.has(e))
+              return ordered([e.receiver, e.args[0]!], e.type, e.loc, ([a, sep]) =>
+                core("JoinBoundedNumberArray", a!, sep!),
+              );
+
             const retained = retainedArrayJoin(e);
             if (retained)
               return core(retained.helper, expr(retained.receiver), expr(retained.separator));
@@ -2205,6 +2229,7 @@ export function emitGoModule(mod: IrModule): string {
               )).has(e) &&
               !(monotoneGrowth ??= proveMonotoneArrayGrowth(mod)).pushes.has(e) &&
               !(closedMaps ??= proveClosedScalarMaps(mod)).growthPushes.has(e) &&
+              !sinks().pushes.has(e) &&
               !(fromBounds ??= proveBoundedArrayFrom(mod)).pushes.has(e) &&
               !mapArrays.pushes.has(e)
             )
@@ -2274,6 +2299,7 @@ export function emitGoModule(mod: IrModule): string {
             !(closedMaps ??= proveClosedScalarMaps(mod)).reads.has(e) &&
             !(monotoneGrowth ??= proveMonotoneArrayGrowth(mod)).reads.has(e) &&
             !(stateReads ??= proveImmediateArrayStateReads(mod)).has(e) &&
+            !slots().cursorReads.has(e) &&
             !(forEachReads ??= proveDenseForEach(mod, (call) =>
               (closedMaps ??= proveClosedScalarMaps(mod)).sharedScalarCursorCalls.has(call),
             )).has(e)
@@ -3222,29 +3248,89 @@ export function emitGoModule(mod: IrModule): string {
               needsConsole = true;
               let call: string;
               if (needsFormat) {
-                if (
-                  first?.type.kind !== "string" ||
-                  !heldConsole?.rawFormat ||
-                  !consoleArgs.every((arg) => ["f64", "bool", "string"].includes(arg.type.kind))
-                )
+                const inputs =
+                  heldConsole?.typedSnapshots ?? (heldConsole?.rawFormat ? consoleArgs : undefined);
+                if (!inputs?.length)
                   return fail(
                     "a multi-argument console.log with a potential format string",
                     first?.loc,
                   );
-                const savedHead = `sgLogArg${sequence++}`;
-                add(`${savedHead} := ${valueAt(first, add)}`);
-                const args = consoleArgs.slice(1).map((arg) => {
-                  const name = `sgLogArg${sequence++}`;
-                  add(`${name} := ${valueAt(arg, add)}`);
-                  const wrap =
-                    arg.type.kind === "f64"
-                      ? "Number"
-                      : arg.type.kind === "bool"
-                        ? "Boolean"
-                        : "TextValue";
-                  return core(wrap, name);
-                });
-                call = core("ConsoleFormat", "os.Stdout", savedHead, ...args);
+                const box = (v: IrExpr, name: string): string => {
+                  switch (v.type.kind) {
+                    case "f64":
+                      return core("Number", name);
+                    case "bool":
+                      return core("Boolean", name);
+                    case "string":
+                      return core("TextValue", name);
+                    case "nullT":
+                      return core("Null");
+                    case "undefinedT":
+                      return core("Undefined");
+                    case "union": {
+                      const u = union(v.type.unionId, v.loc);
+                      if (
+                        u.def.discriminant ||
+                        !u.def.arms.every((a) =>
+                          ["string", "f64", "bool", "nullT", "undefinedT"].includes(a.kind),
+                        )
+                      )
+                        return fail(
+                          "a multi-argument console.log with a potential format string",
+                          v.loc,
+                        );
+                      const cases = u.def.arms.map((arm, tag) => {
+                        const field = unionField(arm);
+                        const wrapper =
+                          arm.kind === "f64"
+                            ? "Number"
+                            : arm.kind === "bool"
+                              ? "Boolean"
+                              : arm.kind === "string"
+                                ? "TextValue"
+                                : arm.kind === "nullT"
+                                  ? "Null"
+                                  : "Undefined";
+                        return `case ${tag}: return ${core(wrapper, ...(field ? [name + "." + field] : []))}`;
+                      });
+                      return `func() core.Val { switch ${name}.Tag { ${cases.join("; ")} }; panic("scriptgo: invalid primitive formatter tag") }()`;
+                    }
+                    default:
+                      return fail(
+                        "a multi-argument console.log with a potential format string",
+                        v.loc,
+                      );
+                  }
+                };
+                const head = inputs[0]!;
+                if (head.type.kind === "string" && !heldConsole?.typedSnapshots) {
+                  // Preserve the already-proven typed string fast path.
+                  const savedHead = `sgLogArg${sequence++}`;
+                  add(`${savedHead} := ${valueAt(head, add)}`);
+                  const args = inputs.slice(1).map((arg) => {
+                    const name = `sgLogArg${sequence++}`;
+                    add(`${name} := ${valueAt(arg, add)}`);
+                    return box(arg, name);
+                  });
+                  call = core("ConsoleFormat", "os.Stdout", savedHead, ...args);
+                } else {
+                  const args = inputs.map((arg) => {
+                    if (arg.type.kind === "nullT" || arg.type.kind === "undefinedT") {
+                      if (arg.kind !== "unitLit")
+                        return fail("an effectful unit console operand", arg.loc);
+                      return box(arg, "");
+                    }
+                    const name = `sgLogArg${sequence++}`;
+                    add(`${name} := ${valueAt(arg, add)}`);
+                    return box(arg, name);
+                  });
+                  call = core(
+                    "ConsoleFormat",
+                    "os.Stdout",
+                    core("InspectScalar", args[0]!),
+                    ...args.slice(1),
+                  );
+                }
               } else if (consoleArgs.length === 1 && first?.type.kind === "f64") {
                 call = core("ConsoleNumber", "os.Stdout", valueAt(first, add));
               } else if (consoleArgs.length === 1 && first?.type.kind === "string") {

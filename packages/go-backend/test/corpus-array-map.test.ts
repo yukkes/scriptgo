@@ -111,15 +111,7 @@ const result = values.map((n) => n === undefined ? 0 : n * 2);
 console.log("n", result.length);
 `,
   ],
-  [
-    "format-labels",
-    `
-const numbers = [1, 2, 3];
-const labels = numbers.map((n) => "n%s" + n);
-console.log(labels[0], labels[2]);
-`,
-  ],
-])("a non-closed map or real format text preserves the previous output: %s", (name, ts) => {
+])("a non-closed map preserves the previous output: %s", (name, ts) => {
   const input = put("unproved-" + name + ".ts", ts);
   const output = put("unproved-" + name + ".go", "unchanged\n");
   const result = cli("build", input, "--emit=go", "-o", output);
@@ -147,17 +139,27 @@ console.log(flags[0], flags[2], flags[1]);
   );
 });
 
-test("a first optional string containing a format directive is still refused", () => {
+test("an optional string can be reused as format and argument without recursively replacing it", () => {
   const input = put(
     "optional-console-percent.ts",
+    `const fields = ["%s"];
+console.log(fields[0], fields[0]);`,
+  );
+  const output = join(dir, "optional-console-percent.go");
+  expect(cli("build", input, "--emit=go", "-o", output)).toMatchObject({ status: 0, stderr: "" });
+  expect(runGo(output, input, "optional-console-percent")).toBe("%s\n");
+});
+
+test("an observed mapped Text field retains the real substitution semantics", () => {
+  const input = put(
+    "format-labels.ts",
     `
-const fields = ["%s"];
-console.log(fields[0], fields[0]);
+const numbers = [1, 2, 3];
+const labels = numbers.map((n) => "n%s" + n);
+console.log(labels[0], labels[2]);
 `,
   );
-  const output = put("optional-console-percent.go", "unchanged\n");
-  const result = cli("build", input, "--emit=go", "-o", output);
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toMatch(/SC3002.*potential format string/);
-  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+  const output = join(dir, "format-labels.go");
+  expect(cli("build", input, "--emit=go", "-o", output)).toMatchObject({ status: 0, stderr: "" });
+  expect(runGo(output, input, "format-labels")).toBe("nn%s31\n");
 });

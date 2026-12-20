@@ -147,11 +147,9 @@ labels[0] = "%s";
 console.log(labels[0], labels[1]);
 `,
   ],
-])("unproved array text formatting preserves existing output: %s", (name, ts) => {
-  const input = put("unsafe-array-console-" + name + ".ts", ts);
-  const output = put("unsafe-array-console-" + name + ".go", "unchanged\n");
-  const result = cli("build", input, "--emit=go", "-o", output);
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toMatch(/SC3002.*potential format string/);
-  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+])("an optional Text array head formats from its original snapshotted value: %s", (name, ts) => {
+  const input = put("optional-array-console-" + name + ".ts", ts);
+  const output = join(dir, "optional-array-console-" + name + ".go");
+  expect(cli("build", input, "--emit=go", "-o", output)).toMatchObject({ status: 0, stderr: "" });
+  expect(runGo(output, input, name)).toBe(name === "direct-format" ? "word\n" : "n2\n");
 });
