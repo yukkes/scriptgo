@@ -95,7 +95,7 @@ console.log(Array.from({ length: 3 }, (_, i) => i).length, arity(3));
   const result = cli("build", input, "--emit=go", "-o", output);
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(
-    /SC3002.*Array\.from without a bounded finite length and typed scalar mapper/,
+    /SC3002.*(?:Array\.from without a bounded finite length and typed scalar mapper|throwing call nested in an expression)/,
   );
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });

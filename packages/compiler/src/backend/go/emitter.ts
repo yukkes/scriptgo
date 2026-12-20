@@ -121,12 +121,17 @@ export function emitGoModule(mod: IrModule): string {
   if (mod.nodeIsland !== undefined) fail("Node island modules");
   if (mod.workers || mod.workerThreads) fail("worker modules");
   function noExceptionExpression(e: IrExpr): boolean {
-    return everyExprChild(e, noExceptionExpression, noExceptionStatement);
+    return (
+      checkedJoin(e) === undefined &&
+      !checkedPush(e) &&
+      everyExprChild(e, noExceptionExpression, noExceptionStatement)
+    );
   }
   function noExceptionStatement(s: IrStmt): boolean {
     return (
       s.kind !== "throw" &&
       s.kind !== "tryCatch" &&
+      !(s.kind === "arraySetLength" && checkedResize(s)) &&
       everyStmtChild(s, noExceptionExpression, noExceptionStatement)
     );
   }
@@ -313,6 +318,143 @@ export function emitGoModule(mod: IrModule): string {
   const capturedMaps = immutableMapCaptures(mod);
   const provedModuleFunctions = initializedModuleClosures(mod);
   const straightSlots = straightArrayFlow(mod);
+  type ArrayIntrinsic = Extract<IrExpr, { kind: "arrIntrinsic" }>;
+  type ArrayResize = Extract<IrStmt, { kind: "arraySetLength" }>;
+  let monotoneGrowth: ReturnType<typeof proveMonotoneArrayGrowth> | undefined;
+  let boundedPushes: ReturnType<typeof proveBoundedArrayPush> | undefined;
+  let setSeeds: ReturnType<typeof proveDenseSetSeeds> | undefined;
+  const checkedJoins = new Map<IrExpr, string | null>();
+  const checkedPushes = new Map<IrExpr, boolean>();
+  const checkedResizes = new Map<IrStmt, boolean>();
+
+  function fastJoin(e: IrExpr) {
+    return (
+      boundedLiveJoins.get(e) ??
+      mapArrays.joins.get(e) ??
+      (e.kind === "arrIntrinsic" && e.method === "join"
+        ? (retainedArrayJoin(e) ?? (sinks().joins.has(e) ? e : undefined))
+        : undefined) ??
+      freshJoin(e)
+    );
+  }
+  function checkedJoinShape(e: IrExpr): string | undefined {
+    if (
+      e.kind !== "arrIntrinsic" ||
+      e.method !== "join" ||
+      e.receiver.type.kind !== "array" ||
+      e.type.kind !== "string" ||
+      mod.prototypeOverrideArrayKinds?.length ||
+      e.args.length > 1 ||
+      (e.args.length === 1 && e.args[0]?.type.kind !== "string")
+    )
+      return;
+    switch (e.receiver.type.elem.kind) {
+      case "f64":
+        return "JoinNumberArrayChecked";
+      case "bool":
+        return "JoinBooleanArrayChecked";
+      case "string":
+        return "JoinTextArrayChecked";
+    }
+  }
+  function checkedJoin(e: IrExpr): string | undefined {
+    const helper = checkedJoinShape(e);
+    if (helper === undefined) return;
+    if (!checkedJoins.has(e)) {
+      checkedJoins.set(
+        e,
+        fastJoin(e) !== undefined || boundedScalarJoin(e) !== undefined ? null : helper,
+      );
+    }
+    return checkedJoins.get(e) ?? undefined;
+  }
+  function boundedPush(e: ArrayIntrinsic): boolean {
+    return (
+      (boundedPushes ??= proveBoundedArrayPush(
+        mod,
+        (setSeeds ??= proveDenseSetSeeds(mod)),
+        (candidate) =>
+          (closedMaps ??= proveClosedScalarMaps(mod, straightSlots.hofSources)).resultLimits.get(
+            candidate,
+          ),
+      )).has(e) ||
+      (monotoneGrowth ??= proveMonotoneArrayGrowth(mod)).pushes.has(e) ||
+      (closedMaps ??= proveClosedScalarMaps(mod, straightSlots.hofSources)).growthPushes.has(e) ||
+      sinks().pushes.has(e) ||
+      slots().boundedAppends.has(e) ||
+      straightSlots.pushes.has(e) ||
+      (fromBounds ??= proveBoundedArrayFrom(mod)).pushes.has(e) ||
+      mapArrays.pushes.has(e)
+    );
+  }
+  function checkedPush(e: IrExpr): boolean {
+    if (
+      e.kind !== "arrIntrinsic" ||
+      e.method !== "push" ||
+      e.type.kind !== "f64" ||
+      e.receiver.type.kind !== "array" ||
+      mod.prototypeOverrideArrayKinds?.length
+    )
+      return false;
+    const element = e.receiver.type.elem;
+    if (
+      !["f64", "bool", "string", "record", "array"].includes(element.kind) ||
+      !e.args.every((arg) => typeEquals(arg.type, element))
+    )
+      return false;
+    if (!checkedPushes.has(e)) checkedPushes.set(e, !boundedPush(e));
+    return checkedPushes.get(e)!;
+  }
+  function isBuilder(arr: IrExpr): arr is Extract<IrExpr, { kind: "varRef" }> {
+    return arr.kind === "varRef" && arr.localId.startsWith("%arrayLit.");
+  }
+  function builderLength(arr: IrExpr, len: IrExpr): boolean {
+    return (
+      isBuilder(arr) &&
+      len.kind === "arrIntrinsic" &&
+      len.method === "length" &&
+      len.args.length === 0 &&
+      len.receiver.kind === "varRef" &&
+      len.receiver.localId === arr.localId
+    );
+  }
+
+  function validatedResize(s: ArrayResize): boolean {
+    const len = s.length;
+    const constant =
+      len.kind === "numLit" &&
+      Number.isInteger(len.value) &&
+      len.value >= 0 &&
+      len.value <= 4294967295;
+    const hole =
+      len.kind === "bin" &&
+      len.op === "+" &&
+      builderLength(s.arr, len.left) &&
+      len.right.kind === "numLit" &&
+      len.right.value === 1;
+    return !s.pop && !s.reserve && (constant || hole || straightSlots.resizes.has(s));
+  }
+  function checkedResizeShape(s: ArrayResize): boolean {
+    return (
+      !s.pop &&
+      !s.reserve &&
+      s.arr.type.kind === "array" &&
+      s.length.type.kind === "f64" &&
+      !mod.prototypeOverrideArrayKinds?.length
+    );
+  }
+  function checkedResize(s: ArrayResize): boolean {
+    if (!checkedResizeShape(s) || validatedResize(s)) return false;
+    if (!checkedResizes.has(s)) {
+      const skip = (closedMaps ??= proveClosedScalarMaps(
+        mod,
+        straightSlots.hofSources,
+      )).skipResizes.has(s);
+      checkedResizes.set(s, !skip);
+    }
+    return checkedResizes.get(s)!;
+  }
+
   const explicit = mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
     const retag =
@@ -392,13 +534,7 @@ export function emitGoModule(mod: IrModule): string {
         loc: e.loc,
       };
     }
-    const liveJoin =
-      boundedLiveJoins.get(e) ??
-      mapArrays.joins.get(e) ??
-      (e.kind === "arrIntrinsic" && e.method === "join"
-        ? (retainedArrayJoin(e) ?? (sinks().joins.has(e) ? e : undefined))
-        : undefined) ??
-      freshJoin(e);
+    const liveJoin = fastJoin(e);
     if (liveJoin !== undefined)
       return {
         kind: "seqExpr",
@@ -422,6 +558,17 @@ export function emitGoModule(mod: IrModule): string {
         result: { kind: "strLit", value: "", type: e.type, loc: e.loc },
         type: e.type,
         loc: e.loc,
+      };
+    }
+    if (e.kind === "arrIntrinsic" && checkedPush(e)) {
+      // Typed Go push preserves ordinary numeric writes at overflow and
+      // raises RangeError. The shared LLVM IR models push as a static trap,
+      // so seed this additional effect only in the Go projection.
+      return {
+        ...e,
+        method: "join",
+        receiver: effectExpr(e.receiver),
+        args: e.args.map(effectExpr),
       };
     }
     const catcher = immediateCatchCallee(e);
@@ -460,7 +607,7 @@ export function emitGoModule(mod: IrModule): string {
   function effectStmt(s: IrStmt): IrStmt {
     const selected = straightSlots.branches.get(s);
     if (selected) return { kind: "block", body: selected.map(effectStmt), loc: s.loc };
-    if (s.kind === "arraySetLength" && straightSlots.resizes.has(s)) {
+    if (s.kind === "arraySetLength" && validatedResize(s)) {
       // RangeError is excluded, not the independent operand effects.
       return {
         kind: "block",
@@ -537,11 +684,75 @@ export function emitGoModule(mod: IrModule): string {
     : undefined;
   const mayThrow =
     effectModule === undefined ? new Set<string>() : computeMayThrow(effectModule).fns;
-  if (effectModule !== undefined && mayThrow.has(mod.entry)) {
-    // Keep the fast analysis for supported programs. When refusing an
-    // escaping exception, trace the same projected IR back to the seed so
-    // users see the relevant operation rather than the module's first line.
-    const why = computeMayThrow(effectModule, { explain: true }).why;
+  // Remove only the checked native array operations from a second proof
+  // graph, not from executable IR. Other effects still require full
+  // backend support; an apparent entry throw is not a success by itself.
+  function nonArrayEffectExpr(e: IrExpr): IrExpr {
+    const typedPushMarker =
+      e.kind === "arrIntrinsic" &&
+      e.method === "join" &&
+      e.receiver.type.kind === "array" &&
+      e.type.kind === "f64";
+    if (e.kind === "arrIntrinsic" && (checkedJoinShape(e) !== undefined || typedPushMarker)) {
+      return effectOnly([e.receiver, ...e.args], e.loc, e.type.kind === "string");
+    }
+    return mapExprChildren(e, nonArrayEffectExpr, nonArrayEffectStmt);
+  }
+  function effectOnly(values: readonly IrExpr[], loc: SrcLoc, stringResult = false): IrExpr {
+    const result: IrExpr = stringResult
+      ? { kind: "strLit", type: { kind: "string" }, loc, value: "" }
+      : { kind: "numLit", type: { kind: "f64" }, loc, value: 0 };
+    return {
+      kind: "seqExpr",
+      stmts: values.map((expr) => ({ kind: "exprStmt", expr: nonArrayEffectExpr(expr), loc })),
+      result,
+      type: result.type,
+      loc,
+    };
+  }
+  function typedThrowHelper(t: IrType): string | undefined {
+    switch (t.kind) {
+      case "f64":
+        return "ThrowNumber";
+      case "bool":
+        return "ThrowBoolean";
+      case "string":
+        return "ThrowText";
+      case "dyn":
+        return "ThrowValue";
+      case "object":
+        return t.className === "%Error" ? "ThrowError" : undefined;
+    }
+  }
+  function nonArrayEffectStmt(s: IrStmt): IrStmt {
+    if (s.kind === "throw" && typedThrowHelper(s.value.type) !== undefined) {
+      // Go can propagate the wrapped value unchanged. Keep effects from
+      // evaluating its operand, including any unsupported conversion.
+      return { kind: "exprStmt", expr: nonArrayEffectExpr(s.value), loc: s.loc };
+    }
+    if (s.kind === "arraySetLength" && checkedResizeShape(s)) {
+      return { kind: "exprStmt", expr: effectOnly([s.arr, s.length], s.loc), loc: s.loc };
+    }
+    return mapStmtChildren(s, nonArrayEffectExpr, nonArrayEffectStmt);
+  }
+  const entryMayThrow = mayThrow.has(mod.entry);
+  const residualEffects =
+    effectModule !== undefined && entryMayThrow
+      ? computeMayThrow(
+          {
+            ...effectModule,
+            functions: effectModule.functions.map((f) => ({
+              ...f,
+              body: f.body.map(nonArrayEffectStmt),
+            })),
+          },
+          { explain: true },
+        )
+      : undefined;
+  if (residualEffects?.fns.has(mod.entry)) {
+    // Explain the remaining exception source, not the already supported
+    // checked operation that happened to appear first in the full graph.
+    const why = residualEffects.why;
     const seen = new Set<string>();
     let current = mod.entry;
     let loc = entryLoc;
@@ -905,7 +1116,6 @@ export function emitGoModule(mod: IrModule): string {
   let needsFSBase64 = false;
   let denseReads: ReadonlySet<IrExpr> | undefined;
   let numericConsole: ReturnType<typeof numericConsoleProof> | undefined;
-  let monotoneGrowth: ReturnType<typeof proveMonotoneArrayGrowth> | undefined;
   let forEachReads: ReadonlySet<IrExpr> | undefined;
   let stateReads: ReadonlySet<IrExpr> | undefined;
   const textSearchHelpers = new Map([
@@ -985,8 +1195,6 @@ export function emitGoModule(mod: IrModule): string {
   let consoleProof: ReturnType<typeof makeConsoleProof> | undefined;
   let noPercentLabels: ReadonlySet<IrExpr> | undefined;
   let resolverCells: ReturnType<typeof resolverCaptureProof> | undefined;
-  let setSeeds: ReturnType<typeof proveDenseSetSeeds> | undefined;
-  let boundedPushes: ReturnType<typeof proveBoundedArrayPush> | undefined;
   for (const g of mod.globals ?? []) {
     if ((g.tdz && !provedModuleFunctions.has(g.id)) || g.initFlag !== undefined)
       fail(`TDZ global ${g.name}`, g.source?.loc);
@@ -1185,19 +1393,6 @@ export function emitGoModule(mod: IrModule): string {
     function ordinaryIndex(e: IrExpr): boolean {
       return (
         e.kind === "numLit" && Number.isInteger(e.value) && e.value >= 0 && e.value < 4294967295
-      );
-    }
-    function isBuilder(arr: IrExpr): arr is Extract<IrExpr, { kind: "varRef" }> {
-      return arr.kind === "varRef" && arr.localId.startsWith("%arrayLit.");
-    }
-    function builderLength(arr: IrExpr, len: IrExpr): boolean {
-      return (
-        isBuilder(arr) &&
-        len.kind === "arrIntrinsic" &&
-        len.method === "length" &&
-        len.args.length === 0 &&
-        len.receiver.kind === "varRef" &&
-        len.receiver.localId === arr.localId
       );
     }
     let validatedArrayRead = 0;
@@ -2302,27 +2497,7 @@ export function emitGoModule(mod: IrModule): string {
             );
           }
           if (e.method === "push") {
-            if (
-              !(boundedPushes ??= proveBoundedArrayPush(
-                mod,
-                (setSeeds ??= proveDenseSetSeeds(mod)),
-                (candidate) =>
-                  (closedMaps ??= proveClosedScalarMaps(
-                    mod,
-                    straightSlots.hofSources,
-                  )).resultLimits.get(candidate),
-              )).has(e) &&
-              !(monotoneGrowth ??= proveMonotoneArrayGrowth(mod)).pushes.has(e) &&
-              !(closedMaps ??= proveClosedScalarMaps(
-                mod,
-                straightSlots.hofSources,
-              )).growthPushes.has(e) &&
-              !sinks().pushes.has(e) &&
-              !slots().boundedAppends.has(e) &&
-              !straightSlots.pushes.has(e) &&
-              !(fromBounds ??= proveBoundedArrayFrom(mod)).pushes.has(e) &&
-              !mapArrays.pushes.has(e)
-            )
+            if (!boundedPush(e))
               return fail(
                 fn.name.startsWith("%arr.fromLen.")
                   ? "Array.from without a bounded finite length and typed scalar mapper"
@@ -2952,7 +3127,51 @@ export function emitGoModule(mod: IrModule): string {
       }
     }
 
+    function checkedValue(call: string, add: (line: string) => void, discard: boolean): string {
+      const err = `sgErr${sequence++}`;
+      const value = discard ? "_" : `sgResult${sequence++}`;
+      add(`${value}, ${err} := ${call}`);
+      add(`if ${err} != nil { ${throwing(err)} }`);
+      return discard ? "" : value;
+    }
+    function checkedOperand(e: IrExpr, add: (line: string) => void): string {
+      const name = `sgOperand${sequence++}`;
+      add(`${name} := ${valueAt(e, add)}`);
+      return name;
+    }
     function evaluate(e: IrExpr, add: (line: string) => void, discard = false): string {
+      if (e.kind === "arrIntrinsic") {
+        const join = checkedJoin(e);
+        if (join !== undefined) {
+          if (!throws && regions.length === 0)
+            return fail("a checked array join without an exception target", e.loc);
+          const receiver = checkedOperand(e.receiver, add);
+          const separator =
+            e.args[0] === undefined ? literalText(",") : checkedOperand(e.args[0], add);
+          return checkedValue(core(join, receiver, separator), add, discard);
+        }
+        if (checkedPush(e)) {
+          if (!throws && regions.length === 0)
+            return fail("a checked array push without an exception target", e.loc);
+          const receiver = checkedOperand(e.receiver, add);
+          const args = e.args.map((arg) => checkedOperand(arg, add));
+          return checkedValue(`${receiver}.PushChecked(${args.join(", ")})`, add, discard);
+        }
+        if (
+          e.method === "push" &&
+          boundedPush(e) &&
+          e.args.some(
+            (arg) =>
+              (arg.kind === "call" && mayThrow.has(arg.callee)) ||
+              checkedJoin(arg) !== undefined ||
+              checkedPush(arg),
+          )
+        ) {
+          const receiver = checkedOperand(e.receiver, add);
+          const args = e.args.map((arg) => checkedOperand(arg, add));
+          return `${receiver}.PushBounded(${args.join(", ")})`;
+        }
+      }
       if (e.kind === "libCall" && e.fn === "fs.readFileEncoded") {
         const [path, encoding] = e.args;
         const format =
@@ -2984,11 +3203,7 @@ export function emitGoModule(mod: IrModule): string {
       const name = functions.get(e.callee) ?? fail(`callee ${e.callee}`, e.loc);
       if (declarations.get(e.callee)?.captures?.length)
         return fail("a throwing direct call missing its closure environment", e.loc);
-      const args = e.args.map(expr).map((arg) => {
-        const name = `sgCallArg${sequence++}`;
-        add(`${name} := ${arg}`);
-        return name;
-      });
+      const args = e.args.map((arg) => checkedOperand(arg, add));
       const call = `${name}(${args.join(", ")})`;
       const err = `sgErr${sequence++}`;
       const value = discard ? "_" : `sgResult${sequence++}`;
@@ -3052,23 +3267,6 @@ export function emitGoModule(mod: IrModule): string {
       if (regions.length > 0)
         add(`if ${pending}.Jump != 0 { return ${completionType()}{Jump: ${pending}.Jump} }`);
       else add(`if ${pending}.Jump != 0 { panic("scriptgo: unresolved abrupt target") }`);
-    }
-    function eThrowName(e: IrExpr): string {
-      switch (e.type.kind) {
-        case "f64":
-          return "ThrowNumber";
-        case "bool":
-          return "ThrowBoolean";
-        case "string":
-          return "ThrowText";
-        case "dyn":
-          return "ThrowValue";
-        case "object":
-          if (e.type.className === "%Error") return "ThrowError";
-          return fail(`throw payload of class ${e.type.className}`, e.loc);
-        default:
-          return fail(`throw payload of type ${e.type.kind}`, e.loc);
-      }
     }
     function stmts(body: readonly IrStmt[], indent: string): string[] {
       const lines: string[] = [];
@@ -3212,7 +3410,9 @@ export function emitGoModule(mod: IrModule): string {
             add(returning(s.value === null ? undefined : valueAt(s.value, add)));
             break;
           case "throw": {
-            const name = eThrowName(s.value);
+            const name =
+              typedThrowHelper(s.value.type) ??
+              fail(`throw payload of type ${s.value.type.kind}`, s.value.loc);
             add(throwing(core(name, valueAt(s.value, add))));
             break;
           }
@@ -3300,25 +3500,20 @@ export function emitGoModule(mod: IrModule): string {
               )
             )
               break;
-            const len = s.length;
-            const validConstant =
-              len.kind === "numLit" &&
-              Number.isInteger(len.value) &&
-              len.value >= 0 &&
-              len.value <= 4294967295;
-            const literalHole =
-              len.kind === "bin" &&
-              len.op === "+" &&
-              builderLength(s.arr, len.left) &&
-              len.right.kind === "numLit" &&
-              len.right.value === 1;
-            if (
-              s.pop ||
-              s.reserve ||
-              (!validConstant && !literalHole && !straightSlots.resizes.has(s))
-            )
+            if (validatedResize(s)) {
+              add(`{ sgArray := ${expr(s.arr)}; sgArray.ResizeValid(${expr(s.length)}) }`);
+            } else if (checkedResize(s)) {
+              if (!throws && regions.length === 0)
+                fail("a checked array resize without an exception target", s.loc);
+              const receiver = checkedOperand(s.arr, add);
+              const length = checkedOperand(s.length, add);
+              const err = `sgErr${sequence++}`;
+              add(
+                `if ${err} := ${receiver}.ResizeChecked(${length}); ${err} != nil { ${throwing(err)} }`,
+              );
+            } else {
               fail("an array resize without a validated length", s.loc);
-            add(`{ sgArray := ${expr(s.arr)}; sgArray.ResizeValid(${expr(len)}) }`);
+            }
             break;
           }
           case "fieldSet": {
@@ -3511,7 +3706,8 @@ export function emitGoModule(mod: IrModule): string {
               e.kind === "call" ||
               e.kind === "callValue" ||
               e.kind === "newPromise" ||
-              (e.kind === "arrIntrinsic" && (e.method === "push" || e.method === "reverse")) ||
+              (e.kind === "arrIntrinsic" &&
+                (e.method === "push" || e.method === "reverse" || checkedJoin(e) !== undefined)) ||
               e.kind === "assignExpr" ||
               (e.kind === "libCall" &&
                 (e.fn === "timers.queueMicrotask" ||
@@ -3851,7 +4047,7 @@ export function emitGoModule(mod: IrModule): string {
     return [`type ${name} struct {`, ...members, "}"].join("\n");
   });
   const importPaths = [
-    ...(needsConsole ? ['\t"os"'] : []),
+    ...(needsConsole || entryMayThrow ? ['\t"os"'] : []),
     ...(needsCore ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/core"'] : []),
     ...(needsMicrotasks ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/eventloop"'] : []),
     ...(needsTimers ? ['\t"github.com/yukkes/scriptgo/packages/go-runtime/node/timerqueue"'] : []),
@@ -3889,7 +4085,9 @@ export function emitGoModule(mod: IrModule): string {
     ...(needsTimers ? ["var sgTimers timerqueue.Minimum"] : []),
     ...(needsTicks ? ["var sgTicks tickqueue.Queue"] : []),
     ...output,
-    `func main() { ${entry}()${initialQueues} }`,
+    entryMayThrow
+      ? `func main() { ${declarations.get(mod.entry)?.returnType.kind === "void" ? "" : "_, "}sgThrown := ${entry}(); if sgThrown != nil { _ = core.WriteUncaught(os.Stderr, sgThrown); os.Exit(1) }${initialQueues} }`
+      : `func main() { ${entry}()${initialQueues} }`,
     "",
   ].join("\n");
 }

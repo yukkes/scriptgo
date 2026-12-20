@@ -1,5 +1,7 @@
 package core
 
+import "io"
+
 // Thrown is the payload of a JavaScript throw, not a Go panic. The Go
 // backend returns it along its explicit throwing ABI. A non-nil payload
 // always represents a throw independently of the JavaScript value it holds.
@@ -24,4 +26,21 @@ type Flow[T any] struct {
 	Thrown   *Thrown
 	Jump     uint32
 	Returned bool
+}
+
+// WriteUncaught writes an uncaught value on the entry error path. Stack
+// frames and the Node launcher decoration are outside this formatter.
+func WriteUncaught(out io.Writer, thrown *Thrown) error {
+	text := ""
+	if thrown.Value.Tag == ErrorTag {
+		value := thrown.Value.NarrowError()
+		text = value.Name().UTF8()
+		if value.Message() != "" {
+			text += ": " + value.Message().UTF8()
+		}
+	} else {
+		text = InspectScalar(thrown.Value).UTF8()
+	}
+	_, err := io.WriteString(out, text+"\n")
+	return err
 }

@@ -38,7 +38,7 @@ test("official CLI lowers real TypeScript to IR 17 and a reproducible Go program
 test.each([
   ["type-error.ts", 'const n: number = "wrong"; console.log(n);', /TS2322|SC\d+/],
   ["unsupported.ts", 'const pattern = /x/; if (pattern.test("x")) console.log(1);', /SC3002/],
-  ["uncaught.ts", "throw 1;", /SC3002.*escape the program entry/],
+  ["unsupported-throw.ts", "throw new Date(0);", /SC3002/],
   ["error-stack.ts", 'console.log(new Error("stop").stack);', /SC3002/],
 ])("refusal preserves an existing output: %s", (name, source, error) => {
   const input = put(name, source);
@@ -651,10 +651,11 @@ console.log(` +
   );
 });
 
-test("an escaping exception points to the throwing operation through nested calls", () => {
+test("a typed escaping throw carries stdout through nested calls to the entry boundary", () => {
   const input = put(
     "uncaught-call-chain.ts",
-    `function leaf(): void {
+    `// @exit: 1
+function leaf(): void {
   console.log(1);
   throw 7;
 }
@@ -662,11 +663,28 @@ function middle(): void { leaf(); }
 middle();
 `,
   );
-  const source = put("uncaught-call-chain.go", "unchanged\n");
+  const source = join(dir, "uncaught-call-chain.go");
+  const result = cli("build", input, "--emit=go", "-o", source);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(source, input, "uncaught-call-chain", 1)).toBe("1\n");
+});
+
+test("the unsupported effect diagnostic still points through nested calls", () => {
+  const input = put(
+    "unsupported-call-chain.ts",
+    `function leaf(): void {
+  console.log(1);
+  console.log((100).toString(2));
+}
+function middle(): void { leaf(); }
+middle();
+`,
+  );
+  const source = put("unsupported-call-chain.go", "unchanged\n");
   const result = cli("build", input, "--emit=go", "-o", source);
   expect(result.status).toBe(1);
   expect(result.stderr).toMatch(
-    /uncaught-call-chain\.ts:3:3 - error SC3002: .*program entry \(throw statement\)/,
+    /unsupported-call-chain\.ts:3:\d+ - error SC3002: .*library call num\.toStringRadixF64/,
   );
   expect(readFileSync(source, "utf8")).toBe("unchanged\n");
 });

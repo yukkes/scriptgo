@@ -5,13 +5,37 @@ package core
 // stack, options, prototype mutation, and subclasses need separate lowering.
 type JSError struct {
 	message    Text
+	kind       uint8
 	hasMessage bool
 }
+
+const (
+	plainError uint8 = iota
+	rangeError
+	typeError
+)
 
 func NewError() *JSError                    { return &JSError{} }
 func NewErrorMessage(message Text) *JSError { return &JSError{message: message, hasMessage: true} }
 
+func newRangeErrorMessage(message Text) *JSError {
+	return &JSError{message: message, hasMessage: true, kind: rangeError}
+}
+
+func newTypeErrorMessage(message Text) *JSError {
+	return &JSError{message: message, hasMessage: true, kind: typeError}
+}
+
 func (e *JSError) Message() Text    { return e.message }
 func (e *JSError) HasMessage() bool { return e.hasMessage }
-func (*JSError) Name() Text         { return Text("\x00E\x00r\x00r\x00o\x00r") }
-func (*JSError) HasName() bool      { return false }
+func (e *JSError) Name() Text {
+	switch e.kind {
+	case rangeError:
+		return "\x00R\x00a\x00n\x00g\x00e\x00E\x00r\x00r\x00o\x00r"
+	case typeError:
+		return "\x00T\x00y\x00p\x00e\x00E\x00r\x00r\x00o\x00r"
+	default:
+		return "\x00E\x00r\x00r\x00o\x00r"
+	}
+}
+func (*JSError) HasName() bool { return false }

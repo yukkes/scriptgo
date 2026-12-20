@@ -95,16 +95,6 @@ console.log("counts", first.length, second.length, grow.length);
 `,
   ],
   [
-    "escaped-push",
-    `
-const seeds = [1, 2, 3, 4];
-const filtered = seeds.filter((n) => n % 2 === 0);
-const alias = filtered;
-alias.push(99);
-console.log("filtered", filtered.length);
-`,
-  ],
-  [
     "mutated-empty",
     `
 const empty: number[] = [];
@@ -121,7 +111,25 @@ empty.forEach((n) => console.log("member", n));
   const result = cli("build", input, "--emit=go", "-o", output);
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(
-    /SC3002.*(?:dense cursor proof|validated length|bounded fresh scalar)/,
+    /SC3002.*(?:dense cursor proof|validated length|bounded fresh scalar|array length assignment)/,
   );
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
+
+test("a checked append keeps a filtered array and its escaped alias shared", () => {
+  const input = put(
+    "escaped-push.ts",
+    `
+const seeds = [1, 2, 3, 4];
+const filtered = seeds.filter((n) => n % 2 === 0);
+const alias = filtered;
+alias.push(99);
+console.log("filtered", filtered.length);
+`,
+  );
+  const output = join(dir, "escaped-push.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain(".PushChecked(");
+  expect(runGo(output, input, "escaped-push")).toBe("filtered 3\n");
 });

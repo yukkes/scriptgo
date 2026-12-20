@@ -64,18 +64,6 @@ console.log(table.size);
 `,
   ],
   [
-    "unbounded-push",
-    `
-function append(row?: number[]): number {
-  if (row === undefined) return -1;
-  return row.push(5);
-}
-const table = new Map<string, number[]>();
-table.set("yes", [1]);
-console.log(append(table.get("yes")));
-`,
-  ],
-  [
     "unproved-presence",
     `
 function show(row?: number[]): void {
@@ -99,4 +87,24 @@ show(table.get(1));
     /SC3002.*(?:Map outside scalar, plain record or scalar array values|Array\.push without a bounded|exception that can escape)/,
   );
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+});
+
+test("a checked append retains the optional typed Map array's identity", () => {
+  const input = put(
+    "map-array-checked-push.ts",
+    `
+function append(row?: number[]): number {
+  if (row === undefined) return -1;
+  return row.push(5);
+}
+const table = new Map<string, number[]>();
+table.set("yes", [1]);
+console.log(append(table.get("yes")));
+`,
+  );
+  const output = join(dir, "map-array-checked-push.go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain(".PushChecked(");
+  expect(runGo(output, input, "map-array-checked-push")).toBe("2\n");
 });

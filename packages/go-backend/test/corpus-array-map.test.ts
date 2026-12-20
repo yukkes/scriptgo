@@ -116,7 +116,9 @@ console.log("n", result.length);
   const output = put("unproved-" + name + ".go", "unchanged\n");
   const result = cli("build", input, "--emit=go", "-o", output);
   expect(result.status).not.toBe(0);
-  expect(result.stderr).toMatch(/SC3002.*(?:validated length|potential format string)/);
+  expect(result.stderr).toMatch(
+    /SC3002.*(?:validated length|potential format string|array length assignment \(RangeError\))/,
+  );
   expect(readFileSync(output, "utf8")).toBe("unchanged\n");
 });
 

@@ -25,7 +25,7 @@ export function makeHarness() {
     return path;
   }
 
-  function runGo(source: string, entry: string, stem: string): string {
+  function runGo(source: string, entry: string, stem: string, expectedExit = 0): string {
     put(
       "go.mod",
       `module scriptgo-fib-test\n\ngo 1.24\n\nrequire github.com/yukkes/scriptgo/packages/go-runtime v0.0.0\n\nreplace github.com/yukkes/scriptgo/packages/go-runtime => ${JSON.stringify(runtime)}\n`,
@@ -50,12 +50,15 @@ export function makeHarness() {
       encoding: "utf8",
       timeout: 15_000,
     });
-    expect([native.error, native.status, native.stderr]).toEqual([undefined, 0, ""]);
-    expect([native.status, native.stdout, native.stderr]).toEqual([
-      oracle.status,
-      oracle.stdout,
-      oracle.stderr,
-    ]);
+    expect([native.error, native.status]).toEqual([undefined, expectedExit]);
+    expect([oracle.error, oracle.status]).toEqual([undefined, expectedExit]);
+    expect(native.stdout).toBe(oracle.stdout);
+    // The upstream ordinary differential harness does not compare the
+    // launcher-specific uncaught stack decoration for nonzero exits.
+    if (expectedExit === 0) {
+      expect(native.stderr).toBe("");
+      expect(native.stderr).toBe(oracle.stderr);
+    }
     return native.stdout;
   }
 

@@ -13,6 +13,9 @@ type arraySlot[T any] struct {
 type Array[T any] struct {
 	length uint32
 	slots  map[uint32]arraySlot[T]
+	// A failing Array.push can have written ordinary numeric properties
+	// beyond the last canonical index before it sets an invalid length.
+	overflow map[uint64]T
 }
 
 func NewArray[T any]() *Array[T] { return &Array[T]{} }
@@ -66,6 +69,8 @@ func (a *Array[T]) SetUndefined(index float64) {
 func (a *Array[T]) Delete(index float64) {
 	if i, ok := canonicalIndex(index); ok {
 		delete(a.slots, i)
+	} else if i, ok := overflowArrayKey(index); ok {
+		delete(a.overflow, i)
 	}
 }
 
@@ -84,7 +89,23 @@ func (a *Array[T]) State(index float64) float64 {
 	return 1
 }
 
-func (a *Array[T]) Has(index float64) bool { return a.State(index) != 0 }
+func overflowArrayKey(index float64) (uint64, bool) {
+	if !(index >= 4294967295 && index <= 9007199254740991) || math.Trunc(index) != index {
+		return 0, false
+	}
+	return uint64(index), true
+}
+
+func (a *Array[T]) Has(index float64) bool {
+	if a.State(index) != 0 {
+		return true
+	}
+	if i, ok := overflowArrayKey(index); ok {
+		_, present := a.overflow[i]
+		return present
+	}
+	return false
+}
 
 // GetPresent is paired with the IR proof (normally the state-1 branch of
 // the compiler-generated ordinary-index helper), not the JavaScript read.

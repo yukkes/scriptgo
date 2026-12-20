@@ -548,21 +548,31 @@ test.each([
   [
     "live-array-join.ts",
     'function joinLive(a: number[]): string { return a.join(","); } console.log(joinLive([1, 2]));',
+    "1,2\n",
   ],
   [
     "dynamic-array-join.ts",
     'function sep(): string { console.log("separator"); return "|"; } console.log([1, 2].join(sep()));',
+    "separator\n1|2\n",
   ],
-  [
+])("checked Array.join keeps live values and evaluated separators: %s", (name, code, expected) => {
+  const input = put(name, code);
+  const output = join(dir, name + ".go");
+  const result = cli("build", input, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain("JoinNumberArrayChecked");
+  expect(runGo(output, input, name.slice(0, -3))).toBe(expected);
+});
+
+test("Array.join with an unsupported nested throwing initializer preserves the output", () => {
+  const input = put(
     "throwing-array-join.ts",
     `
 function stop(): number { throw 7; }
 try { console.log([1, stop(), 3].join("|")); } catch { console.log("caught"); }
 `,
-  ],
-])("Array.join outside the proven nonthrowing lane does not replace output: %s", (name, code) => {
-  const input = put(name, code);
-  const output = put(name + ".go", "unchanged\n");
+  );
+  const output = put("throwing-array-join.go", "unchanged\n");
   const result = cli("build", input, "--emit=go", "-o", output);
   expect(result.status).not.toBe(0);
   expect(result.stderr).toMatch(/SC3002/);
@@ -676,17 +686,6 @@ test.each([
     "hole-seed.ts",
     "const a = [1, 2]; const alias = a; alias.length = 3; console.log(new Set(a).size);",
     /SC3002:.*outside a proven dense scalar seed/,
-  ],
-  [
-    "unproved-push-after-call.ts",
-    `
-const a = [1];
-function grow(): number { a.length = 4294967295; return 1; }
-function fresh(): number[] { return [grow()]; }
-const other = new Set(fresh());
-a.push(2);
-`,
-    /SC3002:.*Array.push without a bounded fresh scalar receiver/,
   ],
 ])("unproved array alias or reentry preserves output: %s", (name, code, diagnostic) => {
   const entry = put(name, code);
@@ -904,6 +903,24 @@ console.log("direct", build("x").join());
   );
 });
 
+test("a checked push propagates the real RangeError after an intervening call changes its length", () => {
+  const entry = put(
+    "unproved-push-after-call.ts",
+    `// @exit: 1
+const a = [1];
+function grow(): number { a.length = 4294967295; return 1; }
+function fresh(): number[] { return [grow()]; }
+const other = new Set(fresh());
+console.log(other.size);
+a.push(2);
+`,
+  );
+  const output = join(dir, "unproved-push-after-call.go");
+  const result = cli("build", entry, "--emit=go", "-o", output);
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(runGo(output, entry, "unproved-push-after-call", 1)).toBe("1\n");
+});
+
 test.each([
   [
     "condition",
@@ -921,11 +938,11 @@ made[0]="changed";
 console.log(made.join(","));
 `,
   ],
-])("a text join with invalidated bounds does not replace output: %s", (name, ts) => {
+])("a text join with invalidated static bounds uses the checked path: %s", (name, ts) => {
   const input = put("invalid-bounded-join-" + name + ".ts", ts);
-  const output = put("invalid-bounded-join-" + name + ".go", "unchanged\n");
+  const output = join(dir, "invalid-bounded-join-" + name + ".go");
   const result = cli("build", input, "--emit=go", "-o", output);
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toMatch(/SC3002.*(?:arrIntrinsic join|Array\.join)/);
-  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain("JoinTextArrayChecked");
+  expect(runGo(output, input, "invalid-bounded-join-" + name)).toBe("changed\n");
 });

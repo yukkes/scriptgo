@@ -78,18 +78,17 @@ if (row !== undefined) {
 }
 `,
   ],
-])("unproved map-bounded-number-array leaves the previous output untouched: %s", (name, ts) => {
-  const input = put("map-bounded-number-array-unproved-" + name + ".ts", ts);
-  const output = put("map-bounded-number-array-unproved-" + name + ".go", "unchanged\n");
+])("a Map array with an unproved append or escaped write uses checked joins: %s", (name, ts) => {
+  const input = put("map-checked-number-array-" + name + ".ts", ts);
+  const output = join(dir, "map-checked-number-array-" + name + ".go");
   const result = cli("build", input, "--emit=go", "-o", output);
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toMatch(
-    /SC3002.*(?:Array\.(?:join|push) without a bounded|exception that can escape)/,
-  );
-  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain("JoinNumberArrayChecked");
+  const expected = name === "repeated" ? "2,0,1,2,3,4\n" : "2" + ",".repeat(109) + "5\n";
+  expect(runGo(output, input, "map-checked-number-array-" + name)).toBe(expected);
 });
 
-test("a Map array exceeding the static width cap does not replace output", () => {
+test("a Map array exceeding the static width cap falls back to a checked join", () => {
   const literals = Array(257).fill("1").join(",");
   const input = put(
     "map-oversized.ts",
@@ -100,9 +99,9 @@ const row = rows.get("oversized");
 if (row !== undefined) console.log(row.join(","));
 `,
   );
-  const output = put("map-oversized.go", "unchanged\n");
+  const output = join(dir, "map-oversized.go");
   const result = cli("build", input, "--emit=go", "-o", output);
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toMatch(/SC3002.*(?:Array\.join without a bounded|arrIntrinsic join)/);
-  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain("JoinNumberArrayChecked");
+  expect(runGo(output, input, "map-oversized")).toBe(literals + "\n");
 });

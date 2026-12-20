@@ -41,7 +41,7 @@ test("a bounded join produces a real primitive format string", () => {
   expect(runGo(output, input, "join-percent")).toBe("91\n");
 });
 
-test("an escaped array alias refuses an unproved join without changing the output", () => {
+test("a checked join sees mutation through an escaped typed array alias", () => {
   const input = put(
     "join-alias.ts",
     `
@@ -52,11 +52,11 @@ alias[1] = 99;
 console.log(alias.join(","));
 `,
   );
-  const output = put("join-alias.go", "unchanged\n");
+  const output = join(dir, "join-alias.go");
   const result = cli("build", input, "--emit=go", "-o", output);
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toMatch(/SC3002.*bounded scalar receiver/);
-  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+  expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+  expect(readFileSync(output, "utf8")).toContain("JoinNumberArrayChecked");
+  expect(runGo(output, input, "join-alias")).toBe("1,99\n");
 });
 
 test("bounded join keeps the real exception and its catch after logging", () => {
