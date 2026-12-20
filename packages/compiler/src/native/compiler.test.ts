@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -84,6 +85,47 @@ afterEach(() => {
     selected: { runtime: [], archives: [], data: [], systemLibraries: [] },
   };
   for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true });
+});
+
+test("the native compiler rejects Go output before using the checker, backend, or output path", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "scriptc-native-no-go-"));
+  directories.push(directory);
+  const entry = join(directory, "entry.ts");
+  const outPath = join(directory, "previous.go");
+  const outDir = join(directory, "must-not-exist");
+  writeFileSync(outPath, "previous output\n");
+  const target = LINUX_X64_GNU_TARGET;
+  const toolchain: NativeToolchain = {
+    compilerVersion: "0.0.0",
+    target,
+    helper: target.helper,
+    ts7Executable: "unused",
+    helperExecutable: "unused",
+    helperPackageRoot: "unused",
+    runtimePackRoot: "unused",
+    linker: "unused",
+    linkerArgs: [],
+    dsymutil: "unused",
+  };
+  const compiler = new NativeCompiler(toolchain);
+  for (const path of [outPath, join(outDir, "new.go")]) {
+    expect(
+      await compiler.compile(entry, { outDir, outPath: path, outputKind: "go" }),
+    ).toMatchObject({
+      ok: false,
+      diagnostics: [
+        expect.objectContaining({
+          code: "SC3002",
+          message: expect.stringContaining("the native compiler does not support --emit=go"),
+        }),
+      ],
+    });
+  }
+  expect(runNativeFrontend).not.toHaveBeenCalled();
+  expect(emitNativeObject).not.toHaveBeenCalled();
+  expect(readFileSync(outPath, "utf8")).toBe("previous output\n");
+  expect(existsSync(outDir)).toBe(false);
+  expect(readdirSync(directory)).toEqual(["previous.go"]);
 });
 
 test.each([

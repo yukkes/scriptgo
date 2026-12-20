@@ -18,7 +18,7 @@ import { runTypePatchCommand } from "../frontend/type-patches/command.js";
 import { checkerServerLost, createNativeTs7Api } from "../frontend/ts7/native-api.js";
 import { resolveProvenanceSourcesWithParser } from "../frontend/provenance-core.js";
 import { setCompilerReleaseVersion } from "../library/sidecar.js";
-import { NativeCompiler } from "./compiler.js";
+import { NativeCompiler, nativeGoOutputRefusal } from "./compiler.js";
 import { NATIVE_STRING_BYTES, openCompilerStateCache, openNativeCache } from "./cache.js";
 import {
   checkerExecutableIdentity,
@@ -133,7 +133,8 @@ async function main(): Promise<number> {
     sourceTargetPlatform: () => getCompiler().toolchain.target.platform,
     analyze: (entry, options) =>
       withCheckerFallback(() => runCompilerTask(() => getCompiler().analyzeCached(entry, options))),
-    compile: (entry, options) =>
+    compile: async (entry, options) =>
+      nativeGoOutputRefusal(entry, options) ??
       withCheckerFallback(() => runCompilerTask(() => getCompiler().compile(entry, options))),
     compileLibrary: (options) =>
       withCheckerFallback(() => runCompilerTask(() => getCompiler().compileLibrary(options))),

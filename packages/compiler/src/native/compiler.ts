@@ -196,6 +196,27 @@ interface NativeCompileSink {
 }
 
 /** Shared frontend semantics with native processes for code generation and linking. */
+/** Only the Node-hosted compiler wires the experimental Go emitter.
+ * Check before native toolchain discovery or any artifact staging, so a
+ * Go destination cannot silently receive an LLVM object. */
+export function nativeGoOutputRefusal(
+  entry: string,
+  options: CompileRequestOptions,
+): CompileFailure | null {
+  if (options.outputKind !== "go") return null;
+  return {
+    ok: false,
+    diagnostics: [
+      nativeCodegenDiag(
+        "SC3002",
+        "the native compiler does not support --emit=go; use the Node-hosted compiler for Go source",
+        resolve(entry),
+      ),
+    ],
+    sourceTexts: new Map(),
+  };
+}
+
 export class NativeCompiler {
   private readonly frontend: FrontendFactory;
   /** The shared code generation server this build's helper commands run on,
@@ -626,6 +647,8 @@ export class NativeCompiler {
   }
 
   async compile(entry: string, options: CompileRequestOptions): Promise<CompileRequestResult> {
+    const refused = nativeGoOutputRefusal(entry, options);
+    if (refused !== null) return refused;
     const sink: NativeCompileSink = { warnings: [], sources: new Map() };
     const result = await this.compileWithWarnings(entry, options, sink);
     // Divergence warnings and the islands the build ran ride a successful
