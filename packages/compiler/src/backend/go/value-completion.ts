@@ -69,6 +69,7 @@ export function strictValueOperands(e: IrExpr): readonly IrExpr[] | undefined {
     case "strEq":
     case "strCmp":
     case "bin":
+    case "unionEq":
       return [e.left, e.right];
     case "recordGet":
     case "recordHas":
@@ -77,6 +78,9 @@ export function strictValueOperands(e: IrExpr): readonly IrExpr[] | undefined {
     case "toString":
       return [e.operand];
     case "upcast":
+    case "unionWrap":
+    case "unionRetype":
+    case "unionNarrow":
       return [e.value];
     case "call":
       return e.args;

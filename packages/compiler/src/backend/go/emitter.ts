@@ -67,6 +67,7 @@ import {
   sortMayThrowMarker,
 } from "./native-array-sort.js";
 import { nativeArrayMaps, noOwnUndefinedArrays } from "./native-array-map.js";
+import { denseFlatMapFlow } from "./dense-flatmap-flow.js";
 import { cachedArrayHofProofs, freshArrayReservations } from "./cached-array-hof.js";
 import {
   checkedCaughtError,
@@ -135,7 +136,8 @@ export function emitGoModule(mod: IrModule): string {
   if (mod.nodeIsland !== undefined) fail("Node island modules");
   if (mod.workers || mod.workerThreads) fail("worker modules");
   const nativeSorts = nativeArraySorts(mod);
-  const noOwnUndefined = noOwnUndefinedArrays(mod, nativeSorts);
+  const flatMap = denseFlatMapFlow(mod);
+  const noOwnUndefined = noOwnUndefinedArrays(mod, nativeSorts, flatMap.deadUndefined);
   const nativeMaps = nativeArrayMaps(mod, noOwnUndefined);
   let cachedHofs: ReturnType<typeof cachedArrayHofProofs> | undefined;
   const cachedHof = () => (cachedHofs ??= cachedArrayHofProofs(mod, noOwnUndefined));
@@ -144,7 +146,7 @@ export function emitGoModule(mod: IrModule): string {
   function isEagerDenseArray(e: IrExpr): boolean {
     if (e.kind === "arrayLit") return mapDrains.spreads.has(e);
     if (e.kind !== "call") return false;
-    if (mapDrains.calls.has(e)) return true;
+    if (mapDrains.calls.has(e) || flatMap.returns.has(e.callee)) return true;
     if (!sortKeepsDensity(e) || !e.args[0]) return false;
     const source = e.args[0];
     if (source.kind === "arrayLit" && !source.spreads?.length && source.type.kind === "array") {
@@ -396,6 +398,9 @@ export function emitGoModule(mod: IrModule): string {
   const capturedMaps = immutableMapCaptures(mod);
   const provedModuleFunctions = initializedModuleClosures(mod);
   const straightSlots = straightArrayFlow(mod);
+  for (const e of flatMap.reads) straightSlots.directReads.add(e);
+  for (const [e, selected] of flatMap.projected) straightSlots.projected.set(e, selected);
+  for (const [s, selected] of flatMap.branches) straightSlots.branches.set(s, selected);
   type ArrayIntrinsic = Extract<IrExpr, { kind: "arrIntrinsic" }>;
   type ArrayResize = Extract<IrStmt, { kind: "arraySetLength" }>;
   let monotoneGrowth: ReturnType<typeof proveMonotoneArrayGrowth> | undefined;
@@ -4062,6 +4067,13 @@ export function emitGoModule(mod: IrModule): string {
           case "arraySet":
           case "arraySetUndefined":
           case "arrayDelete": {
+            if (s.kind === "arraySet" && flatMap.appends.has(s)) {
+              const source = checkedOperand(s.arr, add);
+              const index = checkedOperand(s.index, add);
+              const payload = checkedOperand(s.value, add);
+              add(`${source}.SetBuilderEnd(${index}, ${payload})`);
+              break;
+            }
             if (
               !straightSlots.stores.has(s) &&
               !cachedHof().writes.has(s) &&

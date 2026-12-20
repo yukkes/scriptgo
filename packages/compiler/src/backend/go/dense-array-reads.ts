@@ -1,4 +1,4 @@
-import type { IrExpr, IrModule, IrStmt, IrType } from "../../ir/ir.js";
+import { type IrExpr, type IrModule, type IrStmt, type IrType, typeEquals } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 
 import { freshArraySpread } from "./fresh-array-spread.js";
@@ -142,6 +142,8 @@ export function proveDenseArrayReads(
   const occurrences = new Map<IrExpr, number>();
   const functions = new Map(mod.functions.map((fn) => [fn.name, fn]));
   const returnedLiterals = new Map<string, number>();
+  const calls = new Map<string, Extract<IrExpr, { kind: "call" }>[]>();
+  const firstClassFunctions = new Set<string>();
 
   for (const fn of mod.functions) {
     const local: Usage = new Map();
@@ -159,6 +161,12 @@ export function proveDenseArrayReads(
         : 0;
     let returned = false;
     const visitExpr = (e: IrExpr): boolean => {
+      if (e.kind === "call") {
+        const sites = calls.get(e.callee);
+        if (sites) sites.push(e);
+        else calls.set(e.callee, [e]);
+      }
+      if (e.kind === "closure") firstClassFunctions.add(e.fnName);
       if (e.kind === "arrayGet") occurrences.set(e, (occurrences.get(e) ?? 0) + 1);
       if (
         e.kind === "arrIntrinsic" &&
@@ -191,6 +199,27 @@ export function proveDenseArrayReads(
       touch(capture.localId, "refs");
     fn.body.every(visitStmt);
     if (returned && returns > 0) returnedLiterals.set(fn.name, returns);
+  }
+
+  const references = new Map<string, number>();
+  // As in the straight-line array proof, look through metadata as well
+  // as modeled closures. A coincidentally equal string just invalidates
+  // a fact; it never introduces an optimistic call edge.
+  const trackedNames = new Set(
+    [...calls].flatMap(([name, sites]) =>
+      !name.startsWith("%") &&
+      sites.some((site) => site.args.some((arg) => arg.kind === "arrayLit"))
+        ? [name]
+        : [],
+    ),
+  );
+  if (trackedNames.size) {
+    const countReference = (value: unknown) => {
+      if (typeof value === "string" && trackedNames.has(value))
+        references.set(value, (references.get(value) ?? 0) + 1);
+      if (value !== null && typeof value === "object") Object.values(value).forEach(countReference);
+    };
+    countReference(mod);
   }
 
   type Candidate = { source: IrExpr; element: IrExpr };
@@ -273,7 +302,8 @@ export function proveDenseArrayReads(
             : stmt;
         if (store.kind === "varDecl" || store.kind === "assign") {
           const value = store.kind === "varDecl" ? store.init : store.value;
-          const rank = value?.kind === "call" && denseResults.has(value) ? 1 : immediateDensity(value);
+          const rank =
+            value?.kind === "call" && denseResults.has(value) ? 1 : immediateDensity(value);
           if (rank !== 0 && safeBinding(store.localId)) initialized.set(store.localId, rank);
         }
         // A validated outer cursor gives each unaliased inner row the same
@@ -293,7 +323,61 @@ export function proveDenseArrayReads(
         }
       }
     };
-    inspect(fn.body, new Map());
+    const incoming = new Map<string, number>();
+    const sites = calls.get(fn.name);
+    // A direct closed authored function can borrow its callers' literal
+    // density without losing identity. Every caller must allocate a new
+    // outer array; no reference to that parameter may escape, mutate or
+    // rebind it during the function. Do not transfer through methods,
+    // callback values, boxed parameters, or unknown external call lanes.
+    if (
+      !mod.prototypeOverrideArrayKinds?.length &&
+      !mod.declBoundary &&
+      !mod.workers &&
+      !mod.workerThreads &&
+      fn.name !== mod.entry &&
+      !fn.name.startsWith("%") &&
+      fn.ownsPrototype &&
+      !fn.jsEntry &&
+      !fn.speculativeDispatch &&
+      !fn.async &&
+      !fn.generator &&
+      !fn.tier &&
+      !fn.captures?.length &&
+      !fn.classCaptures?.length &&
+      !firstClassFunctions.has(fn.name) &&
+      sites?.length &&
+      references.get(fn.name) === sites.length + 1 + (fn.sourceName === fn.name ? 1 : 0)
+    ) {
+      for (const [at, param] of fn.params.entries()) {
+        const use = local.get(param.localId);
+        if (
+          param.type.kind !== "array" ||
+          param.type.optionalElements ||
+          fn.locals.find((binding) => binding.id === param.localId)?.boxed ||
+          !use?.iterators ||
+          use.writes !== 0 ||
+          use.refs !== use.reads + use.iterators
+        )
+          continue;
+        let rank = arrayRank(param.type);
+        for (const site of sites) {
+          const actual = site.args[at];
+          if (
+            site.args.length !== fn.params.length ||
+            actual?.kind !== "arrayLit" ||
+            actual.spreads?.length ||
+            !typeEquals(actual.type, param.type)
+          ) {
+            rank = 0;
+            break;
+          }
+          rank = Math.min(rank, denseLiteral(actual));
+        }
+        if (rank > 0) incoming.set(param.localId, rank);
+      }
+    }
+    inspect(fn.body, incoming);
   }
   return proven;
 }

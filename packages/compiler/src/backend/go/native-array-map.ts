@@ -110,6 +110,7 @@ function match(fn: IrFunction): MapPlan | undefined {
 export function noOwnUndefinedArrays(
   mod: IrModule,
   nativeSorts: ReadonlyMap<string, NativeSort>,
+  unreachableUndefined: ReadonlySet<IrStmt> = new Set(),
 ): (type: IrType) => boolean {
   const may = new Set<IrType["kind"]>();
   let unknown = false;
@@ -130,7 +131,7 @@ export function noOwnUndefinedArrays(
   }
   const expr = (e: IrExpr): boolean => everyExprChild(e, expr, stmt);
   const stmt = (s: IrStmt): boolean => {
-    if (s.kind === "arraySetUndefined") {
+    if (s.kind === "arraySetUndefined" && !unreachableUndefined.has(s)) {
       if (s.arr.type.kind === "array") canStoreUndefined(s.arr.type.elem);
       else unknown = true;
     }
