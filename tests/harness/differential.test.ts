@@ -14,8 +14,18 @@
  */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { globSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import {
+  globSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
@@ -59,6 +69,19 @@ const files = corpusSelect(
   process.env["SCRIPTC_SAN"] === "1",
 );
 const sanitize = process.env["SCRIPTC_SAN"] === "1";
+// This first parity adapter supports only the ordinary host/plain release
+// profile. Using it never turns an unmapped profile into a pass or a skip.
+const differentialBackend = process.env["SCRIPTGO_DIFFERENTIAL_BACKEND"];
+if (differentialBackend !== undefined && differentialBackend !== "go")
+  throw new Error(`SCRIPTGO_DIFFERENTIAL_BACKEND must be go or unset, got ${differentialBackend}`);
+const goLane = differentialBackend === "go";
+const goExecutable = process.env["SCRIPTGO_DIFFERENTIAL_GO"];
+if (goLane && (!goExecutable || !isAbsolute(goExecutable)))
+  throw new Error(
+    "the Go differential lane requires an absolute SCRIPTGO_DIFFERENTIAL_GO executable",
+  );
+if (goLane && (sanitize || process.env["SCRIPTC_TARGET"] !== undefined))
+  throw new Error("the Go differential lane has no sanitizer or cross-target profile mapping yet");
 const laneOptimization = process.env["SCRIPTC_TEST_OPTIMIZATION"];
 if (laneOptimization !== undefined && laneOptimization !== "speed")
   throw new Error(`SCRIPTC_TEST_OPTIMIZATION must be speed, got ${laneOptimization}`);
@@ -352,7 +375,83 @@ async function runNode(file: string, track?: Track): Promise<RunResult> {
   return spawnCachedNode(file, () => runBinary("node", nodeOracleArgs(file), oracleEnv, track));
 }
 
+async function compileAndRunGo(rel: string, file: string): Promise<RunResult> {
+  if (wantsSpeed(file))
+    throw new Error("the Go differential lane has no speed profile mapping yet");
+  const outDir = mkdtempSync(join(tmpdir(), "scriptgo-differential-"));
+  try {
+    const defines = programDefines(directiveHead(file));
+    const input = join(outDir, "main.go");
+    const binary = join(outDir, process.platform === "win32" ? "program.exe" : "program");
+    await runStep(`${rel}: compile`, async (track) => {
+      const result = await compile(file, {
+        outputKind: "go",
+        outPath: input,
+        outDir,
+        ...(defines ? { define: defines.define } : {}),
+      });
+      if (!result.ok)
+        throw new Error(
+          "corpus program failed to compile to Go:\n" +
+            result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"),
+        );
+      if (result.artifact.kind !== "go" || result.artifact.path !== input)
+        throw new Error("Go source was not emitted at the expected path");
+
+      const runtime = join(repoRoot, "packages/go-runtime");
+      const declaration = readFileSync(join(runtime, "go.mod"), "utf8");
+      const moduleName = "github.com/yukkes/scriptgo/packages/go-runtime";
+      const version = /^go ([0-9.]+)$/m.exec(declaration)?.[1];
+      if (!version || !declaration.split(/\r?\n/).includes(`module ${moduleName}`))
+        throw new Error("unexpected ScriptGo runtime module");
+      writeFileSync(
+        join(outDir, "go.mod"),
+        [
+          "module scriptgo.differential/program",
+          `go ${version}`,
+          `require ${moduleName} v0.0.0`,
+          `replace ${moduleName} => ${JSON.stringify(runtime)}`,
+          "",
+        ].join("\n"),
+        { flag: "wx" },
+      );
+      // Build a fresh package offline using the checkout runtime, never
+      // read a user's go.env, inherited GOFLAGS, toolchain or module proxy.
+      const env = {
+        ...process.env,
+        CGO_ENABLED: "0",
+        GOENV: "off",
+        GOWORK: "off",
+        GOTOOLCHAIN: "local",
+        GOPROXY: "off",
+        GOSUMDB: "off",
+        GOVCS: "*:off",
+        GOPRIVATE: "",
+        GONOPROXY: "",
+        GONOSUMDB: "",
+        GOAUTH: "off",
+        GOFLAGS: "",
+        GOEXPERIMENT: "",
+        GOOS: "",
+        GOARCH: "",
+      };
+      const pending = execFileAsync(
+        goExecutable!,
+        ["build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-p=1", "-o", binary, "."],
+        { cwd: outDir, env },
+      );
+      pending.child.stdin?.end();
+      track(pending.child);
+      await pending;
+    });
+    return await runStep(`${rel}: run`, (track) => runBinary(binary, [], programEnv(file), track));
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+}
+
 async function compileAndRun(rel: string, file: string): Promise<RunResult> {
+  if (goLane) return compileAndRunGo(rel, file);
   // Directory tests hash every sibling file so edits to imports bust the cache.
   const inputs = programInputs(file);
   const speed = wantsSpeed(file);
