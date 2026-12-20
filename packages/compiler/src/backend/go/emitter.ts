@@ -3705,6 +3705,20 @@ export function emitGoModule(mod: IrModule): string {
         return evaluate(e.result, add, discard);
       }
       if (e.kind === "arrayLit") {
+        if (flatMap.literals.has(e) && e.type.kind === "array" && needsValueCompletion(e)) {
+          if (!throws && regions.length === 0)
+            return fail("a private flatMap result with no exception target", e.loc);
+          const saved = `sgFlatArray${sequence++}`;
+          goType(e.type, e.loc);
+          add(`${saved} := core.NewArray[${goType(e.type.elem, e.loc)}]()`);
+          // A throwing initializer exits before any later element or
+          // the flatten loop. This fresh array has not escaped.
+          for (const [index, item] of e.elems.entries()) {
+            const value = valueAt(item, add);
+            add(`${saved}.Set(${index}, ${value})`);
+          }
+          return discard ? "" : saved;
+        }
         const ordinary = ordinarySpreads.get(e);
         if (ordinary !== undefined) {
           if (!throws && regions.length === 0)

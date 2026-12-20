@@ -49,16 +49,15 @@ inspect("spread",[...source]);
 inspect("slice", source.slice());
 `;
 const flat = `interface Part { id: string }
-function inspect(label: string, a: Part[]): void {
-  const names = a.flatMap((p) => p === undefined ? ["-", "-"] : [p.id]);
-  console.log(label, names.length, 0 in names, 1 in names, 2 in names, 3 in names, 4 in names, names.join("|"));
+function loose(a: Part[], returned: string[]): void {
+  const values=a.flatMap(p=>p === undefined ? returned : [p.id]);
+  console.log(values.length, values.join("|"));
 }
-const source: Part[] = [];
-source[1] = {id: "b"};
-source[3] = {id: "d"};
-source.length = 5;
-inspect("spread", [...source]);
-inspect("slice", source.slice());
+const source:Part[]=[];
+source[1]={id:"b"};
+const row=["after"];
+row.length=3;
+loose([...source],row);
 `;
 
 function irOf(stem: string, program: string): IrModule {
@@ -171,7 +170,7 @@ test("unproved output counters, aliases and extents are fenced; output proof nev
   expect(() => emitGoModule(raw)).toThrow(/array read without a state-1 or dense cursor proof/);
 });
 
-test("a different flatMap builder is still refused without replacing an existing Go output", () => {
+test("an unproved borrowed flatMap builder is still refused without replacing an existing Go output", () => {
   const input = put("inline-map-flat-negative.ts", flat);
   const output = put("inline-map-flat-negative.go", "existing output\n");
   const result = cli("build", input, "--emit=go", "-o", output);

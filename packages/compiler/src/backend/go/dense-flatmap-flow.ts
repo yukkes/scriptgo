@@ -64,8 +64,9 @@ export function denseFlatMapFlow(mod: IrModule) {
   const branches = new Map<IrStmt, readonly IrStmt[]>(),
     deadUndefined = new Set<IrStmt>();
   const appends = new Set<IrStmt>(),
-    returns = new Set<string>();
-  const result = { reads, projected, branches, deadUndefined, appends, returns };
+    returns = new Set<string>(),
+    literals = new Set<IrExpr>();
+  const result = { reads, projected, branches, deadUndefined, appends, returns, literals };
   if (mod.prototypeOverrideArrayKinds?.length) return result;
   const unions = new Map(
     (mod.unions ?? []).filter((u) => !u.discriminant).map((u) => [u.id, u.arms]),
@@ -118,8 +119,7 @@ export function denseFlatMapFlow(mod: IrModule) {
       guard.else_ !== null ||
       guard.cond.kind !== "arrayHas" ||
       !eqRef(guard.cond.arr, formal.localId) ||
-      !eqRef(guard.cond.index, outer.id) ||
-      guard.then.length < 2
+      !eqRef(guard.cond.index, outer.id)
     )
       continue;
     const out = output.localId;
@@ -149,166 +149,251 @@ export function denseFlatMapFlow(mod: IrModule) {
         continue;
       }
     }
-    if (guard.then.length < 4) continue;
-    const [source, size, innerFor] = guard.then.slice(-3);
-    if (
-      source?.kind !== "varDecl" ||
-      !source.init ||
-      !array(source.init.type) ||
-      !typeEquals(source.init.type.elem, f.returnType.elem) ||
-      size?.kind !== "varDecl" ||
-      !lengthOf(size.init, source.localId)
-    )
-      continue;
-    const inner = forward(innerFor, size.localId);
-    const opted = inner?.loop.body[0];
-    if (
-      inner?.loop.body.length !== 1 ||
-      opted?.kind !== "if" ||
-      opted.else_ !== null ||
-      opted.cond.kind !== "arrayHas" ||
-      !eqRef(opted.cond.arr, source.localId) ||
-      !eqRef(opted.cond.index, inner.id) ||
-      opted.then.length !== 2
-    )
-      continue;
-    const [item, choose] = opted.then;
-    const v = item?.kind === "varDecl" ? item.init : null;
-    if (
-      item?.kind !== "varDecl" ||
-      v?.kind !== "ternary" ||
-      v.cond.kind !== "bin" ||
-      v.cond.op !== "===" ||
-      !num(v.cond.right, 1) ||
-      v.cond.left.kind !== "arrayState" ||
-      !eqRef(v.cond.left.arr, source.localId) ||
-      !eqRef(v.cond.left.index, inner.id) ||
-      v.then.kind !== "unionWrap" ||
-      v.then.value.kind !== "arrayGet" ||
-      !eqRef(v.then.value.arr, source.localId) ||
-      !eqRef(v.then.value.index, inner.id) ||
-      v.else_.kind !== "unionWrap" ||
-      v.else_.value.kind !== "unitLit" ||
-      v.else_.value.unit !== "undefined" ||
-      v.else_.unionId !== v.then.unionId ||
-      v.type.kind !== "union" ||
-      v.type.unionId !== v.then.unionId
-    )
-      continue;
-    const u = unions.get(v.type.unionId);
-    if (
-      !u ||
-      u.length !== 2 ||
-      !u[v.then.tag] ||
-      !typeEquals(u[v.then.tag]!, f.returnType.elem) ||
-      !typeEquals(v.then.value.type, f.returnType.elem) ||
-      u[v.else_.tag]?.kind !== "undefinedT" ||
-      choose?.kind !== "if" ||
-      choose.cond.kind !== "unionIsTag" ||
-      choose.cond.negated ||
-      choose.cond.unionId !== v.type.unionId ||
-      choose.cond.tag !== v.else_.tag ||
-      !eqRef(choose.cond.value, item.localId) ||
-      choose.then.length !== 1 ||
-      choose.else_?.length !== 1
-    )
-      continue;
-    const missing = choose.then[0],
-      write = choose.else_[0];
-    if (
-      missing?.kind !== "arraySetUndefined" ||
-      !eqRef(missing.arr, out) ||
-      !lengthOf(missing.index, out) ||
-      write?.kind !== "arraySet" ||
-      !eqRef(write.arr, out) ||
-      !lengthOf(write.index, out)
-    )
-      continue;
-    const narrow = write.value;
-    if (
-      narrow.kind !== "ternary" ||
-      narrow.cond.kind !== "unionIsTag" ||
-      narrow.cond.negated ||
-      narrow.cond.unionId !== v.type.unionId ||
-      narrow.cond.tag !== v.then.tag ||
-      !eqRef(narrow.cond.value, item.localId) ||
-      narrow.then.kind !== "unionNarrow" ||
-      narrow.then.tag !== v.then.tag ||
-      narrow.then.unionId !== v.type.unionId ||
-      !eqRef(narrow.then.value, item.localId) ||
-      narrow.else_.kind !== "libCall" ||
-      narrow.else_.fn !== "error.nodeThrow" ||
-      !typeEquals(narrow.type, narrow.then.type) ||
-      ![v, v.then.value, choose, missing, write, narrow].every((e) => occurrences.get(e) === 1)
-    )
-      continue;
-
-    // Prefix statements still execute normally. They cannot expose
-    // or modify the outer output or the coordinator's loop locals.
-    const prefix = guard.then.slice(0, -3);
-    const forbidden = new Set([out, source.localId, size.localId, inner.id]);
-    const controls = new Set([outer.id, length.localId]);
-    const invalidWrite = (id: string) => forbidden.has(id) || controls.has(id);
-    let owned: Decl | undefined;
-    let constructor: Loop | undefined;
-    if (source.init.kind === "varRef") {
-      const id = source.init.localId;
-      const earlier = prefix.at(-2),
-        builder = prefix.at(-1);
+    const element = f.returnType.elem;
+    const visit = guard.then.length === 1 ? guard.then[0] : undefined;
+    const split =
+      visit?.kind === "if" &&
+      visit.else_ !== null &&
+      visit.cond.kind === "bin" &&
+      visit.cond.op === "===" &&
+      visit.cond.type.kind === "bool" &&
+      visit.cond.left.kind === "arrayState" &&
+      visit.cond.left.type.kind === "f64" &&
+      typeEquals(visit.cond.left.arr.type, formal.type) &&
+      eqRef(visit.cond.left.arr, formal.localId) &&
+      visit.cond.left.index.type.kind === "f64" &&
+      eqRef(visit.cond.left.index, outer.id) &&
+      num(visit.cond.right, 1) &&
+      visit.cond.right.type.kind === "f64" &&
+      formal.type.kind === "array"
+        ? visit
+        : undefined;
+    if (split && (mod.foreignElementKeys?.length || mod.workers || mod.workerThreads)) continue;
+    const lanes = split?.else_ ? [split.then, split.else_] : [guard.then];
+    const denseLane = (lane: readonly IrStmt[]) => {
+      if (lane.length < 4) return;
+      const [source, size, innerFor] = lane.slice(-3);
       if (
-        earlier?.kind === "varDecl" &&
-        earlier.localId === id &&
-        earlier.init &&
-        freshDense(earlier.init, source.init.type) &&
-        builder?.kind === "for" &&
-        !builder.labels?.length &&
-        builder.body.length === 1 &&
-        builder.body[0]?.kind === "exprStmt" &&
-        builder.body[0].expr.kind === "arrIntrinsic" &&
-        builder.body[0].expr.method === "push" &&
-        eqRef(builder.body[0].expr.receiver, id) &&
-        builder.body[0].expr.args.every(
-          (e) =>
-            e.kind !== "unitLit" &&
-            typeEquals(e.type, (source.init!.type as Extract<IrType, { kind: "array" }>).elem),
-        )
-      ) {
-        owned = earlier;
-        constructor = builder;
-        forbidden.add(id);
-      }
-      if (!owned || !constructor) continue;
-    } else if (!freshDense(source.init, source.init.type)) continue;
-    const cleanE = (e: IrExpr): boolean =>
-      (e.kind !== "varRef" || !forbidden.has(e.localId)) &&
-      (!(e.kind === "assignExpr" || e.kind === "incDec") || !invalidWrite(e.localId)) &&
-      (!(e.kind === "closure" || e.kind === "classRef") || !e.captures?.some(invalidWrite)) &&
-      everyExprChild(e, cleanE, cleanS);
-    const cleanS = (s: IrStmt): boolean =>
-      s.kind !== "return" &&
-      (!("localId" in s) || !invalidWrite(s.localId)) &&
-      (s.kind !== "tryCatch" || s.catchLocalId === null || !invalidWrite(s.catchLocalId)) &&
-      everyStmtChild(s, cleanE, cleanS);
-    if (!(owned ? prefix.slice(0, -2) : prefix).every(cleanS)) continue;
-    if (owned && constructor) {
-      const append = constructor.body[0] as Extract<IrStmt, { kind: "exprStmt" }>;
-      const arguments_ = (append.expr as Extract<IrExpr, { kind: "arrIntrinsic" }>).args;
-      if (
-        !owned.init ||
-        !cleanE(owned.init) ||
-        ![constructor.init, constructor.update].every((s) => !s || cleanS(s)) ||
-        (constructor.cond !== null && !cleanE(constructor.cond)) ||
-        !arguments_.every(cleanE)
+        source?.kind !== "varDecl" ||
+        !source.init ||
+        !array(source.init.type) ||
+        !typeEquals(source.init.type.elem, element) ||
+        size?.kind !== "varDecl" ||
+        !lengthOf(size.init, source.localId)
       )
-        continue;
-    } else if (!cleanE(source.init)) continue;
+        return;
+      const inner = forward(innerFor, size.localId);
+      const opted = inner?.loop.body[0];
+      if (
+        inner?.loop.body.length !== 1 ||
+        opted?.kind !== "if" ||
+        opted.else_ !== null ||
+        opted.cond.kind !== "arrayHas" ||
+        !eqRef(opted.cond.arr, source.localId) ||
+        !eqRef(opted.cond.index, inner.id) ||
+        opted.then.length !== 2
+      )
+        return;
+      const [item, choose] = opted.then;
+      const v = item?.kind === "varDecl" ? item.init : null;
+      if (
+        item?.kind !== "varDecl" ||
+        v?.kind !== "ternary" ||
+        v.cond.kind !== "bin" ||
+        v.cond.op !== "===" ||
+        !num(v.cond.right, 1) ||
+        v.cond.left.kind !== "arrayState" ||
+        !eqRef(v.cond.left.arr, source.localId) ||
+        !eqRef(v.cond.left.index, inner.id) ||
+        v.then.kind !== "unionWrap" ||
+        v.then.value.kind !== "arrayGet" ||
+        !eqRef(v.then.value.arr, source.localId) ||
+        !eqRef(v.then.value.index, inner.id) ||
+        v.else_.kind !== "unionWrap" ||
+        v.else_.value.kind !== "unitLit" ||
+        v.else_.value.unit !== "undefined" ||
+        v.else_.unionId !== v.then.unionId ||
+        v.type.kind !== "union" ||
+        v.type.unionId !== v.then.unionId
+      )
+        return;
+      const u = unions.get(v.type.unionId);
+      if (
+        !u ||
+        u.length !== 2 ||
+        !u[v.then.tag] ||
+        !typeEquals(u[v.then.tag]!, element) ||
+        !typeEquals(v.then.value.type, element) ||
+        u[v.else_.tag]?.kind !== "undefinedT" ||
+        choose?.kind !== "if" ||
+        choose.cond.kind !== "unionIsTag" ||
+        choose.cond.negated ||
+        choose.cond.unionId !== v.type.unionId ||
+        choose.cond.tag !== v.else_.tag ||
+        !eqRef(choose.cond.value, item.localId) ||
+        choose.then.length !== 1 ||
+        choose.else_?.length !== 1
+      )
+        return;
+      const missing = choose.then[0],
+        write = choose.else_[0];
+      if (
+        missing?.kind !== "arraySetUndefined" ||
+        !eqRef(missing.arr, out) ||
+        !lengthOf(missing.index, out) ||
+        write?.kind !== "arraySet" ||
+        !eqRef(write.arr, out) ||
+        !lengthOf(write.index, out)
+      )
+        return;
+      const narrow = write.value;
+      if (
+        narrow.kind !== "ternary" ||
+        narrow.cond.kind !== "unionIsTag" ||
+        narrow.cond.negated ||
+        narrow.cond.unionId !== v.type.unionId ||
+        narrow.cond.tag !== v.then.tag ||
+        !eqRef(narrow.cond.value, item.localId) ||
+        narrow.then.kind !== "unionNarrow" ||
+        narrow.then.tag !== v.then.tag ||
+        narrow.then.unionId !== v.type.unionId ||
+        !eqRef(narrow.then.value, item.localId) ||
+        narrow.else_.kind !== "libCall" ||
+        narrow.else_.fn !== "error.nodeThrow" ||
+        !typeEquals(narrow.type, narrow.then.type) ||
+        !typeEquals(narrow.type, element) ||
+        ![v, v.then.value, choose, missing, write, narrow].every((e) => occurrences.get(e) === 1)
+      )
+        return;
 
-    reads.add(v.then.value);
-    projected.set(v, v.then);
-    projected.set(narrow, narrow.then);
-    branches.set(choose, choose.else_);
-    deadUndefined.add(missing);
-    appends.add(write);
+      // Prefix statements still execute normally. They cannot expose
+      // or modify the outer output or the coordinator's loop locals.
+      const prefix = lane.slice(0, -3);
+      let produced = source.init;
+      let selected: { whole: IrExpr; branch: IrExpr } | undefined;
+      const unit = prefix.length === 1 ? prefix[0] : undefined;
+      // The slow outer lane can keep a redundant conditional around
+      // what is already its stabilized undefined parameter. A returned
+      // [p,p] in the unreachable arm must not refute the actual dense
+      // initializer, or make us admit it at other callsites.
+      if (
+        split &&
+        lane === split.else_ &&
+        unit?.kind === "varDecl" &&
+        unit.init?.kind === "unionWrap" &&
+        unit.init.type.kind === "union" &&
+        unit.init.type.unionId === unit.init.unionId &&
+        unit.init.value.kind === "unitLit" &&
+        unit.init.value.unit === "undefined" &&
+        unit.init.value.type.kind === "undefinedT" &&
+        unions.get(unit.init.unionId)?.[unit.init.tag]?.kind === "undefinedT" &&
+        produced.kind === "ternary" &&
+        occurrences.get(produced) === 1 &&
+        produced.cond.kind === "unionIsTag" &&
+        !produced.cond.negated &&
+        produced.cond.tag === unit.init.tag &&
+        produced.cond.unionId === unit.init.unionId &&
+        eqRef(produced.cond.value, unit.localId) &&
+        typeEquals(produced.cond.value.type, unit.init.type)
+      ) {
+        selected = { whole: produced, branch: produced.then };
+        produced = produced.then;
+      }
+      const forbidden = new Set([out, source.localId, size.localId, inner.id]);
+      const controls = new Set([outer.id, length.localId, ...(split ? [formal.localId] : [])]);
+      const invalidWrite = (id: string) => forbidden.has(id) || controls.has(id);
+      let owned: Decl | undefined;
+      let constructor: Loop | undefined;
+      if (source.init.kind === "varRef") {
+        const id = source.init.localId;
+        const earlier = prefix.at(-2),
+          builder = prefix.at(-1);
+        if (
+          earlier?.kind === "varDecl" &&
+          earlier.localId === id &&
+          earlier.init &&
+          freshDense(earlier.init, source.init.type) &&
+          builder?.kind === "for" &&
+          !builder.labels?.length &&
+          builder.body.length === 1 &&
+          builder.body[0]?.kind === "exprStmt" &&
+          builder.body[0].expr.kind === "arrIntrinsic" &&
+          builder.body[0].expr.method === "push" &&
+          eqRef(builder.body[0].expr.receiver, id) &&
+          builder.body[0].expr.args.every(
+            (e) =>
+              e.kind !== "unitLit" &&
+              typeEquals(e.type, (source.init!.type as Extract<IrType, { kind: "array" }>).elem),
+          )
+        ) {
+          owned = earlier;
+          constructor = builder;
+          forbidden.add(id);
+        }
+        if (!owned || !constructor) return;
+      } else if (!freshDense(produced, source.init.type)) return;
+      const cleanE = (e: IrExpr): boolean =>
+        (e.kind !== "varRef" || !forbidden.has(e.localId)) &&
+        (!(e.kind === "assignExpr" || e.kind === "incDec") || !invalidWrite(e.localId)) &&
+        (!(e.kind === "closure" || e.kind === "classRef") || !e.captures?.some(invalidWrite)) &&
+        everyExprChild(e, cleanE, cleanS);
+      const cleanS = (s: IrStmt): boolean =>
+        s.kind !== "return" &&
+        (!("localId" in s) || !invalidWrite(s.localId)) &&
+        (s.kind !== "tryCatch" || s.catchLocalId === null || !invalidWrite(s.catchLocalId)) &&
+        everyStmtChild(s, cleanE, cleanS);
+      if (!(owned ? prefix.slice(0, -2) : prefix).every(cleanS)) return;
+      if (owned && constructor) {
+        const append = constructor.body[0] as Extract<IrStmt, { kind: "exprStmt" }>;
+        const arguments_ = (append.expr as Extract<IrExpr, { kind: "arrIntrinsic" }>).args;
+        if (
+          !owned.init ||
+          !cleanE(owned.init) ||
+          ![constructor.init, constructor.update].every((s) => !s || cleanS(s)) ||
+          (constructor.cond !== null && !cleanE(constructor.cond)) ||
+          !arguments_.every(cleanE)
+        )
+          return;
+      } else if (!cleanE(source.init)) return;
+
+      const uniqueLiterals: IrExpr[] = [];
+      const collectLiteral = (e: IrExpr): void => {
+        if (e.kind === "arrayLit" && occurrences.get(e) === 1) uniqueLiterals.push(e);
+        if (e.kind === "ternary") {
+          collectLiteral(e.then);
+          collectLiteral(e.else_);
+        }
+      };
+      collectLiteral(owned?.init ?? produced);
+      return {
+        literals: uniqueLiterals,
+        selected,
+        value: v,
+        union: v.then,
+        narrow,
+        payload: narrow.then,
+        branch: choose,
+        live: choose.else_,
+        missing,
+        write,
+      };
+    };
+    // An own-undefined outer slot can still return dense inner values.
+    // Prove both lanes before granting any read, projection or builder
+    // privilege. Never remove the outer state or presence branch.
+    const proved = lanes.map(denseLane);
+    if (proved.some((p) => p === undefined)) continue;
+    for (const plan of proved) {
+      if (!plan) continue;
+      reads.add(plan.union.value);
+      projected.set(plan.value, plan.union);
+      projected.set(plan.narrow, plan.payload);
+      if (plan.selected) projected.set(plan.selected.whole, plan.selected.branch);
+      branches.set(plan.branch, plan.live);
+      deadUndefined.add(plan.missing);
+      appends.add(plan.write);
+      for (const literal of plan.literals) literals.add(literal);
+    }
     returns.add(f.name);
   }
   return result;
