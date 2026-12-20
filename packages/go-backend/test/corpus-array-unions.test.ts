@@ -39,10 +39,8 @@ console.log("checks", build("yes")[0] === "yes", build(undefined)[0] === 7);
   );
 });
 
-test.each([
-  [
-    "aliased-seed",
-    `
+test("an aliased local seed copies the updated value, not its initializer", () => {
+  const ts = `
 function build(): number[] {
   const seed: number[] = [1];
   const alias = seed;
@@ -50,8 +48,28 @@ function build(): number[] {
   return [...seed];
 }
 console.log(build().length);
-`,
-  ],
+`;
+  const original = put("aliased-seed.ts", ts);
+  const visible = put(
+    "aliased-seed-value.ts",
+    ts.replace(
+      "console.log(build().length);",
+      "const out = build();\nconsole.log(out.length, out[0]);",
+    ),
+  );
+  for (const [stem, input, stdout] of [
+    ["aliased-seed", original, "1\n"],
+    ["aliased-seed-value", visible, "1 5\n"],
+  ] as const) {
+    const output = join(dir, stem + ".go");
+    const result = cli("build", input, "--emit=go", "-o", output);
+    expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+    expect(readFileSync(output, "utf8")).toContain(".AppendOrdinarySpread(");
+    expect(runGo(output, input, stem)).toBe(stdout);
+  }
+});
+
+test.each([
   [
     "unguarded-retag",
     `

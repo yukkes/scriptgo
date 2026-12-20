@@ -104,13 +104,14 @@ function match(fn: IrFunction): MapPlan | undefined {
 
 /** Pointer-based native arrays preserve the state they receive. With
  * ordinary prototypes, state 2 can only be introduced by a setter or the
- * recognized toSorted path which materializes holes. Partition by element
+ * recognized toSorted/spread paths which materialize holes. Partition by element
  * kind, conservatively meeting all shapes/nested types of that kind.
  * Unknown operations still must be refused by their renderer. */
 export function noOwnUndefinedArrays(
   mod: IrModule,
   nativeSorts: ReadonlyMap<string, NativeSort>,
   unreachableUndefined: ReadonlySet<IrStmt> = new Set(),
+  spreadElements: readonly IrType[] = [],
 ): (type: IrType) => boolean {
   const may = new Set<IrType["kind"]>();
   let unknown = false;
@@ -129,6 +130,7 @@ export function noOwnUndefinedArrays(
     const alias = optionalPlainReferenceTag(arms);
     if (alias !== undefined) may.add(arms[alias]!.kind);
   }
+  for (const elem of spreadElements) canStoreUndefined(elem);
   const expr = (e: IrExpr): boolean => everyExprChild(e, expr, stmt);
   const stmt = (s: IrStmt): boolean => {
     if (s.kind === "arraySetUndefined" && !unreachableUndefined.has(s)) {

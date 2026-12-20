@@ -845,16 +845,34 @@ console.log("counts", numberBits(-0).length, numberBits(0/0).length, numberBits(
   );
 });
 
-test("a live spread receiver cannot impersonate a proven fresh dense literal", () => {
-  const input = put(
-    "unproved-live-spread.ts",
+test("live arrays use ordinary spread without claiming the fresh dense path", () => {
+  const original = put(
+    "ordinary-live-spread.ts",
     "function copy(arr: number[]): number[] { return [...arr]; } console.log(copy([1]).length);",
   );
-  const go = put("unproved-live-spread.go", "unchanged\n");
-  const result = cli("build", input, "--emit=go", "-o", go);
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toMatch(/SC3002.*bounded fresh literal/);
-  expect(readFileSync(go, "utf8")).toBe("unchanged\n");
+  const visible = put(
+    "ordinary-live-sparse-spread.ts",
+    `
+function copy(arr: number[]): number[] { return [...arr]; }
+const arr: number[] = [1];
+arr[3] = 2;
+const copied = copy(arr);
+arr[0] = 9;
+console.log(copied.length, 1 in arr, 1 in copied, copied.join('|'));
+`,
+  );
+  for (const [stem, input, stdout] of [
+    ["ordinary-live-spread", original, "1\n"],
+    ["ordinary-live-sparse-spread", visible, "4 false true 1|||2\n"],
+  ] as const) {
+    const go = join(dir, stem + ".go");
+    const result = cli("build", input, "--emit=go", "-o", go);
+    expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
+    const generated = readFileSync(go, "utf8");
+    expect(generated).toContain(".AppendOrdinarySpread(");
+    expect(generated).not.toContain(".AppendDenseSpread(");
+    expect(runGo(go, input, stem)).toBe(stdout);
+  }
 });
 
 test("native scalar union truthiness preserves numeric, text, boolean and nullish inputs", () => {

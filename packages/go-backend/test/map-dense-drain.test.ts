@@ -41,21 +41,21 @@ console.log(row.join("|"));
   expect(compare(ts, "map-spread-order")).toBe("before|separator|after\n7|9\n");
 });
 
-test("the Map proof never admits arbitrary sparse array spreads or overwrites their output", () => {
+test("ordinary sparse arrays use their own spread contract, not the Map dense lane", () => {
   const input = put(
-    "unguarded-sparse-spread.ts",
+    "ordinary-not-map-spread.ts",
     `
 function copy(xs: number[]): number[] { return [...xs]; }
 const sparse = [7];
 sparse[3] = 9;
-console.log(copy(sparse).length);
+const result = copy(sparse);
+console.log(result.length, 1 in sparse, 1 in result, result.join("|"));
 `,
   );
-  const output = put("unguarded-sparse-spread.go", "unchanged\n");
-  const result = cli("build", input, "--emit=go", "-o", output);
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toMatch(/SC3002.*array spread outside a bounded fresh literal/);
-  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+  expect(compare(input, "ordinary-not-map-spread")).toBe("4 false true 7|||9\n");
+  const generated = readFileSync(join(dir, "ordinary-not-map-spread.go"), "utf8");
+  expect(generated).toContain(".AppendOrdinarySpread(");
+  expect(generated).not.toContain(".AppendDenseSpread(");
 });
 
 test("a lookalike drain with the live-entry filter removed is not a dense spread proof", () => {

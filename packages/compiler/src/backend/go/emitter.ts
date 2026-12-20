@@ -68,6 +68,7 @@ import {
   sortMayThrowMarker,
 } from "./native-array-sort.js";
 import { nativeArrayMaps, noOwnUndefinedArrays } from "./native-array-map.js";
+import { ordinaryArraySpreads } from "./ordinary-array-spread.js";
 import { denseFlatMapFlow } from "./dense-flatmap-flow.js";
 import { cachedArrayHofProofs, freshArrayReservations } from "./cached-array-hof.js";
 import {
@@ -138,12 +139,18 @@ export function emitGoModule(mod: IrModule): string {
   if (mod.workers || mod.workerThreads) fail("worker modules");
   const nativeSorts = nativeArraySorts(mod);
   const flatMap = denseFlatMapFlow(mod);
-  const noOwnUndefined = noOwnUndefinedArrays(mod, nativeSorts, flatMap.deadUndefined);
+  const mapDrains = mapDrainProofs(mod);
+  const ordinarySpreads = ordinaryArraySpreads(mod, mapDrains.spreads);
+  const noOwnUndefined = noOwnUndefinedArrays(
+    mod,
+    nativeSorts,
+    flatMap.deadUndefined,
+    [...ordinarySpreads.values()].map((plan) => plan.element),
+  );
   const nativeMaps = nativeArrayMaps(mod, noOwnUndefined);
   let cachedHofs: ReturnType<typeof cachedArrayHofProofs> | undefined;
   const cachedHof = () => (cachedHofs ??= cachedArrayHofProofs(mod, noOwnUndefined));
   const sortKeepsDensity = densityPreservingSorts(mod, nativeSorts);
-  const mapDrains = mapDrainProofs(mod);
   function isEagerDenseArray(e: IrExpr): boolean {
     if (e.kind === "arrayLit") return mapDrains.spreads.has(e);
     if (e.kind !== "call") return false;
@@ -167,6 +174,7 @@ export function emitGoModule(mod: IrModule): string {
       checkedJoin(e) === undefined &&
       !checkedPush(e) &&
       !mixedMapDrainSpread(e) &&
+      !ordinarySpreads.has(e) &&
       !checkedSlice(e) &&
       !checkedJSONQuote(e) &&
       everyExprChild(e, noExceptionExpression, noExceptionStatement)
@@ -668,6 +676,8 @@ export function emitGoModule(mod: IrModule): string {
         loc,
       };
     }
+    if (e.kind === "arrayLit" && ordinarySpreads.has(e))
+      return withCheckedEffect(e.elems, e, 2, "Invalid array length");
     if (e.kind === "arrayLit" && mixedMapDrainSpread(e)) {
       // Augment the Go effect graph; this synthetic RangeError is never
       // emitted directly. Runtime only returns it if the fresh builder's
@@ -3576,6 +3586,7 @@ export function emitGoModule(mod: IrModule): string {
                   (s) => s.kind === "varDecl" && s.init !== null && needsValueCompletion(s.init),
                 )) ||
               mixedMapDrainSpread(e) ||
+              ordinarySpreads.has(e) ||
               staticNodeThrow(e) !== undefined ||
               checkedCaughtError(e) !== undefined ||
               (e.kind === "libCall" && e.fn === "fs.readFileEncoded") ||
@@ -3641,6 +3652,24 @@ export function emitGoModule(mod: IrModule): string {
         return evaluate(e.result, add, discard);
       }
       if (e.kind === "arrayLit") {
+        const ordinary = ordinarySpreads.get(e);
+        if (ordinary !== undefined) {
+          if (!throws && regions.length === 0)
+            return fail("an ordinary array spread without an exception target", e.loc);
+          const array = `sgSpread${sequence++}`;
+          goType(e.type, e.loc);
+          add(`${array} := core.NewArray[${goType(ordinary.element, e.loc)}]()`);
+          for (const part of ordinary.parts) {
+            const err = `sgErr${sequence++}`;
+            const source = checkedOperand(part.source, add);
+            const apply =
+              part.kind === "spread"
+                ? `${err} := ${array}.AppendOrdinarySpread(${source}, ${literalText(part.notIterable)})`
+                : `_, ${err} := ${array}.PushChecked(${source})`;
+            add(`if ${apply}; ${err} != nil { ${throwing(err)} }`);
+          }
+          return discard ? "" : array;
+        }
         const direct = mapDrains.spreads.get(e);
         if (direct !== undefined && e.type.kind === "array") {
           const only = direct.length === 1 ? direct[0] : undefined;
