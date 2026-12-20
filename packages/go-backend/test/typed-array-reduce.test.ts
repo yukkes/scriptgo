@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import { proveImmediateArrayStateReads } from "../../compiler/src/backend/go/array-state-reads.js";
-import { proveClosedReduceCallbacks } from "../../compiler/src/backend/go/checked-reduce-callbacks.js";
+import { proveClosedArrayCallbacks } from "../../compiler/src/backend/go/checked-array-callbacks.js";
 import type { IrExpr, IrModule, IrStmt } from "../../compiler/src/ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../compiler/src/ir/traverse.js";
 import { makeHarness } from "./harness.js";
@@ -193,7 +193,7 @@ test("the checked ABI proof rejects nonclosure inputs, writes, and helper values
   const result = cli("build", program, "--emit=ir", "-o", json);
   expect([result.error, result.status, result.stderr]).toEqual([undefined, 0, ""]);
   const mod = JSON.parse(readFileSync(json, "utf8")) as IrModule;
-  const plan = [...proveClosedReduceCallbacks(mod).values()].find((p) => p.slots.length === 2);
+  const plan = [...proveClosedArrayCallbacks(mod).values()].find((p) => p.slots.length === 2);
   if (!plan) throw new Error("the typed split reducer was not admitted");
   const call = [...plan.callers.keys()][0];
   const slot = plan.slots[0];
@@ -210,11 +210,11 @@ test("the checked ABI proof rejects nonclosure inputs, writes, and helper values
     type: closure.type,
     loc: closure.loc,
   };
-  expect(proveClosedReduceCallbacks(mod).has(plan.helper.name)).toBe(false);
+  expect(proveClosedArrayCallbacks(mod).has(plan.helper.name)).toBe(false);
   call.args[slot.index] = closure;
 
   loop.body.unshift({ kind: "assign", localId: slot.id, value: closure, loc: closure.loc });
-  expect(proveClosedReduceCallbacks(mod).has(plan.helper.name)).toBe(false);
+  expect(proveClosedArrayCallbacks(mod).has(plan.helper.name)).toBe(false);
   loop.body.shift();
 
   entry.body.push({
@@ -222,7 +222,7 @@ test("the checked ABI proof rejects nonclosure inputs, writes, and helper values
     expr: { ...closure, fnName: plan.helper.name },
     loc: closure.loc,
   });
-  expect(proveClosedReduceCallbacks(mod).has(plan.helper.name)).toBe(false);
+  expect(proveClosedArrayCallbacks(mod).has(plan.helper.name)).toBe(false);
   entry.body.pop();
-  expect(proveClosedReduceCallbacks(mod).has(plan.helper.name)).toBe(true);
+  expect(proveClosedArrayCallbacks(mod).has(plan.helper.name)).toBe(true);
 });

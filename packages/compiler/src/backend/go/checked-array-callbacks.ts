@@ -13,7 +13,7 @@ type Call = Extract<IrExpr, { kind: "call" }>;
 type Apply = Extract<IrExpr, { kind: "callValue" }>;
 type Closure = Extract<IrExpr, { kind: "closure" }>;
 type Slot = { id: string; index: number; signature: Callback };
-export type CheckedReducePlan = {
+export type CheckedArrayCallbackPlan = {
   helper: IrFunction;
   slots: readonly Slot[];
   uses: ReadonlyMap<Apply, Slot>;
@@ -38,14 +38,19 @@ function typedCallback(t: IrType): t is Callback {
 }
 
 function inspectHelper(helper: IrFunction, programEntry: string) {
+  const reduce = /^%arr\.reduce(?:Right)?\.[a-f0-9]+$/.test(helper.name);
+  const find = /^%arr\.find(?:Index|Last(?:Index)?)?\.[a-f0-9]+$/.test(helper.name);
+  // Check only the closed callback transport. The stock lowered loop
+  // remains authoritative: find visits absent slots while reduce skips
+  // them and has a separate accumulator/seed protocol.
   if (
-    !/^(?:%arr\.reduce\.|%arr\.reduceRight\.)[a-f0-9]+$/.test(helper.name) ||
+    (!reduce && !find) ||
     helper.name === programEntry ||
     !eligible(helper) ||
     helper.ownsPrototype ||
     helper.captures?.length ||
     helper.params[0]?.type.kind !== "array" ||
-    ![5, 8].includes(helper.body.length) ||
+    (reduce ? ![5, 8].includes(helper.body.length) : helper.body.length !== 3) ||
     helper.body[0]?.kind !== "varDecl" ||
     helper.body[helper.body.length - 2]?.kind !== "for" ||
     helper.body.at(-1)?.kind !== "return"
@@ -57,6 +62,7 @@ function inspectHelper(helper: IrFunction, programEntry: string) {
     const declaration = helper.locals.find((x) => x.id === p.localId);
     if (
       !typedCallback(p.type) ||
+      (find && (p.type.ret.kind !== "bool" || p.type.params.length > 3)) ||
       !declaration ||
       declaration.boxed ||
       declaration.tdz ||
@@ -110,7 +116,9 @@ function inspectHelper(helper: IrFunction, programEntry: string) {
  * Require direct authored closures for every callback slot at every
  * callsite. A single lost/indirect/malformed use refutes the entire lane.
  * Checked activation and renderer must consume the same plan. */
-export function proveClosedReduceCallbacks(mod: IrModule): ReadonlyMap<string, CheckedReducePlan> {
+export function proveClosedArrayCallbacks(
+  mod: IrModule,
+): ReadonlyMap<string, CheckedArrayCallbackPlan> {
   const plans = new Map<string, NonNullable<ReturnType<typeof inspectHelper>>>();
   if (
     mod.workers ||

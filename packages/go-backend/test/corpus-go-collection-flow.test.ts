@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "vitest";
@@ -41,7 +42,8 @@ console.log(fields[0], fields[1]);`,
   expect(runGo(output, input, "optional-format")).toBe('undefined\n"undefined"\n');
 });
 
-test("an aliased array with a hole cannot use the dense callback proof", () => {
+test("find visits an aliased hole and propagates the predicate's real TypeError", () => {
+  const failure = "Cannot read properties of undefined (reading 'value')";
   const input = put(
     "sparse-find.ts",
     `type Row = { value: number };
@@ -49,18 +51,40 @@ const rows: Row[] = [{ value: 2 }, { value: 5 }];
 const alias = rows;
 alias.length = 4;
 const hit = rows.find((r) => r.value === 1);
-if (hit !== undefined) console.log(hit.value);
-`,
+if (hit !== undefined) console.log(hit.value);`,
   );
-  expect(cli("build", input, "--emit=ir", "-o", join(dir, "sparse-find.json"))).toMatchObject({
+  const output = join(dir, "sparse-find.go");
+  expect(cli("build", input, "--emit=go", "-o", output)).toMatchObject({ status: 0, stderr: "" });
+  expect(runGo(output, input, "sparse-find", 1)).toBe("");
+  const executable = join(dir, "sparse-find" + (process.platform === "win32" ? ".exe" : ""));
+  const native = spawnSync(executable, [], { cwd: dir, encoding: "utf8", timeout: 15_000 });
+  expect([native.error, native.status]).toEqual([undefined, 1]);
+  expect(native.stderr).toContain("TypeError: " + failure);
+
+  const caught = put(
+    "caught-sparse-find.ts",
+    `type Row = { value: number };
+const rows: Row[] = [{ value: 2 }, { value: 5 }];
+const alias = rows;
+alias.length = 4;
+try {
+  rows.find((r, i) => {
+    console.log("visit", i, r === undefined ? "hole" : "value");
+    return r.value === 1;
+  });
+  console.log("unreached after find");
+} catch (e) {
+  if (e instanceof TypeError) console.log(e.name, e.message);
+}`,
+  );
+  const caughtGo = join(dir, "caught-sparse-find.go");
+  expect(cli("build", caught, "--emit=go", "-o", caughtGo)).toMatchObject({
     status: 0,
     stderr: "",
   });
-  const output = put("sparse-find.go", "unchanged\n");
-  const result = cli("build", input, "--emit=go", "-o", output);
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toMatch(/SC3002/);
-  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
+  expect(runGo(caughtGo, caught, "caught-sparse-find")).toBe(
+    "visit 0 value\nvisit 1 value\nvisit 2 hole\nTypeError " + failure + "\n",
+  );
 });
 
 test("a record text field with an unproved later write cannot retain the join bound", () => {

@@ -206,6 +206,16 @@ export function goTagFlow(mod: IrModule, discriminants: ReadonlyMap<string, Disc
         if (isProvenNarrow(e, facts)) reads.add(e);
         else denied.add(e);
       }
+      if (e.kind === "logical" && e.type.kind === "bool" && e.left.kind === "unionIsTag") {
+        const g = guard(e.left);
+        if (g && (e.op === "&&" || e.op === "||")) {
+          expression(e.left, facts);
+          // Right is reachable only on true for && and false for ||.
+          // guard() admits only type-checked, initialized stable bindings.
+          expression(e.right, new Map(facts).set(g.id, e.op === "&&" ? g.whenTrue : g.whenFalse));
+          return true;
+        }
+      }
       if (e.kind === "ternary") {
         const g = guard(e.cond);
         if (g) {

@@ -1,8 +1,9 @@
 import { type IrExpr, type IrStmt, type IrModule, typeEquals } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
 
-/** Remove a narrowing helper only where a pure truthiness guard proves
- * its scalar input arm and no other IR reference observes the helper. */
+/** Project a scalar retag only under its matching immediate guard. A
+ * pure truthiness guard can also remove an unobserved narrowing helper;
+ * an internal tag branch keeps all other arms and the helper itself. */
 export function guardedUnionRetags(mod: IrModule) {
   const proven = new Map<IrExpr, IrExpr>();
   const fns = new Map(mod.functions.map((f) => [f.name, f]));
@@ -101,14 +102,85 @@ export function guardedUnionRetags(mod: IrModule) {
     proven.set(call, { ...kept.value, value: narrow, loc: call.loc });
     counts.set(call.callee, (counts.get(call.callee) ?? 0) + 1);
   }
+  // Preserve the helper and all of its rejecting arms. Inside an
+  // immediate, positive scalar tag branch, a one-entry partial retag
+  // only represents the already selected source tag.
+  let directLocals: ReadonlySet<string> = new Set();
+  function partial(node: IrStmt): void {
+    if (
+      node.kind !== "if" ||
+      node.cond.kind !== "unionIsTag" ||
+      node.cond.negated ||
+      node.cond.value.kind !== "varRef" ||
+      !directLocals.has(node.cond.value.localId) ||
+      node.then.length !== 1
+    )
+      return;
+    const guard = node.cond;
+    const source = guard.value;
+    const exit = node.then[0];
+    const retag = exit?.kind === "return" && !exit.awaited ? exit.value : undefined;
+    if (
+      retag?.kind !== "unionRetype" ||
+      retag.tags.length !== 1 ||
+      retag.fromId !== guard.unionId ||
+      source.type.kind !== "union" ||
+      source.type.unionId !== retag.fromId ||
+      retag.value.kind !== "varRef" ||
+      source.kind !== "varRef" ||
+      source.localId !== retag.value.localId ||
+      !typeEquals(source.type, retag.value.type) ||
+      retag.type.kind !== "union" ||
+      retag.type.unionId !== retag.unionId
+    )
+      return;
+    const from = unions.get(retag.fromId);
+    const to = unions.get(retag.unionId);
+    const tag = retag.tags[0]!;
+    const arm = from?.arms[guard.tag];
+    const into = to?.arms[tag];
+    const scalar = new Set(["f64", "string", "bool", "undefinedT", "nullT"]);
+    if (
+      !from ||
+      !to ||
+      from.discriminant ||
+      to.discriminant ||
+      !arm ||
+      !into ||
+      !typeEquals(arm, into) ||
+      !from.arms.every((t) => scalar.has(t.kind)) ||
+      !to.arms.every((t) => scalar.has(t.kind)) ||
+      !["f64", "string", "bool"].includes(arm.kind)
+    )
+      return;
+    proven.set(retag, {
+      kind: "unionWrap",
+      unionId: retag.unionId,
+      tag,
+      type: retag.type,
+      loc: retag.loc,
+      value: {
+        kind: "unionNarrow",
+        unionId: retag.fromId,
+        tag: guard.tag,
+        value: retag.value,
+        type: arm,
+        loc: retag.loc,
+      },
+    });
+  }
   function e(node: IrExpr): boolean {
     direct(node);
     return everyExprChild(node, e, s);
   }
   function s(node: IrStmt): boolean {
+    partial(node);
     return everyStmtChild(node, e, s);
   }
-  for (const fn of mod.functions) fn.body.every(s);
+  for (const fn of mod.functions) {
+    directLocals = new Set(fn.locals.filter((l) => !l.boxed && !l.tdz).map((l) => l.id));
+    fn.body.every(s);
+  }
   const skipped = new Set<string>();
   if (counts.size > 0) {
     // A synthetic helper remains required if anything else references
@@ -127,7 +199,7 @@ export function guardedUnionRetags(mod: IrModule) {
     }
   }
   for (const c of proven.keys()) {
-    if (c.kind !== "call" || !skipped.has(c.callee)) proven.delete(c);
+    if (c.kind !== "unionRetype" && (c.kind !== "call" || !skipped.has(c.callee))) proven.delete(c);
   }
   return { proven, skipped };
 }
