@@ -33,6 +33,7 @@ import { proveDenseForEach } from "./array-foreach-proof.js";
 import { proveImmediateArrayStateReads } from "./array-state-reads.js";
 import { proveClosedArrayCallbacks } from "./checked-array-callbacks.js";
 import { proveMapFunctionAdapters } from "./map-function-adapter.js";
+import { proveInlineArrayMapWrites } from "./inline-array-map-writes.js";
 import { proveFreshArrayMaps } from "./fresh-array-map.js";
 import { proveFreshFilterAppends } from "./fresh-filter-append.js";
 import { boundedJSONScalar, boundedTextUnits } from "./bounded-json-scalar.js";
@@ -152,6 +153,7 @@ export function emitGoModule(mod: IrModule): string {
   );
   const nativeMaps = nativeArrayMaps(mod, noOwnUndefined);
   const freshMaps = proveFreshArrayMaps(mod, noOwnUndefined);
+  const inlineMapWrites = proveInlineArrayMapWrites(mod);
   const mapAdapters = proveMapFunctionAdapters(mod, freshMaps.helpers);
   let cachedHofs: ReturnType<typeof cachedArrayHofProofs> | undefined;
   const cachedHof = () => (cachedHofs ??= cachedArrayHofProofs(mod, noOwnUndefined));
@@ -565,7 +567,11 @@ export function emitGoModule(mod: IrModule): string {
     return (
       !s.pop &&
       !s.reserve &&
-      (constant || hole || straightSlots.resizes.has(s) || freshMaps.finishes.has(s))
+      (constant ||
+        hole ||
+        straightSlots.resizes.has(s) ||
+        freshMaps.finishes.has(s) ||
+        inlineMapWrites.finishes.has(s))
     );
   }
   function checkedResizeShape(s: ArrayResize): boolean {
@@ -4275,6 +4281,7 @@ export function emitGoModule(mod: IrModule): string {
               !cachedHof().writes.has(s) &&
               !filterAppends.writes.has(s) &&
               !freshMaps.writes.has(s) &&
+              !inlineMapWrites.writes.has(s) &&
               !ordinaryIndex(s.index) &&
               !builderLength(s.arr, s.index) &&
               !(closedMaps ??= proveClosedScalarMaps(

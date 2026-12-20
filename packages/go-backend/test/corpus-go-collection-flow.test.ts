@@ -2,6 +2,9 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "vitest";
+import { proveClosedScalarMaps } from "../../compiler/src/backend/go/closed-scalar-map.js";
+import { proveInlineArrayMapWrites } from "../../compiler/src/backend/go/inline-array-map-writes.js";
+import type { IrModule } from "../../compiler/src/ir/ir.js";
 import { makeHarness } from "./harness.js";
 
 const { root, dir, cli, put, runGo } = makeHarness();
@@ -237,28 +240,33 @@ const mapped = items.map((item, index) => {
   if (index === 0) alias.length = 0;
   return item === undefined ? -1 : item.v;
 });`,
+    "3 true false false false 2,,\n",
   ],
   [
     "sparse-source",
     `items.length = 4;
 const mapped = items.map((item) => item === undefined ? -1 : item.v);`,
+    "4 true true true false 2,-1,5,\n",
   ],
-])("typed nullable map cannot reuse a dense result proof with %s", (name, operation) => {
-  const input = put(
-    name + ".ts",
-    `type Item = { v: number };
+])(
+  "typed nullable map keeps the original sparse result without claiming dense bounds: %s",
+  (name, operation, expected) => {
+    const input = put(
+      name + ".ts",
+      `type Item = { v: number };
 const items: (Item | undefined)[] = [{ v: 2 }, undefined, { v: 5 }];
 ${operation}
-console.log(mapped.join(","));`,
-  );
-  const output = put(name + ".go", "unchanged\n");
-  expect(cli("build", input, "--emit=ir", "-o", join(dir, name + ".json"))).toMatchObject({
-    status: 0,
-    stderr: "",
-  });
-  expect(cli("build", input, "--emit=go", "-o", output)).toMatchObject({
-    status: 1,
-    stderr: expect.stringContaining("SC3002"),
-  });
-  expect(readFileSync(output, "utf8")).toBe("unchanged\n");
-});
+console.log(mapped.length, 0 in mapped, 1 in mapped, 2 in mapped, 3 in mapped, mapped.join(","));`,
+    );
+    const output = join(dir, name + ".go");
+    const ir = join(dir, name + ".json");
+    expect(cli("build", input, "--emit=ir", "-o", ir)).toMatchObject({ status: 0, stderr: "" });
+    const module: IrModule = JSON.parse(readFileSync(ir, "utf8"));
+    const dense = proveClosedScalarMaps(module);
+    expect([dense.maps.size, dense.resultLimits.size]).toEqual([0, 0]);
+    const indexed = proveInlineArrayMapWrites(module);
+    expect([indexed.writes.size, indexed.finishes.size]).toEqual([1, 1]);
+    expect(cli("build", input, "--emit=go", "-o", output)).toMatchObject({ status: 0, stderr: "" });
+    expect(runGo(output, input, name)).toBe(expected);
+  },
+);
