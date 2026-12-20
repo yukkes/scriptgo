@@ -87,7 +87,11 @@ function body(hint: [number] | [number, "key"] | [], copy: boolean) {
   ];
 }
 
-export function canonicalArrayHelper(body: readonly unknown[], params: readonly string[]): string {
+export function canonicalArrayHelper(
+  body: readonly unknown[],
+  params: readonly string[],
+  preserveTypes = false,
+): string {
   const bindings = new Map(params.map((id, i) => [id, i]));
   function rename(v: string) {
     let id = bindings.get(v);
@@ -104,7 +108,7 @@ export function canonicalArrayHelper(body: readonly unknown[], params: readonly 
     return Object.fromEntries(
       Object.keys(o)
         .sort()
-        .filter((k) => k !== "type" && k !== "loc")
+        .filter((k) => (preserveTypes || k !== "type") && k !== "loc")
         .map((k) => [k, k === "localId" && typeof o[k] === "string" ? rename(o[k]) : walk(o[k])]),
     );
   }

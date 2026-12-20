@@ -32,6 +32,7 @@ import { proveMonotoneArrayGrowth } from "./monotone-array-growth.js";
 import { proveDenseForEach } from "./array-foreach-proof.js";
 import { proveImmediateArrayStateReads } from "./array-state-reads.js";
 import { proveClosedArrayCallbacks } from "./checked-array-callbacks.js";
+import { proveFreshArrayMaps } from "./fresh-array-map.js";
 import { proveFreshFilterAppends } from "./fresh-filter-append.js";
 import { boundedJSONScalar, boundedTextUnits } from "./bounded-json-scalar.js";
 import { proveBoundedNumberSpreads } from "./bounded-math-spread.js";
@@ -149,6 +150,7 @@ export function emitGoModule(mod: IrModule): string {
     [...ordinarySpreads.values()].map((plan) => plan.element),
   );
   const nativeMaps = nativeArrayMaps(mod, noOwnUndefined);
+  const freshMaps = proveFreshArrayMaps(mod, noOwnUndefined);
   let cachedHofs: ReturnType<typeof cachedArrayHofProofs> | undefined;
   const cachedHof = () => (cachedHofs ??= cachedArrayHofProofs(mod, noOwnUndefined));
   const sortKeepsDensity = densityPreservingSorts(mod, nativeSorts);
@@ -410,6 +412,7 @@ export function emitGoModule(mod: IrModule): string {
   const straightSlots = straightArrayFlow(mod);
   for (const e of flatMap.reads) straightSlots.directReads.add(e);
   for (const [e, selected] of flatMap.projected) straightSlots.projected.set(e, selected);
+  for (const [e, selected] of freshMaps.projected) straightSlots.projected.set(e, selected);
   for (const [s, selected] of flatMap.branches) straightSlots.branches.set(s, selected);
   type ArrayIntrinsic = Extract<IrExpr, { kind: "arrIntrinsic" }>;
   type ArrayResize = Extract<IrStmt, { kind: "arraySetLength" }>;
@@ -557,7 +560,11 @@ export function emitGoModule(mod: IrModule): string {
       builderLength(s.arr, len.left) &&
       len.right.kind === "numLit" &&
       len.right.value === 1;
-    return !s.pop && !s.reserve && (constant || hole || straightSlots.resizes.has(s));
+    return (
+      !s.pop &&
+      !s.reserve &&
+      (constant || hole || straightSlots.resizes.has(s) || freshMaps.finishes.has(s))
+    );
   }
   function checkedResizeShape(s: ArrayResize): boolean {
     return (
@@ -583,7 +590,13 @@ export function emitGoModule(mod: IrModule): string {
 
   const filterAppends = proveFreshFilterAppends(mod, noOwnUndefined);
   for (const read of filterAppends.reads) straightSlots.directReads.add(read);
-  const closedArrayCallbacks = proveClosedArrayCallbacks(mod, filterAppends.helpers);
+  for (const read of freshMaps.reads) straightSlots.directReads.add(read);
+  const checkedMapHelpers = new Set([...freshMaps.helpers].filter((name) => !nativeMaps.has(name)));
+  const closedArrayCallbacks = proveClosedArrayCallbacks(
+    mod,
+    filterAppends.helpers,
+    checkedMapHelpers,
+  );
   const closedArrayCallbackTargets = new Map<IrExpr, readonly string[]>();
   for (const plan of closedArrayCallbacks.values()) {
     const exact = plan.slots.map((_, i) => [
@@ -4217,6 +4230,7 @@ export function emitGoModule(mod: IrModule): string {
               !straightSlots.stores.has(s) &&
               !cachedHof().writes.has(s) &&
               !filterAppends.writes.has(s) &&
+              !freshMaps.writes.has(s) &&
               !ordinaryIndex(s.index) &&
               !builderLength(s.arr, s.index) &&
               !(closedMaps ??= proveClosedScalarMaps(

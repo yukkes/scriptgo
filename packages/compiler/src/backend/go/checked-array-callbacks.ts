@@ -36,7 +36,7 @@ function typedCallback(t: IrType): t is Callback {
   );
 }
 
-function inspectHelper(helper: IrFunction, programEntry: string, filter: boolean) {
+function inspectHelper(helper: IrFunction, programEntry: string, filter: boolean, map: boolean) {
   const reduce = /^%arr\.reduce(?:Right)?\.[a-f0-9]+$/.test(helper.name);
   const find = /^%arr\.find(?:Index|Last(?:Index)?)?\.[a-f0-9]+$/.test(helper.name);
   const forEach = /^%arr\.forEach\.[a-f0-9]+$/.test(helper.name);
@@ -44,7 +44,7 @@ function inspectHelper(helper: IrFunction, programEntry: string, filter: boolean
   // remains authoritative: find visits absent slots while reduce skips
   // them and has a separate accumulator/seed protocol.
   if (
-    (!reduce && !find && !filter && !forEach) ||
+    (!reduce && !find && !filter && !forEach && !map) ||
     helper.name === programEntry ||
     !eligible(helper) ||
     helper.ownsPrototype ||
@@ -55,9 +55,17 @@ function inspectHelper(helper: IrFunction, programEntry: string, filter: boolean
       ? helper.returnType.kind !== "void" ||
         helper.body.length !== 2 ||
         helper.body[1]?.kind !== "for"
-      : (reduce ? ![5, 8].includes(helper.body.length) : helper.body.length !== (filter ? 4 : 3)) ||
-        helper.body[helper.body.length - 2]?.kind !== "for" ||
-        helper.body.at(-1)?.kind !== "return")
+      : map
+        ? helper.returnType.kind !== "array" ||
+          helper.body.length !== 6 ||
+          helper.body[3]?.kind !== "for" ||
+          helper.body[4]?.kind !== "arraySetLength" ||
+          helper.body[5]?.kind !== "return"
+        : (reduce
+            ? ![5, 8].includes(helper.body.length)
+            : helper.body.length !== (filter ? 4 : 3)) ||
+          helper.body[helper.body.length - 2]?.kind !== "for" ||
+          helper.body.at(-1)?.kind !== "return")
   )
     return;
   const slots: Slot[] = [];
@@ -69,6 +77,7 @@ function inspectHelper(helper: IrFunction, programEntry: string, filter: boolean
       (forEach
         ? p.type.ret.kind !== "void" || p.type.params.length > 3
         : p.type.ret.kind === "void") ||
+      (map && p.type.params.length > 3) ||
       ((find || filter) && (p.type.ret.kind !== "bool" || p.type.params.length > 3)) ||
       !declaration ||
       declaration.boxed ||
@@ -135,6 +144,7 @@ function inspectHelper(helper: IrFunction, programEntry: string, filter: boolean
 export function proveClosedArrayCallbacks(
   mod: IrModule,
   filtersWithFreshResult: ReadonlySet<string> = new Set(),
+  mapsWithFreshResult: ReadonlySet<string> = new Set(),
 ): ReadonlyMap<string, CheckedArrayCallbackPlan> {
   const plans = new Map<string, NonNullable<ReturnType<typeof inspectHelper>>>();
   if (
@@ -147,7 +157,12 @@ export function proveClosedArrayCallbacks(
   const functions = new Map(mod.functions.map((f) => [f.name, f]));
   if (functions.size !== mod.functions.length) return plans;
   for (const fn of mod.functions) {
-    const plan = inspectHelper(fn, mod.entry, filtersWithFreshResult.has(fn.name));
+    const plan = inspectHelper(
+      fn,
+      mod.entry,
+      filtersWithFreshResult.has(fn.name),
+      mapsWithFreshResult.has(fn.name),
+    );
     if (plan) plans.set(fn.name, plan);
   }
   if (plans.size === 0) return plans;
