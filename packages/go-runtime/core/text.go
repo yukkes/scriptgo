@@ -39,6 +39,20 @@ func (s Text) CharCodeAt(index float64) float64 {
 	return math.NaN()
 }
 
+// codePoint joins only complete surrogate pairs. A lone code unit is
+// returned unchanged rather than projected to U+FFFD.
+func (s Text) codePoint(at int) (uint32, int) {
+	c := uint32(s.unit(at))
+	at += 2
+	if c >= 0xd800 && c <= 0xdbff && at < len(s) {
+		d := uint32(s.unit(at))
+		if d >= 0xdc00 && d <= 0xdfff {
+			return 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00), at + 2
+		}
+	}
+	return c, at
+}
+
 // UTF8 is the Node-like text output projection. It joins surrogate pairs
 // and uses U+FFFD for isolated UTF-16 units, without changing the Text.
 func (s Text) UTF8() string {

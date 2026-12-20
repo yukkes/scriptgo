@@ -1982,6 +1982,14 @@ export function emitGoModule(mod: IrModule): string {
           )
             return `(${expr(e.receiver)}).${e.method === "isWellFormed" ? "IsWellFormed" : "ToWellFormed"}()`;
           if (
+            (e.method === "toUpperCase" || e.method === "toLowerCase") &&
+            e.args.length === 0 &&
+            e.receiver.type.kind === "string" &&
+            e.type.kind === "string"
+          ) {
+            return `(${expr(e.receiver)}).${e.method === "toUpperCase" ? "ToUpperCase" : "ToLowerCase"}()`;
+          }
+          if (
             (e.method === "trim" || e.method === "trimStart" || e.method === "trimEnd") &&
             e.args.length === 0 &&
             e.receiver.type.kind === "string" &&

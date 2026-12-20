@@ -16,23 +16,11 @@ func localeWeight(i int) uint32 {
 		uint32(localeWeights[i+2])<<16 | uint32(localeWeights[i+3])<<24
 }
 
-func localeCodePoint(s Text, at int) (uint32, int) {
-	c := uint32(s.unit(at))
-	at += 2
-	if c >= 0xd800 && c <= 0xdbff && at < len(s) {
-		d := uint32(s.unit(at))
-		if d >= 0xdc00 && d <= 0xdfff {
-			return 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00), at + 2
-		}
-	}
-	return c, at
-}
-
 func localeCodePointOrder(a, b Text) float64 {
 	i, j := 0, 0
 	for i < len(a) && j < len(b) {
-		x, ni := localeCodePoint(a, i)
-		y, nj := localeCodePoint(b, j)
+		x, ni := a.codePoint(i)
+		y, nj := b.codePoint(j)
 		if x < y {
 			return -1
 		}
@@ -52,7 +40,7 @@ func localeCodePointOrder(a, b Text) float64 {
 
 func localeElements(s Text, out []uint32) ([]uint32, bool) {
 	for i := 0; i < len(s); {
-		cp, next := localeCodePoint(s, i)
+		cp, next := s.codePoint(i)
 		i = next
 		ref := localeRef(cp)
 		if i < len(s) {
@@ -60,7 +48,7 @@ func localeElements(s Text, out []uint32) ([]uint32, bool) {
 				if c.first != cp {
 					continue
 				}
-				after, end := localeCodePoint(s, i)
+				after, end := s.codePoint(i)
 				if c.second == after {
 					ref, i = c.ref, end
 					break
