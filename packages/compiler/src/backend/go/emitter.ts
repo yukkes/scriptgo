@@ -78,6 +78,7 @@ import { denseFlatMapFlow } from "./dense-flatmap-flow.js";
 import { cachedArrayHofProofs, freshArrayReservations } from "./cached-array-hof.js";
 import { checkedDynamicConversion } from "./checked-dynamic.js";
 import { jsonKeyOrder, typedJSONPlans } from "./typed-json.js";
+import { literalJSONProjectionPlans, type LiteralJSONProjection } from "./json-record-projection.js";
 import {
   catchHasBoundRethrow,
   checkedCaughtError,
@@ -184,6 +185,7 @@ export function emitGoModule(mod: IrModule): string {
   const dynamicUnions = new Map((mod.unions ?? []).map((u) => [u.id, u]));
   const checkedDynamic = (e: IrExpr) => checkedDynamicConversion(e, dynamicUnions);
   const jsonSites = typedJSONPlans(mod);
+  const recordJSON = literalJSONProjectionPlans(mod);
   function noExceptionExpression(e: IrExpr): boolean {
     return (
       checkedJoin(e) === undefined &&
@@ -193,6 +195,7 @@ export function emitGoModule(mod: IrModule): string {
       !checkedSlice(e) &&
       !checkedJSONQuote(e) &&
       !jsonSites.has(e) &&
+      !recordJSON.boxed.has(e) &&
       // Only the newly supported checked dynamic cast activates this lane;
       // an unrelated synthesized exception does not create new support for
       // otherwise unproved code paths.
@@ -639,6 +642,9 @@ export function emitGoModule(mod: IrModule): string {
     nativeMaps.size !== 0 ||
     mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
+    if (recordJSON.parsed.has(e)) return effectOnly([], e.loc);
+    if (e.kind === "jsonStringify" && recordJSON.boxed.has(e))
+      return withCheckedEffect([e.value], e, 2, "Invalid string length");
     const json = jsonSites.get(e);
     if (json !== undefined) {
       const projection = withCheckedEffect([json.input], e, 2, "Invalid string length");
@@ -1393,7 +1399,7 @@ export function emitGoModule(mod: IrModule): string {
       shape.indexValue ||
       shape.freezable ||
       shape.accessorOrder ||
-      shape.orderVariants ||
+      (shape.orderVariants && !recordJSON.active.has(shapeId)) ||
       !shape.fields.length ||
       shape.fields.some(
         (field) =>
@@ -1401,7 +1407,9 @@ export function emitGoModule(mod: IrModule): string {
           (!["f64", "bool", "string", "record"].includes(field.type.kind) &&
             !nativeScalarSet(field.type) &&
             !(shape.tuple && nativeScalarArray(field.type)) &&
-            callbackFieldUnion(field.type) === undefined),
+            callbackFieldUnion(field.type) === undefined &&
+            jsonAbsentTag(shapeId, field.type) === undefined &&
+            !jsonScalarUnion(shapeId, field.type)),
       )
     )
       fail(`non-scalar record ${shapeId}`, loc);
@@ -1411,6 +1419,17 @@ export function emitGoModule(mod: IrModule): string {
       if (field.type.kind === "record") record(field.type.shapeId, loc);
     }
     return r;
+  }
+  function jsonScalarUnion(shapeId: string, type: IrType): boolean {
+    if (!recordJSON.active.has(shapeId) || type.kind !== "union") return false;
+    const u = unions.get(type.unionId)?.def;
+    return !!u && !u.discriminant && u.arms.every((arm) =>
+      ["bool", "string", "f64", "nullT", "undefinedT"].includes(arm.kind));
+  }
+  function jsonAbsentTag(shapeId: string, type: IrType): number | undefined {
+    if (type.kind !== "union" || !jsonScalarUnion(shapeId, type)) return;
+    const tag = unions.get(type.unionId)!.def.arms.findIndex((arm) => arm.kind === "undefinedT");
+    return tag >= 0 ? tag : undefined;
   }
   function callbackFieldUnion(type: IrType): string | undefined {
     return type.kind === "union" &&
@@ -1883,6 +1902,35 @@ export function emitGoModule(mod: IrModule): string {
       }
       return `core.Text("${bytes}")`;
     }
+    function renderParsedJSON(proof: LiteralJSONProjection, loc: SrcLoc): string {
+      switch (proof.kind) {
+        case "f64": {
+          if (Object.is(proof.value, -0)) return core("NegativeZero");
+          needsNumber = true;
+          return `sgNumber(${proof.value})`;
+        }
+        case "bool": return String(proof.value);
+        case "string": return literalText(proof.value);
+        case "union": {
+          const u = union(proof.id, loc);
+          const slot = unionField(u.def.arms[proof.tag]!);
+          return `${u.name}{Tag:${proof.tag}${slot === undefined ? "" : `, ${slot}:${renderParsedJSON(proof.arm, loc)}`}}`;
+        }
+        case "record": {
+          const r = record(proof.id, loc);
+          const values = proof.props.flatMap((prop) => {
+            const name = field(proof.id, prop.key, loc);
+            const member = r.shape.fields.find((f) => f.name === prop.key)!;
+            const value = `${name}: ${renderParsedJSON(prop.value, loc)}`;
+            return jsonAbsentTag(proof.id, member.type) === undefined
+              ? [value] : [value, `${name}Present: ${String(prop.present)}`];
+          });
+          if (r.shape.orderVariants) values.push(`${field(proof.id, "%order", loc)}: ${proof.order}`);
+          return `&${r.name}{${values.join(", ")}}`;
+        }
+        default: return fail("standalone unit from literal JSON", loc);
+      }
+    }
     function jsonBox(type: IrType, value: string, loc: SrcLoc): string {
       switch (type.kind) {
         case "nullT":
@@ -1916,16 +1964,23 @@ export function emitGoModule(mod: IrModule): string {
           const r = record(type.shapeId, loc);
           const helper = `sgJSON${r.name}`;
           if (!jsonRecordBoxers.has(helper)) {
-            const keys = jsonKeyOrder(shapeKeyOrders(r.shape)[0]!);
-            const fields = keys.map((name) => {
-              const member = r.shape.fields.find((f) => f.name === name)!;
-              const read = jsonBox(member.type, `v.${field(type.shapeId, name, loc)}`, loc);
-              return `{Key:${literalText(name)}, Read:func() core.Val { return ${read} }}`;
-            });
-            const construct = core(
-              "JSONTypedRecord",
-              `func() []core.JSONField { return []core.JSONField{${fields.join(", ")}} }`,
-            );
+            const orders = shapeKeyOrders(r.shape);
+            const render = (keys: readonly string[]) => {
+              const fields = jsonKeyOrder(keys).map((name) => {
+                const member = r.shape.fields.find((f) => f.name === name)!;
+                const f = field(type.shapeId, name, loc);
+                const read = jsonBox(member.type, `v.${f}`, loc);
+                const entry = `core.JSONField{Key:${literalText(name)}, Read:func() core.Val { return ${read} }}`;
+                return jsonAbsentTag(type.shapeId, member.type) === undefined
+                  ? `out = append(out, ${entry})`
+                  : `if v.${f}Present { out = append(out, ${entry}) }`;
+              });
+              return `out := make([]core.JSONField, 0, ${keys.length}); ${fields.join("; ")}; return out`;
+            };
+            const body = orders.length === 1 && !r.shape.orderVariants
+              ? render(orders[0]!)
+              : `switch v.${field(type.shapeId, "%order", loc)} { ${orders.map((o, i) => `case ${i}: ${render(o)}`).join("; ")} }; panic("scriptgo: invalid JSON own-key order")`;
+            const construct = core("JSONTypedRecord", `func() []core.JSONField { ${body} }`);
             jsonRecordBoxers.set(
               helper,
               `func ${helper}(v *${r.name}) core.Val { return ${construct} }`,
@@ -1977,6 +2032,8 @@ export function emitGoModule(mod: IrModule): string {
     const scalarChains = new Map<string, { code: string; kind: IrType["kind"] }>();
     let materializedOperands: ReadonlyMap<IrExpr, string> | undefined;
     function expr(e: IrExpr): string {
+      const parsedRecord = recordJSON.parsed.get(e);
+      if (parsedRecord !== undefined) return renderParsedJSON(parsedRecord, e.loc);
       const saved = materializedOperands?.get(e);
       if (saved !== undefined) return saved;
       const retag =
@@ -3429,12 +3486,16 @@ export function emitGoModule(mod: IrModule): string {
             if (member.type.kind === "record" && !typeEquals(f.value.type, member.type))
               return fail("a native record field initializer with a different type", f.value.loc);
             if (f.value.kind === "fieldAbsent") {
+              const absent = jsonAbsentTag(shapeId, member.type);
+              if (absent !== undefined && member.type.kind === "union" && f.value.unionId === member.type.unionId)
+                return `sgValue.${goField} = ${goType(member.type, e.loc)}{Tag:${absent}}; sgValue.${goField}Present = false`;
               if (callback === undefined || f.value.unionId !== callback)
                 return fail("absence on an unsupported record field", e.loc);
               return `sgValue.${goField} = nil; sgValue.${goField}Present = false`;
             }
             const store = `sgValue.${goField} = ${expr(f.value)}`;
-            return callback === undefined ? store : `${store}; sgValue.${goField}Present = true`;
+            return callback === undefined && jsonAbsentTag(shapeId, member.type) === undefined
+              ? store : `${store}; sgValue.${goField}Present = true`;
           });
           return `func() *${r.name} { sgValue := &${r.name}{}; ${stores.join("; ")}; return sgValue }()`;
         }
@@ -3443,7 +3504,7 @@ export function emitGoModule(mod: IrModule): string {
           const member = r.shape.fields.find((item) => item.name === e.field);
           if (
             member === undefined ||
-            callbackFieldUnion(member.type) === undefined ||
+            (callbackFieldUnion(member.type) === undefined && jsonAbsentTag(e.shapeId, member.type) === undefined) ||
             e.obj.type.kind !== "record" ||
             e.obj.type.shapeId !== e.shapeId ||
             e.type.kind !== "bool"
@@ -3802,6 +3863,7 @@ export function emitGoModule(mod: IrModule): string {
               checkedCaughtError(e) !== undefined ||
               checkedDynamic(e) !== undefined ||
               jsonSites.has(e) ||
+              recordJSON.boxed.has(e) ||
               (e.kind === "libCall" && e.fn === "fs.readFileEncoded") ||
               (e.kind === "call" && mayThrow.has(e.callee)) ||
               (e.kind === "callValue" && checkedCallbacks?.uses.has(e) === true) ||
@@ -3826,6 +3888,13 @@ export function emitGoModule(mod: IrModule): string {
       if (projected !== undefined && needsValueCompletion(projected))
         return evaluate(projected, add, discard);
       if (scalarIndexedRead(e) !== undefined) return expr(e);
+      if (e.kind === "jsonStringify" && recordJSON.boxed.has(e)) {
+        if (!throws && regions.length === 0)
+          return fail("a checked record JSON traversal without an exception target", e.loc);
+        const input = jsonBox(e.value.type, checkedOperand(e.value, add), e.loc);
+        const result = checkedValue(core("JSONStringifyTyped", input, "nil", literalText(""), "nil"), add, discard);
+        return discard ? result : `${result}.NarrowText()`;
+      }
       const json = jsonSites.get(e);
       if (json !== undefined) {
         if (!throws && regions.length === 0)
@@ -4612,13 +4681,18 @@ export function emitGoModule(mod: IrModule): string {
             )
               return fail("a native Set field write with a different type", s.value.loc);
             const optional = callbackFieldUnion(member.type);
+            const absent = jsonAbsentTag(s.shapeId, member.type);
             const prefix = `{ sgReceiver := ${expr(s.obj)}; sgReceiver.${goField} = `;
             if (s.value.kind === "fieldAbsent") {
-              if (optional === undefined || optional !== s.value.unionId)
-                fail("clearing a field outside the optional callback lane", s.loc);
-              add(`${prefix}nil; sgReceiver.${goField}Present = false }`);
+              if (absent !== undefined && member.type.kind === "union" && s.value.unionId === member.type.unionId) {
+                add(`${prefix}${goType(member.type, s.loc)}{Tag:${absent}}; sgReceiver.${goField}Present = false }`);
+              } else {
+                if (optional === undefined || optional !== s.value.unionId)
+                  fail("clearing a field outside the native optional field lanes", s.loc);
+                add(`${prefix}nil; sgReceiver.${goField}Present = false }`);
+              }
             } else {
-              const detail = optional === undefined ? "" : `; sgReceiver.${goField}Present = true`;
+              const detail = optional === undefined && absent === undefined ? "" : `; sgReceiver.${goField}Present = true`;
               add(`${prefix}${expr(s.value)}${detail} }`);
             }
             break;
@@ -5108,7 +5182,7 @@ export function emitGoModule(mod: IrModule): string {
     const { name, shape } = record(id, entryLoc);
     const members = shape.fields.flatMap((f, index) => [
       `\tField${index} ${goType(f.type, entryLoc)}`,
-      ...(callbackFieldUnion(f.type) === undefined ? [] : [`\tField${index}Present bool`]),
+      ...(callbackFieldUnion(f.type) === undefined && jsonAbsentTag(id, f.type) === undefined ? [] : [`\tField${index}Present bool`]),
     ]);
     return [`type ${name} struct {`, ...members, "}"].join("\n");
   });
