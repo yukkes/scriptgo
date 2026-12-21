@@ -13,6 +13,7 @@ const (
 	plainError uint8 = iota
 	rangeError
 	typeError
+	syntaxError
 )
 
 func NewError() *JSError                    { return &JSError{} }
@@ -29,10 +30,16 @@ func NewTypeErrorMessage(message Text) *JSError {
 	return &JSError{message: message, hasMessage: true, kind: typeError}
 }
 
+func NewSyntaxErrorMessage(message Text) *JSError {
+	return &JSError{message: message, hasMessage: true, kind: syntaxError}
+}
+
 func (e *JSError) Message() Text    { return e.message }
 func (e *JSError) HasMessage() bool { return e.hasMessage }
 func (e *JSError) Name() Text {
 	switch e.kind {
+	case syntaxError:
+		return asciiText("SyntaxError")
 	case rangeError:
 		return "\x00R\x00a\x00n\x00g\x00e\x00E\x00r\x00r\x00o\x00r"
 	case typeError:

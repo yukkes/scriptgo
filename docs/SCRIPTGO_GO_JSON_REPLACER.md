@@ -27,3 +27,24 @@ The preexisting separate static JSON.stringify path is unchanged. JSON output
 uses the existing UTF-16 quoting, numeric rules and checked size limit. The
 runtime has no registration step; exact linked binaries are tested for
 dead-code elimination when this implementation is unused.
+
+## Closed typed records parsed from JSON
+
+The Go backend supports direct checked projections from string-valued
+`JSON.parse(input)` into finite optional-field records with scalar fields
+and supported nested records. A syntactically known input may be projected
+at compile time; a runtime string uses the same typed field and source
+layout contract. The backend does not coerce a value to the asserted type.
+Malformed JSON and type mismatches use the explicit ScriptC exception path.
+
+The native fields are separate from the source object's own-key layout.
+Unknown own properties retain their original JSON values; a parsed object
+does not reorder declared fields merely because the native struct has a
+different field declaration order. A later typed write reads and updates the
+native field without losing the source object's key position. An absent
+optional field is not the same as an own `undefined` value, even though
+plain JSON serialization omits both. Newly inserted string keys append;
+array-index keys retain JavaScript enumeration order.
+
+This route does not add revivers, prototype/accessor lookup, recursive or
+index-signature typed projection, or general boxed JS JSON values.

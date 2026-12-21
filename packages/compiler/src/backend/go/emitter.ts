@@ -78,7 +78,11 @@ import { denseFlatMapFlow } from "./dense-flatmap-flow.js";
 import { cachedArrayHofProofs, freshArrayReservations } from "./cached-array-hof.js";
 import { checkedDynamicConversion } from "./checked-dynamic.js";
 import { jsonKeyOrder, typedJSONPlans } from "./typed-json.js";
-import { literalJSONProjectionPlans, type LiteralJSONProjection } from "./json-record-projection.js";
+import {
+  literalJSONProjectionPlans,
+  type JSONSnapshotLiteral,
+  type LiteralJSONProjection,
+} from "./json-record-projection.js";
 import {
   catchHasBoundRethrow,
   checkedCaughtError,
@@ -196,6 +200,7 @@ export function emitGoModule(mod: IrModule): string {
       !checkedJSONQuote(e) &&
       !jsonSites.has(e) &&
       !recordJSON.boxed.has(e) &&
+      !recordJSON.runtime.has(e) &&
       // Only the newly supported checked dynamic cast activates this lane;
       // an unrelated synthesized exception does not create new support for
       // otherwise unproved code paths.
@@ -643,6 +648,9 @@ export function emitGoModule(mod: IrModule): string {
     mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
     if (recordJSON.parsed.has(e)) return effectOnly([], e.loc);
+    const runtimeJSONProjection = recordJSON.runtime.get(e);
+    if (runtimeJSONProjection !== undefined)
+      return withCheckedEffect([runtimeJSONProjection.input], e, 1, "checked JSON projection");
     if (e.kind === "jsonStringify" && recordJSON.boxed.has(e))
       return withCheckedEffect([e.value], e, 2, "Invalid string length");
     const json = jsonSites.get(e);
@@ -1290,6 +1298,7 @@ export function emitGoModule(mod: IrModule): string {
   const unionEquality = new Map<string, string>();
   const dynamicUnionChecks = new Map<string, string>();
   const jsonRecordBoxers = new Map<string, string>();
+  const jsonRuntimeProjectors = new Map<string, string>();
   // Native scalar or void Promise|undefined uses its typed promise pointer;
   // nil denotes exactly the undefined arm and is not a fulfilled promise.
   function optionalVoidPromiseTag(arms: readonly IrType[]): number | undefined {
@@ -1902,6 +1911,83 @@ export function emitGoModule(mod: IrModule): string {
       }
       return `core.Text("${bytes}")`;
     }
+    function jsonRuntimeProjector(type: IrType, loc: SrcLoc): string {
+      if (type.kind === "f64" || type.kind === "string" || type.kind === "bool") {
+        const [name, tag, narrow, label] = type.kind === "f64"
+          ? ["Number", "NumberTag", "NarrowNumber", "number"]
+          : type.kind === "string" ? ["Text", "TextTag", "NarrowText", "string"]
+          : ["Bool", "BooleanTag", "NarrowBoolean", "boolean"];
+        const helper = "sgParsedJSON" + name;
+        const target = goType(type, loc);
+        if (!jsonRuntimeProjectors.has(helper))
+          jsonRuntimeProjectors.set(helper,
+            `func ${helper}(v core.ParsedJSON, path core.Text) (${target}, *core.Thrown) { if v.ScalarTag() != core.${tag} { return *new(${target}), v.CheckFailure(${literalText(label)}, path) }; return v.Scalar.${narrow}(), nil }`);
+        return helper;
+      }
+      if (type.kind === "union") {
+        const u = union(type.unionId, loc), helper = "sgParsedJSON" + u.name;
+        if (!jsonRuntimeProjectors.has(helper)) {
+          const kinds = new Map([
+            ["f64", ["NumberTag", "NarrowNumber", "number"]],
+            ["bool", ["BooleanTag", "NarrowBoolean", "boolean"]],
+            ["string", ["TextTag", "NarrowText", "string"]],
+            ["nullT", ["NullTag", "", "null"]],
+            ["undefinedT", ["UndefinedTag", "", "undefined"]],
+          ]);
+          const labels: string[] = [];
+          const checks = u.def.arms.map((arm, i) => {
+            const [tag, narrow, label] = kinds.get(arm.kind) ?? fail("a non-JSON parsed union arm", loc);
+            labels.push(label!);
+            const f = unionField(arm);
+            return `case core.${tag}: return ${u.name}{Tag:${i}${f === undefined ? "" : `,${f}:v.Scalar.${narrow}()`}}, nil`;
+          });
+          jsonRuntimeProjectors.set(helper,
+            `func ${helper}(v core.ParsedJSON, path core.Text) (${u.name}, *core.Thrown) { switch v.ScalarTag() { ${checks.join("; ")} }; return ${u.name}{}, v.CheckFailure(${literalText(labels.join(" | "))}, path) }`);
+        }
+        return helper;
+      }
+      if (type.kind === "record") {
+        const r = record(type.shapeId, loc), helper = "sgParsedJSON" + r.name;
+        if (!jsonRuntimeProjectors.has(helper)) {
+          const names: string[] = [];
+          const checks = r.shape.fields.flatMap((prop, i) => {
+            if (prop.name === "%order") return [];
+            const key = literalText(prop.name);
+            names.push(key);
+            const project = jsonRuntimeProjector(prop.type, loc);
+            const optional = jsonAbsentTag(type.shapeId, prop.type) !== undefined;
+            return [
+              `member${i}, ${optional ? `has${i}` : "_"} := v.Own(${key})`,
+              `field${i}, failure${i} := ${project}(member${i}, path + ${literalText("." + prop.name)})`,
+              `if failure${i} != nil { return nil, failure${i} }`,
+              `out.Field${i} = field${i}`,
+              ...(optional ? [`out.Field${i}Present = has${i}`] : []),
+            ];
+          });
+          jsonRuntimeProjectors.set(helper,
+            `func ${helper}(v core.ParsedJSON, path core.Text) (*${r.name}, *core.Thrown) { if v.Object == nil { return nil, v.CheckFailure(${literalText("object")}, path) }; out := &${r.name}{}; ${checks.join("; ")}; out.JSONSource = v.SourceLayout([]core.Text{${names.join(", ")}}); return out, nil }`);
+        }
+        return helper;
+      }
+      return fail("invalid checked JSON projection target", loc);
+    }
+    function renderJSONSnapshot(value: JSONSnapshotLiteral, loc: SrcLoc): string {
+      if (value === null) return core("Null");
+      if (typeof value === "string") return core("TextValue", literalText(value));
+      if (typeof value === "boolean") return core("Boolean", String(value));
+      if (typeof value === "number") {
+        const rendered = Object.is(value, -0) ? core("NegativeZero")
+          : value === Infinity ? core("Infinity")
+          : value === -Infinity ? `(-${core("Infinity")})`
+          : String(value);
+        return core("Number", rendered);
+      }
+      if (Array.isArray(value))
+        return core("JSONSnapshotArray", `[]core.Val{${value.map((v) => renderJSONSnapshot(v, loc)).join(", ")}}`);
+      const fields = value.fields.map(({ key, value: item }) =>
+        `{Key:${literalText(key)}, Read:func() core.Val { return ${renderJSONSnapshot(item, loc)} }}`);
+      return core("JSONSnapshotObject", `[]core.JSONField{${fields.join(", ")}}`);
+    }
     function renderParsedJSON(proof: LiteralJSONProjection, loc: SrcLoc): string {
       switch (proof.kind) {
         case "f64": {
@@ -1926,6 +2012,13 @@ export function emitGoModule(mod: IrModule): string {
               ? [value] : [value, `${name}Present: ${String(prop.present)}`];
           });
           if (r.shape.orderVariants) values.push(`${field(proof.id, "%order", loc)}: ${proof.order}`);
+          if (proof.source !== undefined) {
+            const keys = `[]core.Text{${proof.source.keys.map(literalText).join(", ")}}`;
+            const extras = proof.source.extras.map(({ key, value }) =>
+              `{Key:${literalText(key)}, Read:func() core.Val { return ${renderJSONSnapshot(value, loc)} }}`);
+            const source = core("NewJSONSourceLayout", keys, `[]core.JSONField{${extras.join(", ")}}`);
+            values.push(`JSONSource: ${source}`);
+          }
           return `&${r.name}{${values.join(", ")}}`;
         }
         default: return fail("standalone unit from literal JSON", loc);
@@ -1975,7 +2068,8 @@ export function emitGoModule(mod: IrModule): string {
                   ? `out = append(out, ${entry})`
                   : `if v.${f}Present { out = append(out, ${entry}) }`;
               });
-              return `out := make([]core.JSONField, 0, ${keys.length}); ${fields.join("; ")}; return out`;
+              const result = recordJSON.sourceShapes.has(type.shapeId) ? "v.JSONSource.Fields(out)" : "out";
+              return `out := make([]core.JSONField, 0, ${keys.length}); ${fields.join("; ")}; return ${result}`;
             };
             const body = orders.length === 1 && !r.shape.orderVariants
               ? render(orders[0]!)
@@ -3864,6 +3958,7 @@ export function emitGoModule(mod: IrModule): string {
               checkedDynamic(e) !== undefined ||
               jsonSites.has(e) ||
               recordJSON.boxed.has(e) ||
+              recordJSON.runtime.has(e) ||
               (e.kind === "libCall" && e.fn === "fs.readFileEncoded") ||
               (e.kind === "call" && mayThrow.has(e.callee)) ||
               (e.kind === "callValue" && checkedCallbacks?.uses.has(e) === true) ||
@@ -3888,6 +3983,15 @@ export function emitGoModule(mod: IrModule): string {
       if (projected !== undefined && needsValueCompletion(projected))
         return evaluate(projected, add, discard);
       if (scalarIndexedRead(e) !== undefined) return expr(e);
+      const runtimeJSONProjection = recordJSON.runtime.get(e);
+      if (runtimeJSONProjection !== undefined) {
+        if (!throws && regions.length === 0)
+          return fail("a checked runtime JSON parse without an exception target", e.loc);
+        const operand = checkedOperand(runtimeJSONProjection.input, add);
+        const parsed = checkedValue(core("ParseTypedJSON", operand), add, false);
+        const project = jsonRuntimeProjector(runtimeJSONProjection.target, e.loc);
+        return checkedValue(`${project}(${parsed}, ${literalText("$")})`, add, discard);
+      }
       if (e.kind === "jsonStringify" && recordJSON.boxed.has(e)) {
         if (!throws && regions.length === 0)
           return fail("a checked record JSON traversal without an exception target", e.loc);
@@ -4682,10 +4786,14 @@ export function emitGoModule(mod: IrModule): string {
               return fail("a native Set field write with a different type", s.value.loc);
             const optional = callbackFieldUnion(member.type);
             const absent = jsonAbsentTag(s.shapeId, member.type);
+            const sourceUpdate = (present: boolean) =>
+              recordJSON.sourceShapes.has(s.shapeId) && absent !== undefined
+                ? `; sgReceiver.JSONSource.SetPresence(${literalText(s.field)}, ${String(present)})`
+                : "";
             const prefix = `{ sgReceiver := ${expr(s.obj)}; sgReceiver.${goField} = `;
             if (s.value.kind === "fieldAbsent") {
               if (absent !== undefined && member.type.kind === "union" && s.value.unionId === member.type.unionId) {
-                add(`${prefix}${goType(member.type, s.loc)}{Tag:${absent}}; sgReceiver.${goField}Present = false }`);
+                add(`${prefix}${goType(member.type, s.loc)}{Tag:${absent}}; sgReceiver.${goField}Present = false${sourceUpdate(false)} }`);
               } else {
                 if (optional === undefined || optional !== s.value.unionId)
                   fail("clearing a field outside the native optional field lanes", s.loc);
@@ -4693,7 +4801,7 @@ export function emitGoModule(mod: IrModule): string {
               }
             } else {
               const detail = optional === undefined && absent === undefined ? "" : `; sgReceiver.${goField}Present = true`;
-              add(`${prefix}${expr(s.value)}${detail} }`);
+              add(`${prefix}${expr(s.value)}${detail}${sourceUpdate(true)} }`);
             }
             break;
           }
@@ -5184,6 +5292,10 @@ export function emitGoModule(mod: IrModule): string {
       `\tField${index} ${goType(f.type, entryLoc)}`,
       ...(callbackFieldUnion(f.type) === undefined && jsonAbsentTag(id, f.type) === undefined ? [] : [`\tField${index}Present bool`]),
     ]);
+    if (recordJSON.sourceShapes.has(id)) {
+      needsCore = true;
+      members.push("\tJSONSource *core.JSONSourceLayout");
+    }
     return [`type ${name} struct {`, ...members, "}"].join("\n");
   });
   const importPaths = [
@@ -5221,6 +5333,7 @@ export function emitGoModule(mod: IrModule): string {
     ...unionDeclarations,
     ...unionEquality.values(),
     ...dynamicUnionChecks.values(),
+    ...jsonRuntimeProjectors.values(),
     ...jsonRecordBoxers.values(),
     ...recordDeclarations,
     ...(needsMicrotasks ? ["var sgMicrotasks eventloop.Microtasks"] : []),
