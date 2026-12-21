@@ -77,6 +77,7 @@ import { ordinaryArraySpreads } from "./ordinary-array-spread.js";
 import { denseFlatMapFlow } from "./dense-flatmap-flow.js";
 import { cachedArrayHofProofs, freshArrayReservations } from "./cached-array-hof.js";
 import { checkedDynamicConversion } from "./checked-dynamic.js";
+import { jsonGraphPlans } from "./json-graph.js";
 import { jsonKeyOrder, typedJSONPlans } from "./typed-json.js";
 import {
   literalJSONProjectionPlans,
@@ -151,6 +152,7 @@ export function emitGoModule(mod: IrModule): string {
   if (mod.irVersion !== 17) fail(`IR version ${String(mod.irVersion)}`);
   if (mod.nodeIsland !== undefined) fail("Node island modules");
   if (mod.workers || mod.workerThreads) fail("worker modules");
+  const jsonGraph = jsonGraphPlans(mod);
   const nativeSorts = nativeArraySorts(mod);
   const flatMap = denseFlatMapFlow(mod);
   const mapDrains = mapDrainProofs(mod);
@@ -171,6 +173,7 @@ export function emitGoModule(mod: IrModule): string {
   function isEagerDenseArray(e: IrExpr): boolean {
     if (e.kind === "arrayLit") return mapDrains.spreads.has(e);
     if (e.kind !== "call") return false;
+    if (jsonGraph.keyCopies.has(e.callee)) return true;
     if (mapDrains.calls.has(e) || flatMap.returns.has(e.callee)) return true;
     if (!sortKeepsDensity(e) || !e.args[0]) return false;
     const source = e.args[0];
@@ -201,6 +204,7 @@ export function emitGoModule(mod: IrModule): string {
       !jsonSites.has(e) &&
       !recordJSON.boxed.has(e) &&
       !recordJSON.runtime.has(e) &&
+      !jsonGraph.sites.has(e) &&
       // Only the newly supported checked dynamic cast activates this lane;
       // an unrelated synthesized exception does not create new support for
       // otherwise unproved code paths.
@@ -647,6 +651,11 @@ export function emitGoModule(mod: IrModule): string {
     nativeMaps.size !== 0 ||
     mod.functions.some((f) => !f.body.every(noExceptionStatement));
   function effectExpr(e: IrExpr): IrExpr {
+    if (jsonGraph.constructs.has(e) && e.kind === "libCall")
+      return effectOnly(e.args, e.loc);
+    const graphSite = jsonGraph.sites.get(e);
+    if (graphSite !== undefined)
+      return withCheckedEffect([graphSite.input], e, 1, "checked recursive JSON operation");
     if (recordJSON.parsed.has(e)) return effectOnly([], e.loc);
     const runtimeJSONProjection = recordJSON.runtime.get(e);
     if (runtimeJSONProjection !== undefined)
@@ -1070,6 +1079,7 @@ export function emitGoModule(mod: IrModule): string {
                   guardedRetags.skipped.has(f.name) ||
                   mapAdapters.skipped.has(f.name) ||
                   straightSlots.skip.has(f.name) ||
+                  jsonGraph.keyCopies.has(f.name) ||
                   typedPadding.has(f.name)
                 ? []
                 : (rejectionHandlers.get(f.name)?.body ?? f.body).map(effectStmt),
@@ -1347,6 +1357,7 @@ export function emitGoModule(mod: IrModule): string {
   }
   function union(id: string, loc: SrcLoc) {
     const u = unions.get(id) ?? fail(`undeclared union ${id}`, loc);
+    if (jsonGraph.union.has(id)) { usedUnions.add(id); return u; }
     if (taggedRecords.unions.has(id)) {
       usedUnions.add(id);
       for (const arm of u.def.arms) if (arm.kind === "record") record(arm.shapeId, loc);
@@ -1474,7 +1485,16 @@ export function emitGoModule(mod: IrModule): string {
       case "void":
         return "";
       case "record":
+        if (jsonGraph.record.has(type.shapeId)) {
+          needsCore = true;
+          return "*core.JSONGraphObject";
+        }
         return `*${record(type.shapeId, loc).name}`;
+      case "bigint":
+      case "symbol":
+        if (jsonGraph.record.size === 0) return fail(`type ${type.kind}`,loc);
+        needsCore=true;
+        return "core.JSONGraph";
       case "object":
         if (standardErrorType(type.className)) {
           needsCore = true;
@@ -1653,6 +1673,11 @@ export function emitGoModule(mod: IrModule): string {
     // Exact ordinary map helpers are called directly in evaluate(), with
     // their callback effect handled by the enclosing completion region.
     if (nativeMaps.has(fn.name)) continue;
+    if (jsonGraph.keyCopies.has(fn.name)) {
+      const param = fn.params[0]!;
+      output.push(`func ${functions.get(fn.name)}(r ${goType(param.type,fn.loc)}) ${goType(fn.returnType,fn.loc)} { return r.Keys() }`);
+      continue;
+    }
     const sort = nativeSorts.get(fn.name);
     if (sort !== undefined) {
       const [receiver, comparator, key] = fn.params;
@@ -1970,6 +1995,18 @@ export function emitGoModule(mod: IrModule): string {
         return helper;
       }
       return fail("invalid checked JSON projection target", loc);
+    }
+    function graphTag(type: IrType, loc: SrcLoc): string {
+      return type.kind === "record" ? "Object"
+        : type.kind === "array" ? "Array"
+        : jsonGraph.scalarTags.get(type.kind) ?? fail(`unsupported JSON graph tag ${type.kind}`, loc);
+    }
+    function graphBox(e: IrExpr): string {
+      if (e.type.kind === "union" && jsonGraph.union.has(e.type.unionId)) return expr(e);
+      if (e.type.kind === "symbol" || e.type.kind === "bigint") return expr(e);
+      if (e.kind === "unitLit") return core(e.unit === "null" ? "JSONGraphNull" : "JSONGraphUndefined");
+      const tag = graphTag(e.type,e.loc);
+      return core(e.type.kind === "record" ? "JSONGraphRecord" : "JSONGraph"+tag,expr(e));
     }
     function renderJSONSnapshot(value: JSONSnapshotLiteral, loc: SrcLoc): string {
       if (value === null) return core("Null");
@@ -2485,6 +2522,9 @@ export function emitGoModule(mod: IrModule): string {
           return `(${expr(subject)}).Includes(${needle}, 0)`;
         }
         case "libCall": {
+          const constructGraph = jsonGraph.constructs.get(e);
+          if (constructGraph !== undefined)
+            return core(constructGraph === "symbol" ? "JSONGraphSymbol" : "JSONGraphBigIntDecimal", expr(e.args[0]!));
           if (
             e.fn === "dyn.typeof" &&
             e.args.length === 1 &&
@@ -3332,6 +3372,13 @@ export function emitGoModule(mod: IrModule): string {
             return fail("mismatched union retype", e.loc);
           const from = union(e.fromId, e.loc);
           const dest = union(e.unionId, e.loc);
+          if (jsonGraph.union.has(from.def.id) || jsonGraph.union.has(dest.def.id)) {
+            if (!jsonGraph.union.has(from.def.id) || !jsonGraph.union.has(dest.def.id) ||
+                e.tags.length!==from.def.arms.length || from.def.arms.some((arm,i)=>
+                  !dest.def.arms[e.tags[i]!] || !typeEquals(arm,dest.def.arms[e.tags[i]!]!)))
+              return fail("unsupported mixed JSON graph union projection",e.loc);
+            return expr(e.value);
+          }
           if (
             taggedRecords.unions.has(from.def.id) ||
             taggedRecords.unions.has(dest.def.id) ||
@@ -3355,6 +3402,10 @@ export function emitGoModule(mod: IrModule): string {
         case "unionWrap": {
           const u = union(e.unionId, e.loc);
           const arm = u.def.arms[e.tag] ?? fail("unknown union tag", e.loc);
+          if (jsonGraph.union.has(e.unionId)) {
+            if (!typeEquals(e.value.type,arm)) return fail("mismatched JSON graph arm",e.loc);
+            return graphBox(e.value);
+          }
           const tagged = taggedRecords.unions.get(e.unionId);
           if (tagged !== undefined) {
             if (!taggedRecordPayload(tagged, e.tag, e.value, arm))
@@ -3379,6 +3430,15 @@ export function emitGoModule(mod: IrModule): string {
         case "unionNarrow": {
           const u = union(e.unionId, e.loc);
           const arm = u.def.arms[e.tag] ?? fail("unknown union tag", e.loc);
+          if (jsonGraph.union.has(e.unionId)) {
+            if (!typeEquals(e.type,arm)) return fail("mismatched JSON graph narrowed arm",e.loc);
+            const map = new Map([["record",".ObjectValue()"],["array",".ArrayValue()"],
+              ["string",".TextValue()"],["bool",".BooleanValue()"],["f64",".Number"],
+              ["symbol",""],["bigint",""]]);
+            const slot = map.get(arm.kind) ?? fail("unit JSON graph narrowing",e.loc);
+            const t = goType(arm,e.loc), tag = graphTag(arm,e.loc);
+            return `func() ${t} { v := ${expr(e.value)}; if v.Kind != core.JSONGraph${tag}Kind { panic("scriptgo: invalid JSON graph narrowing") }; return v${slot} }()`;
+          }
           if (taggedRecords.unions.has(e.unionId)) {
             if (!guardedReferences.reads.has(e))
               return fail("a tagged record read without a stable discriminator guard", e.loc);
@@ -3422,6 +3482,8 @@ export function emitGoModule(mod: IrModule): string {
         }
         case "unionEq": {
           const u = union(e.unionId, e.loc);
+          if (jsonGraph.union.has(e.unionId))
+            return fail("equality outside the checked JSON graph operations", e.loc);
           if (taggedRecords.unions.has(e.unionId))
             return fail("equality of tagged record values", e.loc);
           if (
@@ -3470,6 +3532,10 @@ export function emitGoModule(mod: IrModule): string {
         case "unionIsTag": {
           const u = union(e.unionId, e.loc);
           if (!u.def.arms[e.tag]) return fail("unknown union tag", e.loc);
+          if (jsonGraph.union.has(e.unionId)) {
+            const tag = graphTag(u.def.arms[e.tag]!,e.loc);
+            return `((${expr(e.value)}).Kind ${e.negated ? "!=" : "=="} core.JSONGraph${tag}Kind)`;
+          }
           const promiseTag = nullableNativeHandleTag(u.def.arms);
           if (promiseTag !== undefined) {
             const nonNil = (e.tag === promiseTag) !== Boolean(e.negated);
@@ -3555,6 +3621,15 @@ export function emitGoModule(mod: IrModule): string {
           if (e.type.kind !== "record" || e.nullProto)
             return fail("non-scalar record literal", e.loc);
           const shapeId = e.type.shapeId;
+          const indexed = jsonGraph.record.get(shapeId);
+          if (indexed !== undefined) {
+            if (e.fields.some((f)=>!f.overflow || f.name === "__proto__" ||
+              f.value.type.kind !== "union" || f.value.type.unionId !== indexed.recursive))
+              return fail("unsupported recursive JSON record literal field",e.loc);
+            const entries = e.fields.map((f)=>`o.Put(${literalText(f.name)}, ${expr(f.value)})`);
+            const factory = core("NewJSONGraphObject");
+            return `func() *core.JSONGraphObject { o := ${factory}; ${entries.join("; ")}; return o }()`;
+          }
           const r = record(shapeId, e.loc);
           if (
             r.shape.fields.some(
@@ -3593,6 +3668,11 @@ export function emitGoModule(mod: IrModule): string {
           });
           return `func() *${r.name} { sgValue := &${r.name}{}; ${stores.join("; ")}; return sgValue }()`;
         }
+        case "recordOvfKeys":
+          if (jsonGraph.record.has(e.shapeId) && e.obj.type.kind === "record" &&
+              e.obj.type.shapeId === e.shapeId && e.type.kind === "array" && e.type.elem.kind === "string")
+            return `(${expr(e.obj)}).Keys()`;
+          return fail("overflow keys outside a checked JSON index record",e.loc);
         case "recordHas": {
           const r = record(e.shapeId, e.loc);
           const member = r.shape.fields.find((item) => item.name === e.field);
@@ -3959,6 +4039,7 @@ export function emitGoModule(mod: IrModule): string {
               jsonSites.has(e) ||
               recordJSON.boxed.has(e) ||
               recordJSON.runtime.has(e) ||
+              jsonGraph.sites.has(e) ||
               (e.kind === "libCall" && e.fn === "fs.readFileEncoded") ||
               (e.kind === "call" && mayThrow.has(e.callee)) ||
               (e.kind === "callValue" && checkedCallbacks?.uses.has(e) === true) ||
@@ -3983,6 +4064,17 @@ export function emitGoModule(mod: IrModule): string {
       if (projected !== undefined && needsValueCompletion(projected))
         return evaluate(projected, add, discard);
       if (scalarIndexedRead(e) !== undefined) return expr(e);
+      const graphSite = jsonGraph.sites.get(e);
+      if (graphSite !== undefined) {
+        if (!throws && regions.length === 0)
+          return fail("a recursive JSON operation without an exception target",e.loc);
+        const source = checkedOperand(graphSite.input, add);
+        if (graphSite.kind === "parse")
+          return checkedValue(core("ParseJSONGraphObject",source),add,discard);
+        const value = graphSite.input.type.kind === "record" ? core("JSONGraphRecord",source)
+          : graphSite.input.type.kind === "array" ? core("JSONGraphArray",source) : source;
+        return checkedValue(core("JSONStringifyGraph",value,literalText(graphSite.gap)),add,discard);
+      }
       const runtimeJSONProjection = recordJSON.runtime.get(e);
       if (runtimeJSONProjection !== undefined) {
         if (!throws && regions.length === 0)
@@ -5264,6 +5356,10 @@ export function emitGoModule(mod: IrModule): string {
   });
   const unionDeclarations = [...usedUnions].map((id) => {
     const { name, def } = union(id, entryLoc);
+    if (jsonGraph.union.has(id)) {
+      needsCore = true;
+      return `type ${name} = core.JSONGraph`;
+    }
     if (taggedRecords.unions.has(id)) {
       return `type ${name} struct { Arm0 ${goType(def.arms[0]!, entryLoc)}; Arm1 ${goType(def.arms[1]!, entryLoc)}; Tag uint8 }`;
     }

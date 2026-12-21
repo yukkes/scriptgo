@@ -10,9 +10,10 @@ type JSONField struct {
 }
 
 type typedJSONView struct {
-	fields func() []JSONField
-	length func() uint32
-	index  func(float64) Val
+	identity any
+	fields   func() []JSONField
+	length   func() uint32
+	index    func(float64) Val
 }
 
 // JSONTypedRecord and JSONTypedArray are traversal-only boxes. A verified
@@ -37,11 +38,12 @@ func JSONTypedArray[T any](a *Array[T], box func(T) Val) Val {
 func (v Val) jsonView() *typedJSONView { return v.Ptr.(*typedJSONView) }
 
 type jsonTypedWriter struct {
-	buf      strings.Builder
-	gap      Text
-	keys     []Text
-	replacer func(Text, Val) (Val, *Thrown)
-	maxUnits uint64
+	buf         strings.Builder
+	gap         Text
+	keys        []Text
+	replacer    func(Text, Val) (Val, *Thrown)
+	maxUnits    uint64
+	graphActive map[any]bool
 }
 
 func (w *jsonTypedWriter) append(s Text) *Thrown {
@@ -142,7 +144,7 @@ func (w *jsonTypedWriter) object(v *typedJSONView, depth int) *Thrown {
 		if ex != nil {
 			return ex
 		}
-		if item.Tag == UndefinedTag {
+		if item.Tag == UndefinedTag || (w.graphActive != nil && item.Tag == jsonGraphSymbolViewTag) {
 			continue
 		}
 		if ex = w.prefix(written, depth+1); ex != nil {
@@ -176,6 +178,16 @@ func (w *jsonTypedWriter) write(v Val, depth int) *Thrown {
 	switch v.Tag {
 	case UndefinedTag, NullTag:
 		return w.append(jsonNull)
+	case jsonGraphSymbolViewTag:
+		if w.graphActive != nil {
+			return w.append(jsonNull)
+		}
+		panic("scriptgo: Symbol outside a checked JSON graph")
+	case jsonGraphBigIntViewTag:
+		if w.graphActive != nil {
+			return ThrowError(NewTypeErrorMessage(asciiText("Do not know how to serialize a BigInt")))
+		}
+		panic("scriptgo: BigInt outside a checked JSON graph")
 	case NumberTag:
 		return w.append(JSONNumber(v.Num))
 	case BooleanTag:
@@ -186,6 +198,16 @@ func (w *jsonTypedWriter) write(v Val, depth int) *Thrown {
 		// Recursive/structurally dynamic shapes have no checked descriptor
 		// in this lane; the compiler proves a finite type graph.
 		view := v.jsonView()
+		if w.graphActive != nil && view.identity != nil {
+			if w.graphActive[view.identity] {
+				return ThrowError(NewTypeErrorMessage(asciiText("Converting circular structure to JSON")))
+			}
+			if depth >= 1000 {
+				return ThrowError(NewRangeErrorMessage(asciiText("Maximum call stack size exceeded")))
+			}
+			w.graphActive[view.identity] = true
+			defer delete(w.graphActive, view.identity)
+		}
 		if view.length != nil {
 			return w.array(view, depth)
 		}

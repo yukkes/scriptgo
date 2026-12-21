@@ -30,6 +30,32 @@ func jsonSourceArrayIndex(key Text) (uint64, bool) {
 	return out, out < 4294967295
 }
 
+func compareJSONSourceKeys(a, b Text) int {
+	x, xok := jsonSourceArrayIndex(a)
+	y, yok := jsonSourceArrayIndex(b)
+	switch {
+	case !xok && !yok:
+		return 0
+	case !xok:
+		return 1
+	case !yok || x < y:
+		return -1
+	case x > y:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (o *JSONSourceLayout) SnapshotKeys() []Text {
+	if o == nil {
+		return nil
+	}
+	keys := slices.Clone(o.slots)
+	slices.SortStableFunc(keys, compareJSONSourceKeys)
+	return keys
+}
+
 // SetPresence follows ordinary JavaScript own-key order on deletion and
 // subsequent reinsertion. Writes through any Go alias share this layout.
 func (o *JSONSourceLayout) SetPresence(key Text, present bool) {
@@ -77,22 +103,7 @@ func (o *JSONSourceLayout) Fields(typed []JSONField) []JSONField {
 			delete(fields, f.Key)
 		}
 	}
-	slices.SortStableFunc(result, func(a, b JSONField) int {
-		x, xok := jsonSourceArrayIndex(a.Key)
-		y, yok := jsonSourceArrayIndex(b.Key)
-		switch {
-		case !xok && !yok:
-			return 0
-		case !xok:
-			return 1
-		case !yok || x < y:
-			return -1
-		case x > y:
-			return 1
-		default:
-			return 0
-		}
-	})
+	slices.SortStableFunc(result, func(a, b JSONField) int { return compareJSONSourceKeys(a.Key, b.Key) })
 	return result
 }
 

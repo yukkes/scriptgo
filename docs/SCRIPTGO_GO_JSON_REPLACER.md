@@ -48,3 +48,17 @@ array-index keys retain JavaScript enumeration order.
 
 This route does not add revivers, prototype/accessor lookup, recursive or
 index-signature typed projection, or general boxed JS JSON values.
+
+## Closed recursive JSON values
+
+A separate checked lane handles recursive JSON data carried by a union of
+primitive values, its own dense/sparse arrays, and index-only records of
+that same union. It shares the parsed-record own-key layout and retains
+numeric-key order and object identity without reference counting. It
+accepts checked `JSON.parse` into that index-only record, its own-key
+snapshot, and plain JSON stringification (including a literal indent).
+Symbols disappear from objects and become null in arrays; a BigInt observed
+by the serializer raises the ordinary catchable TypeError.
+
+This lane does not introduce BigInt arithmetic, symbol-keyed properties,
+graph replacers or an arbitrary escape into dynamic JS values.
