@@ -8,6 +8,7 @@ import {
   type IrType,
 } from "../../ir/ir.js";
 import { everyExprChild, everyStmtChild } from "../../ir/traverse.js";
+import { dominatingStringLiterals } from "./dominating-string-literal.js";
 
 export type LiteralJSONProjection =
   | { kind: "f64"; value: number }
@@ -33,6 +34,7 @@ export function literalJSONProjectionPlans(mod: IrModule) {
   const parsed = new WeakMap<IrExpr, LiteralJSONProjection>();
   const boxed = new WeakSet<IrExpr>();
   const active = new Set<string>();
+  let literalReads: ReturnType<typeof dominatingStringLiterals> | undefined;
 
   function keys(shape: IrRecordShape) {
     const props = shape.fields.filter((f) => f.name !== KEY_ORDER_FIELD);
@@ -146,15 +148,18 @@ export function literalJSONProjectionPlans(mod: IrModule) {
       e.value.args.length === 1
     ) {
       const source = e.value.args[0]!;
+      const text = source.kind === "strLit" ? source.value
+        : source.kind === "varRef" ? (literalReads ??= dominatingStringLiterals(mod)).get(source)
+        : undefined;
       const shapes = new Set<string>();
       if (
-        source.kind === "strLit" &&
-        source.value.length <= 65535 &&
+        text !== undefined &&
+        text.length <= 65535 &&
         eligible(e.type, shapes) &&
         needsOptionalSlots(e.type)
       ) {
         let result: LiteralJSONProjection | undefined;
-        try { result = project(e.type, JSON.parse(source.value)); } catch { /* emit refusal as before */ }
+        try { result = project(e.type, JSON.parse(text)); } catch { /* emit refusal as before */ }
         if (result) {
           parsed.set(e, result);
           for (const id of shapes) active.add(id);
